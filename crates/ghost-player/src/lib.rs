@@ -3,8 +3,8 @@
 //! session around them: what's playing ([`NowPlaying`]), where it shows ([`Dock`]), how it
 //! starts ([`Start`]), and a live stream's clock ([`LiveClock`]).
 //!
-//! No platform calls of its own: the pipe is an `OwnedFd` the engine hands to mpv only once mpv
-//! accepts it (`fdclose://`), so nothing here needs `unsafe`.
+//! No platform calls of its own: mpv-surface hands a relay's pipe to mpv (`Player::load_pipe`),
+//! so nothing here needs `unsafe`.
 
 #![forbid(unsafe_code)]
 

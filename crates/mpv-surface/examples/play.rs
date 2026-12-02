@@ -1,14 +1,16 @@
 //! Plays a local file through the embedded player, the way the app does, and says which frame path
 //! carries it:
 //!
-//!     cargo run -p mpv-surface --example play -- <file> [--secs N] [--headless] [--libmpv <path>]
+//!     cargo run -p mpv-surface --example play -- <file> [--secs N] [--headless] [--pipe] [--libmpv <path>]
 //!
 //! Opens a window showing the video and prints a line a second: mpv's state, frames pushed, and
 //! whether they stay on the GPU (`gpu-only`) or are read back (`readback`). The player also logs
 //! the path it picks on stderr. `--secs N` quits after N seconds, exiting 1 if no frame reached
 //! the surface or mpv failed. `--headless` opens no window (frames are then read back: the GPU-only
-//! path needs Rune's window), for machines without a display such as CI. Windows: `--libmpv` names
-//! libmpv-2.dll or its folder (default: beside this executable; `MPV_SURFACE_LIBMPV` works too).
+//! path needs Rune's window), for machines without a display such as CI. `--pipe` feeds the file to
+//! mpv through a pipe (`Player::load_pipe`), as the Twitch relay feeds Streamlink's output.
+//! Windows: `--libmpv` names libmpv-2.dll or its folder (default: beside this executable;
+//! `MPV_SURFACE_LIBMPV` works too).
 //! Set `MPV_SURFACE_READBACK=1` to force the readback path.
 
 use mpv_surface::{Options, Phase, Player, Stats};
@@ -21,15 +23,17 @@ struct Args {
     file: String,
     secs: Option<f64>,
     headless: bool,
+    pipe: bool,
     libmpv: Option<String>,
 }
 
 fn args() -> Result<Args, String> {
-    let mut out = Args { file: String::new(), secs: None, headless: false, libmpv: None };
+    let mut out = Args { file: String::new(), secs: None, headless: false, pipe: false, libmpv: None };
     let mut it = rune::extra_args().iter();
     while let Some(a) = it.next() {
         match a.as_str() {
             "--headless" => out.headless = true,
+            "--pipe" => out.pipe = true,
             "--secs" => out.secs = Some(it.next().and_then(|v| v.parse().ok()).ok_or("--secs takes a number")?),
             "--libmpv" => out.libmpv = Some(it.next().ok_or("--libmpv takes a path")?.clone()),
             flag if flag.starts_with("--") => return Err(format!("unknown option {flag}")),
@@ -37,7 +41,7 @@ fn args() -> Result<Args, String> {
         }
     }
     if out.file.is_empty() {
-        return Err("usage: play <file> [--secs N] [--headless] [--libmpv <path>]".into());
+        return Err("usage: play <file> [--secs N] [--headless] [--pipe] [--libmpv <path>]".into());
     }
     Ok(out)
 }
@@ -78,7 +82,15 @@ fn start(args: &Args, surface: &NativeSurface, notify: mpv_surface::Notify) -> R
     let options = Options { options: vec![("mute".into(), "yes".into())] };
     let player = Player::new(surface.clone(), &options, notify)?;
     player.set_size([1280, 720]);
-    player.load(&args.file)?;
+    if args.pipe {
+        let mut file = std::fs::File::open(&args.file).map_err(|e| format!("{}: {e}", args.file))?;
+        let (reader, mut writer) = std::io::pipe().map_err(|e| format!("couldn't open a pipe: {e}"))?;
+        // Closing the write end at the end of the file is the stream's end, as when a relay exits.
+        std::thread::spawn(move || std::io::copy(&mut file, &mut writer));
+        player.load_pipe(reader.into(), "")?;
+    } else {
+        player.load(&args.file)?;
+    }
     Ok(player)
 }
 

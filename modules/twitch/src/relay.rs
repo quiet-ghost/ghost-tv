@@ -4,11 +4,10 @@
 //! HLS URL instead would skip both. Streamlink's log on stderr says what it's doing (ad breaks,
 //! qualities, waiting for the channel to go live), which the watch page shows.
 
-use ghost_player::{Opened, PlayError, Source};
+use ghost_player::{Opened, Pipe, PlayError, Source};
 use media_core::{Platform, Video};
 use rune::Waker;
 use std::io::{BufRead, BufReader};
-use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
@@ -198,7 +197,7 @@ impl Relay {
         cap: Option<u32>,
         config_lines: &[String],
         waker: Waker,
-    ) -> Result<(Relay, OwnedFd), String> {
+    ) -> Result<(Relay, Pipe), String> {
         let config = RunConfig::write(config_lines).map_err(|e| format!("Couldn't write Streamlink's options ({e})."))?;
         let browser = browser_signin::find_browser();
         let (reader, writer) = std::io::pipe().map_err(|e| format!("Couldn't open a pipe for the stream ({e})."))?;
