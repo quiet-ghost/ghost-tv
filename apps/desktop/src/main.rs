@@ -111,6 +111,15 @@ type Scene = (&'static str, fn(&mut ghost_kernel::Shell));
 /// Every scene (`--list-scenes`, `--snap --scene <name>`): the app's, then the streamer tools'
 /// (`stream-<name>`, as the standalone app named them). Built once at start.
 fn scenes() -> &'static [Scene] {
+    scenes_in(cfg!(debug_assertions))
+}
+
+/// None in a release build: Rune applies `--scene` to windowed runs too, which would put sample
+/// data into a real session (and save its queue).
+fn scenes_in(debug_build: bool) -> &'static [Scene] {
+    if !debug_build {
+        return &[];
+    }
     #[cfg(feature = "streamer-tools")]
     let all: Vec<Scene> = SCENES.iter().chain(ghost_module_stream_legacy::scenes()).copied().collect();
     #[cfg(not(feature = "streamer-tools"))]
@@ -189,6 +198,12 @@ const SCENES: &[Scene] = &[
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn release_builds_have_no_scenes() {
+        assert!(super::scenes_in(false).is_empty());
+        assert!(super::scenes_in(true).iter().any(|(name, _)| *name == "grid"));
+    }
+
     /// The embedded window icon is a 256×256 PNG (rune wants 256 px or more on Linux and Windows).
     #[test]
     fn app_icon_is_a_256_px_png() {
