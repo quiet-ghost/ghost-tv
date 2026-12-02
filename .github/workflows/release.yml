@@ -164,7 +164,10 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: debug-linux
-          path: dist/ghost-tv.debug
+          path: |
+            dist/ghost-tv.debug
+            dist/ghost-tv.src.zip
+            dist/worker-sourcemaps/
           retention-days: 7
       - name: Summary
         run: |
@@ -331,46 +334,80 @@ jobs:
         if: env.KIND == 'release'
         run: gh release edit "$TAG" --draft=false --latest
 
+  # Every kind of run checks what would be uploaded; only a release with SENTRY_AUTH_TOKEN uploads.
   sentry:
-    name: Sentry (debug info, release)
+    name: Sentry (debug info, source maps, release)
     needs: [plan, publish]
-    if: needs.plan.outputs.kind == 'release'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
-    environment: release
+    environment: ${{ needs.plan.outputs.kind == 'release' && 'release' || '' }}
     env:
+      KIND: ${{ needs.plan.outputs.kind }}
       SENTRY_AUTH_TOKEN: ${{ secrets.SENTRY_AUTH_TOKEN }}
       SENTRY_ORG: ${{ vars.SENTRY_ORG }}
       SENTRY_PROJECT_APP: ${{ vars.SENTRY_PROJECT_APP }}
       SENTRY_PROJECT_WORKER: ${{ vars.SENTRY_PROJECT_WORKER }}
+      # What the app and the worker report (apps/desktop/src/telemetry, release()).
       RELEASE: ghost-tv@${{ needs.plan.outputs.version }}
     steps:
+      # The whole history, for the release's commits.
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: actions/download-artifact@v4
         with:
           name: debug-linux
           path: dist
-      - name: sentry-cli (pinned)
-        env:
-          URL: https://github.com/getsentry/sentry-cli/releases/download/3.8.2/sentry-cli-Linux-x86_64
-          SHA256: c958865f9d4000183509ea21b1f04925d5390de6d8d87386b9e69f2b305070c3
+      - name: sentry-cli (pinned in scripts/appimage/pins.txt)
         run: |
-          curl -sSfL --retry 3 -o "$RUNNER_TEMP/sentry-cli" "$URL"
-          echo "$SHA256  $RUNNER_TEMP/sentry-cli" | sha256sum -c -
-          chmod +x "$RUNNER_TEMP/sentry-cli"
-      # The release name is the one the app and the worker report (apps/desktop/src/telemetry).
-      - name: Debug info and release
+          scripts/appimage/fetch.sh "$RUNNER_TEMP/tools" sentry-cli
+          cli=$(ls "$RUNNER_TEMP"/tools/sentry-cli-*) && chmod +x "$cli"
+          "$cli" --version
+          echo "SENTRY_CLI=$cli" >> "$GITHUB_ENV"
+      - name: Check the files
         run: |
-          if [ -z "$SENTRY_AUTH_TOKEN" ] || [ -z "$SENTRY_ORG" ] || [ -z "$SENTRY_PROJECT_APP" ]; then
-            echo "::warning::SENTRY_AUTH_TOKEN, SENTRY_ORG or SENTRY_PROJECT_APP isn't set, so no debug info was uploaded: crash reports from $RELEASE show addresses, not functions. Add them (docs/releasing.md) and rerun this job."
+          debug=$("$SENTRY_CLI" debug-files check --json dist/ghost-tv.debug)
+          sources=$("$SENTRY_CLI" debug-files check --json dist/ghost-tv.src.zip)
+          id=$(jq -r '.variants[0].debug_id // empty' <<< "$debug")
+          if [ "$(jq -r .is_usable <<< "$debug")" != true ] || [ -z "$id" ]; then
+            echo "::error::ghost-tv.debug has no usable debug info for Sentry: $debug. Check build-app.sh's objcopy step."
+            exit 1
+          fi
+          if [ "$(jq -r '.variants[0].debug_id' <<< "$sources")" != "$id" ]; then
+            echo "::error::ghost-tv.src.zip isn't the sources of ghost-tv.debug ($id): $sources. Check build-app.sh's bundle-sources step."
+            exit 1
+          fi
+          for js in dist/worker-sourcemaps/*.js; do
+            js_id=$(sed -n 's|^//# debugId=||p' "$js")
+            if [ -z "$js_id" ] || [ "$(jq -r .debugId "$js.map")" != "$js_id" ] || [ "$(jq '.sourcesContent | length' "$js.map")" = 0 ]; then
+              echo "::error::$(basename "$js") and its map don't share a debug ID, or the map has no sources. Check build.sh's \`sourcemaps inject\` and scripts/release/sourcemaps.ts."
+              exit 1
+            fi
+          done
+          echo "App debug ID $id; worker files: $(ls dist/worker-sourcemaps | tr '\n' ' ')" >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload and finalize the release
+        run: |
+          if [ "$KIND" != release ]; then
+            echo "Sentry: nothing uploaded for a $KIND run; a release would upload these files as $RELEASE." | tee -a "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
-          cli="$RUNNER_TEMP/sentry-cli"
-          projects="-p $SENTRY_PROJECT_APP${SENTRY_PROJECT_WORKER:+ -p $SENTRY_PROJECT_WORKER}"
-          $cli releases new $projects "$RELEASE"
-          $cli debug-files check dist/ghost-tv.debug
-          $cli debug-files upload -p "$SENTRY_PROJECT_APP" --wait dist/ghost-tv.debug
-          $cli releases finalize "$RELEASE"
-      # TODO: the worker's source maps (needs `sentry-cli sourcemaps inject` in build.sh first).
+          missing=
+          for var in SENTRY_AUTH_TOKEN SENTRY_ORG SENTRY_PROJECT_APP SENTRY_PROJECT_WORKER; do
+            [ -n "${!var}" ] || missing="$missing $var"
+          done
+          if [ -n "$missing" ]; then
+            echo "::warning::Sentry: nothing uploaded, as$missing isn't set. The release is published, but its crash reports show addresses and bundle positions instead of functions and source lines. Add them (docs/releasing.md, \"What the owner sets up\") and rerun this job."
+            exit 0
+          fi
+          "$SENTRY_CLI" releases new -p "$SENTRY_PROJECT_APP" -p "$SENTRY_PROJECT_WORKER" "$RELEASE"
+          # Needs the repository in Sentry's GitHub integration; without it the release just has no commits.
+          if ! "$SENTRY_CLI" releases set-commits --auto --ignore-missing "$RELEASE"; then
+            echo "::warning::Sentry: couldn't associate commits with $RELEASE (is quiet-ghost/ghost-tv in Sentry's GitHub integration?). Symbols and source maps still upload."
+          fi
+          "$SENTRY_CLI" debug-files upload -p "$SENTRY_PROJECT_APP" --wait dist/ghost-tv.debug dist/ghost-tv.src.zip
+          "$SENTRY_CLI" sourcemaps upload -p "$SENTRY_PROJECT_WORKER" --release "$RELEASE" --strict --wait dist/worker-sourcemaps
+          "$SENTRY_CLI" releases finalize "$RELEASE"
+          echo "Sentry: $RELEASE created with the app's debug info and sources and the worker's source maps." >> "$GITHUB_STEP_SUMMARY"
 
   site:
     name: Site downloads (release.json)

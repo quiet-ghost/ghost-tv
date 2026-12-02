@@ -248,15 +248,17 @@ pub fn transaction(name: &str, op: &str) -> sentry::Transaction {
 /// preloads `instrument.js` beside the script (Sentry's ESM setup) and gets its DSN (see [`Dsn`]),
 /// release and environment; off, the DSN is removed from its environment.
 ///
-/// The worker is a bundle: with reports on, and in development builds, Node maps its stack
-/// traces to the sources (`--enable-source-maps`, about 55 ms and 40 MiB more at start). Without,
-/// only the worker's failure diagnostics read the source map, when one is needed.
+/// The worker is a bundle. In development builds Node maps its stack traces to the sources
+/// (`--enable-source-maps`, about 55 ms and 40 MiB more at start). Release builds leave reports
+/// at bundle positions, which Sentry maps with the source maps the release uploads: Node's mapping
+/// would hide the bundle's debug IDs from it (docs/releasing.md, "Sentry"). The worker's failure
+/// diagnostics read the source map themselves when Node doesn't.
 pub fn worker_command(script: &Path) -> Command {
     let mut cmd = Command::new("node");
     cmd.env_remove("SENTRY_DSN");
     let instrument = script.with_file_name("instrument.js");
     let dsn = WORKER_DSN.get().filter(|_| consented() && instrument.exists());
-    if dsn.is_some() || dev() {
+    if dev() {
         cmd.arg("--enable-source-maps");
     }
     if let Some(dsn) = dsn {

@@ -16,6 +16,7 @@ pull requests (conventional titles) ─▶ master ─▶ release PR "chore(maste
 - [The Linux AppImage](#the-linux-appimage)
 - [How updates work](#how-updates-work)
 - [The feed](#the-feed)
+- [Sentry](#sentry)
 - [Update signing keys](#update-signing-keys)
 - [What the owner sets up](#what-the-owner-sets-up)
 - [Windows](#windows)
@@ -41,8 +42,8 @@ pull requests (conventional titles) ─▶ master ─▶ release PR "chore(maste
    the tag (a tag made with the workflow's own token can't start it by itself).
 4. **The release workflow** (`.github/workflows/release.yml`, "Release") builds the AppImage,
    tests it on clean Ubuntu 22.04 and 24.04, writes and signs the update feed, attaches every file
-   to the draft and publishes it. Then it uploads the debug info to Sentry and puts the new
-   downloads on the site.
+   to the draft and publishes it. Then it uploads the app's debug info and the worker's source maps
+   to Sentry and puts the new downloads on the site.
 5. **Check the release**: the release page, <https://ghost-tv.quietghost.dev>, and an installed
    copy updating to it (DEV-827's smoke test).
 
@@ -77,19 +78,19 @@ DEV-849). Types that aren't user-facing (`docs`, `ci`, `chore`, `refactor`, `tes
 | AppImage on ubuntu-22.04 / 24.04 | `scripts/appimage/smoke.sh` on each runner, and again in a clean `ubuntu` container with only the libraries a desktop has (no libva, so the bundled fallback is used). |
 | Windows installer | Placeholder, skipped (see [Windows](#windows)). |
 | Feed, checksums, GitHub Release | `stable.json` and its minisign signature, `SHA256SUMS`, the notes; uploads everything to the draft and publishes it. |
-| Sentry | Creates the Sentry release `ghost-tv@X.Y.Z` and uploads the app's debug info (DEV-715). |
+| Sentry | Checks the debug files, then (release runs only) creates the Sentry release `ghost-tv@X.Y.Z` and uploads the app's debug info and sources and the worker's source maps ([Sentry](#sentry)). |
 | Site downloads | Writes `apps/site/public/release.json` from the feed, commits it to master as `chore(site): downloads for vX.Y.Z`, and runs the Site workflow. |
 
 **Kinds of run:**
 
 - **release**: a tag `vX.Y.Z`. Everything above. Only this kind uses the `release` environment.
 - **test**: a tag `v0.0.0-test.N`. Builds, signs the feed with a throwaway key and fills a draft
-  release that stays a draft. No Sentry, no site. Delete the draft and the tag afterwards
+  release that stays a draft. Sentry checks the files but uploads nothing; no site. Delete the draft and the tag afterwards
   (`gh release delete v0.0.0-test.N --cleanup-tag`).
 - **dry run**: a pull request that changes `scripts/appimage/`, `scripts/release/` or the
   workflow, or Actions › Release › Run workflow on a branch. Builds and tests the AppImage, writes
-  and signs the feed with a throwaway key, and keeps it all as the run's artifacts (`appimage`,
-  `debug-linux`, `release-files`). Nothing is published.
+  and signs the feed with a throwaway key, checks the Sentry files, and keeps it all as the run's
+  artifacts (`appimage`, `debug-linux`, `release-files`). Nothing is published or uploaded.
 
 **What a release has attached:** `ghost-tv-X.Y.Z-x86_64.AppImage`, `stable.json` and
 `stable.json.minisig`, `SHA256SUMS`, `THIRD_PARTY_NOTICES.md`, the LGPL source offer
@@ -117,7 +118,7 @@ needs glibc 2.28 or newer (any distribution since 2018), like the runtime, Node 
 | `usr/bin/ghost-tv` | the viewer build (`--no-default-features`), stripped; RUNPATH `$ORIGIN/../lib`; its debug info goes to Sentry, not into the AppImage |
 | `usr/lib/libmpv.so.2`, `libav*`, `libsw*` | runtime.yml's LGPL package (`lib/*.so.*`) |
 | `usr/lib/fallback/va/` | libva 2.13 from the build container, used only where the system has no libva (`AppRun`) |
-| `usr/lib/ghost-tv/youtube-worker/` | the worker bundle (`dist/`) and the packages `@sentry/node` needs, without `sentry` and `@sentry/bundler-plugins` (`scripts/appimage/worker-files.ts`, DEV-843) |
+| `usr/lib/ghost-tv/youtube-worker/` | the worker bundle (`dist/`, with Sentry debug IDs and source maps without sources) and the packages `@sentry/node` needs, without `sentry` and `@sentry/bundler-plugins` (`scripts/appimage/worker-files.ts`, DEV-843) |
 | `usr/lib/ghost-tv/node/bin/node` | Node.js, which runs the worker until it's a compiled Bun sidecar (P8, DEV-699) |
 | `usr/lib/ghost-tv/tools/yt-dlp/` | yt-dlp's onedir build (`yt-dlp_linux.zip`) |
 | `usr/lib/ghost-tv/tools/streamlink/` | Streamlink's official AppImage, extracted (no nested FUSE) |
@@ -136,8 +137,8 @@ version and channel without opening a window.
 The AppStream id is `dev.quietghost.ghost_tv` (reverse-DNS, as AppStream asks), while the desktop
 entry stays `ghost-tv.desktop`, matching the window's app id so desktops show the right icon.
 
-**Pinned downloads:** Node, yt-dlp (and its source), Streamlink, QuickJS-NG, appimagetool and the
-AppImage runtime are pinned with their SHA-256 in `scripts/appimage/pins.txt`; how to update one is
+**Pinned downloads:** Node, yt-dlp (and its source), Streamlink, QuickJS-NG, appimagetool, the
+AppImage runtime and sentry-cli (a build tool, never shipped) are pinned with their SHA-256 in `scripts/appimage/pins.txt`; how to update one is
 at its top. Until the signed tools list (DEV-841) updates yt-dlp and Streamlink between releases,
 a yt-dlp fix reaches users only with a new release.
 
@@ -262,6 +263,52 @@ the same files and checksums.
 test or dry run without the update keys sets the channel to its kind, which lets it build without
 them and keeps its updater off.
 
+## Sentry
+
+Release builds ship without their debug info, and the worker as a bundle, so a crash report from
+a release names addresses and `main.js` positions. Each release uploads what turns them back into
+functions and source lines, as the Sentry release `ghost-tv@X.Y.Z`, the name the app and the
+worker report (`release()` in `apps/desktop/src/telemetry/mod.rs`, which passes it to the worker):
+
+| What | Made by | Goes to |
+| --- | --- | --- |
+| `ghost-tv.debug`, the app's DWARF line tables and symbols | `build-app.sh` (`objcopy --only-keep-debug`); the shipped binary keeps a build ID, which is the debug ID Sentry matches | `SENTRY_PROJECT_APP` |
+| `ghost-tv.src.zip`, the Rust sources that debug info names (ghost-tv's and the crates'; not std's) | `build-app.sh` (`sentry-cli debug-files bundle-sources`, where the sources are) | `SENTRY_PROJECT_APP`, as the same debug ID's sources |
+| `worker-sourcemaps/`, the worker's `dist/*.js` and their maps with the sources inlined | `build.sh` (`sentry-cli sourcemaps inject` gives each file and its map a debug ID before the worker is copied into the AppImage), then `scripts/release/sourcemaps.ts` | `SENTRY_PROJECT_WORKER`, with the release |
+
+The worker's files are matched by debug ID, not by path, so it doesn't matter where the AppImage
+is mounted (`/tmp/.mount_…`). That's why a release build runs the worker without
+`--enable-source-maps`: Node's mapping would hide the debug IDs from Sentry. The shipped maps
+leave the sources out (the worker needs only positions); the uploaded ones have them, so Sentry
+shows the code around each frame. Our sources are public anyway, and the packages' are on npm.
+
+The `sentry` job does it after the release is published: `releases new` (both projects),
+`releases set-commits --auto` (needs the repository in Sentry's GitHub integration; without it,
+a warning and no commits), `debug-files upload`, `sourcemaps upload`, `releases finalize`. It needs
+the `release` environment's `SENTRY_AUTH_TOKEN` and the variables `SENTRY_ORG`,
+`SENTRY_PROJECT_APP` and `SENTRY_PROJECT_WORKER` ([What the owner sets up](#what-the-owner-sets-up));
+without any of them it warns and skips, and the release stays published. Rerun the job once
+they're set. Test and dry runs only check the files (a usable debug file, its sources' debug ID,
+matching debug IDs in each worker file and its map) and upload nothing; `smoke.sh` checks the
+shipped worker's debug IDs too.
+
+**Checking a release's reports are readable** (after the first release with the token, as part of
+DEV-827's smoke test):
+
+1. In Sentry, *Releases › ghost-tv@X.Y.Z* lists both projects, and *Project settings › Debug
+   Files* of `ghost-tv-app` shows `ghost-tv.debug` and its sources with the debug ID the run's
+   Sentry job summary names. *Source Maps › Artifact Bundles* of `ghost-tv-worker` shows
+   one bundle for the release.
+2. In the AppImage, turn on Settings › General › "Send crash and error reports". Make a worker
+   report: a YouTube request with the network off makes one (or any worker error that reaches
+   Sentry). Its frames should name `src/*.ts` files with lines and the code around them. "Missing
+   source map" or `main.js:<line>` positions mean the debug IDs didn't match: compare the event's
+   *debug_meta* (Event JSON) with the artifact bundle's.
+3. An app report (the first error event from the release, such as a stream that fails to play):
+   frames should name `ghost_tv::…` functions with `.rs` files, lines and the code around them.
+   Addresses only, with "missing debug file", mean the uploaded debug ID isn't the binary's:
+   `readelf -n` on the AppImage's `usr/bin/ghost-tv` (`--appimage-extract`) shows its build ID.
+
 ## Update signing keys
 
 Two minisign key pairs: the **current** key signs every release, and the **spare** waits offline.
@@ -336,11 +383,11 @@ Once, in the repository's settings on GitHub:
    | `GHOST_TV_SENTRY_DSN_WORKER` | the DSN of `ghost-tv-worker` |
    | `SENTRY_ORG` | the Sentry organization's slug |
    | `SENTRY_PROJECT_APP` | `ghost-tv-app` (where the Rust debug info goes) |
-   | `SENTRY_PROJECT_WORKER` | `ghost-tv-worker` (the Sentry release is created there too) |
+   | `SENTRY_PROJECT_WORKER` | `ghost-tv-worker` (where the worker's source maps go) |
 
    A release run stops before building if a `GHOST_TV_*` variable is missing (a release build
-   can't compile without the update keys, DEV-824); without the Sentry ones it publishes and warns
-   that no debug info was uploaded.
+   can't compile without the update keys, DEV-824); without `SENTRY_AUTH_TOKEN` or the `SENTRY_*`
+   variables it publishes and warns that nothing went to Sentry.
 
 The keys themselves: [Update signing keys](#update-signing-keys).
 
@@ -417,4 +464,4 @@ The repository is private, so Actions minutes count (Linux 1×, Windows 2×).
   minute each; the feed and release under a minute. The runtime comes from runtime.yml's cache; a
   cache miss adds its build (about 25 minutes).
 - A pull request that changes `scripts/appimage/`, `scripts/release/` or `release.yml` runs the
-  same dry run, about 27 minutes again per push.
+  same dry run, about 27 minutes again per push. The Sentry job adds about a minute to each run.

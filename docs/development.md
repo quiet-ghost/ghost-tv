@@ -248,6 +248,11 @@ in the build step's environment. DSNs only allow sending events, so building the
 they stay out of the repo. Built in or not, the consent rule above holds: a release build sends
 nothing until the setting is on.
 
+Development reports name the Rust functions and the worker's TypeScript files directly (debug info
+in the binary; the worker runs with `--enable-source-maps`). Release reports carry addresses and
+the worker bundle's positions, which Sentry turns into functions and source lines with the files
+each release uploads (`docs/releasing.md`, "Sentry").
+
 Volume is kept within Sentry's free Developer plan, whose monthly quotas are small (anything past
 a quota is dropped until the next month):
 

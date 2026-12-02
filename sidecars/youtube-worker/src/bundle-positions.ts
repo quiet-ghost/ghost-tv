@@ -3,10 +3,10 @@ import { SourceMap, type SourceMapping } from "node:module";
 
 /**
  * Stack frames in the worker's bundle (dist/*.js, built by build.ts) at their places in the
- * sources, for youtube-failure-diagnostic.ts. Under --enable-source-maps (reports on, or a
- * development build: apps/desktop/src/telemetry/mod.rs) Node maps stack traces itself, at a cost to every
- * start; without it, a frame in the bundle reads that file's source map here, once, the first
- * time a diagnostic needs it.
+ * sources, for youtube-failure-diagnostic.ts. Under --enable-source-maps (development builds:
+ * apps/desktop/src/telemetry/mod.rs) Node maps stack traces itself, at a cost to every start;
+ * without it, a frame in the bundle reads that file's source map here, once, the first time a
+ * diagnostic needs it.
  */
 
 /** The bundle's folder (from the sources, src/, which has no source maps). */

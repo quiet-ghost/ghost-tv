@@ -4,8 +4,9 @@
 # Usage: scripts/appimage/build.sh --runtime <package.tar.xz> [--app <dir>] [--out <dir>]
 #   --runtime  runtime.yml's LGPL libmpv/FFmpeg package
 #   --app      build-app.sh's output; without it, build-app.sh runs in Docker
-#   --out      default target/appimage/dist: the AppImage, ghost-tv.debug, THIRD_PARTY_NOTICES.md
-#              and yt-dlp's source tarball
+#   --out      default target/appimage/dist: the AppImage, THIRD_PARTY_NOTICES.md, yt-dlp's
+#              source tarball, and for Sentry ghost-tv.debug, its sources ghost-tv.src.zip and
+#              worker-sourcemaps/ (the worker's bundle and maps, with their sources)
 # Needs node, npm, bun, cargo-about 0.9.3, curl, unzip and xz.
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/../.."
@@ -33,6 +34,8 @@ mkdir -p "$work" "$out"
 "$here/fetch.sh" "$work/downloads"
 pin() { awk -v n="$1" '$1 == n { print $1 "-" $2 }' "$here/pins.txt"; }
 download() { local p; p=$(pin "$1"); ls "$work/downloads/$p".*; }
+# Not shipped: it gives the worker's files debug IDs and bundles the app's sources for Sentry.
+sentry_cli=$(download sentry-cli) && chmod +x "$sentry_cli"
 
 rm -rf "$work/runtime" && mkdir -p "$work/runtime"
 tar -xJf "$runtime" -C "$work/runtime" --strip-components=1
@@ -41,7 +44,7 @@ if [ -z "$app" ]; then
   app=$work/app
   image=$(sed -n 's/^  MANYLINUX_IMAGE: //p' .github/workflows/runtime.yml)
   docker run --rm -v "$repo:/w" -w /w -e HOST_UID="$(id -u)" -e HOST_GID="$(id -g)" \
-    -e GHOST_TV_CHANNEL -e GHOST_TV_SENTRY_DSN_APP -e GHOST_TV_SENTRY_DSN_WORKER \
+    -e SENTRY_CLI="$sentry_cli" -e GHOST_TV_CHANNEL -e GHOST_TV_SENTRY_DSN_APP -e GHOST_TV_SENTRY_DSN_WORKER \
     -e GHOST_TV_UPDATE_PUBKEY -e GHOST_TV_UPDATE_PUBKEY_SPARE \
     "$image" "$here/build-app.sh" "$work/runtime" "$app"
 fi
@@ -64,6 +67,9 @@ cp -a "$app/fallback" "$appdir/usr/lib/fallback"
 # The YouTube worker and the Node that runs it.
 npm ci --no-audit --no-fund
 npm run build --workspace @ghost-tv/youtube-worker
+# Debug IDs tie the shipped files to the source maps the release uploads to Sentry, whatever
+# path the AppImage is mounted at.
+"$sentry_cli" sourcemaps inject sidecars/youtube-worker/dist
 node "$here/worker-files.ts" "$appdir/usr/lib/ghost-tv/youtube-worker"
 mkdir -p "$appdir/usr/lib/ghost-tv/node/bin" "$licences/node"
 rm -rf "$work/node" && mkdir -p "$work/node"
@@ -116,6 +122,9 @@ ARCH=x86_64 VERSION=$version "$tool/AppRun" --no-appstream --comp zstd \
   --runtime-file "$(download appimage-runtime)" "$appdir" "$image"
 
 cp "$app/ghost-tv.debug" "$out/ghost-tv.debug"
+rm -f "$out/ghost-tv.src.zip"
+if [ -f "$app/ghost-tv.src.zip" ]; then cp "$app/ghost-tv.src.zip" "$out/ghost-tv.src.zip"; fi
+node scripts/release/sourcemaps.ts sidecars/youtube-worker/dist "$out/worker-sourcemaps"
 cp "$licences/THIRD_PARTY_NOTICES.md" "$out/THIRD_PARTY_NOTICES.md"
 cp "$(download yt-dlp-source)" "$out/yt-dlp-$(awk '$1 == "yt-dlp-source" { print $2 }' "$here/pins.txt").tar.gz"
 ls -la "$out"
