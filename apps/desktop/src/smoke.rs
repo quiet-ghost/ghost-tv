@@ -4,6 +4,8 @@
 //!
 //! `GHOST_TV_SMOKE_BROWSE_SECS` lingers on the results first; `GHOST_TV_SMOKE_HOVER=1`
 //! resolves the first result as a hover would, and clicks once it's resolved (the fast path).
+//!
+//! Debug builds only: a release build ignores every `GHOST_TV_SMOKE*` variable.
 
 use ghost_module_youtube::Page;
 use crate::app::{App, Route};
@@ -18,13 +20,23 @@ pub enum Smoke {
     Watching { started: Instant, clicked: Instant, first_frame: Option<f64>, secs: f64, reported: u64 },
 }
 
+/// A smoke variable's value, given only to a debug build.
+fn allowed<T>(value: Option<T>, debug_build: bool) -> Option<T> {
+    value.filter(|_| debug_build)
+}
+
+/// Whether `name` asks for a smoke mode in this build.
+fn asked(name: &str) -> bool {
+    allowed(std::env::var_os(name), cfg!(debug_assertions)).is_some()
+}
+
 fn env_f64(name: &str, default: f64) -> f64 {
     std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
 }
 
 impl Smoke {
     pub fn from_env() -> Option<Self> {
-        let query = std::env::var("GHOST_TV_SMOKE").ok().filter(|q| !q.trim().is_empty())?;
+        let query = allowed(std::env::var("GHOST_TV_SMOKE").ok(), cfg!(debug_assertions)).filter(|q| !q.trim().is_empty())?;
         Some(Smoke::Search { query, started: Instant::now() })
     }
 }
@@ -262,7 +274,7 @@ pub fn twitch_sign_in(s: &mut App) {
     use std::sync::atomic::{AtomicU8, Ordering};
     // 0 idle, 1 asked, 2 code printed, 3 signed in, 4 reported.
     static STAGE: AtomicU8 = AtomicU8::new(0);
-    if std::env::var_os("GHOST_TV_SMOKE_TWITCH_SIGN_IN").is_none() {
+    if !asked("GHOST_TV_SMOKE_TWITCH_SIGN_IN") {
         return;
     }
     let stage = STAGE.load(Ordering::Relaxed);
@@ -317,7 +329,7 @@ pub fn accounts(s: &mut App, tx: &mut Tx) {
     use ghost_module_youtube::Account;
     use std::sync::OnceLock;
     static STARTED: OnceLock<Instant> = OnceLock::new();
-    if std::env::var_os("GHOST_TV_SMOKE_ACCOUNTS").is_none() {
+    if !asked("GHOST_TV_SMOKE_ACCOUNTS") {
         return;
     }
     tx.wake_after(Duration::from_millis(250));
@@ -350,4 +362,16 @@ pub fn accounts(s: &mut App, tx: &mut Tx) {
     report("twitch", &twitch);
     eprintln!("smoke: twitch perks {}, top bar shows the {} account", if s.twitch.web.login().is_some() { "on" } else { "off" }, s.settings.mode.label());
     tx.quit();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::allowed;
+
+    #[test]
+    fn smoke_variables_reach_debug_builds_only() {
+        assert_eq!(allowed(Some("lofi"), true), Some("lofi"));
+        assert_eq!(allowed(Some("lofi"), false), None, "a release build ignores GHOST_TV_SMOKE*");
+        assert_eq!(allowed(None::<&str>, true), None);
+    }
 }
