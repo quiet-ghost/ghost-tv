@@ -215,6 +215,18 @@ jobs:
           # A test tag's version isn't the app's: check only that it starts.
           [ "$KIND" = test ] && VERSION=
           scripts/appimage/smoke.sh dist/ghost-tv-*-x86_64.AppImage "$VERSION"
+      # The build has a channel (and its updater off) unless the update keys were built in.
+      - name: Release mode (scripts/appimage/release-mode.sh)
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
+          KIND: ${{ needs.plan.outputs.kind }}
+          PUBKEY: ${{ vars.GHOST_TV_UPDATE_PUBKEY }}
+          PUBKEY_SPARE: ${{ vars.GHOST_TV_UPDATE_PUBKEY_SPARE }}
+        run: |
+          [ "$KIND" = test ] && VERSION=
+          channel=
+          if [ -z "$PUBKEY" ] || [ -z "$PUBKEY_SPARE" ]; then channel=$KIND; fi
+          scripts/appimage/release-mode.sh dist/ghost-tv-*-x86_64.AppImage "$VERSION" "$channel"
       - name: In a clean container (only the desktop libraries, no libva)
         env:
           LIBS: ${{ steps.libs.outputs.desktop }}

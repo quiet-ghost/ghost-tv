@@ -38,7 +38,16 @@ const APP_ICON: &[u8] = include_bytes!("../../../assets/icons/hicolor/256x256/ap
 pub const VERSION: &str = concat!("v", env!("CARGO_PKG_VERSION"));
 
 pub fn channel() -> Option<&'static str> {
-    option_env!("GHOST_TV_CHANNEL").filter(|c| !c.is_empty()).or(cfg!(debug_assertions).then_some("dev"))
+    channel_for(option_env!("GHOST_TV_CHANNEL"), cfg!(debug_assertions))
+}
+
+/// A shipped build is a release build without `GHOST_TV_CHANNEL`: it has no channel.
+const fn channel_for(built: Option<&'static str>, debug_build: bool) -> Option<&'static str> {
+    match built {
+        Some(c) if !c.is_empty() => Some(c),
+        _ if debug_build => Some("dev"),
+        _ => None,
+    }
 }
 
 fn main() {
@@ -198,6 +207,16 @@ const SCENES: &[Scene] = &[
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_a_release_build_without_a_channel_is_shipped() {
+        use super::channel_for;
+        assert_eq!(channel_for(None, false), None);
+        assert_eq!(channel_for(Some(""), false), None, "blank counts as unset");
+        assert_eq!(channel_for(None, true), Some("dev"));
+        assert_eq!(channel_for(Some("dry-run"), false), Some("dry-run"));
+        assert_eq!(channel_for(Some("dev"), false), Some("dev"), "scripts/dev --release");
+    }
+
     #[test]
     fn release_builds_have_no_scenes() {
         assert!(super::scenes_in(false).is_empty());
