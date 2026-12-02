@@ -1,0 +1,56 @@
+{
+  "channelId": "1001",
+  "userId": "3003",
+  "broadcaster": false,
+  "profile": {
+    "kind": "ready",
+    "value": {
+      "login": "viewer",
+      "displayName": "Viewer",
+      "profileImageUrl": "https://static-cdn.jtvnw.net/jtv_user_pictures/viewer-profile_image-300x300.png",
+      "createdAt": "2020-03-03T10:00:00Z",
+      "broadcasterType": "none"
+    }
+  },
+  "follow": {
+    "kind": "ready",
+    "value": {
+      "kind": "following",
+      "since": "2024-03-03T19:12:00Z"
+    }
+  },
+  "subscription": {
+    "kind": "ready",
+    "value": {
+      "kind": "subscribed",
+      "tier": "tier_1",
+      "gifter": null,
+      "months": 14
+    }
+  },
+  "moderator": {
+    "kind": "ready",
+    "value": {
+      "value": false,
+      "source": "twitch"
+    }
+  },
+  "vip": {
+    "kind": "ready",
+    "value": {
+      "value": true,
+      "source": "twitch"
+    }
+  },
+  "ban": {
+    "kind": "ready",
+    "value": {
+      "kind": "timed_out",
+      "since": "2026-11-10T11:58:00Z",
+      "until": "2026-11-10T12:08:00Z",
+      "reason": "Caps spam",
+      "moderator": "CrewMod"
+    }
+  },
+  "readAt": "2026-11-10T12:00:00.000Z"
+}

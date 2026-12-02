@@ -1,0 +1,13 @@
+{
+  "name": "@ghost-stream/contract",
+  "private": true,
+  "license": "MIT",
+  "type": "module",
+  "exports": {
+    "./*": "./src/*"
+  },
+  "dependencies": {
+    "@ghost-stream/domain": "workspace:*",
+    "zod": "4.6.5"
+  }
+}

@@ -1,0 +1,15 @@
+// ghost-tv.quietghost.dev: an assets-only Worker (no script). Workers static assets serve
+// public/ from Cloudflare's edge and apply public/_headers; the custom domain makes the DNS
+// record and certificate. Deployed by .github/workflows/site.yml (see apps/site/README.md).
+{
+  "name": "ghost-tv-site",
+  "compatibility_date": "2026-10-15",
+  "assets": {
+    "directory": "./public",
+    "html_handling": "auto-trailing-slash",
+    "not_found_handling": "404-page"
+  },
+  "routes": [{ "pattern": "ghost-tv.quietghost.dev", "custom_domain": true }],
+  "workers_dev": false,
+  "preview_urls": false
+}

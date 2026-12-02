@@ -1,0 +1,15 @@
+{
+  "currencies": [
+    {
+      "currency": "USD",
+      "records": "4",
+      "completed": "3",
+      "wagered": "$5.00",
+      "returned": "$25.00",
+      "pnl": "$20.00",
+      "pnlTone": "profit",
+      "rtp": "500.00%",
+      "latest": "Nov 10"
+    }
+  ]
+}

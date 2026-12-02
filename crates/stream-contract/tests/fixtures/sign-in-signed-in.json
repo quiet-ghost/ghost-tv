@@ -1,0 +1,7 @@
+{
+  "kind": "signed-in",
+  "owner": {
+    "userId": "1001",
+    "login": "sampleviewer"
+  }
+}

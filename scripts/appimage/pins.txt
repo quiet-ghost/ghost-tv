@@ -1,0 +1,18 @@
+# Bundled tools and packing tools, `name version sha256 url`; fetch.sh checks each SHA-256.
+# To update one: change its version and URL, set sha256 to `-`, run `fetch.sh --print-sha <dir>`,
+# and check the digest against upstream's (yt-dlp's signed SHA2-256SUMS, the GitHub release's
+# asset digest, Node's SHASUMS256.txt.asc) before pasting it.
+
+# Runs the YouTube worker.
+node 24.23.0 2fc22187ff0f84142061112bb34fa8e1f5161172f0735b8aa98ba45917fa2369 https://nodejs.org/dist/v24.23.0/node-v24.23.0-linux-x64.tar.xz
+# yt-dlp's onedir build, and its source, which releases attach (the build is GPL-3.0-or-later).
+yt-dlp 2026.11.23 cc4a3aa98fb438a1dac04a6fb006fe57acbeed00fc12db9ec84e3036dbbe6ccb https://github.com/yt-dlp/yt-dlp/releases/download/2026.11.23/yt-dlp_linux.zip
+yt-dlp-source 2026.11.23 8f757547e94c723415fd82bb5da857d8e1b24be2e34218890dfaac134907723e https://github.com/yt-dlp/yt-dlp/releases/download/2026.11.23/yt-dlp.tar.gz
+# Streamlink's AppImage without FFmpeg, extracted into ours.
+streamlink 8.6.3-1 ccee9ba370c607330a1c9fb7fd645c63972cc6cf7dda206ec9fc2c22e994429a https://github.com/streamlink/streamlink-appimage/releases/download/8.6.3-1/streamlink-8.6.3-1-cp315-cp315-manylinux_2_28_x86_64.AppImage
+# QuickJS-NG, yt-dlp's JavaScript runtime when there's no Deno, and its licence.
+qjs 0.18.0 85ded23b9fabe8c1644fc40a8d2bbdd71157affcbd807359c618cc717ee24d7d https://github.com/quickjs-ng/quickjs/releases/download/v0.18.0/qjs-linux-x86_64
+qjs-license 0.18.0 96f73f9d2a16c21a36b418f06073be26e7d6d5e7c1bc99756b21a4f2c74ef171 https://raw.githubusercontent.com/quickjs-ng/quickjs/v0.18.0/LICENSE
+# appimagetool and the AppImage runtime, pinned so appimagetool never fetches the moving one.
+appimagetool 1.9.1 ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0 https://github.com/AppImage/appimagetool/releases/download/1.9.1/appimagetool-x86_64.AppImage
+appimage-runtime 20251108 2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d https://github.com/AppImage/type2-runtime/releases/download/20251108/runtime-x86_64

@@ -1,0 +1,67 @@
+# Generates the third-party notices when a lockfile, a manifest or the notices' sources change, so a
+# dependency under a licence that isn't on the accepted list (licenses/about.toml) fails the pull
+# request. The file isn't kept in the repo: the release workflow generates it for each download.
+# Kept out of ci.yml so it runs only when what it reads changes.
+name: Notices
+
+on:
+  pull_request:
+    branches: [master]
+    paths:
+      - Cargo.lock
+      - "**/Cargo.toml"
+      - package-lock.json
+      - sidecars/bun.lock
+      - "**/package.json"
+      - licenses/**
+      - scripts/notices
+      - scripts/notices.ts
+      - scripts/lib/**
+      - "**/LICENSE*"
+      - .github/workflows/notices.yml
+  push:
+    branches: [master]
+    paths:
+      - Cargo.lock
+      - "**/Cargo.toml"
+      - package-lock.json
+      - sidecars/bun.lock
+      - "**/package.json"
+      - licenses/**
+      - scripts/notices
+      - scripts/notices.ts
+      - scripts/lib/**
+      - "**/LICENSE*"
+      - .github/workflows/notices.yml
+
+concurrency:
+  group: notices-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  notices:
+    name: Third-party licences accepted
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain (the channel rust-toolchain.toml pins)
+        run: rustup toolchain install "$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)" --profile minimal
+      - uses: Swatinem/rust-cache@v2
+      # The version scripts/notices.ts requires (another may word the licence texts differently).
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-about@0.9.3
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci --no-audit --no-fund
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.5
+      - run: bun install --frozen-lockfile
+        working-directory: sidecars
+      - run: node scripts/notices.ts --out "$RUNNER_TEMP/THIRD_PARTY_NOTICES.md"

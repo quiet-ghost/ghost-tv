@@ -1,0 +1,18 @@
+[package]
+name = "twitch-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# Headless: Twitch's sign-in state machines, tokens and scopes, and the Helix client and models
+# (docs/architecture-plan.md §4). No rune crate (scripts/arch-check.ts rule 3), so it builds and
+# tests anywhere, and the host daemon can reuse it (§10, H2).
+[dependencies]
+browser-signin = { path = "../browser-signin" }
+media-core = { path = "../media-core" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+ureq = "3"
+
+[lints]
+workspace = true

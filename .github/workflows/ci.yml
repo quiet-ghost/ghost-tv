@@ -1,0 +1,289 @@
+# Checks every pull request to master: the Rust workspace (build, clippy -D warnings, tests),
+# the YouTube worker (typecheck, lint, tests, build) and the guardrails, and the streamer tools'
+# Bun sidecars (check, the compiled service and its smoke test), on Linux; two Windows jobs report
+# the port's status (DEV-828, see their comment). The worker stays on Node and npm until P8; the
+# stream sidecars are a Bun workspace of their own (sidecars/package.json).
+#
+# Not run here: scripts/snap-diff.ts (it builds the base rev a second time and compares renders
+# on a GPU adapter; run it locally before merging a change that could move pixels). No Rust test
+# opens a player; the one thing that plays media is the Windows job's player smoke test, a
+# generated test pattern through mpv's LGPL libmpv on Mesa's software GL (DEV-829).
+# No test needs a GPU: the UI tests lay out with Rune's headless Runtime, and mpv-surface's
+# tests are timing maths and the Windows frame path's decisions.
+name: CI
+
+on:
+  pull_request:
+    branches: [master]
+  push:
+    branches: [master]
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  rust:
+    name: Rust (build, clippy, tests)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: System libraries (libmpv, EGL, Wayland, xkbcommon, fontconfig)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config libmpv-dev libegl-dev libwayland-dev libxkbcommon-dev libfontconfig1-dev
+      - name: Toolchain (the channel rust-toolchain.toml pins) with clippy
+        run: rustup toolchain install "$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)" --profile minimal --component clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --workspace --locked
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: cargo test --workspace --locked
+
+  worker:
+    name: YouTube worker and guardrails
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci --no-audit --no-fund
+      - run: npm run typecheck
+      - run: npm run lint
+      - run: npm test
+      - run: npm run build
+      # arch-check reads `cargo metadata`, so it needs the toolchain (not the system libraries).
+      - name: Toolchain (the channel rust-toolchain.toml pins)
+        run: rustup toolchain install "$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)" --profile minimal
+      - run: npm run guardrails
+
+  sidecars:
+    name: Stream sidecars (Bun)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.5
+      # The shared oxlint config's anti-slop plugin (tools/oxlint) resolves @oxlint/plugins from the
+      # root workspace.
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci --no-audit --no-fund
+      - run: bun install --frozen-lockfile
+        working-directory: sidecars
+      # Lint, format, typecheck, the contract against crates/stream-contract, and the tests.
+      - run: bun run check
+        working-directory: sidecars
+      - run: bun run build:service
+        working-directory: sidecars
+      - run: bun run test:service
+        working-directory: sidecars
+
+  # The viewer build v0.1.0 ships: the app without its `streamer-tools` feature (no Stream mode,
+  # tray or Settings row; docs/research/viewer-release.md §1), so the gates don't rot unseen.
+  viewer:
+    name: Viewer build (no streamer tools)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: System libraries (libmpv, EGL, Wayland, xkbcommon, fontconfig)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config libmpv-dev libegl-dev libwayland-dev libxkbcommon-dev libfontconfig1-dev
+      - name: Toolchain (the channel rust-toolchain.toml pins) with clippy
+        run: rustup toolchain install "$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)" --profile minimal --component clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo clippy -p ghost-tv --no-default-features --all-targets --locked -- -D warnings
+      - run: cargo test -p ghost-tv --no-default-features --locked
+
+  # Windows port status (DEV-828, parent DEV-806). The crates that are already portable must pass;
+  # the Linux-only ones are still checked, one step each, marked "expected to fail" with
+  # `continue-on-error`, so the run shows where the port stands without failing the job. When a
+  # port issue lands, move its crate into PORTABLE and delete its step. Status: docs/windows-port.md.
+  windows-rust:
+    name: Windows (Rust port status)
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    env:
+      PORTABLE: >-
+        -p ghost-kernel -p ghost-ui -p ghost-images -p media-core -p media-ui -p stream-contract
+        -p ghost-module-stream-legacy -p ghost-sys -p mpv-surface -p ghost-update
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain (the channel rust-toolchain.toml pins) with clippy
+        run: rustup toolchain install "$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)" --profile minimal --component clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Portable crates build (required)
+        run: cargo check $PORTABLE --all-targets --locked
+      - name: Portable crates clippy (required)
+        if: ${{ !cancelled() }}
+        run: cargo clippy $PORTABLE --all-targets --locked -- -D warnings
+      - name: Portable crates tests (required)
+        if: ${{ !cancelled() }}
+        run: cargo test $PORTABLE --locked --no-fail-fast
+      # The embedded player (DEV-829). The runner has no GPU, so frames take the readback path:
+      # libmpv-2.dll (mpv's own LGPL build, scripts/fetch-libmpv-windows.ts) and Mesa's software
+      # GL (llvmpipe, MIT; opengl32.dll beside the executable wins over the system one) play a
+      # generated test pattern headless. The GPU-only path (WGL_NV_DX_interop2 into Rune's D3D12)
+      # needs a real GPU: the probe only reports what this runner has.
+      - name: Player examples build (required)
+        if: ${{ !cancelled() }}
+        run: cargo build -p mpv-surface --examples --locked
+      - uses: actions/setup-node@v4
+        if: ${{ !cancelled() }}
+        with:
+          node-version: 24
+      - name: LGPL libmpv and Mesa's software GL beside the examples
+        if: ${{ !cancelled() }}
+        env:
+          MESA_URL: https://github.com/pal1000/mesa-dist-win/releases/download/26.3.1/mesa3d-26.3.1-release-msvc.7z
+          MESA_SHA256: 64e84cf13d67dd354640bf443ed0445e6a83afd06a5729f0750b3744d633b3f1
+        run: |
+          node scripts/fetch-libmpv-windows.ts
+          curl -sSfL -o "$RUNNER_TEMP/mesa.7z" "$MESA_URL"
+          echo "$MESA_SHA256  $RUNNER_TEMP/mesa.7z" | sha256sum -c -
+          7z e -y -o"$RUNNER_TEMP/mesa" "$RUNNER_TEMP/mesa.7z" x64/opengl32.dll x64/libgallium_wgl.dll
+          cp target/libmpv-windows/libmpv-2.dll "$RUNNER_TEMP/mesa/opengl32.dll" "$RUNNER_TEMP/mesa/libgallium_wgl.dll" target/debug/examples/
+      - name: GPU-only path probe (reports only)
+        if: ${{ !cancelled() }}
+        env:
+          GALLIUM_DRIVER: llvmpipe
+        run: target/debug/examples/zerocopy_probe.exe
+      - name: Player plays a test pattern headless (required)
+        if: ${{ !cancelled() }}
+        env:
+          GALLIUM_DRIVER: llvmpipe
+        run: target/debug/examples/play.exe 'av://lavfi:testsrc2=size=640x360:rate=30' --headless --secs 6
+      # Every error in the workspace at once (--keep-going), then each Linux-only crate on its own.
+      - name: Whole workspace build (expected to fail until DEV-806)
+        id: workspace
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        run: cargo check --workspace --all-targets --locked --keep-going
+      - name: browser-signin (builds; its keyring and tests wait for DEV-830)
+        id: browser-signin
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        run: cargo check -p browser-signin --all-targets --locked
+      - name: twitch-core (builds; tests wait for DEV-830)
+        id: twitch-core
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        run: cargo check -p twitch-core --all-targets --locked
+      - name: ghost-player (expected to fail, std::os::fd in engine.rs; DEV-829)
+        id: ghost-player
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        run: cargo check -p ghost-player --all-targets --locked
+      - name: ghost-module-youtube (expected to fail, ghost-player)
+        id: youtube
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        run: cargo check -p ghost-module-youtube --all-targets --locked
+      - name: ghost-module-twitch (expected to fail, ghost-player)
+        id: twitch
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        run: cargo check -p ghost-module-twitch --all-targets --locked
+      - name: ghost-tv app (expected to fail, every blocker above; DEV-833)
+        id: app
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        run: cargo check -p ghost-tv --all-targets --locked
+      - name: Port status summary
+        if: ${{ !cancelled() }}
+        env:
+          RESULTS: |
+            whole workspace|${{ steps.workspace.outcome }}
+            browser-signin|${{ steps.browser-signin.outcome }}
+            twitch-core|${{ steps.twitch-core.outcome }}
+            ghost-player|${{ steps.ghost-player.outcome }}
+            ghost-module-youtube|${{ steps.youtube.outcome }}
+            ghost-module-twitch|${{ steps.twitch.outcome }}
+            ghost-tv (app)|${{ steps.app.outcome }}
+        run: |
+          {
+            echo "### Windows port: Linux-only crates"
+            echo
+            echo "| Crate | cargo check |"
+            echo "| --- | --- |"
+            while IFS='|' read -r crate outcome; do
+              [ -n "$crate" ] && echo "| $crate | $outcome |"
+            done <<< "$RESULTS"
+            echo
+            echo "A crate that reports \`success\` builds now: move it into PORTABLE and drop its step."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  windows-scripts:
+    name: Windows (worker, guardrails, sidecars)
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      # LF checkouts, as on Linux: the formatters and the contract check compare bytes.
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci --no-audit --no-fund
+      - run: npm run typecheck
+      - run: npm run lint
+      # The Linux keyring's tests (a fake `secret-tool` shell script; POSIX-only profile paths in
+      # the worker protocol) wait for the Windows cookie import, DEV-830.
+      - name: Worker tests (required, without the Linux keyring's)
+        run: npx vitest run --exclude src/chromium-keyring.test.ts --exclude src/browser-session.test.ts
+        working-directory: sidecars/youtube-worker
+      - name: Worker keyring and browser import tests (expected to fail, DEV-830)
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        run: npx vitest run src/chromium-keyring.test.ts src/browser-session.test.ts
+        working-directory: sidecars/youtube-worker
+      - if: ${{ !cancelled() }}
+        run: npm run build
+      - name: Toolchain (the channel rust-toolchain.toml pins)
+        if: ${{ !cancelled() }}
+        run: rustup toolchain install "$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)" --profile minimal
+      - if: ${{ !cancelled() }}
+        run: npm run guardrails
+      - uses: oven-sh/setup-bun@v2
+        if: ${{ !cancelled() }}
+        with:
+          bun-version: 1.4.5
+      - if: ${{ !cancelled() }}
+        run: bun install --frozen-lockfile
+        working-directory: sidecars
+      # `bun run check`, split: the host service's tests assume POSIX file modes and paths, and
+      # it ships for Windows in 0.2.0 (DEV-845).
+      - name: Sidecars lint, format, typecheck, contract (required)
+        if: ${{ !cancelled() }}
+        run: bun run lint && bun run fmt:check && bun run typecheck && bun run contract:check
+        working-directory: sidecars
+      - name: Sidecars tests (expected to fail, DEV-845)
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        run: bun run test
+        working-directory: sidecars
+      # The host service ships for Windows in 0.2.0 (DEV-845): reported here, not required yet.
+      - name: Host service build and smoke test (not required yet, DEV-845)
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        run: bun run build:service && bun run test:service
+        working-directory: sidecars

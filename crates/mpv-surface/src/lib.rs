@@ -1,0 +1,751 @@
+//! libmpv playing into a Rune [`NativeSurface`].
+//!
+//! Rune draws video on Linux and Windows only from frames pushed into a `NativeSurface`. A
+//! dedicated render thread owns a GL context nobody sees (surfaceless EGL; on Windows a hidden WGL
+//! one) and libmpv's OpenGL render context. For every frame mpv says is due, it renders at the size
+//! the app gives it (the element's device pixels, so a 4K stream in a 720p card costs a 720p frame)
+//! and pushes it, by one of two paths:
+//!
+//! - GPU only (`zero_copy`). Linux: into Vulkan memory GL imports, blitted into a linear dmabuf
+//!   Rune imports. Windows: into a D3D11 texture GL renders to through `WGL_NV_DX_interop2`,
+//!   copied into a texture Rune's D3D12 device opens by name. No pixel crosses the CPU.
+//! - Readback: into a GL framebuffer, read back as BGRA and pushed as bytes. Used when the GPU-only
+//!   path can't start or fails, or when `MPV_SURFACE_READBACK` is set.
+//!
+//! On Windows libmpv is `libmpv-2.dll`, loaded at run time from beside the executable (or where
+//! [`load_libmpv`] or `MPV_SURFACE_LIBMPV` say); on Linux it's linked.
+//!
+//! mpv keeps doing everything else: yt-dlp resolution, demuxing, hardware decode, A/V sync,
+//! subtitles and scaling. A second thread drains mpv's events into a [`Status`] snapshot.
+
+// Allowlisted in scripts/unsafe-allowlist.txt: libmpv, EGL, Vulkan, WGL and D3D11 FFI. Every block says why it holds.
+#![allow(unsafe_code)]
+
+mod ffi;
+mod gl;
+#[cfg(not(windows))]
+mod vk_bridge;
+#[cfg(windows)]
+mod win;
+#[cfg(any(windows, test))]
+mod win_plan;
+#[cfg(not(windows))]
+mod zero_copy;
+#[cfg(windows)]
+use win::zero_copy;
+
+use ffi::*;
+use gl::{Context, Gl, Target, cstr, from_cstr};
+use zero_copy::ZeroCopy;
+
+/// Checks the GPU-only frame path on this machine without mpv, and says what it found. Linux: GL
+/// clears a Vulkan image, Vulkan blits it into a linear dmabuf, and the dmabuf's pixel is checked.
+/// Windows: GL clears a D3D11 texture through `WGL_NV_DX_interop2` and D3D11 reads its pixel.
+pub use zero_copy::probe as probe_zero_copy;
+/// Loads libmpv from `path` (the DLL, or a folder holding `libmpv-2.dll`) unless one is loaded
+/// already. Optional: [`Player::new`] loads it from `MPV_SURFACE_LIBMPV` or beside the executable.
+#[cfg(windows)]
+pub use win::libmpv::load as load_libmpv;
+use rune::NativeSurface;
+use rune::native_surface::{ByteFrame, ColorInfo, Format};
+use std::ffi::{c_char, c_int, c_void};
+use std::ptr;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, mpsc};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+/// Called from player threads whenever [`Status`] changes in a way the UI shows.
+pub type Notify = Arc<dyn Fn() + Send + Sync>;
+
+/// mpv options applied before it starts (`name`, `value`), after the embedder defaults.
+#[derive(Clone, Debug, Default)]
+pub struct Options {
+    pub options: Vec<(String, String)>,
+}
+
+/// What the player is doing, for the UI.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Phase {
+    Idle,
+    Loading,
+    Playing,
+    Paused,
+    Buffering,
+    Ended,
+    Failed(String),
+}
+
+#[derive(Clone, Debug)]
+pub struct Status {
+    pub phase: Phase,
+    pub time: f64,
+    pub duration: Option<f64>,
+    pub video_size: Option<[u32; 2]>,
+    pub hwdec: String,
+    pub dropped_frames: i64,
+    pub decoder_dropped_frames: i64,
+}
+
+impl Default for Status {
+    fn default() -> Self {
+        Self {
+            phase: Phase::Idle,
+            time: 0.0,
+            duration: None,
+            video_size: None,
+            hwdec: String::new(),
+            dropped_frames: 0,
+            decoder_dropped_frames: 0,
+        }
+    }
+}
+
+/// Render-thread timings since the last [`Player::take_stats`].
+#[derive(Clone, Debug, Default)]
+pub struct Stats {
+    pub frames: u64,
+    pub render_ms: Vec<f32>,
+    /// Getting the rendered frame to Rune: a CPU readback, or on the GPU-only path the blit.
+    pub readback_ms: Vec<f32>,
+    pub size: [u32; 2],
+    /// Frames went to Rune without crossing the CPU.
+    pub zero_copy: bool,
+    /// Frames dropped because Rune still held every shared buffer.
+    pub skipped: u64,
+    /// Frames mpv timed but nobody drew or pushed, under [`Player::set_max_fps`].
+    pub paced: u64,
+}
+
+struct Handle(*mut mpv_handle);
+// SAFETY: libmpv's client API is thread-safe for one handle (client.h, "Thread safety").
+unsafe impl Send for Handle {}
+// SAFETY: as above.
+unsafe impl Sync for Handle {}
+
+#[derive(Default)]
+struct Ctl {
+    update: bool,
+    size: [u32; 2],
+    /// Push at most this many frames a second (`Player::set_max_fps`); `None`: every frame.
+    max_fps: Option<u32>,
+    quit: bool,
+}
+
+struct Shared {
+    mpv: Handle,
+    surface: NativeSurface,
+    ctl: Mutex<Ctl>,
+    wake: Condvar,
+    status: Mutex<Status>,
+    stats: Mutex<Stats>,
+    notify: Notify,
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// One mpv instance drawing into one surface. Dropping it stops playback and joins its threads.
+pub struct Player {
+    shared: Arc<Shared>,
+    render: Option<JoinHandle<()>>,
+    events: Option<JoinHandle<()>>,
+}
+
+impl Player {
+    /// Starts mpv and its render thread. Fails when libmpv, the GL context (EGL or WGL) or the GL
+    /// render context can't start; the caller can fall back to mpv's own window.
+    pub fn new(surface: NativeSurface, options: &Options, notify: Notify) -> Result<Self, String> {
+        #[cfg(windows)]
+        win::libmpv::load(None)?;
+        // SAFETY: mpv_create has no preconditions; a null return is handled.
+        let mpv = unsafe { mpv_create() };
+        if mpv.is_null() {
+            return Err("libmpv could not be created".into());
+        }
+        let defaults: &[(&str, &str)] = &[
+            ("vo", "libmpv"),
+            ("config", "no"),
+            ("terminal", "no"),
+            ("input-default-bindings", "no"),
+            ("input-vo-keyboard", "no"),
+            ("keep-open", "yes"),
+            ("hwdec", "auto-safe"),
+        ];
+        // Options of mpv's built-in Lua scripts, set where they exist. The bundled LGPL libmpv is
+        // built without Lua (docs/runtime-builds.md), so it has no OSC to hide and no ytdl hook;
+        // ghost-tv resolves streams itself and loads their URLs.
+        let lua_only: &[(&str, &str)] = &[("osc", "no"), ("ytdl", "yes")];
+        let set = |k: &str, v: &str| -> c_int {
+            // SAFETY: a live handle and NUL-terminated strings.
+            unsafe { mpv_set_option_string(mpv, cstr(k).as_ptr(), cstr(v).as_ptr()) }
+        };
+        let check = |k: &str, v: &str, rc: c_int| -> Result<(), String> {
+            if rc < 0 { Err(format!("mpv option {k}={v}: {}", error_string(rc))) } else { Ok(()) }
+        };
+        let configured = defaults.iter().try_for_each(|(k, v)| check(k, v, set(k, v)))
+            .and_then(|()| lua_only.iter().try_for_each(|(k, v)| match set(k, v) {
+                MPV_ERROR_OPTION_NOT_FOUND => Ok(()),
+                rc => check(k, v, rc),
+            }))
+            .and_then(|()| options.options.iter().try_for_each(|(k, v)| check(k, v, set(k, v))));
+        if let Err(e) = configured {
+            // SAFETY: the handle created above, not yet shared.
+            unsafe { mpv_terminate_destroy(mpv) };
+            return Err(e);
+        }
+        // SAFETY: a configured handle.
+        let rc = unsafe { mpv_initialize(mpv) };
+        if rc < 0 {
+            // SAFETY: as above.
+            unsafe { mpv_terminate_destroy(mpv) };
+            return Err(format!("mpv failed to start: {}", error_string(rc)));
+        }
+        for (i, (name, format)) in OBSERVED.iter().enumerate() {
+            // SAFETY: a live handle and a NUL-terminated name.
+            unsafe { mpv_observe_property(mpv, i as u64, cstr(name).as_ptr(), *format) };
+        }
+        let shared = Arc::new(Shared {
+            mpv: Handle(mpv),
+            surface,
+            ctl: Mutex::new(Ctl::default()),
+            wake: Condvar::new(),
+            status: Mutex::new(Status::default()),
+            stats: Mutex::new(Stats::default()),
+            notify,
+        });
+        let events = {
+            let shared = shared.clone();
+            std::thread::Builder::new().name("mpv-events".into()).spawn(move || event_loop(&shared))
+                .map_err(|e| e.to_string())?
+        };
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let render = {
+            let shared = shared.clone();
+            std::thread::Builder::new().name("mpv-render".into()).spawn(move || render_thread(&shared, ready_tx))
+                .map_err(|e| e.to_string())?
+        };
+        let mut player = Self { shared, render: Some(render), events: Some(events) };
+        match ready_rx.recv() {
+            Ok(Ok(())) => Ok(player),
+            Ok(Err(e)) => {
+                player.shutdown();
+                Err(e)
+            }
+            Err(_) => {
+                player.shutdown();
+                Err("the mpv render thread stopped while starting".into())
+            }
+        }
+    }
+
+    /// Plays `url` (anything mpv opens, including YouTube watch URLs through yt-dlp).
+    pub fn load(&self, url: &str) -> Result<(), String> {
+        lock(&self.shared.status).phase = Phase::Loading;
+        self.command(&["loadfile", url, "replace"])
+    }
+
+    pub fn command(&self, args: &[&str]) -> Result<(), String> {
+        let owned: Vec<_> = args.iter().map(|a| cstr(a)).collect();
+        let mut ptrs: Vec<*const c_char> = owned.iter().map(|a| a.as_ptr()).collect();
+        ptrs.push(ptr::null());
+        // SAFETY: a NULL-terminated array of NUL-terminated strings that outlive the call.
+        let rc = unsafe { mpv_command(self.shared.mpv.0, ptrs.as_mut_ptr()) };
+        if rc < 0 { Err(format!("mpv {}: {}", args.first().unwrap_or(&""), error_string(rc))) } else { Ok(()) }
+    }
+
+    pub fn set_property(&self, name: &str, value: &str) -> Result<(), String> {
+        // SAFETY: a live handle and NUL-terminated strings.
+        let rc = unsafe { mpv_set_property_string(self.shared.mpv.0, cstr(name).as_ptr(), cstr(value).as_ptr()) };
+        if rc < 0 { Err(format!("mpv {name}={value}: {}", error_string(rc))) } else { Ok(()) }
+    }
+
+    pub fn property(&self, name: &str) -> Option<String> {
+        // SAFETY: a live handle; the returned string is freed with mpv_free.
+        unsafe {
+            let p = mpv_get_property_string(self.shared.mpv.0, cstr(name).as_ptr());
+            if p.is_null() {
+                return None;
+            }
+            let s = from_cstr(p);
+            mpv_free(p.cast());
+            Some(s)
+        }
+    }
+
+    /// The size in device pixels to render at: the element's drawn size. Zero stops rendering.
+    pub fn set_size(&self, size: [u32; 2]) {
+        let mut ctl = lock(&self.shared.ctl);
+        if ctl.size != size {
+            ctl.size = size;
+            self.shared.wake.notify_one();
+        }
+    }
+
+    /// Draws and pushes at most `fps` frames a second (`None`: every frame mpv times). The
+    /// frames between are still timed by mpv, so audio and video stay in sync, but none is drawn
+    /// or reaches Rune, which then redraws the window half as often for a 60 fps video at 30.
+    pub fn set_max_fps(&self, fps: Option<u32>) {
+        lock(&self.shared.ctl).max_fps = fps.filter(|f| *f > 0);
+    }
+
+    pub fn status(&self) -> Status {
+        lock(&self.shared.status).clone()
+    }
+
+    pub fn take_stats(&self) -> Stats {
+        std::mem::take(&mut *lock(&self.shared.stats))
+    }
+
+    fn shutdown(&mut self) {
+        {
+            let mut ctl = lock(&self.shared.ctl);
+            ctl.quit = true;
+            self.shared.wake.notify_one();
+        }
+        if let Some(t) = self.render.take() {
+            t.join().ok();
+        }
+        self.command(&["quit"]).ok();
+        if let Some(t) = self.events.take() {
+            t.join().ok();
+        }
+        // SAFETY: both threads that used the handle have ended; this is its last use.
+        unsafe { mpv_terminate_destroy(self.shared.mpv.0) };
+    }
+}
+
+impl Drop for Player {
+    fn drop(&mut self) {
+        if self.render.is_some() || self.events.is_some() {
+            self.shutdown();
+        }
+    }
+}
+
+fn error_string(rc: c_int) -> String {
+    // SAFETY: mpv returns a static string for any error code.
+    from_cstr(unsafe { mpv_error_string(rc) })
+}
+
+const OBSERVED: &[(&str, c_int)] = &[
+    ("time-pos", MPV_FORMAT_DOUBLE),
+    ("duration", MPV_FORMAT_DOUBLE),
+    ("pause", MPV_FORMAT_FLAG),
+    ("paused-for-cache", MPV_FORMAT_FLAG),
+    ("hwdec-current", MPV_FORMAT_STRING),
+    ("width", MPV_FORMAT_INT64),
+    ("height", MPV_FORMAT_INT64),
+    ("frame-drop-count", MPV_FORMAT_INT64),
+    ("decoder-frame-drop-count", MPV_FORMAT_INT64),
+    ("eof-reached", MPV_FORMAT_FLAG),
+];
+
+fn event_loop(shared: &Shared) {
+    loop {
+        // SAFETY: a live handle; the event stays valid until the next wait on this thread.
+        let ev = unsafe { &*mpv_wait_event(shared.mpv.0, -1.0) };
+        let mut visible = true;
+        {
+            let mut st = lock(&shared.status);
+            match ev.event_id {
+                MPV_EVENT_SHUTDOWN => return,
+                MPV_EVENT_START_FILE => st.phase = Phase::Loading,
+                MPV_EVENT_FILE_LOADED | MPV_EVENT_PLAYBACK_RESTART => {
+                    if matches!(st.phase, Phase::Loading | Phase::Buffering) {
+                        st.phase = Phase::Playing;
+                    }
+                }
+                MPV_EVENT_END_FILE => {
+                    // SAFETY: END_FILE carries an mpv_event_end_file.
+                    let end = unsafe { &*(ev.data as *const mpv_event_end_file) };
+                    st.phase = match end.reason {
+                        MPV_END_FILE_REASON_ERROR => Phase::Failed(error_string(end.error)),
+                        MPV_END_FILE_REASON_EOF => Phase::Ended,
+                        _ => Phase::Idle,
+                    };
+                }
+                MPV_EVENT_PROPERTY_CHANGE => {
+                    // SAFETY: PROPERTY_CHANGE carries an mpv_event_property.
+                    let p = unsafe { &*(ev.data as *const mpv_event_property) };
+                    visible = apply_property(&mut st, p);
+                }
+                _ => visible = false,
+            }
+        }
+        if visible {
+            (shared.notify)();
+        }
+    }
+}
+
+/// Folds one property change into the status; false when the UI needn't redraw for it.
+fn apply_property(st: &mut Status, p: &mpv_event_property) -> bool {
+    let name = from_cstr(p.name);
+    // SAFETY: `data` points at a value of `format`, or is null for MPV_FORMAT_NONE.
+    let (f, i, b, s) = unsafe {
+        let has = !p.data.is_null();
+        (
+            (has && p.format == MPV_FORMAT_DOUBLE).then(|| *(p.data as *const f64)),
+            (has && p.format == MPV_FORMAT_INT64).then(|| *(p.data as *const i64)),
+            (has && p.format == MPV_FORMAT_FLAG).then(|| *(p.data as *const c_int) != 0),
+            (has && p.format == MPV_FORMAT_STRING).then(|| from_cstr(*(p.data as *const *const c_char))),
+        )
+    };
+    match name.as_str() {
+        "time-pos" => {
+            st.time = f.unwrap_or(0.0);
+            return false;
+        }
+        "duration" => st.duration = f,
+        "pause" => {
+            let paused = b.unwrap_or(false);
+            st.phase = match (&st.phase, paused) {
+                (Phase::Playing | Phase::Buffering, true) => Phase::Paused,
+                (Phase::Paused, false) => Phase::Playing,
+                (other, _) => other.clone(),
+            };
+        }
+        "paused-for-cache" => {
+            st.phase = match (&st.phase, b.unwrap_or(false)) {
+                (Phase::Playing, true) => Phase::Buffering,
+                (Phase::Buffering, false) => Phase::Playing,
+                (other, _) => other.clone(),
+            };
+        }
+        "hwdec-current" => st.hwdec = s.unwrap_or_default(),
+        "width" | "height" => {
+            let v = i.unwrap_or(0).max(0) as u32;
+            let mut size = st.video_size.unwrap_or([0, 0]);
+            if name == "width" { size[0] = v } else { size[1] = v }
+            st.video_size = (size != [0, 0]).then_some(size);
+        }
+        "frame-drop-count" => st.dropped_frames = i.unwrap_or(0),
+        "decoder-frame-drop-count" => st.decoder_dropped_frames = i.unwrap_or(0),
+        "eof-reached" => {
+            if b == Some(true) {
+                st.phase = Phase::Ended;
+            }
+        }
+        _ => return false,
+    }
+    true
+}
+
+unsafe extern "C" fn on_update(ctx: *mut c_void) {
+    // SAFETY: `ctx` is the `Shared` the render thread keeps alive until it clears this callback.
+    let shared = unsafe { &*(ctx as *const Shared) };
+    lock(&shared.ctl).update = true;
+    shared.wake.notify_one();
+}
+
+fn render_thread(shared: &Arc<Shared>, ready: mpsc::Sender<Result<(), String>>) {
+    let context = match Context::surfaceless() {
+        Ok(context) => context,
+        Err(e) => {
+            ready.send(Err(e)).ok();
+            return;
+        }
+    };
+    let gl = match Gl::load() {
+        Ok(gl) => gl,
+        Err(e) => {
+            ready.send(Err(e)).ok();
+            return;
+        }
+    };
+    let mut init = mpv_opengl_init_params { get_proc_address: Some(gl::get_proc_address), get_proc_address_ctx: ptr::null_mut() };
+    let mut advanced: c_int = 1;
+    let mut params = [
+        mpv_render_param { kind: MPV_RENDER_PARAM_API_TYPE, data: MPV_RENDER_API_TYPE_OPENGL.as_ptr() as *mut c_void },
+        mpv_render_param { kind: MPV_RENDER_PARAM_OPENGL_INIT_PARAMS, data: (&raw mut init).cast() },
+        mpv_render_param { kind: MPV_RENDER_PARAM_ADVANCED_CONTROL, data: (&raw mut advanced).cast() },
+        mpv_render_param { kind: MPV_RENDER_PARAM_INVALID, data: ptr::null_mut() },
+    ];
+    let mut rctx: *mut mpv_render_context = ptr::null_mut();
+    // SAFETY: the GL context is current on this thread; params end with INVALID.
+    let rc = unsafe { mpv_render_context_create(&mut rctx, shared.mpv.0, params.as_mut_ptr()) };
+    if rc < 0 {
+        ready.send(Err(format!("mpv's OpenGL renderer failed to start: {}", error_string(rc)))).ok();
+        return;
+    }
+    // SAFETY: `shared` outlives the callback, which is cleared before this thread returns.
+    unsafe { mpv_render_context_set_update_callback(rctx, Some(on_update), Arc::as_ptr(shared) as *mut c_void) };
+    ready.send(Ok(())).ok();
+
+    // Not tried now: Rune's GPU (which says whether it imports dmabufs) may not exist yet when
+    // the player starts.
+    let mut gpu = if std::env::var_os("MPV_SURFACE_READBACK").is_some() { GpuPath::Off } else { GpuPath::Untried };
+    #[cfg(windows)]
+    if gpu == GpuPath::Off {
+        eprintln!("mpv-surface: copying frames through the CPU (MPV_SURFACE_READBACK is set)");
+    }
+    let mut zero: Option<ZeroCopy> = None;
+    let mut target: Option<Target> = None;
+    let mut frame_id = 0u64;
+    // When the last frame drawn under a frame-rate cap shows (`mpv_get_time_us` microseconds).
+    let mut last_shown: Option<i64> = None;
+    loop {
+        let current = |zero: &Option<ZeroCopy>, target: &Option<Target>| match zero {
+            Some(z) => z.size(),
+            None => target.as_ref().map_or([0, 0], |t| t.size),
+        };
+        let (update, size, max_fps) = {
+            let mut ctl = lock(&shared.ctl);
+            while !ctl.update && !ctl.quit && ctl.size == current(&zero, &target) {
+                ctl = shared.wake.wait(ctl).unwrap_or_else(|e| e.into_inner());
+            }
+            if ctl.quit {
+                break;
+            }
+            (std::mem::take(&mut ctl.update), ctl.size, ctl.max_fps)
+        };
+        // Checked each frame until Rune's GPU answers (a lock and a read); switching paths
+        // counts as a resize below.
+        if gpu == GpuPath::Untried && !size.contains(&0) {
+            match zero_copy::start(&gl, &shared.surface) {
+                Ok(Some(z)) => {
+                    if let Some(t) = target.take() {
+                        t.delete(&gl);
+                    }
+                    zero = Some(z);
+                    gpu = GpuPath::Tried;
+                }
+                Ok(None) => {}
+                Err(()) => gpu = GpuPath::Tried,
+            }
+        }
+        let resized = current(&zero, &target) != size;
+        if resized && let Some(z) = zero.as_mut() && let Err(e) = z.resize(&gl, size) {
+            fall_back(&mut zero, &gl, &e);
+        }
+        if resized && zero.is_none() {
+            if let Some(t) = target.take() {
+                t.delete(&gl);
+            }
+            if size[0] > 0 && size[1] > 0 {
+                match Target::new(&gl, size) {
+                    Ok(t) => target = Some(t),
+                    Err(e) => lock(&shared.status).phase = Phase::Failed(e),
+                }
+            }
+        }
+        // With advanced control every update callback must be answered with an update call.
+        // SAFETY: the render context on its own thread.
+        let flags = if update { unsafe { mpv_render_context_update(rctx) } } else { 0 };
+        let fbo = match &zero {
+            Some(z) => z.fbo(),
+            None => target.as_ref().map(|t| t.fbo),
+        };
+        let Some(fbo) = fbo else { continue };
+        if flags & MPV_RENDER_UPDATE_FRAME == 0 && !resized {
+            continue;
+        }
+        // Under a frame-rate cap, a frame due too soon after the last one shown is only timed.
+        if let Some(fps) = max_fps.filter(|_| !resized) {
+            let shows_at = next_frame_time(rctx, &shared.mpv);
+            if !paced_frame_shows(fps, last_shown, shows_at) {
+                let mut skip: c_int = 1;
+                let mut params = [
+                    mpv_render_param { kind: MPV_RENDER_PARAM_SKIP_RENDERING, data: (&raw mut skip).cast() },
+                    mpv_render_param { kind: MPV_RENDER_PARAM_INVALID, data: ptr::null_mut() },
+                ];
+                // SAFETY: the context is current; params end with INVALID. Skipping still answers
+                // the frame, so mpv's video output doesn't wait on it.
+                unsafe { mpv_render_context_render(rctx, params.as_mut_ptr()) };
+                lock(&shared.stats).paced += 1;
+                continue;
+            }
+            last_shown = shows_at;
+        } else {
+            last_shown = None;
+        }
+        let [w, h] = size;
+        let t0 = Instant::now();
+        let mut mpv_fbo = mpv_opengl_fbo { fbo: fbo as c_int, w: w as c_int, h: h as c_int, internal_format: 0 };
+        // Unflipped, mpv puts the picture's top in GL row 0, which is the first row in memory
+        // (both for glReadPixels and for the shared image Vulkan blits from).
+        let mut flip: c_int = 0;
+        let mut params = [
+            mpv_render_param { kind: MPV_RENDER_PARAM_OPENGL_FBO, data: (&raw mut mpv_fbo).cast() },
+            mpv_render_param { kind: MPV_RENDER_PARAM_FLIP_Y, data: (&raw mut flip).cast() },
+            mpv_render_param { kind: MPV_RENDER_PARAM_INVALID, data: ptr::null_mut() },
+        ];
+        // SAFETY: the context is current and the FBO is complete; params end with INVALID.
+        unsafe { mpv_render_context_render(rctx, params.as_mut_ptr()) };
+        let t1 = Instant::now();
+        frame_id += 1;
+        let pushed = match zero.as_mut().map(|z| z.present(&gl)) {
+            Some(Ok(Some(frame))) => zero_copy::push(&shared.surface, frame, frame_id).map(|()| true),
+            Some(Ok(None)) => Ok(false),
+            Some(Err(e)) => {
+                // This frame is lost; the next one takes the readback path.
+                fall_back(&mut zero, &gl, &e);
+                Ok(false)
+            }
+            None => {
+                let bytes = read_back(&gl, fbo, size);
+                if frame_id == 60 {
+                    dump_if_asked(&bytes, size);
+                }
+                let frame = ByteFrame { width: w, height: h, format: Format::Bgra, color: ColorInfo::default(), planes: [bytes, Vec::new()] };
+                shared.surface.push_bytes(frame, frame_id).map(|()| true)
+            }
+        };
+        let t2 = Instant::now();
+        let mut stats = lock(&shared.stats);
+        stats.zero_copy = zero.is_some();
+        stats.size = size;
+        match pushed {
+            Ok(true) => {
+                stats.frames += 1;
+                stats.render_ms.push(ms(t1 - t0));
+                stats.readback_ms.push(ms(t2 - t1));
+            }
+            Ok(false) => stats.skipped += 1,
+            Err(e) => {
+                drop(stats);
+                lock(&shared.status).phase = Phase::Failed(e);
+            }
+        }
+    }
+    // SAFETY: clear the callback, then free the render context with its GL context current,
+    // before the mpv handle is destroyed (render.h, mpv_render_context_free).
+    unsafe {
+        mpv_render_context_set_update_callback(rctx, None, ptr::null_mut());
+        if let Some(t) = target.take() {
+            t.delete(&gl);
+        }
+        if let Some(z) = zero.take() {
+            z.destroy(&gl);
+        }
+        mpv_render_context_free(rctx);
+    }
+    drop(context);
+}
+
+/// When mpv will show the frame it asks for next, in `mpv_get_time_us` microseconds; `None` for
+/// a redraw, or when it can't say.
+fn next_frame_time(rctx: *mut mpv_render_context, mpv: &Handle) -> Option<i64> {
+    let mut info = mpv_render_frame_info::default();
+    let param = mpv_render_param { kind: MPV_RENDER_PARAM_NEXT_FRAME_INFO, data: (&raw mut info).cast() };
+    // SAFETY: a live render context on its own thread; `info` outlives the call.
+    let rc = unsafe { mpv_render_context_get_info(rctx, param) };
+    // SAFETY: a live handle.
+    let now_us = unsafe { mpv_get_time_us(mpv.0) };
+    (rc >= 0 && info.target_time > 0).then(|| in_micros(info.target_time, now_us))
+}
+
+/// A frame's display time in microseconds. render.h says `target_time` is in `mpv_get_time_us`
+/// units, but mpv 0.37 and later (whose clock went to nanoseconds) give nanoseconds; a time
+/// within a minute of `now_us` is microseconds, anything else nanoseconds.
+fn in_micros(target: i64, now_us: i64) -> i64 {
+    if (target - now_us).abs() < 60_000_000 { target } else { target / 1000 }
+}
+
+/// Whether a frame showing at `shows_at` is drawn under a cap of `fps`, the last one drawn
+/// having shown at `last`. Frames come at the video's own rate: one at least three quarters of
+/// the cap's interval after the last is drawn, so a 60 fps video shows every other frame at a
+/// 30 cap while a 30 fps one, its frames a little early or late, keeps them all. A frame mpv
+/// can't place in time (a redraw) is always drawn, as is one earlier than the last (a seek).
+fn paced_frame_shows(fps: u32, last: Option<i64>, shows_at: Option<i64>) -> bool {
+    let (Some(last), Some(at)) = (last, shows_at) else { return true };
+    let interval = 1_000_000 / i64::from(fps.max(1));
+    at < last || at - last >= interval * 3 / 4
+}
+
+const GL_FRAMEBUFFER_READ: u32 = 0x8CA8;
+
+#[derive(PartialEq)]
+enum GpuPath {
+    /// Not tried yet: waiting for a size, and for Rune's GPU to say it imports dmabufs.
+    Untried,
+    Tried,
+    /// `MPV_SURFACE_READBACK` asked for the CPU path.
+    Off,
+}
+
+fn fall_back(zero: &mut Option<ZeroCopy>, gl: &Gl, why: &str) {
+    eprintln!("mpv-surface: the GPU-only frame path failed, copying frames through the CPU from now on: {why}");
+    if let Some(z) = zero.take() {
+        z.destroy(gl);
+    }
+}
+
+/// The frame in `fbo` as tightly packed BGRA rows, top first.
+fn read_back(gl: &Gl, fbo: u32, [w, h]: [u32; 2]) -> Vec<u8> {
+    let len = w as usize * h as usize * 4;
+    // Not zero-filled first: glReadPixels writes every byte, and a frame-sized memset is as much
+    // work again as the copy itself.
+    let mut bytes: Vec<u8> = Vec::with_capacity(len);
+    // SAFETY: `bytes` has room for exactly w*h BGRA pixels at pack alignment 1, which
+    // glReadPixels writes in full before `set_len` exposes them.
+    unsafe {
+        (gl.glBindFramebuffer)(GL_FRAMEBUFFER_READ, fbo);
+        (gl.glPixelStorei)(gl::GL_PACK_ALIGNMENT, 1);
+        (gl.glReadPixels)(0, 0, w as i32, h as i32, gl::GL_BGRA, gl::GL_UNSIGNED_BYTE, bytes.as_mut_ptr().cast());
+        bytes.set_len(len);
+    }
+    bytes
+}
+
+/// Debugging aid: `MPV_SURFACE_DUMP=<path>` writes one pushed BGRA frame as a binary PPM.
+fn dump_if_asked(bgra: &[u8], [w, h]: [u32; 2]) {
+    let Some(path) = std::env::var_os("MPV_SURFACE_DUMP") else { return };
+    let mut out = format!("P6\n{w} {h}\n255\n").into_bytes();
+    out.extend(bgra.as_chunks::<4>().0.iter().flat_map(|p| [p[2], p[1], p[0]]));
+    if let Err(e) = std::fs::write(&path, out) {
+        eprintln!("mpv-surface: couldn't write {}: {e}", path.to_string_lossy());
+    }
+}
+
+fn ms(d: Duration) -> f32 {
+    d.as_secs_f32() * 1000.0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::paced_frame_shows;
+
+    /// The frames of a `rate` fps video shown under a cap of `cap`, out of `n`.
+    fn shown(rate: f64, cap: u32, n: usize) -> usize {
+        let mut last = None;
+        let mut count = 0;
+        for i in 0..n {
+            // A millisecond of jitter either way, as real frame times have.
+            let jitter = if i % 2 == 0 { 1_000 } else { -1_000 };
+            let at = Some((i as f64 * 1_000_000.0 / rate) as i64 + jitter);
+            if paced_frame_shows(cap, last, at) {
+                last = at;
+                count += 1;
+            }
+        }
+        count
+    }
+
+    #[test]
+    fn a_30_cap_halves_60_fps_and_keeps_slower_video_whole() {
+        assert_eq!(shown(60.0, 30, 120), 60, "every other frame of 60 fps");
+        assert_eq!(shown(59.94, 30, 120), 60);
+        assert_eq!(shown(30.0, 30, 60), 60, "30 fps keeps every frame");
+        assert_eq!(shown(24.0, 30, 48), 48);
+        assert!(shown(50.0, 30, 100) <= 60, "50 fps comes down to 30 or less");
+        assert_eq!(shown(144.0, 60, 144), 72, "a 60 cap on 144 fps");
+    }
+
+    #[test]
+    fn frame_times_read_as_microseconds_whichever_unit_mpv_gives() {
+        let now_us = 8_218_000_000;
+        assert_eq!(super::in_micros(8_218_016_667, now_us), 8_218_016_667, "microseconds, as render.h says");
+        assert_eq!(super::in_micros(8_218_016_667_000, now_us), 8_218_016_667, "nanoseconds, as mpv 0.41 gives");
+        assert_eq!(super::in_micros(2_016_667_000, 2_000_000), 2_016_667, "nanoseconds soon after mpv starts");
+    }
+
+    #[test]
+    fn redraws_and_seeks_back_are_always_drawn() {
+        assert!(paced_frame_shows(30, Some(1_000_000), None), "a redraw");
+        assert!(paced_frame_shows(30, Some(1_000_000), Some(500_000)), "a seek back");
+        assert!(paced_frame_shows(30, None, Some(1_000_000)), "the first frame");
+        assert!(!paced_frame_shows(30, Some(1_000_000), Some(1_016_667)), "the next 60 fps frame waits");
+    }
+}

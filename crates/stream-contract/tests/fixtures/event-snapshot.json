@@ -1,0 +1,147 @@
+{
+  "epoch": "7e789a7c-13cd-490a-b039-dff0a7f4fca2",
+  "domains": {
+    "grants": {
+      "revision": 0,
+      "value": {
+        "role": "owner",
+        "grants": [
+          "giveaways",
+          "hunts",
+          "calls",
+          "widgets",
+          "history.read",
+          "imports",
+          "pairings.manage"
+        ]
+      }
+    },
+    "hunt": {
+      "revision": 0,
+      "value": {
+        "active": {
+          "id": "2b32e072-e0d4-45de-9ecc-81fce4c84562",
+          "title": "Saturday collection",
+          "currency": "AR$ ARS",
+          "currencyCode": "ARS",
+          "date": "2026-11-10",
+          "revision": 0,
+          "phase": {
+            "kind": "collecting",
+            "resumeEntryId": null
+          },
+          "settings": {
+            "startTarget": "2000000",
+            "fallbackExpectedX": "100"
+          },
+          "summary": {
+            "startTarget": "AR$2,000,000.00",
+            "winnings": "AR$0.00",
+            "pnl": "−AR$2,000,000.00",
+            "breakEven": "AR$2,000,000.00",
+            "requiredAverage": "—",
+            "requiredX": "—",
+            "currentAverage": "—",
+            "currentAverageX": "—",
+            "totalX": "0.00×",
+            "projectedWinnings": "—",
+            "projectedPnl": "—",
+            "outlook": null,
+            "collected": 0,
+            "opened": 0,
+            "remaining": 0,
+            "recoveryPercent": 0,
+            "highestWin": null,
+            "highestMultiplier": null,
+            "lowestMultiplier": null,
+            "missingCurrencies": []
+          },
+          "rates": [],
+          "orders": {
+            "collected": [],
+            "name": [],
+            "stakeAscending": [],
+            "stakeDescending": [],
+            "supersLast": []
+          },
+          "entries": []
+        }
+      }
+    },
+    "widget-target": {
+      "revision": 0,
+      "value": {
+        "configured": false,
+        "targetHuntId": null
+      }
+    },
+    "giveaways": {
+      "revision": 0,
+      "value": {
+        "kind": "available",
+        "snapshot": {
+          "pool": {
+            "channelId": "1001",
+            "revision": 0,
+            "moderation": "tracking",
+            "collection": {
+              "kind": "stopped"
+            },
+            "bots": [],
+            "focus": null,
+            "coverage": {
+              "kind": "complete"
+            }
+          },
+          "entries": [],
+          "page": 1,
+          "entryTotal": 0,
+          "eligibleCount": 0,
+          "latest": null,
+          "history": [],
+          "historyPage": 1,
+          "drawTotal": 0,
+          "announcements": [],
+          "collector": {
+            "kind": "idle"
+          },
+          "observedAt": "2026-11-10T12:00:00.000000000Z"
+        }
+      }
+    },
+    "calls": {
+      "revision": 0,
+      "value": {
+        "kind": "available",
+        "snapshot": {
+          "channelId": "1001",
+          "roundId": "68af79d6-259e-49ee-a38b-d0e60dafacee",
+          "revision": 0,
+          "collection": {
+            "kind": "paused"
+          },
+          "health": {
+            "kind": "complete"
+          },
+          "collector": {
+            "kind": "idle"
+          },
+          "viewerCount": 0,
+          "eligibleCount": 0,
+          "catalogSize": 0,
+          "calls": [],
+          "callPage": 1,
+          "callTotal": 0,
+          "games": [],
+          "gamePage": 1,
+          "gameTotal": 0,
+          "pending": [],
+          "pendingPage": 1,
+          "pendingTotal": 0,
+          "aliases": [],
+          "draws": []
+        }
+      }
+    }
+  }
+}

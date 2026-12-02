@@ -1,0 +1,416 @@
+# A tag vX.Y.Z builds the Linux AppImage, signs the update feed and publishes the GitHub Release.
+# Merging release-please's PR makes the tag, and release-please.yml starts this run on it.
+# Test tags (v0.0.0-test.N) leave a draft signed with a throwaway key; dry runs (packaging PRs,
+# Run workflow) keep everything as artifacts. See docs/releasing.md.
+name: Release
+
+on:
+  push:
+    tags: ["v*.*.*"]
+  workflow_dispatch:
+  # So the packaging can't break unseen between releases.
+  pull_request:
+    branches: [master]
+    paths:
+      - scripts/appimage/**
+      - scripts/release/**
+      - .github/workflows/release.yml
+
+concurrency:
+  group: release-${{ github.ref }}
+  # A newer push replaces a pull request's dry run; a tag's run always finishes.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  plan:
+    name: Plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      kind: ${{ steps.plan.outputs.kind }}
+      version: ${{ steps.plan.outputs.version }}
+      tag: ${{ steps.plan.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - id: plan
+        run: |
+          built=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml)
+          if [ "$GITHUB_REF_TYPE" != tag ]; then
+            kind=dry-run tag="v$built" version=$built
+          else
+            tag=$GITHUB_REF_NAME version=${GITHUB_REF_NAME#v}
+            case "$tag" in
+              v0.0.0-test.*) kind=test ;;
+              v*-*) echo "::error::$tag is a pre-release tag; only stable vX.Y.Z releases are made for now (docs/releasing.md). Delete the tag."; exit 1 ;;
+              *)
+                kind=release
+                if [ "$version" != "$built" ]; then
+                  echo "::error::The tag $tag doesn't match Cargo.toml's version $built at that commit. Tag the commit of the release pull request's merge (docs/releasing.md); delete this tag."
+                  exit 1
+                fi
+                if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/master; then
+                  echo "::error::$tag isn't on master. Releases are made from master only; delete this tag."
+                  exit 1
+                fi
+                ;;
+            esac
+          fi
+          { echo "kind=$kind"; echo "version=$version"; echo "tag=$tag"; } >> "$GITHUB_OUTPUT"
+          echo "### $kind: ghost-tv $version ($tag)" >> "$GITHUB_STEP_SUMMARY"
+
+  appimage:
+    name: Linux AppImage (build)
+    needs: plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      # runtime.yml's LGPL package: same key, so its cache hits; on a miss it's built the same way.
+      # Keep in step with runtime.yml's Linux build.
+      - id: image
+        run: |
+          echo "manylinux=$(sed -n 's/^  MANYLINUX_IMAGE: //p' .github/workflows/runtime.yml)" >> "$GITHUB_OUTPUT"
+      - id: runtime
+        uses: actions/cache@v4
+        with:
+          path: .runtime/out
+          key: runtime-linux-${{ steps.image.outputs.manylinux }}-${{ hashFiles('scripts/runtime/**', 'docs/runtime-builds.md', '.github/workflows/runtime.yml') }}
+      - name: Runtime sources (not cached)
+        if: steps.runtime.outputs.cache-hit != 'true'
+        run: scripts/runtime/fetch-sources.sh linux .runtime/sources
+      - name: Runtime build (not cached; manylinux_2_28 container)
+        if: steps.runtime.outputs.cache-hit != 'true'
+        env:
+          IMAGE: ${{ steps.image.outputs.manylinux }}
+        run: |
+          mkdir -p .runtime/out
+          docker run --rm -v "$PWD:/w" -w /w -e WORK=/w/.runtime/work -e RUNTIME_BUILD_IMAGE="$IMAGE" \
+            -e GITHUB_SHA -e GITHUB_RUN_ID -e GITHUB_SERVER_URL -e GITHUB_REPOSITORY \
+            "$IMAGE" bash -c 'git config --global --add safe.directory /w && scripts/runtime/build-linux.sh .runtime/sources .runtime/out'
+          sudo chown -R "$(id -u):$(id -g)" .runtime
+      - name: Runtime package
+        run: (cd .runtime/out && sha256sum -c SHA256SUMS && ls -la)
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.5
+      - name: Toolchain (the channel rust-toolchain.toml pins)
+        run: rustup toolchain install "$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)" --profile minimal
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-about@0.9.3
+      - name: Desktop entry and AppStream validators
+        run: sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends desktop-file-utils appstream
+
+      - name: Settings built into the app
+        env:
+          KIND: ${{ needs.plan.outputs.kind }}
+          DSN_APP: ${{ vars.GHOST_TV_SENTRY_DSN_APP }}
+          DSN_WORKER: ${{ vars.GHOST_TV_SENTRY_DSN_WORKER }}
+          PUBKEY: ${{ vars.GHOST_TV_UPDATE_PUBKEY }}
+          PUBKEY_SPARE: ${{ vars.GHOST_TV_UPDATE_PUBKEY_SPARE }}
+        run: |
+          missing=
+          [ -n "$DSN_APP" ] || missing="$missing GHOST_TV_SENTRY_DSN_APP"
+          [ -n "$DSN_WORKER" ] || missing="$missing GHOST_TV_SENTRY_DSN_WORKER"
+          [ -n "$PUBKEY" ] || missing="$missing GHOST_TV_UPDATE_PUBKEY"
+          [ -n "$PUBKEY_SPARE" ] || missing="$missing GHOST_TV_UPDATE_PUBKEY_SPARE"
+          if [ -n "$missing" ]; then
+            if [ "$KIND" = release ]; then
+              echo "::error::Repository variables missing:$missing. A release built without them can't report crashes or check its updates. Add them (docs/releasing.md, \"What the owner sets up\") and run the release workflow again on the tag."
+              exit 1
+            fi
+            echo "::warning::Repository variables missing:$missing (fine for a $KIND run: this build has none built in)."
+          fi
+      - name: Build the AppImage (scripts/appimage/build.sh)
+        env:
+          KIND: ${{ needs.plan.outputs.kind }}
+          GHOST_TV_SENTRY_DSN_APP: ${{ vars.GHOST_TV_SENTRY_DSN_APP }}
+          GHOST_TV_SENTRY_DSN_WORKER: ${{ vars.GHOST_TV_SENTRY_DSN_WORKER }}
+          GHOST_TV_UPDATE_PUBKEY: ${{ vars.GHOST_TV_UPDATE_PUBKEY }}
+          GHOST_TV_UPDATE_PUBKEY_SPARE: ${{ vars.GHOST_TV_UPDATE_PUBKEY_SPARE }}
+        run: |
+          # Any channel turns the updater off, so a release sets none; a build without the update
+          # keys needs one to compile.
+          if [ -z "$GHOST_TV_UPDATE_PUBKEY" ] || [ -z "$GHOST_TV_UPDATE_PUBKEY_SPARE" ]; then
+            export GHOST_TV_CHANNEL=$KIND
+          fi
+          scripts/appimage/build.sh --runtime "$(ls .runtime/out/libmpv-*-linux-x64.tar.xz)" --out dist
+          cp .runtime/out/libmpv-*-linux-x64-sources.tar dist/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: appimage
+          path: |
+            dist/*.AppImage
+            dist/THIRD_PARTY_NOTICES.md
+            dist/*-sources.tar
+            dist/yt-dlp-*.tar.gz
+          retention-days: 7
+          compression-level: 0
+      - uses: actions/upload-artifact@v4
+        with:
+          name: debug-linux
+          path: dist/ghost-tv.debug
+          retention-days: 7
+      - name: Summary
+        run: |
+          {
+            echo "| File | Size |"
+            echo "| --- | --- |"
+            for f in dist/*; do echo "| \`$(basename "$f")\` | $(du -h "$f" | cut -f1) |"; done
+            echo
+            echo "AppDir, unpacked:"
+            echo '```'
+            (cd target/appimage/AppDir && du -sh usr/bin usr/lib/*.so.* usr/lib/ghost-tv/* usr/lib/ghost-tv/tools/* 2>/dev/null)
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  smoke:
+    name: AppImage on ${{ matrix.os }}
+    needs: [plan, appimage]
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: scripts/appimage
+      - uses: actions/download-artifact@v4
+        with:
+          name: appimage
+          path: dist
+      # A desktop's libraries (smoke.sh's list). The container has no libva, to test the fallback.
+      - id: libs
+        run: |
+          case "${{ matrix.os }}" in
+            ubuntu-22.04) t64= ;;
+            *) t64=t64 ;;
+          esac
+          echo "desktop=libegl1 libgbm1 libdrm2 libasound2$t64 libwayland-client0 libwayland-cursor0 libwayland-egl1 libfontconfig1 libxkbcommon0 libpulse0 libpipewire-0.3-0$t64 libgnutls30$t64 zlib1g" >> "$GITHUB_OUTPUT"
+      - name: On the runner
+        env:
+          LIBS: ${{ steps.libs.outputs.desktop }}
+          VERSION: ${{ needs.plan.outputs.version }}
+          KIND: ${{ needs.plan.outputs.kind }}
+        run: |
+          sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends $LIBS libva2 libva-drm2 libva-wayland2
+          chmod +x dist/*.AppImage
+          # A test tag's version isn't the app's: check only that it starts.
+          [ "$KIND" = test ] && VERSION=
+          scripts/appimage/smoke.sh dist/ghost-tv-*-x86_64.AppImage "$VERSION"
+      - name: In a clean container (only the desktop libraries, no libva)
+        env:
+          LIBS: ${{ steps.libs.outputs.desktop }}
+          VERSION: ${{ needs.plan.outputs.version }}
+          KIND: ${{ needs.plan.outputs.kind }}
+          RELEASE: ${{ matrix.os == 'ubuntu-22.04' && '22.04' || '24.04' }}
+        run: |
+          [ "$KIND" = test ] && VERSION=
+          # binutils for the check's readelf; the app doesn't need it.
+          docker run --rm -v "$PWD:/w:ro" -w /w -e LIBS -e VERSION "ubuntu:$RELEASE" bash -c '
+            apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends $LIBS binutils >/dev/null &&
+            scripts/appimage/smoke.sh dist/ghost-tv-*-x86_64.AppImage "$VERSION"'
+
+  # Placeholder until the Windows app builds; docs/releasing.md, "Windows", lists what it needs.
+  windows:
+    name: Windows installer (placeholder)
+    needs: plan
+    if: false
+    runs-on: windows-latest
+    steps:
+      - run: echo "The Windows installer is built here once the Windows app builds."
+
+  publish:
+    name: Feed, checksums, GitHub Release
+    needs: [plan, appimage, smoke]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    # Only a real release uses the `release` environment (and its signing key).
+    environment: ${{ needs.plan.outputs.kind == 'release' && 'release' || '' }}
+    permissions:
+      contents: write
+    env:
+      KIND: ${{ needs.plan.outputs.kind }}
+      TAG: ${{ needs.plan.outputs.tag }}
+      VERSION: ${{ needs.plan.outputs.version }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: actions/download-artifact@v4
+        with:
+          name: appimage
+          path: dist
+      - name: minisign
+        run: sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends minisign && minisign -v
+
+      - name: Update feed (stable.json)
+        run: node scripts/release/feed.ts --repo "$GITHUB_REPOSITORY" --tag "$TAG" --version "$VERSION" --target linux-x86_64="$(ls dist/ghost-tv-*-x86_64.AppImage)" --out dist/stable.json
+      - name: Sign the feed (release key)
+        if: env.KIND == 'release'
+        env:
+          MINISIGN_SECRET_KEY: ${{ secrets.MINISIGN_SECRET_KEY }}
+          MINISIGN_PASSWORD: ${{ secrets.MINISIGN_PASSWORD }}
+          PUBKEY: ${{ vars.GHOST_TV_UPDATE_PUBKEY }}
+        run: |
+          key="$RUNNER_TEMP/minisign.key"
+          trap 'rm -f "$key"' EXIT
+          ( umask 077 && printf '%s\n' "$MINISIGN_SECRET_KEY" > "$key" )
+          echo "$MINISIGN_PASSWORD" | minisign -S -s "$key" -m dist/stable.json -t "ghost-tv $VERSION stable"
+          # The key the app was built with must accept it, or no install could update.
+          if ! minisign -V -P "$PUBKEY" -m dist/stable.json; then
+            echo "::error::The feed's signature doesn't verify with GHOST_TV_UPDATE_PUBKEY, the key built into the app: MINISIGN_SECRET_KEY is another key pair's. Nothing was published. Fix the secret or the variable (docs/releasing.md), then rerun."
+            exit 1
+          fi
+      - name: Sign the feed (throwaway key, ${{ env.KIND }} run)
+        if: env.KIND != 'release'
+        run: |
+          minisign -G -W -p "$RUNNER_TEMP/test.pub" -s "$RUNNER_TEMP/test.key"
+          minisign -S -s "$RUNNER_TEMP/test.key" -m dist/stable.json -t "ghost-tv $VERSION stable ($KIND, throwaway key)"
+          minisign -V -p "$RUNNER_TEMP/test.pub" -m dist/stable.json
+          echo "The feed was signed with a throwaway key: this $KIND run publishes nothing." >> "$GITHUB_STEP_SUMMARY"
+      - name: SHA256SUMS
+        run: |
+          cd dist
+          sha256sum -- *.AppImage THIRD_PARTY_NOTICES.md *-sources.tar yt-dlp-*.tar.gz stable.json stable.json.minisig > SHA256SUMS
+          { echo '```'; cat SHA256SUMS; echo '```'; echo '```json'; cat stable.json; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-files
+          path: |
+            dist/stable.json
+            dist/stable.json.minisig
+            dist/SHA256SUMS
+          retention-days: 7
+
+      - name: Release notes
+        if: env.KIND != 'dry-run'
+        run: |
+          notes="$RUNNER_TEMP/notes.md"
+          # release-please's draft has its notes; a tag pushed by hand takes CHANGELOG.md's.
+          if gh release view "$TAG" --json body --jq .body > "$notes" 2>/dev/null && [ -s "$notes" ]; then :
+          elif [ "$KIND" = test ]; then echo "Test release of the release workflow: delete it and its tag." > "$notes"
+          else node scripts/release/notes.ts section "$VERSION" CHANGELOG.md > "$notes"
+          fi
+          node scripts/release/notes.ts hide-stream "$notes"
+          # A note written for this version (.github/release-notes/<tag>.md) goes first, once.
+          intro=".github/release-notes/$TAG.md"
+          if [ -f "$intro" ] && ! grep -qF "$(head -n 1 "$intro")" "$notes"; then
+            { cat "$intro"; echo; cat "$notes"; } > "$notes.new" && mv "$notes.new" "$notes"
+          fi
+          cat "$notes"
+      - name: Draft release with every file
+        if: env.KIND != 'dry-run'
+        run: |
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" --draft --verify-tag --title "v$VERSION" --notes-file "$RUNNER_TEMP/notes.md"
+          fi
+          gh release edit "$TAG" --notes-file "$RUNNER_TEMP/notes.md"
+          gh release upload "$TAG" --clobber dist/*.AppImage dist/THIRD_PARTY_NOTICES.md dist/*-sources.tar \
+            dist/yt-dlp-*.tar.gz dist/stable.json dist/stable.json.minisig dist/SHA256SUMS
+      - name: Publish
+        if: env.KIND == 'release'
+        run: gh release edit "$TAG" --draft=false --latest
+
+  sentry:
+    name: Sentry (debug info, release)
+    needs: [plan, publish]
+    if: needs.plan.outputs.kind == 'release'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment: release
+    env:
+      SENTRY_AUTH_TOKEN: ${{ secrets.SENTRY_AUTH_TOKEN }}
+      SENTRY_ORG: ${{ vars.SENTRY_ORG }}
+      SENTRY_PROJECT_APP: ${{ vars.SENTRY_PROJECT_APP }}
+      SENTRY_PROJECT_WORKER: ${{ vars.SENTRY_PROJECT_WORKER }}
+      RELEASE: ghost-tv@${{ needs.plan.outputs.version }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: debug-linux
+          path: dist
+      - name: sentry-cli (pinned)
+        env:
+          URL: https://github.com/getsentry/sentry-cli/releases/download/3.8.2/sentry-cli-Linux-x86_64
+          SHA256: c958865f9d4000183509ea21b1f04925d5390de6d8d87386b9e69f2b305070c3
+        run: |
+          curl -sSfL --retry 3 -o "$RUNNER_TEMP/sentry-cli" "$URL"
+          echo "$SHA256  $RUNNER_TEMP/sentry-cli" | sha256sum -c -
+          chmod +x "$RUNNER_TEMP/sentry-cli"
+      # The release name is the one the app and the worker report (apps/desktop/src/telemetry).
+      - name: Debug info and release
+        run: |
+          if [ -z "$SENTRY_AUTH_TOKEN" ] || [ -z "$SENTRY_ORG" ] || [ -z "$SENTRY_PROJECT_APP" ]; then
+            echo "::warning::SENTRY_AUTH_TOKEN, SENTRY_ORG or SENTRY_PROJECT_APP isn't set, so no debug info was uploaded: crash reports from $RELEASE show addresses, not functions. Add them (docs/releasing.md) and rerun this job."
+            exit 0
+          fi
+          cli="$RUNNER_TEMP/sentry-cli"
+          projects="-p $SENTRY_PROJECT_APP${SENTRY_PROJECT_WORKER:+ -p $SENTRY_PROJECT_WORKER}"
+          $cli releases new $projects "$RELEASE"
+          $cli debug-files check dist/ghost-tv.debug
+          $cli debug-files upload -p "$SENTRY_PROJECT_APP" --wait dist/ghost-tv.debug
+          $cli releases finalize "$RELEASE"
+      # TODO: the worker's source maps (needs `sentry-cli sourcemaps inject` in build.sh first).
+
+  site:
+    name: Site downloads (release.json)
+    needs: [plan, publish]
+    if: needs.plan.outputs.kind == 'release'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      actions: write
+    env:
+      VERSION: ${{ needs.plan.outputs.version }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: master
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci --no-audit --no-fund
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-files
+          path: dist
+      # A push with the workflow's token doesn't trigger site.yml.
+      - name: Commit release.json to master
+        run: |
+          node scripts/release/site.ts dist/stable.json apps/site/public/release.json
+          if git diff --quiet apps/site/public/release.json; then
+            echo "release.json already names v$VERSION."
+          else
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git commit -q -m "chore(site): downloads for v$VERSION" apps/site/public/release.json
+            for attempt in 1 2 3; do
+              git push -q origin HEAD:master && break
+              [ "$attempt" = 3 ] && { echo "::error::Couldn't push release.json to master (it kept moving). The release is published; run this job again."; exit 1; }
+              git pull -q --rebase origin master
+            done
+          fi
+          gh workflow run site.yml --repo "$GITHUB_REPOSITORY" --ref master

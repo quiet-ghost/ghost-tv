@@ -1,0 +1,57 @@
+{
+  "channelId": "1001",
+  "userId": "5005",
+  "broadcaster": false,
+  "profile": {
+    "kind": "ready",
+    "value": {
+      "login": "crewmod",
+      "displayName": "CrewMod",
+      "profileImageUrl": "https://static-cdn.jtvnw.net/jtv_user_pictures/crewmod-profile_image-300x300.png",
+      "createdAt": "2017-06-21T18:30:00Z",
+      "broadcasterType": "affiliate"
+    }
+  },
+  "follow": {
+    "kind": "ready",
+    "value": {
+      "kind": "following",
+      "since": "2019-01-12T20:00:00Z"
+    }
+  },
+  "subscription": {
+    "kind": "ready",
+    "value": {
+      "kind": "subscribed",
+      "tier": "tier_1",
+      "gifter": {
+        "kind": "user",
+        "userId": "6006",
+        "login": "slotfan",
+        "name": "SlotFan"
+      },
+      "months": 3
+    }
+  },
+  "moderator": {
+    "kind": "ready",
+    "value": {
+      "value": true,
+      "source": "twitch"
+    }
+  },
+  "vip": {
+    "kind": "ready",
+    "value": {
+      "value": false,
+      "source": "twitch"
+    }
+  },
+  "ban": {
+    "kind": "ready",
+    "value": {
+      "kind": "none"
+    }
+  },
+  "readAt": "2026-11-10T12:00:00.000Z"
+}

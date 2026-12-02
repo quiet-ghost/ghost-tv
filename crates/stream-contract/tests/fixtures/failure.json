@@ -1,0 +1,6 @@
+{
+  "error": {
+    "code": "access_denied",
+    "message": "Only the install's owner can sign the owner in."
+  }
+}

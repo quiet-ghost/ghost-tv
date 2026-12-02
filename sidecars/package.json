@@ -1,0 +1,43 @@
+{
+  "name": "ghost-tv-stream-sidecars",
+  "version": "0.1.0",
+  "private": true,
+  "license": "MIT",
+  "workspaces": [
+    "host-service",
+    "overlay",
+    "packages/*"
+  ],
+  "type": "module",
+  "scripts": {
+    "start": "bun host-service/src/server/local-server.ts",
+    "overlay:setup": "bun scripts/maintenance/setup-hunt-overlay.ts",
+    "build": "bun run typecheck && bunx --bun vite build overlay && bun scripts/build/compress-assets.ts",
+    "build:service": "bun run build && bun scripts/build/compile-service.ts",
+    "test:service": "bun scripts/build/smoke-service-binary.ts",
+    "typecheck": "bunx --bun tsc --noEmit",
+    "test": "bun test host-service overlay packages",
+    "lint": "bunx --bun oxlint -c ../.oxlintrc.json --deny-warnings .",
+    "fmt": "bunx --bun oxfmt host-service overlay packages scripts package.json tsconfig.json .oxfmtrc.json",
+    "fmt:check": "bun run fmt --check",
+    "check": "bun run lint && bun run fmt:check && bun run typecheck && bun run contract:check && bun run test",
+    "db:generate": "cd host-service && bunx --bun drizzle-kit generate",
+    "import:csv": "bun scripts/maintenance/import-csv.ts",
+    "contract:generate": "bun packages/contract/src/export-contract.ts && bun scripts/build/contract-fixtures.ts",
+    "contract:check": "bun packages/contract/src/export-contract.ts --check"
+  },
+  "devDependencies": {
+    "@ghost-stream/contract": "workspace:*",
+    "@ghost-stream/domain": "workspace:*",
+    "@ghost-stream/overlay": "workspace:*",
+    "@ghost-stream/service": "workspace:*",
+    "@oxlint/plugins": "1.83.0",
+    "@types/bun": "1.4.4",
+    "oxfmt": "0.68.0",
+    "oxlint": "1.83.0",
+    "typescript": "7.0.2",
+    "vite": "8.3.0",
+    "zod": "4.6.5"
+  },
+  "packageManager": "bun@1.4.5"
+}

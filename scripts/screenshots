@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+# Renders the README and site screenshots with the openly licensed sample images.
+# The logic is in scripts/screenshots.ts (options at its top).
+set -euo pipefail
+exec node "$(dirname "${BASH_SOURCE[0]}")/screenshots.ts" "$@"

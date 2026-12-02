@@ -1,0 +1,33 @@
+{
+  "user": {
+    "userId": "2002",
+    "login": "slotfan",
+    "name": "SlotFan"
+  },
+  "messages": [
+    {
+      "id": "w-2",
+      "direction": "received",
+      "text": "Hey! Loved the last hunt",
+      "clipped": false,
+      "at": "2026-11-10T11:53:00.000Z"
+    },
+    {
+      "id": "sent:0b8f6a2c-5d1e-4c3f-9a7b-000000000001",
+      "direction": "sent",
+      "text": "Thank you! Back at 8.",
+      "clipped": false,
+      "at": "2026-11-10T11:54:00.000Z"
+    },
+    {
+      "id": "w-3",
+      "direction": "received",
+      "text": "Will you do a 1000x challenge?",
+      "clipped": false,
+      "at": "2026-11-10T11:55:00.000Z"
+    }
+  ],
+  "unread": 1,
+  "revision": 3,
+  "earlier": false
+}

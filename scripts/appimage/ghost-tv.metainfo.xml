@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- build.sh fills in the release. The desktop entry keeps the window's app id (ghost-tv), so
+     desktops match it; the launchable ties it to this reverse-DNS id. -->
+<component type="desktop-application">
+  <id>dev.quietghost.ghost_tv</id>
+  <metadata_license>MIT</metadata_license>
+  <project_license>MIT</project_license>
+  <name>ghost-tv</name>
+  <summary>YouTube and Twitch in one fast desktop app</summary>
+  <description>
+    <p>
+      ghost-tv plays YouTube and Twitch in one native window: browse and search both, watch in
+      the player or a mini-player, sign in to see your subscriptions and follows, and pick a
+      theme. It includes everything it needs and keeps itself up to date.
+    </p>
+  </description>
+  <launchable type="desktop-id">ghost-tv.desktop</launchable>
+  <icon type="stock">ghost-tv</icon>
+  <url type="homepage">https://ghost-tv.quietghost.dev</url>
+  <url type="bugtracker">https://github.com/quiet-ghost/ghost-tv/issues</url>
+  <url type="vcs-browser">https://github.com/quiet-ghost/ghost-tv</url>
+  <developer id="dev.quietghost">
+    <name>quietghost</name>
+  </developer>
+  <categories>
+    <category>AudioVideo</category>
+    <category>Video</category>
+  </categories>
+  <content_rating type="oars-1.1"/>
+  <releases>
+    <release version="@VERSION@" date="@DATE@">
+      <url type="details">https://github.com/quiet-ghost/ghost-tv/releases/tag/v@VERSION@</url>
+    </release>
+  </releases>
+</component>

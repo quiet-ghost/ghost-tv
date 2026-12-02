@@ -1,0 +1,268 @@
+# LGPL libmpv + FFmpeg for the bundled runtime (docs/runtime-builds.md). Builds Linux x64
+# in a manylinux_2_28 container and Windows x64 by cross-compiling with llvm-mingw (both on Linux
+# runners), packages each with headers, a manifest, licences and the exact source tarballs (the
+# LGPL source offer), then smoke-tests the packages on clean runners: LGPL configuration, the
+# hardware decoders ghost-tv uses, headless decoding, and on Linux ghost-tv's own mpv-surface
+# render path against the package; on Windows an MSVC-linked program.
+#
+# Runs by hand (workflow_dispatch) and when its own files change, not on every pull request. A run
+# whose scripts haven't changed reuses the cached packages and only re-runs the smoke tests.
+# The packaging and release workflows take the artifacts from here.
+name: Runtime
+
+on:
+  workflow_dispatch:
+  pull_request:
+    branches: [master]
+    paths:
+      - scripts/runtime/**
+      - crates/mpv-surface/**
+      - docs/runtime-builds.md
+      - .github/workflows/runtime.yml
+  push:
+    branches: [master]
+    paths:
+      - scripts/runtime/**
+      - crates/mpv-surface/**
+      - docs/runtime-builds.md
+      - .github/workflows/runtime.yml
+
+concurrency:
+  group: runtime-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  # AlmaLinux 8, glibc 2.28; pinned by digest so a rebuild uses the same compilers and headers.
+  MANYLINUX_IMAGE: quay.io/pypa/manylinux_2_28_x86_64:2026.11.27-1@sha256:138aa47510791068def4919c447e639cbcf5b40ccd70950015782bfda3f0503f
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  linux:
+    name: Linux x64 (build, smoke test)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      # Sources: keyed on the pins, so a cached file is always one fetch-sources.sh verifies.
+      - uses: actions/cache@v4
+        with:
+          path: .runtime/sources
+          key: runtime-sources-linux-${{ hashFiles('scripts/runtime/sources.txt') }}
+          restore-keys: runtime-sources-linux-
+      - name: Fetch and verify sources
+        run: scripts/runtime/fetch-sources.sh linux .runtime/sources
+
+      # The finished package: rebuilt only when the build's inputs change.
+      - id: package
+        uses: actions/cache@v4
+        with:
+          path: .runtime/out
+          key: runtime-linux-${{ env.MANYLINUX_IMAGE }}-${{ hashFiles('scripts/runtime/**', 'docs/runtime-builds.md', '.github/workflows/runtime.yml') }}
+      - if: steps.package.outputs.cache-hit != 'true'
+        uses: actions/cache@v4
+        with:
+          path: .runtime/ccache
+          key: runtime-ccache-linux-${{ github.run_id }}
+          restore-keys: runtime-ccache-linux-
+      - name: Build (manylinux_2_28 container)
+        if: steps.package.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p .runtime/ccache .runtime/out
+          docker run --rm -v "$PWD:/w" -w /w \
+            -e CCACHE_DIR=/w/.runtime/ccache -e CCACHE_MAXSIZE=2G -e WORK=/w/.runtime/work \
+            -e RUNTIME_BUILD_IMAGE="$MANYLINUX_IMAGE" \
+            -e GITHUB_SHA -e GITHUB_RUN_ID -e GITHUB_SERVER_URL -e GITHUB_REPOSITORY \
+            "$MANYLINUX_IMAGE" bash -c \
+            'git config --global --add safe.directory /w && scripts/runtime/build-linux.sh .runtime/sources .runtime/out'
+          sudo chown -R "$(id -u):$(id -g)" .runtime
+
+      - name: Upload package
+        uses: actions/upload-artifact@v4
+        with:
+          name: runtime-linux-x64
+          path: |
+            .runtime/out/*.tar.xz
+            .runtime/out/*.manifest.json
+            .runtime/out/SHA256SUMS
+          retention-days: 30
+          compression-level: 0
+      - name: Upload sources (LGPL source offer)
+        uses: actions/upload-artifact@v4
+        with:
+          name: runtime-linux-x64-sources
+          path: .runtime/out/*-sources.tar
+          retention-days: 30
+          compression-level: 0
+
+      # ---- smoke test, on the runner itself: none of the build container's files are here ----
+      - name: Host libraries (what a user's desktop provides) and Mesa's software renderer
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends \
+            libegl1 libegl-mesa0 libgl1-mesa-dri libgbm1 libdrm2 libva2 libva-drm2 libva-wayland2 \
+            libwayland-client0 libwayland-cursor0 libwayland-egl1 libxkbcommon0 libpipewire-0.3-0t64 \
+            libpulse0 libasound2t64 libfontconfig1 libgnutls30t64 zlib1g \
+            pkg-config libegl-dev libwayland-dev libxkbcommon-dev libfontconfig1-dev
+      - name: Unpack
+        run: |
+          mkdir -p "$RUNNER_TEMP/runtime"
+          tar -xJf .runtime/out/*.tar.xz -C "$RUNNER_TEMP/runtime" --strip-components=1
+          echo "RUNTIME=$RUNNER_TEMP/runtime" >> "$GITHUB_ENV"
+          du -sh "$RUNNER_TEMP/runtime" "$RUNNER_TEMP/runtime/lib" .runtime/out/*
+      - name: Every dependency resolves (no build host paths)
+        run: scripts/runtime/smoke/check-linux.sh "$RUNTIME"
+      - name: FFmpeg licence and configuration
+        run: |
+          "$RUNTIME/bin/ffmpeg" -hide_banner -L | head -n 3
+          "$RUNTIME/bin/ffmpeg" -hide_banner -buildconf
+          if "$RUNTIME/bin/ffmpeg" -hide_banner -buildconf | grep -E -- '--enable-(gpl|nonfree|version3)'; then
+            echo "::error::FFmpeg was built with a GPL or non-free option"; exit 1
+          fi
+          "$RUNTIME/bin/ffmpeg" -hide_banner -hwaccels
+      # A filter graph, not -f lavfi: that input device is in libavdevice, which isn't built.
+      - name: Test clip (MPEG-4 Part 2 + AAC, 2 s at 30 fps, FFmpeg's own LGPL encoders)
+        run: |
+          "$RUNTIME/bin/ffmpeg" -hide_banner -loglevel error \
+            -filter_complex "testsrc2=size=640x360:rate=30:duration=2[v];sine=frequency=440:duration=2[a]" \
+            -map "[v]" -map "[a]" -c:v mpeg4 -q:v 5 -c:a aac "$RUNNER_TEMP/clip.mkv"
+      - name: libmpv smoke test (C)
+        run: |
+          export PKG_CONFIG_PATH="$RUNTIME/lib/pkgconfig"
+          gcc -std=c11 -Wall -Werror -O1 scripts/runtime/smoke/smoke.c -o "$RUNNER_TEMP/smoke" \
+            $(pkg-config --cflags --libs mpv libavcodec libavformat libavfilter libavutil libswscale libswresample) \
+            -Wl,-rpath,"$RUNTIME/lib"
+          "$RUNNER_TEMP/smoke" "$RUNNER_TEMP/clip.mkv" vaapi,cuda,drm 55
+      - name: Toolchain (the channel rust-toolchain.toml pins)
+        run: rustup toolchain install "$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)" --profile minimal
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: runtime-headless
+      - name: ghost-tv's mpv-surface against the package (headless, Mesa llvmpipe)
+        env:
+          MPV_SURFACE_READBACK: "1"
+          LIBGL_ALWAYS_SOFTWARE: "1"
+        run: |
+          RUSTFLAGS="-L native=$RUNTIME/lib -C link-arg=-Wl,-rpath,$RUNTIME/lib" \
+            cargo build -p mpv-surface --example headless --locked
+          ldd target/debug/examples/headless | grep -E 'libmpv|libav'
+          if ldd target/debug/examples/headless | grep -E 'libmpv|libav' | grep -v "$RUNTIME"; then
+            echo "::error::the example loaded libmpv or FFmpeg from outside the package"; exit 1
+          fi
+          target/debug/examples/headless "$RUNNER_TEMP/clip.mkv" --frames 30 --hwdec auto-safe
+      - name: Summary
+        if: ${{ !cancelled() }}
+        run: python3 -I scripts/runtime/smoke/summary.py .runtime/out/*.manifest.json >> "$GITHUB_STEP_SUMMARY"
+
+  windows-build:
+    name: Windows x64 (cross-build)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        with:
+          path: .runtime/sources
+          key: runtime-sources-windows-${{ hashFiles('scripts/runtime/sources.txt') }}
+          restore-keys: runtime-sources-windows-
+      - name: Fetch and verify sources and the toolchain
+        run: scripts/runtime/fetch-sources.sh windows .runtime/sources
+      - id: package
+        uses: actions/cache@v4
+        with:
+          path: .runtime/out
+          key: runtime-windows-${{ hashFiles('scripts/runtime/**', 'docs/runtime-builds.md', '.github/workflows/runtime.yml') }}
+      - if: steps.package.outputs.cache-hit != 'true'
+        uses: actions/cache@v4
+        with:
+          path: .runtime/ccache
+          key: runtime-ccache-windows-${{ github.run_id }}
+          restore-keys: runtime-ccache-windows-
+      - name: Build tools
+        if: steps.package.outputs.cache-hit != 'true'
+        run: sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends nasm ccache zip
+      - name: Build (llvm-mingw cross-compile)
+        if: steps.package.outputs.cache-hit != 'true'
+        env:
+          CCACHE_DIR: ${{ github.workspace }}/.runtime/ccache
+          CCACHE_MAXSIZE: 2G
+          WORK: ${{ github.workspace }}/.runtime/work
+        run: scripts/runtime/build-windows.sh .runtime/sources .runtime/out
+      - name: Upload package
+        uses: actions/upload-artifact@v4
+        with:
+          name: runtime-windows-x64
+          path: |
+            .runtime/out/*.zip
+            .runtime/out/*.manifest.json
+            .runtime/out/SHA256SUMS
+          retention-days: 30
+          compression-level: 0
+      - name: Upload sources (LGPL source offer)
+        uses: actions/upload-artifact@v4
+        with:
+          name: runtime-windows-x64-sources
+          path: .runtime/out/*-sources.tar
+          retention-days: 30
+          compression-level: 0
+      - name: Upload smoke test program
+        uses: actions/upload-artifact@v4
+        with:
+          name: runtime-windows-x64-smoke
+          path: .runtime/out/test/
+          retention-days: 7
+      - name: Summary
+        if: ${{ !cancelled() }}
+        run: python3 -I scripts/runtime/smoke/summary.py .runtime/out/*.manifest.json >> "$GITHUB_STEP_SUMMARY"
+
+  windows-smoke:
+    name: Windows x64 (smoke test)
+    needs: windows-build
+    runs-on: windows-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: scripts/runtime
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: runtime-windows-x64*
+          path: artifacts
+      - name: Unpack
+        run: |
+          mkdir -p "$RUNNER_TEMP/runtime"
+          unzip -q artifacts/runtime-windows-x64/*.zip -d "$RUNNER_TEMP/unzip"
+          mv "$RUNNER_TEMP"/unzip/*/* "$RUNNER_TEMP/runtime/"
+          cp artifacts/runtime-windows-x64-smoke/smoke.exe "$RUNNER_TEMP/runtime/bin/"
+          echo "RUNTIME=$(cygpath -m "$RUNNER_TEMP/runtime")" >> "$GITHUB_ENV"
+          echo "CLIP=$(cygpath -m "$RUNNER_TEMP/clip.mkv")" >> "$GITHUB_ENV"
+          ls -la "$RUNNER_TEMP/runtime/bin" "$RUNNER_TEMP/runtime/lib"
+      - name: FFmpeg licence and configuration
+        run: |
+          "$RUNTIME/bin/ffmpeg.exe" -hide_banner -L | head -n 3
+          "$RUNTIME/bin/ffmpeg.exe" -hide_banner -buildconf
+          if "$RUNTIME/bin/ffmpeg.exe" -hide_banner -buildconf | grep -E -- '--enable-(gpl|nonfree|version3)'; then
+            echo "::error::FFmpeg was built with a GPL or non-free option"; exit 1
+          fi
+          "$RUNTIME/bin/ffmpeg.exe" -hide_banner -hwaccels
+      - name: Test clip
+        run: |
+          "$RUNTIME/bin/ffmpeg.exe" -hide_banner -loglevel error \
+            -filter_complex "testsrc2=size=640x360:rate=30:duration=2[v];sine=frequency=440:duration=2[a]" \
+            -map "[v]" -map "[a]" -c:v mpeg4 -q:v 5 -c:a aac "$CLIP"
+      - name: libmpv smoke test (C, built with llvm-mingw)
+        run: '"$RUNTIME/bin/smoke.exe" "$CLIP" d3d11va,dxva2,cuda 55'
+      - name: MSVC link (mpv.lib, as ghost-tv's #[link(name = "mpv")] uses it)
+        shell: cmd
+        run: |
+          for /f "usebackq delims=" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath`) do set "VS=%%i"
+          call "%VS%\VC\Auxiliary\Build\vcvars64.bat" >nul || exit /b 1
+          cl /nologo /W3 /I "%RUNTIME%/include" scripts\runtime\smoke\link_check.c /Fe:"%RUNTIME%/bin/link_check.exe" /link /LIBPATH:"%RUNTIME%/lib" mpv.lib || exit /b 1
+          "%RUNTIME%/bin/link_check.exe" || exit /b 1

@@ -1,0 +1,22 @@
+{
+  "name": "ghost-tv",
+  "private": true,
+  "license": "MIT",
+  "type": "module",
+  "workspaces": ["sidecars/youtube-worker"],
+  "engines": { "node": ">=22.18.0" },
+  "scripts": {
+    "build": "npm run build --workspace @ghost-tv/youtube-worker",
+    "typecheck": "npm run typecheck --workspace @ghost-tv/youtube-worker && tsc -p scripts/tsconfig.json && tsc -p apps/site/redirect/tsconfig.json",
+    "test": "npm run test --workspace @ghost-tv/youtube-worker && node --test scripts/release/*.test.ts",
+    "lint": "oxlint --deny-warnings .",
+    "guardrails": "node scripts/guardrails.ts",
+    "snap-diff": "node scripts/snap-diff.ts",
+    "notices": "node scripts/notices.ts"
+  },
+  "devDependencies": {
+    "@oxlint/plugins": "1.83.0",
+    "effect": "4.1.7",
+    "oxlint": "1.83.0"
+  }
+}

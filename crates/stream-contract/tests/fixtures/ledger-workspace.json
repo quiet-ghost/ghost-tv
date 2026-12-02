@@ -1,0 +1,44 @@
+{
+  "rows": 4,
+  "complete": 3,
+  "pending": 1,
+  "rollback": 0,
+  "games": 2,
+  "providers": [
+    "Hacksaw Gaming",
+    "Pragmatic Play"
+  ],
+  "currencies": [
+    "USD"
+  ],
+  "from": "2026-11-07 20:00:00",
+  "to": "2026-11-10 09:00:00",
+  "imports": [
+    {
+      "hash": "6fc756838696161a9ee8ef483185447eb5f1f1873aaae9bb3bf86ec7fbdcc275",
+      "filename": "bets.csv",
+      "importedAt": "2026-11-10T12:00:00.000Z",
+      "summary": {
+        "rows": 4,
+        "inserted": 4,
+        "updated": 0,
+        "unchanged": 0,
+        "stale": 0,
+        "duplicateRows": 0,
+        "from": "2026-11-07 20:00:00",
+        "to": "2026-11-10 09:00:00",
+        "complete": 3,
+        "pending": 1,
+        "rollback": 0,
+        "currencies": [
+          {
+            "currency": "USD",
+            "rows": 4,
+            "wagered": "6.0000",
+            "returned": "25.0000"
+          }
+        ]
+      }
+    }
+  ]
+}

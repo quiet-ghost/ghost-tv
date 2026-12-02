@@ -1,0 +1,202 @@
+{
+  "id": "f08a29db-cf11-42fc-a3b8-4226c0958ee3",
+  "title": "Sunday hunt",
+  "currency": "AR$ ARS",
+  "currencyCode": "ARS",
+  "date": "2026-11-10",
+  "revision": 7,
+  "phase": {
+    "kind": "opening",
+    "currentEntryId": "addf1c17-4b9d-47e9-ae49-8ff643667f14"
+  },
+  "settings": {
+    "startTarget": "150000",
+    "fallbackExpectedX": "100"
+  },
+  "summary": {
+    "startTarget": "AR$150,000.00",
+    "winnings": "AR$84,000.00",
+    "pnl": "−AR$66,000.00",
+    "breakEven": "AR$66,000.00",
+    "requiredAverage": "AR$33,000.00",
+    "requiredX": "18.86×",
+    "currentAverage": "AR$42,000.00",
+    "currentAverageX": "21.00×",
+    "totalX": "42.00×",
+    "projectedWinnings": "AR$484,000.00",
+    "projectedPnl": "AR$334,000.00",
+    "outlook": "The forecast already covers the target.",
+    "collected": 4,
+    "opened": 2,
+    "remaining": 2,
+    "recoveryPercent": 56,
+    "highestWin": {
+      "entryId": "a4c7972a-bc29-4aaf-929f-edf7c1991884",
+      "game": "Gates of Olympus",
+      "value": "AR$84,000.00"
+    },
+    "highestMultiplier": {
+      "entryId": "a4c7972a-bc29-4aaf-929f-edf7c1991884",
+      "game": "Gates of Olympus",
+      "value": "42.00×"
+    },
+    "lowestMultiplier": {
+      "entryId": "e5c2e5cd-ca48-4019-89fd-57f3b7fcf4f2",
+      "game": "Sweet Bonanza",
+      "value": "0.00×"
+    },
+    "missingCurrencies": []
+  },
+  "rates": [
+    {
+      "currency": "ARS",
+      "text": "$1 USD = AR$1,000.0000 ARS · BCRA · 2026-11-09"
+    }
+  ],
+  "orders": {
+    "collected": [
+      "a4c7972a-bc29-4aaf-929f-edf7c1991884",
+      "e5c2e5cd-ca48-4019-89fd-57f3b7fcf4f2",
+      "addf1c17-4b9d-47e9-ae49-8ff643667f14",
+      "9e11ccad-68fc-4204-a46e-ce937770ff12"
+    ],
+    "name": [
+      "a4c7972a-bc29-4aaf-929f-edf7c1991884",
+      "9e11ccad-68fc-4204-a46e-ce937770ff12",
+      "e5c2e5cd-ca48-4019-89fd-57f3b7fcf4f2",
+      "addf1c17-4b9d-47e9-ae49-8ff643667f14"
+    ],
+    "stakeAscending": [
+      "e5c2e5cd-ca48-4019-89fd-57f3b7fcf4f2",
+      "9e11ccad-68fc-4204-a46e-ce937770ff12",
+      "a4c7972a-bc29-4aaf-929f-edf7c1991884",
+      "addf1c17-4b9d-47e9-ae49-8ff643667f14"
+    ],
+    "stakeDescending": [
+      "a4c7972a-bc29-4aaf-929f-edf7c1991884",
+      "addf1c17-4b9d-47e9-ae49-8ff643667f14",
+      "9e11ccad-68fc-4204-a46e-ce937770ff12",
+      "e5c2e5cd-ca48-4019-89fd-57f3b7fcf4f2"
+    ],
+    "supersLast": [
+      "a4c7972a-bc29-4aaf-929f-edf7c1991884",
+      "addf1c17-4b9d-47e9-ae49-8ff643667f14",
+      "9e11ccad-68fc-4204-a46e-ce937770ff12",
+      "e5c2e5cd-ca48-4019-89fd-57f3b7fcf4f2"
+    ]
+  },
+  "entries": [
+    {
+      "id": "a4c7972a-bc29-4aaf-929f-edf7c1991884",
+      "title": "Gates of Olympus",
+      "provider": "Pragmatic Play",
+      "badge": null,
+      "note": "Bought at 100x.",
+      "game": {
+        "key": "[\"Pragmatic Play\",\"Gates of Olympus\"]",
+        "source": "manual",
+        "title": "Gates of Olympus",
+        "provider": "Pragmatic Play",
+        "imageUrl": null
+      },
+      "variant": {
+        "kind": "none"
+      },
+      "stake": "AR$2,000.00",
+      "stakeText": "2000",
+      "convertedStake": "AR$2,000.00",
+      "currency": "ARS",
+      "payout": "AR$84,000.00",
+      "nativePayout": "AR$84,000.00",
+      "payoutText": "84000",
+      "multiplier": "42.00×",
+      "expected": "AR$200,000.00",
+      "baseline": "Baseline: 100.00× from this hunt's fallback.",
+      "opened": true
+    },
+    {
+      "id": "e5c2e5cd-ca48-4019-89fd-57f3b7fcf4f2",
+      "title": "Sweet Bonanza",
+      "provider": "Pragmatic Play",
+      "badge": "Super",
+      "note": "",
+      "game": {
+        "key": "[\"Pragmatic Play\",\"Sweet Bonanza\"]",
+        "source": "manual",
+        "title": "Sweet Bonanza",
+        "provider": "Pragmatic Play",
+        "imageUrl": null
+      },
+      "variant": {
+        "kind": "super"
+      },
+      "stake": "AR$1,000.00",
+      "stakeText": "1000",
+      "convertedStake": "AR$1,000.00",
+      "currency": "ARS",
+      "payout": "AR$0.00",
+      "nativePayout": "AR$0.00",
+      "payoutText": "0",
+      "multiplier": "0.00×",
+      "expected": "AR$100,000.00",
+      "baseline": "Baseline: 100.00× from this hunt's fallback.",
+      "opened": true
+    },
+    {
+      "id": "addf1c17-4b9d-47e9-ae49-8ff643667f14",
+      "title": "Wanted Dead or a Wild",
+      "provider": "Hacksaw Gaming",
+      "badge": null,
+      "note": "",
+      "game": {
+        "key": "[\"Hacksaw Gaming\",\"Wanted Dead or a Wild\"]",
+        "source": "manual",
+        "title": "Wanted Dead or a Wild",
+        "provider": "Hacksaw Gaming",
+        "imageUrl": null
+      },
+      "variant": {
+        "kind": "none"
+      },
+      "stake": "$2.00",
+      "stakeText": "2",
+      "convertedStake": "AR$2,000.00",
+      "currency": "USD",
+      "payout": null,
+      "nativePayout": null,
+      "payoutText": null,
+      "multiplier": null,
+      "expected": "AR$250,000.00",
+      "baseline": "Baseline: 125.00× from 1 matching bonuses in completed hunts.",
+      "opened": false
+    },
+    {
+      "id": "9e11ccad-68fc-4204-a46e-ce937770ff12",
+      "title": "Le Bandit",
+      "provider": "Hacksaw Gaming",
+      "badge": null,
+      "note": "",
+      "game": {
+        "key": "[\"Hacksaw Gaming\",\"Le Bandit\"]",
+        "source": "manual",
+        "title": "Le Bandit",
+        "provider": "Hacksaw Gaming",
+        "imageUrl": null
+      },
+      "variant": {
+        "kind": "none"
+      },
+      "stake": "AR$1,500.00",
+      "stakeText": "1500",
+      "convertedStake": "AR$1,500.00",
+      "currency": "ARS",
+      "payout": null,
+      "nativePayout": null,
+      "payoutText": null,
+      "multiplier": null,
+      "expected": "AR$150,000.00",
+      "baseline": "Baseline: 100.00× from this hunt's fallback.",
+      "opened": false
+    }
+  ]
+}

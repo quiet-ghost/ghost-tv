@@ -1,0 +1,13 @@
+[package]
+name = "ghost-player"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+rune = { workspace = true }
+mpv-surface = { path = "../mpv-surface" }
+media-core = { path = "../media-core" }
+
+[lints]
+workspace = true

@@ -1,0 +1,42 @@
+#!/bin/sh
+# AppImage entry point: points the app at what the AppImage bundles. A value already set wins,
+# so your own copies can be used.
+set -e
+here=$(dirname "$(readlink -f "$0")")
+lib="$here/usr/lib/ghost-tv"
+
+# After an update's Restart, the values the previous AppImage set point into its mount: drop them.
+if [ -n "${GHOST_TV_APPDIR:-}" ] && [ "$GHOST_TV_APPDIR" != "$here" ]; then
+  stale() { case "$2" in "$GHOST_TV_APPDIR"/*) unset "$1" ;; esac; }
+  stale GHOST_TV_WORKER "${GHOST_TV_WORKER:-}"
+  stale GHOST_TV_YTDLP "${GHOST_TV_YTDLP:-}"
+  stale GHOST_TV_STREAMLINK "${GHOST_TV_STREAMLINK:-}"
+fi
+export GHOST_TV_APPDIR="$here"
+
+# The worker runs on the bundled Node, the only file in that folder.
+export GHOST_TV_WORKER="${GHOST_TV_WORKER:-$lib/youtube-worker/dist/main.js}"
+PATH="$lib/node/bin:$PATH"
+export PATH
+# QuickJS-NG needs nothing here: the app finds the bundled qjs beside its binary.
+export GHOST_TV_YTDLP="${GHOST_TV_YTDLP:-$lib/tools/yt-dlp/yt-dlp_linux}"
+export GHOST_TV_STREAMLINK="${GHOST_TV_STREAMLINK:-$lib/tools/streamlink/AppRun}"
+
+# Your own libmpv and FFmpeg first: the LGPL libraries stay replaceable.
+if [ -n "${GHOST_TV_LIBMPV_DIR:-}" ]; then
+  LD_LIBRARY_PATH="$GHOST_TV_LIBMPV_DIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+  export LD_LIBRARY_PATH
+fi
+
+# The system's libva matches its VA-API drivers; the bundled one only lets libmpv load where
+# there is none.
+cache=$( (/sbin/ldconfig -p || ldconfig -p) 2>/dev/null || true)
+case "$cache" in
+  *"libva.so.2 "*) ;;
+  *)
+    LD_LIBRARY_PATH="${LD_LIBRARY_PATH:+$LD_LIBRARY_PATH:}$here/usr/lib/fallback/va"
+    export LD_LIBRARY_PATH
+    ;;
+esac
+
+exec "$here/usr/bin/ghost-tv" "$@"

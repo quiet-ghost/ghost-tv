@@ -1,0 +1,59 @@
+{
+  "conversations": [
+    {
+      "user": {
+        "userId": "2004",
+        "login": "maxwinmia",
+        "name": "MaxWinMia"
+      },
+      "last": {
+        "id": "w-4",
+        "direction": "received",
+        "text": "gg on that max win",
+        "clipped": false,
+        "at": "2026-11-10T11:56:00.000Z"
+      },
+      "unread": 1,
+      "revision": 1
+    },
+    {
+      "user": {
+        "userId": "2002",
+        "login": "slotfan",
+        "name": "SlotFan"
+      },
+      "last": {
+        "id": "w-3",
+        "direction": "received",
+        "text": "Will you do a 1000x challenge?",
+        "clipped": false,
+        "at": "2026-11-10T11:55:00.000Z"
+      },
+      "unread": 1,
+      "revision": 3
+    },
+    {
+      "user": {
+        "userId": "2003",
+        "login": "bonusbuyer",
+        "name": "BonusBuyer"
+      },
+      "last": {
+        "id": "w-1",
+        "direction": "received",
+        "text": "Can you open Sweet Bonanza next?",
+        "clipped": false,
+        "at": "2026-11-10T11:52:00.000Z"
+      },
+      "unread": 1,
+      "revision": 1
+    }
+  ],
+  "unread": 3,
+  "receiving": {
+    "kind": "live"
+  },
+  "canSend": true,
+  "missingScopes": [],
+  "revision": 9
+}

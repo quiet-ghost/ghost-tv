@@ -1,0 +1,13 @@
+[package]
+name = "ghost-kernel"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "ghost-tv's shell kernel: the Shell, tracked slots, the module registries (modes, sidebar, pages, palette, settings, accounts), overlays and the per-frame scheduler."
+
+# docs/architecture-plan.md §2 and §11 rule 3: rune only (scripts/arch-check.ts checks it).
+[dependencies]
+rune = { workspace = true }
+
+[lints]
+workspace = true

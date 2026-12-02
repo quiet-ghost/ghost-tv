@@ -1,0 +1,81 @@
+{
+  "id": "00000000-0000-4000-8000-0000000000aa",
+  "entries": [
+    {
+      "slug": "hacksaw-le-cowboy",
+      "title": "Le Cowboy",
+      "providerKey": "provider:Hacksaw",
+      "providerName": "Hacksaw"
+    },
+    {
+      "slug": "pragmatic-play-gates-of-olympus",
+      "title": "Gates Of Olympus",
+      "providerKey": "provider:Pragmatic Play",
+      "providerName": "Pragmatic Play"
+    },
+    {
+      "slug": "pragmatic-play-the-dog-house-megaways",
+      "title": "The Dog House Megaways",
+      "providerKey": "provider:Pragmatic Play",
+      "providerName": "Pragmatic Play"
+    },
+    {
+      "slug": "nolimit-mental",
+      "title": "Mental",
+      "providerKey": "provider:Nolimit",
+      "providerName": "Nolimit"
+    },
+    {
+      "slug": "hacksaw-sixsixsix",
+      "title": "Sixsixsix",
+      "providerKey": "provider:Hacksaw",
+      "providerName": "Hacksaw"
+    },
+    {
+      "slug": "nolimit-book-of-shadows",
+      "title": "Book Of Shadows",
+      "providerKey": "provider:Nolimit",
+      "providerName": "Nolimit"
+    },
+    {
+      "slug": "hacksaw-wanted-dead-or-a-wild",
+      "title": "Wanted Dead Or A Wild",
+      "providerKey": "provider:Hacksaw",
+      "providerName": "Hacksaw"
+    },
+    {
+      "slug": "relax-money-train-4",
+      "title": "Money Train 4",
+      "providerKey": "provider:Relax",
+      "providerName": "Relax"
+    },
+    {
+      "slug": "bgaming-bonanza-billion",
+      "title": "Bonanza Billion",
+      "providerKey": "provider:BGaming",
+      "providerName": "BGaming"
+    },
+    {
+      "slug": "relax-dead-riders-trail",
+      "title": "Dead Riders Trail",
+      "providerKey": "provider:Relax",
+      "providerName": "Relax"
+    },
+    {
+      "slug": "pragmatic-play-hell-butcher",
+      "title": "Hell Butcher",
+      "providerKey": "provider:Pragmatic Play",
+      "providerName": "Pragmatic Play"
+    },
+    {
+      "slug": "pragmatic-play-sweet-bonanza",
+      "title": "Sweet Bonanza",
+      "providerKey": "provider:Pragmatic Play",
+      "providerName": "Pragmatic Play"
+    }
+  ],
+  "winnerIndex": 5,
+  "eligibleCount": 12,
+  "turns": 5,
+  "landingFraction": 0.3145
+}

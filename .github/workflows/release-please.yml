@@ -1,0 +1,64 @@
+# Keeps release-please's release PR open (it bumps the workspace version and writes
+# CHANGELOG.md), then hides its `stream`-scoped entries: the viewer build doesn't ship them.
+# Merging the PR drafts the release and tags it; a GITHUB_TOKEN tag can't trigger workflows, so
+# release.yml is started here.
+name: Release PR
+
+on:
+  push:
+    branches: [master]
+  workflow_dispatch:
+
+concurrency:
+  group: release-please
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  pull-requests: write
+  actions: write
+
+jobs:
+  release-please:
+    name: release-please
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - id: release
+        uses: googleapis/release-please-action@v5
+        with:
+          config-file: release-please-config.json
+          manifest-file: .release-please-manifest.json
+
+      - name: Start the release workflow on the new tag
+        if: steps.release.outputs.release_created == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.release.outputs.tag_name }}
+        run: gh workflow run release.yml --repo "$GITHUB_REPOSITORY" --ref "$TAG"
+
+      # After release-please, which rewrites the branch each run. The body becomes the release notes.
+      - uses: actions/checkout@v4
+        if: steps.release.outputs.pr != ''
+        with:
+          ref: ${{ fromJSON(steps.release.outputs.pr).headBranchName }}
+      - uses: actions/setup-node@v4
+        if: steps.release.outputs.pr != ''
+        with:
+          node-version: 24
+      - name: Hide stream-scoped entries from the release pull request
+        if: steps.release.outputs.pr != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ fromJSON(steps.release.outputs.pr).number }}
+        run: |
+          node scripts/release/notes.ts hide-stream CHANGELOG.md
+          if ! git diff --quiet CHANGELOG.md; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git commit -q -m "chore: hide streamer-tools entries from the viewer changelog" CHANGELOG.md
+            git push -q origin HEAD
+          fi
+          gh pr view "$PR" --json body --jq .body > "$RUNNER_TEMP/body.md"
+          node scripts/release/notes.ts hide-stream "$RUNNER_TEMP/body.md"
+          gh pr edit "$PR" --body-file "$RUNNER_TEMP/body.md"

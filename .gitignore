@@ -1,0 +1,41 @@
+# Build output
+target/
+sidecars/youtube-worker/dist/
+sidecars/overlay/dist/
+sidecars/build/
+node_modules/
+.wrangler/
+*.tsbuildinfo
+# LGPL libmpv/FFmpeg runtime builds (scripts/runtime, docs/runtime-builds.md)
+.runtime/
+
+# The stream sidecars' checkout state (`bun run start`): SQLite and private settings
+sidecars/data/
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+
+# Secrets and session material (the app keeps sessions in the OS keyring; these guard copies)
+.env
+.env.*
+cookies/
+*.cookies.txt
+*cookies*.txt
+*.cookies
+
+# Profiling and debugging leftovers (perf, MPV_SURFACE_DUMP frames, Rune snapshots)
+perf.data*
+*.ppm
+/*.png
+*.log
+
+# Editors and OS
+.idea/
+.vscode/
+*.swp
+*~
+.DS_Store
+.direnv/
+
+# Generated for releases by scripts/notices
+/THIRD_PARTY_NOTICES.md

@@ -1,0 +1,16 @@
+[package]
+name = "ghost-images"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+# Images served from memory (`fake::images`) and the decoded-state probes, for other crates' tests.
+fake = []
+
+[dependencies]
+rune = { workspace = true }
+ureq = "3"
+
+[lints]
+workspace = true

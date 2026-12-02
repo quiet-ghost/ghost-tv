@@ -1,0 +1,16 @@
+# Applied by Workers static assets to every response (this file itself isn't served).
+# font-src 'self' is for the self-hosted Inter and IBM Plex Mono in /fonts; they are cached as immutable,
+# so a changed font needs a new file name. media-src and the poster's img-src are the trailer, on R2
+# (media.quietghost.dev) and nowhere else.
+/*
+  Content-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' https://media.quietghost.dev; media-src https://media.quietghost.dev; font-src 'self'; connect-src 'self'; manifest-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'
+  X-Content-Type-Options: nosniff
+  Referrer-Policy: strict-origin-when-cross-origin
+  Permissions-Policy: camera=(), microphone=(), geolocation=()
+  Strict-Transport-Security: max-age=31536000
+
+/images/*
+  Cache-Control: public, max-age=86400
+
+/fonts/*
+  Cache-Control: public, max-age=31536000, immutable

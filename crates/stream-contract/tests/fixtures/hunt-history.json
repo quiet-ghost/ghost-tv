@@ -1,0 +1,33 @@
+{
+  "items": [
+    {
+      "id": "f08a29db-cf11-42fc-a3b8-4226c0958ee3",
+      "title": "Sunday hunt",
+      "date": "Nov 10, 2026",
+      "currency": "ARS",
+      "status": "opening",
+      "opened": "2 / 4",
+      "startCost": "AR$150,000.00",
+      "winnings": "AR$84,000.00",
+      "pnl": "−AR$66,000.00",
+      "pnlTone": "loss"
+    },
+    {
+      "id": "eb35a73b-9d76-440f-990f-876ebbcfc507",
+      "title": "Saturday collection",
+      "date": "Nov 10, 2026",
+      "currency": "ARS",
+      "status": "completed",
+      "opened": "1 / 1",
+      "startCost": "AR$2,000,000.00",
+      "winnings": "AR$250,000.00",
+      "pnl": "−AR$1,750,000.00",
+      "pnlTone": "loss"
+    }
+  ],
+  "activeId": "f08a29db-cf11-42fc-a3b8-4226c0958ee3",
+  "total": 2,
+  "page": 1,
+  "pages": 1,
+  "canEdit": true
+}

@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+# Fetches the openly licensed sample images for the screenshots into target/screenshot-images/.
+# The logic (and the pinned list) is in scripts/screenshot-images.ts.
+set -euo pipefail
+exec node "$(dirname "${BASH_SOURCE[0]}")/screenshot-images.ts" "$@"

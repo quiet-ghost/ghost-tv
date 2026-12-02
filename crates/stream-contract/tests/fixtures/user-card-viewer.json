@@ -1,0 +1,48 @@
+{
+  "channelId": "4004",
+  "userId": "3003",
+  "broadcaster": false,
+  "profile": {
+    "kind": "ready",
+    "value": {
+      "login": "viewer",
+      "displayName": "Viewer",
+      "profileImageUrl": "https://static-cdn.jtvnw.net/jtv_user_pictures/viewer-profile_image-300x300.png",
+      "createdAt": "2020-03-03T10:00:00Z",
+      "broadcasterType": "none"
+    }
+  },
+  "follow": {
+    "kind": "unavailable",
+    "reason": "not_moderator",
+    "message": "Twitch shows who follows a channel only to its broadcaster and moderators."
+  },
+  "subscription": {
+    "kind": "ready",
+    "value": {
+      "kind": "badge",
+      "tier": "tier_2",
+      "months": 26
+    }
+  },
+  "moderator": {
+    "kind": "ready",
+    "value": {
+      "value": false,
+      "source": "chat_badge"
+    }
+  },
+  "vip": {
+    "kind": "ready",
+    "value": {
+      "value": false,
+      "source": "chat_badge"
+    }
+  },
+  "ban": {
+    "kind": "unavailable",
+    "reason": "not_moderator",
+    "message": "You do not moderate this channel."
+  },
+  "readAt": "2026-11-10T12:00:00.000Z"
+}

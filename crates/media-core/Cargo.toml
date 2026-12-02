@@ -1,0 +1,16 @@
+[package]
+name = "media-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# Headless: the media model YouTube and Twitch share (docs/architecture-plan.md §4). No rune crate
+# (scripts/arch-check.ts rule 3), so it builds and tests anywhere.
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+
+[dev-dependencies]
+serde_json = "1"
+
+[lints]
+workspace = true

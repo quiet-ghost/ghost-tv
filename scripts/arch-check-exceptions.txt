@@ -1,0 +1,5 @@
+# Named, temporary exceptions to scripts/arch-check.ts's graph rules. Delete an entry as soon as
+# the edge is gone (an unused entry is an error).
+# Format: <module-dep|isolation> <from-package> -> <to-package>  # reason
+#     or: transitional <package>  # reason (rule 11)
+transitional ghost-module-stream-legacy  # the standalone app whole (P5): its service worker, supervisor and image fetchers block on their own threads; P6.0 moves them into stream-client, P6 deletes the module

@@ -1,0 +1,8 @@
+# Clippy reads only the nearest clippy.toml, so this repeats the root's test settings
+# (docs/architecture-plan.md §11, "As built in P0").
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+
+# No disallowed-methods yet: this is the transitional module (scripts/arch-check-exceptions.txt).
+# Its service worker, supervisor and image fetchers block on threads of their own; the modules P6
+# splits off get the UI-thread list (modules/twitch/clippy.toml), and stream-client owns the threads.

@@ -1,0 +1,54 @@
+# Deploys the website (apps/site) to https://ghost-tv.quietghost.dev when a push to master
+# touches it, or by hand (Actions › Site › Run workflow). It's an assets-only Cloudflare Worker,
+# `ghost-tv-site`, on the quietghost account; see apps/site/README.md. apps/site/redirect, the
+# `ghost-tv-redirect` Worker that 301s ghosttv.quietghost.dev to it, deploys alongside.
+#
+# Needs, in the repository's Settings › Secrets and variables › Actions:
+#   secret   CLOUDFLARE_API_TOKEN   an account-owned API token: Workers Scripts Edit (or Workers
+#                                   Editor for ghost-tv-site and ghost-tv-redirect) on the
+#                                   quietghost account, and
+#                                   Zone › Workers Routes › Edit on quietghost.dev
+#   variable CLOUDFLARE_ACCOUNT_ID  the quietghost account's id
+name: Site
+
+on:
+  push:
+    branches: [master]
+    paths:
+      - apps/site/**
+      - .github/workflows/site.yml
+  workflow_dispatch:
+
+# One deploy at a time, in order; a running deploy is never cancelled halfway.
+concurrency:
+  group: site-deploy
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  deploy:
+    name: Deploy to Cloudflare
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: wrangler deploy
+        working-directory: apps/site
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+        run: npx --yes wrangler@4.169.1 deploy
+      - name: wrangler deploy (ghosttv.quietghost.dev redirect)
+        working-directory: apps/site/redirect
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+        run: npx --yes wrangler@4.169.1 deploy
+      - name: Check the live site
+        run: |
+          curl --fail --silent --show-error --retry 5 --retry-delay 5 --retry-all-errors \
+            https://ghost-tv.quietghost.dev/ | grep -q '<title>ghost-tv'

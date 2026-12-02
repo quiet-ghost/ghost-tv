@@ -1,0 +1,460 @@
+# Developing ghost-tv
+
+How ghost-tv works in detail, how to run and test it, and how the tree is laid out. For what
+ghost-tv is, see the [README](../README.md); for where it's going, `docs/architecture-plan.md`.
+
+- [Feature reference](#feature-reference)
+- [Streamer tools](#streamer-tools)
+- [Run it](#run-it)
+- [Crash reports](#crash-reports)
+- [Signing in](#signing-in)
+- [Layout](#layout)
+- [Checks](#checks)
+- [Workflow](#workflow)
+- [Licences and third-party notices](#licences-and-third-party-notices)
+
+## Feature reference
+
+What works today, in detail.
+
+- Search with an infinite, virtualized thumbnail grid (only on-screen rows are built; cards are
+  memoized, so scrolling commits no view work).
+- Search suggestions as you type, in a list under the field: your recent searches (the last 20,
+  kept between launches; × or **Shift+Delete** forgets one), your pages, channels and videos the
+  app already has (the feed, the queue, the video playing), and YouTube's own autocomplete
+  (asked 150 ms after typing stops, one request at a time, never with your session's cookies,
+  cached for the session). Local matches are **fuzzy**: letters in order, typos skipped
+  (`lfhphp` finds "lofi hip hop"), case and accents ignored, every word must match, best first,
+  matched letters lit. ↑/↓ and Enter run one (Enter alone searches what's typed), Tab completes
+  the field with it, Esc closes the list.
+- Watch page with **embedded playback**: libmpv renders on its own GL context at the player's
+  on-screen size and Rune draws the frames. Frames stay on the GPU: mpv renders into Vulkan memory
+  shared with OpenGL, Vulkan copies it into a dmabuf, and Rune copies that into its own texture
+  (`crates/mpv-surface/src/vk_bridge.rs`). Where that isn't available, frames are read back through
+  the CPU instead (`MPV_SURFACE_READBACK=1` forces this). Hardware decode (NVDEC/VA-API) and A/V
+  sync are mpv's. Play/pause, seek bar, mute, full screen, keyboard shortcuts. If the embedded
+  renderer can't start, videos open in mpv's own window instead.
+- Stream resolution is the app's own (`apps/desktop/src/resolve.rs`), not mpv's yt-dlp hook: yt-dlp's
+  `visionos` client answers in ~1.4 s with URLs usable at once, where its default TV clients add a
+  ~5 s `available_at` wait (mpv's hook ignores it and gets 403s). Default clients are the fallback.
+- Fast starts: resting the pointer on a card for 800 ms resolves it in the background. Measured
+  click → playing: ~1.1 s after a hover, ~2.3 s without, ~1.8 s for a live stream. Background
+  lookups start at least 3 s apart, so skimming a grid doesn't look like a bot to YouTube.
+- YouTube's "confirm you're not a bot" check: background lookups pause for 10 minutes, and a
+  video you click is retried once with your signed-in session (Settings › Playback → "Use my account if
+  YouTube asks", on by default; never used for background lookups). The session goes to yt-dlp as a
+  private cookie file in `$XDG_RUNTIME_DIR`, deleted when the lookup ends.
+- Player controls: volume slider and mute, quality menu (Auto or 2160p–360p; switching keeps your
+  place, and Auto fills the player up to 1440p), theater mode, full screen with controls that hide
+  when the pointer rests (double-click the video to toggle it).
+- Play queue: the button on a thumbnail's corner (shown on hover) adds it; the queue plays in order
+  as each video ends, its next video is resolved ahead, and it's kept between launches.
+- Mini-player, as on YouTube and Twitch: leave the watch page while something plays (Back, `Esc`,
+  the guide, a search, a channel link, the palette, switching between YouTube and Twitch) and it
+  keeps playing in a card in the window's corner, so you can browse and search meanwhile. `i`,
+  the mini-player button by the quality menu, or "Mini player" in the palette sends it there on
+  purpose. The card shows the channel's avatar and "Watching <name>" (a video's title on YouTube),
+  the live video, a thin progress bar (a LIVE dot for streams), and on hover expand and
+  play/pause; a click on the video, `i` or "Expand player" brings it back to the watch page where
+  it was (a stream at the same point, nothing reopens), flying between the two on one spring. ×
+  (or "Stop playback") stops it, and a Twitch stream's Streamlink with it. Drag the card anywhere:
+  it snaps to the nearest corner, which is kept in settings. The player keys (`space`/`k`, `m`,
+  `j`/`l`, `Shift+N`) work on it while you're not typing; the queue goes on playing in it, and
+  Twitch's ad-break notice shows on it. Opening another video replaces what's playing and goes to
+  the watch page. A video that failed or ended stops instead of going to the corner.
+- Channel pages: click a channel's name (under the video, or on a card) for its banner, handle,
+  subscribers and Videos / Shorts / Live / Playlists tabs, with Latest / Popular / Oldest. Playlists
+  open as their own pages. **Alt+←** goes back.
+- Live streams: a timeline over YouTube's rewind window (about an hour); drag back to rewind, click
+  LIVE to return. Each jump reopens the stream (FFmpeg can't seek inside a live playlist), so it
+  takes a second or two, as on YouTube.
+- Up next (from the current feed), responsive two-column / stacked layout.
+- Account menu: your avatar at the top right opens it, with your name and handle, Settings, Theme
+  and Appearance submenus ("All themes…" opens the palette's theme list), and sign-in and
+  sign-out for YouTube and Twitch (↑/↓, Enter, Esc). Signed out, a gear and Sign in take its place.
+- Command palette on **Ctrl+K** (Cmd+K on macOS), as opencode's: a compact search over the
+  commands that work where you are, with their keys (Search, Home, Subscriptions or Following,
+  switch service, Refresh, Theater, Full screen and Mini player on the watch page, Expand player and
+  Stop playback while something plays, Change theme…, Toggle
+  light/dark, Settings, sign-in and -out), and **Recent**: the searches, videos, streams and
+  channels you opened last, with how long ago (the last 20 are kept between launches). Typing
+  filters them fuzzily, adds the settings and themes that match and a last row that searches
+  YouTube (in Twitch mode, Twitch) for what's typed. ↑/↓, Enter, Esc, or the
+  mouse. **Change theme…** lists the themes and previews the highlighted one live: Enter keeps
+  it, Esc puts the old one back, Backspace in the empty field goes back to the commands.
+- Settings page on **Ctrl+P** (Cmd+P on macOS), the palette or the account menu, laid out as
+  opencode-rune's: pages in a rail grouped as preferences (General, Appearance, Playback,
+  Shortcuts), Accounts, then About, beside the open page's header and cards of rows. From 1008 pt
+  wide the two are centred in 1056; from 800 the rail narrows; below that a bar with Back and a
+  page menu takes its place. General: the service to browse, clearing recent searches and
+  recently watched, where the files are, and Updates. Appearance: System/Light/Dark and OpenCode's 47 themes (`crates/ghost-ui/assets/themes/`)
+  as a small swatch grid. Playback: default quality, theater mode, "Use my account if YouTube
+  asks". Accounts: YouTube and Twitch sign-in, and whether Twitch perks are on. The rail's search finds any setting, fuzzily in
+  names (`ctppcn` finds the Catppuccin themes); Enter opens its page with it marked for 1.8 s.
+  Ctrl+F (Cmd+F) puts the keys in it; Esc clears it, then leaves Settings, as Back does. Changes
+  apply at once. About: the logo and wordmark, the version (press it to copy it), credits, links,
+  the licence and typefaces, and **Third-party notices**: the `THIRD_PARTY_NOTICES.md` a release
+  ships, read at run time from beside the executable (Windows), from
+  `usr/share/licenses/ghost-tv/` (the AppImage), or in a development build from `target/` after
+  `scripts/notices`; without one it says notices ship with releases.
+- Bottom-left corner: the version on shipped builds, a `dev` tag on development builds.
+- **Updates** (shipped builds): ghost-tv checks its signed release feed on GitHub 10 s after it
+  starts and every 6 hours (Settings › General › "Check for updates", on), and the palette's
+  "Check for updates" checks now. A newer version shows a notice in the bottom-left corner with
+  **Update**, which downloads it, checks its signature, size and SHA-256, and replaces the
+  AppImage (or, on Windows, the install folder) in place, then offers **Restart**. With
+  "Update ghost-tv automatically" on (off by default) that happens in the background, and the
+  update runs from the next start. The previous version is kept until the new one has started
+  once; one that doesn't start is undone on the next launch. A copy that can't replace itself (a
+  cargo build, Flatpak, Snap) links the release page instead. Settings › General ›
+  Updates shows the last check, with Check now. How releases feed it, and the signing keys: `docs/releasing.md`.
+- Sign in by importing your session from a browser you already use, or in a real browser window
+  (see below), then Home, Shorts, Subscriptions, History, Watch later and Liked videos.
+- Shorts have their own guide entry: vertical cards, six across in a desktop window, with title and
+  views; a click plays one on the watch page, pillarboxed. YouTube has no Shorts grid feed (its
+  Shorts page is a swipe player whose sequence names most entries by id alone), so the list is the
+  Shorts shelves from your Home and Subscriptions feeds, about 20 per load; later Home pages are
+  checked for more shelves. Home and Subscriptions leave Shorts out of their grids.
+- Refresh: the button by Settings on your feeds, or **F5** / **Ctrl+R** on any page of videos, asks
+  YouTube for the page again (the worker caches no feeds) and starts at the top.
+- The session is kept in the OS keyring (Secret Service), never in a file.
+- **Twitch** (live), switched to with YouTube | Twitch at the top of the guide:
+  - Twitch opens on **Following**, the live channels you follow, after you approve ghost-tv with a
+    code at twitch.tv/activate. Its tokens are kept in the keyring too.
+  - The guide's other Twitch pages, as on twitch.tv and in streamlink-twitch-gui (each also in the
+    palette), all paged as you scroll:
+    - **Browse**: the top categories as box-art cards. A category opens its live streams, most
+      watched first, with language chips (All, your locale's language, then Twitch's biggest).
+    - **Streams**: the top live streams across Twitch, with the same chips.
+    - **Channels**: every channel you follow, live (ringed in red, with viewers and the title)
+      first, then offline.
+    - **Search** (the top field in Twitch mode): channels (live first) and categories. The
+      suggestions under the field are Twitch's matches. A `twitch.tv/<login>` link still plays the
+      channel; signed out, a bare name does too.
+    - **Channel pages**, from a card's avatar or name, the watch page's channel row, Channels and
+      search: avatar, followers, description, the offline image as a banner, the stream on now
+      (or the last title and category, and "Wait for the stream"). Follow and Subscribe open
+      twitch.tv: Twitch's API can only read whether you follow or subscribe, not change it.
+      "Subscribed" needs the `user:read:subscriptions` scope: sign in to Twitch again once after
+      updating (Settings › Accounts › Twitch).
+  - **Twitch perks**: with your twitch.tv web session (imported from a browser, or from the sign-in
+    window), Streamlink plays as you, so Turbo and channel subscriptions skip ads and
+    subscriber-only streams open. Settings › Accounts shows whether it's on and turns it off.
+  - Streams play in the same embedded player. The system `streamlink` relays them into a pipe
+    libmpv reads, and filters out Twitch's ads: an ad break shows "Ad break · about N s" and the
+    stream resumes on its own. Low latency is on, and HEVC/AV1 renditions (1440p) are offered.
+  - The quality menu lists the stream's heights.
+  - "Chat" opens the channel in Chatterino, when it's installed.
+  - See `docs/twitch-plan.md`.
+
+Measured on a desktop GPU under Wayland, release build, whole process CPU in steady playback:
+
+| Case | GPU only (default) | CPU readback (`MPV_SURFACE_READBACK=1`) |
+| --- | --- | --- |
+| Local 4K60 file rendered at 3840×2160 (`examples/spike`) | ~7% of one core, 0.3 ms hand-off | ~49%, 2.4 ms readback |
+| Local 4K60 file rendered at 1920×1080 (`examples/spike`) | ~7%, 0.3 ms | ~19%, 0.7 ms |
+| Real YouTube 1080p60 in the app at 1914×1077 | ~8% | ~18% |
+
+On the GPU path the cost no longer grows with the player's size. What's left is mostly Rune's own
+frame work and mpv's network, demux and audio; decode, scaling and drawing are on the GPU.
+
+## Streamer tools
+
+Off on a fresh install, which stays viewer-only: no Stream mode, no service, no tray. Settings ›
+General › **Streamer tools** turns them on:
+
+- A **Stream** mode joins YouTube and Twitch in the guide's switch (and the palette's "Switch to
+  Stream"). It is the standalone ghost-stream app as one transitional module,
+  `modules/stream-legacy`, in its own Rosé Pine look, with its own sidebar, pages and settings (open
+  them from its account menu: `Ctrl+K` and `Ctrl+P` stay ghost-tv's palette and settings, so its
+  chat channel switcher is the button at the end of the chat tabs). See docs/architecture-plan.md
+  §12, P5; P6 splits it into modules, P7 brings it to ghost-tv's themes and settings.
+- Its service starts: the Bun HostService (`sidecars/host-service`, compiled to
+  `ghost-stream-service`) with its SQLite data in `~/.local/share/ghost-stream/`. It outlives the
+  window; turning streamer tools off stops it.
+- A tray icon: closing the window keeps ghost-tv running there (the video stops); its menu opens
+  the window, stops hosting, or quits (stopping the service).
+- Network-facing pieces stay closed until each is turned on: hosting for crew (OpenTunnel) waits
+  for its own switch and notice, then resumes on later starts only while left on; the OBS
+  websocket waits for a connection to be set up; the OBS overlay listener for its settings.
+- The streamer tools sign in to Twitch through the service (its own device sign-in), separately
+  from ghost-tv's Following sign-in until P7 makes one identity.
+
+## Run it
+
+Requirements: Rust (the toolchain in `rust-toolchain.toml` installs itself through rustup), Node.js
+22.18+, `mpv`/`libmpv`, EGL, `yt-dlp` (the system package; `GHOST_TV_YTDLP` overrides the
+path). Signing in imports from a browser you use (Chromium-family or Firefox; Chromium-family ones
+need `secret-tool`, from libsecret, when they keep their cookie key in the keyring) or opens a
+Chromium-family browser (Helium, Chromium, Chrome, Brave, Vivaldi or Edge) in a sign-in window.
+yt-dlp needs a JavaScript runtime for YouTube's challenges when its fast client fails (bot
+checks, age-gated videos, some live streams), and enables only Deno by default. ghost-tv passes
+`deno` when it's on `PATH`, otherwise QuickJS-NG's `qjs` (`GHOST_TV_QJS`, then the copy packages
+ship in `tools/`, then `PATH`; `scripts/dev` fetches a pinned one when there's no `deno`). With
+neither, most videos still play; the others fail to resolve. Node isn't used.
+Twitch needs `streamlink` 7.5 or newer (`GHOST_TV_STREAMLINK` overrides the path). Its sign-in
+uses ghost-tv's own Twitch app (a Public client, so its id isn't secret), built in
+(`BUILT_IN_CLIENT_ID` in `crates/twitch-core/src/helix.rs`); `TWITCH_CLIENT_ID` overrides it for
+development, e.g. `TWITCH_CLIENT_ID=…` in `.env` in the main checkout, which git ignores. `scripts/dev` reads only its `TWITCH_*` and `SENTRY_DSN_*` lines, from this
+checkout's `.env`, then the main checkout's (so every worktree shares it), then
+`~/.config/ghost-tv/dev.env`; the first to set a variable wins. The streamer tools also need
+[Bun](https://bun.sh) 1.4.5: `scripts/dev` builds their service when they're on in your settings
+(or with `--stream`), and points the app at it (`GHOST_STREAM_SERVICE`).
+
+```sh
+scripts/dev             # builds what changed (worker packages, worker, app; the streamer service
+                        # when streamer tools are on) and runs it
+scripts/dev --release   # optimised build: smoother video, slower to compile
+scripts/dev --watch     # rebuilds and restarts on every save (needs inotify-tools)
+scripts/dev --stream    # also builds the streamer service, whatever the settings say
+scripts/dev --viewer    # the viewer build v0.1.0 ships: no streamer tools (--no-default-features)
+scripts/dev -- --scene grid   # arguments after -- go to the app
+cargo clippy -p ghost-tv --no-default-features --all-targets -- -D warnings   # and cargo test: the
+                                              # viewer build (CI's viewer job; snap-diff --viewer)
+```
+
+Settings live in `~/.config/ghost-tv/settings.json`, the queue in
+`~/.local/state/ghost-tv/queue.json`, recent searches in `~/.local/state/ghost-tv/searches.json`
+and the palette's recently opened list in `~/.local/state/ghost-tv/recent.json`.
+
+The sidebar: the menu button expands it (icons and labels) or folds it to a slim rail of icons;
+the panel button beside it, or `Ctrl+B`, hides it entirely and shows it again as it was. Both
+are kept in settings. In a narrow window the menu opens the guide over the video instead.
+
+Keys: `Ctrl+K` command palette, `Ctrl+P` settings, `Ctrl+B` hide/show sidebar, `/` search, `Alt+←` back, `F5`/`Ctrl+R` refresh. On the watch page: `space`/`k` play/pause, `j`/`l` ±10 s,
+`←`/`→` ±5 s, `↑`/`↓` volume, `m` mute, `t` theater, `f` full screen, `i` mini-player, `Shift+N`
+next in the queue (media keys work too), `Esc` closes a menu, then leaves full screen, then the
+page (into the mini-player while it plays). With the mini-player over a page: `space`/`k`, `m`,
+`j`/`l`, `Shift+N` as on the watch page, and `i` brings it back.
+
+## Crash reports
+
+With `SENTRY_DSN_APP` (and `SENTRY_DSN_WORKER` for the YouTube worker) set, in `.env` for
+`scripts/dev`, panics and errors go to Sentry: the player failing, the worker stopping, a clicked
+video that can't start, with stream-resolution failures as breadcrumbs and logs, and traces of
+some resolutions and worker requests. Development builds always send them; release builds only once Settings › General › "Send crash and error
+reports" is on (off by default; turning it off stops the app at once, the worker at its next
+start). Without a DSN nothing is set up. Every report is scrubbed first (`apps/desktop/src/scrub.rs`,
+`sidecars/youtube-worker/src/sentry-scrub.ts`): cookie, authorization and token values, session cookies,
+stream-URL queries, `edl://` URLs, emails, handles and the signed-in accounts' names, the
+hostname, and the home folder (as `~`).
+
+Release builds carry both DSNs, built in at compile time from `GHOST_TV_SENTRY_DSN_APP` and
+`GHOST_TV_SENTRY_DSN_WORKER` (`option_env!`, like `GHOST_TV_CHANNEL`); the app hands the worker
+its DSN when it starts the worker. `SENTRY_DSN_APP` and `SENTRY_DSN_WORKER` at run time override
+them, for development; a blank one counts as unset. The release workflow (DEV-821) must set both
+from GitHub Actions variables (`vars.GHOST_TV_SENTRY_DSN_APP`, `vars.GHOST_TV_SENTRY_DSN_WORKER`)
+in the build step's environment. DSNs only allow sending events, so building them in is fine, but
+they stay out of the repo. Built in or not, the consent rule above holds: a release build sends
+nothing until the setting is on.
+
+Volume is kept within Sentry's free Developer plan, whose monthly quotas are small (anything past
+a quota is dropped until the next month):
+
+- Errors: the same error (the app: its area, summary and detail; the worker: its exception types
+  and messages) goes once per 10 minutes. Repeats within that time become breadcrumbs carrying
+  their count, and the next event for that error has `repeats` in its extra data, so a player
+  stuck failing is one event, not hundreds. This holds within one process: an app (or worker)
+  that is started again sends its first one again.
+- Traces: 1 in 10 in development and 1 in 50 in release, for stream resolutions and worker
+  requests. A worker request is one span plus its HTTP calls; the Effect spans inside it are not
+  sent.
+- Logs: warnings and errors only (failed requests by their error code, failures the app
+  recovers from), never info.
+- Context: the OS (the worker sends only its name and version), the runtime (Node or Rust), and
+  the release and environment. Device (CPU, memory, architecture, boot time), locale, timezone,
+  process memory and the list of installed packages are not sent.
+
+## Signing in
+
+**Connect** (the account menu's Sign in and Connect accounts…, the top bar's Sign in, the Twitch
+page, Settings › Accounts or the palette's "Connect account…") lists the services with the
+account each is signed in as. Pick one to see its ways to sign in, wait for the one you picked
+(Cancel stops it; a failure says why, with Try again), then its account (avatar, name, Sign out).
+The same dialog takes Kick or a streamer tool later: each is another service with its own ways in.
+
+- **YouTube → Sign in with browser** (first): Google refuses sign-in inside embedded browsers, so
+  this opens your installed Chromium-family browser on a separate, throwaway profile (a private
+  folder under `$XDG_RUNTIME_DIR`, `--password-store=basic`) at the login page. Once you're
+  signed in, the app reads that profile's cookies for the service, closes the window and deletes
+  the profile; your own browser profiles aren't involved. If the window doesn't close by itself
+  within ~30 s (Chromium writes cookies to disk periodically), close it yourself: the app reads the
+  cookies as it exits. `GHOST_TV_BROWSER=/path/to/browser` picks the browser.
+- **YouTube → Import from <browser>**, one entry per browser profile found: Helium, Chrome,
+  Chromium, Brave, Vivaldi, Edge and Opera (in `~/.config`, Flatpak's `~/.var/app` and Snap), and
+  Firefox, LibreWolf, Zen, Floorp and Waterfox (from `profiles.ini`). Import is opt-in: a profile
+  is read only when you pick it, once, and only the cookies the service needs: youtube.com's
+  cookies for YouTube, twitch.tv's `auth-token` cookie for Twitch's perks. Nothing else in the
+  profile is read (the query selects those hosts and names only). The cookie database is copied
+  (with its WAL) into a private folder in `$XDG_RUNTIME_DIR` (mode 0700), read, and deleted.
+  Chromium-family browsers encrypt the values with a key in the system keyring ("Chromium Safe
+  Storage", "Chrome Safe Storage", "Brave Safe Storage"…; Helium uses Chromium's), read with
+  `secret-tool`, which asks to unlock the keyring if it's locked. While that prompt is up the
+  dialog says it's waiting for the keyring, with Cancel; after 60 s the import stops, importing
+  nothing. Browsing keeps working meanwhile. Firefox's are in the clear
+  (default container only).
+- **Twitch** starts its device sign-in at once: the code shows large in the dialog and
+  twitch.tv/activate opens with it filled in (Copy code and Open twitch.tv/activate are there if
+  the browser didn't open). That gives Following. Then the dialog offers **Enable Twitch perks
+  (ad-free with Turbo/subs)**: the twitch.tv web session, by a browser window or an import as
+  above, so Streamlink plays as you. "Not now" skips it; Settings › Accounts or the dialog's
+  Twitch account turns it on later. A `TWITCH_CLIENT_ID` that isn't a client id turns the
+  device sign-in off: Connect's Twitch fails at once, saying so (the perks still connect).
+
+A YouTube session is verified with YouTube before it's kept. A Twitch web session is checked with
+Twitch (`id.twitch.tv/oauth2/validate`, which also gives the login shown) and then goes to
+Streamlink as `twitch-api-header=Authorization=OAuth …` in each run's private config file (mode
+0600, deleted once Streamlink has read it), never on its command line. Following uses the device
+sign-in's own tokens. Sessions and tokens are kept only in the OS keyring, never in a file or a
+log. The account pictures are YouTube's account photo and Twitch's profile image (Helix `users`).
+
+## Layout
+
+```
+apps/desktop/         the Rune app (package and binary `ghost-tv`)
+  src/app.rs          state, navigation, account, queue and worker-reply handling
+  src/connect.rs      the Connect dialog's flow (services, sign-in steps, accounts) as a state machine
+  src/ui/             top bar + sidebar, grid, Shorts grid, watch page, command palette,
+                      settings page, icons
+  src/palette.rs      the command palette's rows, keys and actions (commands, recent, themes)
+  src/settings_page.rs  the settings page's pages and rows as data, and their search
+  src/settings.rs     saved settings, queue, recent searches and visits (write-behind JSON)
+  src/fuzzy.rs        fuzzy matching (palette, settings search, search suggestions)
+  src/telemetry.rs    Sentry crash and error reports; src/scrub.rs what they must never carry
+  src/suggest.rs      the search field's suggestions: local matches and YouTube's autocomplete
+  src/theme.rs        OpenCode's themes mapped onto rune-kit
+  src/playback.rs     embedded player lifecycle, mpv-window fallback
+  src/resolve.rs      yt-dlp stream resolution and format choice per quality
+  src/platform.rs     YouTube | Twitch: a card's platform and the window's mode
+  src/twitch/         relay.rs Streamlink → pipe → mpv and its log; helix.rs Twitch's API;
+                      auth.rs device sign-in; web.rs the web session Streamlink plays with;
+                      mod.rs the Twitch side's state; avatars.rs channels' images
+  src/ui/twitch.rs    Twitch's guide entries and pages; ui/twitch_pages.rs Browse, Channels,
+                      search, and the category, Streams and channel page headers
+  src/thumbs.rs       thumbnail fetch pool + disk cache + off-thread decode
+  src/signin.rs       the sign-in window's throwaway profile; src/vault.rs keyring
+  src/browsers.rs     installed browsers and their profiles, for "Import from <browser>"
+crates/ghost-update/  the updater: the signed feed (minisign), downloads checked against it, the
+                      AppImage replace and the Windows folder swap, the opt-in rule, its worker
+                      (shown by apps/desktop/src/shell/update.rs and ui/update.rs)
+crates/ghost-sys/     the OS process calls std has no safe API for (SIGTERM, parent-death
+                      signal), behind safe functions; a cfg(unix) backend and a Windows
+                      stopgap that kills instead of stopping cleanly (DEV-832)
+crates/mpv-surface/   libmpv → surfaceless EGL (Windows: hidden WGL) → rune::NativeSurface
+                      (GPU-only dmabuf or D3D11 path, readback fallback)
+  src/vk_bridge.rs    Vulkan images shared with GL, blitted into linear dmabufs for Rune
+  src/win/            Windows: libmpv-2.dll at run time, WGL, WGL_NV_DX_interop2 into D3D11
+                      textures Rune opens by name (docs/windows-port.md)
+  examples/zerocopy_probe.rs  checks the GPU-only path on this machine without mpv
+  examples/play.rs    plays a local file and prints the frame path (`--headless`, `--libmpv`)
+  examples/spike.rs   playback benchmark (`cargo run -p mpv-surface --example spike -- <url>`)
+sidecars/youtube-worker/  YouTube.js JSON-lines worker (TypeScript); `browser-session.ts` reads a
+                      browser profile's session (`browser-cookies.ts` the databases,
+                      `chromium-keyring.ts` Chromium's key); `instrument.ts` sets up Sentry
+                      (preloaded with `node --import` when reports are on), `sentry-scrub.ts`
+                      scrubs its reports, `sentry-volume.ts` keeps them few and small
+  build.ts            esbuild bundle into dist/ (main.js, instrument.js, source maps): about
+                      100 ms to start instead of 380 ms unbundled
+modules/stream-legacy/  the streamer tools: the standalone app (`ghost-stream`) as one transitional
+                      module (its State in one slot, its poll a system, its view the Stream page,
+                      its keys in the lowest band, its scenes `stream-*`); service/ finds or starts
+                      the service, app/worker.rs talks to it off the UI thread
+crates/stream-contract/  the service API's Rust types, generated (typify) from the Zod schemas in
+                      sidecars/packages/contract (`bun run contract:generate`)
+sidecars/             a Bun workspace (package.json, bun.lock) for the streamer tools' JS:
+  host-service/       the HostService (Hono, twurple, drizzle/SQLite), compiled to one binary
+  overlay/            the OBS bonus-hunt overlay (browser source, served on loopback)
+  packages/domain/    the stream domain (ledger, hunts, Twitch, host) and its reference data
+  packages/contract/  the Zod schemas the desktop's contract is generated from
+  scripts/            build (compile the service, contract fixtures), maintenance, test fixtures
+docs/stream/          the standalone app's CONTEXT.md, AGENTS.md and specs (paths as they were there)
+scripts/dev           the development runner
+scripts/guardrails.ts arch-check.ts (crate layers, unsafe allowlist, one rune rev, …) and
+                      file-size.ts, with their lists (*-exceptions.txt, unsafe-allowlist.txt)
+scripts/snap-diff.ts  renders every scene with a base build and this tree's, compares pixels
+scripts/screenshots.ts  the README/site screenshots; screenshot-images.ts fetches their images
+apps/site/            the website at ghost-tv.quietghost.dev (static, on Cloudflare; apps/site/README.md)
+```
+
+The layout follows `docs/architecture-plan.md` (§2): `apps/` the shell, `modules/` the product
+areas, `crates/` shared crates, `sidecars/` the JS processes.
+
+## Checks
+
+```sh
+cargo test --workspace
+cargo clippy --workspace --all-targets -- -D warnings   # the lints are [workspace.lints] + clippy.toml
+npm test
+npm run typecheck                             # the worker and scripts/
+npm run lint                                  # oxlint + the anti-slop rules for sidecars/ and scripts/
+npm run guardrails                            # or scripts/guardrails.sh: arch-check + file size
+scripts/snap-diff --max-percent 0             # every scene vs origin/master (needs ImageMagick)
+scripts/dev -- --snap grid.png --scene grid   # headless render with sample data; scenes: grid,
+                                              # watch, theater, mini, mini-light, mini-twitch,
+                                              # mini-twitch-light, settings, settings-search,
+                                              # settings-empty, settings-fuzzy, palette,
+                                              # palette-search, palette-themes, search-suggest,
+                                              # quality, themed, themed-light, channel, shorts,
+                                              # twitch, twitch-code, twitch-browse,
+                                              # twitch-category, twitch-streams, twitch-channels,
+                                              # twitch-search, twitch-suggest, twitch-channel,
+                                              # twitch-channel-offline, sign-in, sign-in-twitch,
+                                              # settings-accounts, settings-accounts-out,
+                                              # update-available, update-ready, update-settings,
+                                              # settings-<page>-dark/-light (general, appearance,
+                                              # playback, shortcuts, accounts, about) and
+                                              # settings-notices-dark/-light, in Rosé Pine
+# the streamer tools' 107 scenes are stream-<name> (as the standalone app named them):
+#   scripts/dev -- --snap home.png --scene stream-home --size 1240x800
+scripts/screenshots   # the README/site screenshots, with openly licensed sample images
+                      # (docs/images/CREDITS.md) fetched into target/screenshot-images/; scenes
+                      # draw them with GHOST_TV_SCENE_IMAGES=<dir> and --snap … --settle
+# The demo scenes (demo, demo-signed-out, demo-queued; app/scenes/demo.rs) go anywhere in the
+# app on sample data, for recordings: with GHOST_TV_SCENE_IMAGES and GHOST_TV_SCENE_DEMO=<reels>
+# set, a --script run's pages, suggestions, sign-in and playback answer after a real session's
+# waits. Debug builds' headless runs only.
+(cd sidecars && bun install && bun run check)   # their lint, format, typecheck, contract, tests
+(cd sidecars && bun run build:service && bun run test:service)   # the compiled service + smoke
+GHOST_STREAM_SERVICE=$PWD/sidecars/build/service/ghost-stream-service \
+  cargo test -p ghost-module-stream-legacy -- --ignored   # the supervisor against the real service
+GHOST_TV_KEYRING=memory scripts/dev   # debug builds: sessions and the streamer service's token key
+                                    # stay in memory for the run, never the OS keyring (isolated test
+                                    # runs; release builds ignore it)
+GHOST_TV_SMOKE="lofi" cargo run -p ghost-tv         # debug: search, play, report, quit
+                                    # (+ GHOST_TV_SMOKE_QUALITY=720 switches quality halfway)
+GHOST_TV_SMOKE="twitch.tv/<login>" cargo run -p ghost-tv   # the same for a Twitch stream
+                                    # (+ GHOST_TV_SMOKE_MINI=1: a third on the watch page, a third in the
+                                    #  mini-player, a third in it while browsing; CPU per third)
+GHOST_TV_SMOKE_TWITCH_SIGN_IN=1 cargo run -p ghost-tv      # prints the Twitch sign-in code, then Following
+GHOST_TV_STREAMLINK_LOG=1 cargo run -p ghost-tv     # Streamlink's log on stderr
+GHOST_TV_MPV_LOG=all=info cargo run -p ghost-tv      # mpv's log on stderr
+GHOST_TV_UPDATE_FEED=http://127.0.0.1:8000/stable.json cargo run -p ghost-tv   # debug: check a test
+                                    # update feed (built with GHOST_TV_UPDATE_PUBKEY*; docs/releasing.md)
+```
+
+Debug builds print Rune performance warnings (blocking the UI thread, commits during scroll,
+idle redraws); keep them at zero.
+
+## Workflow
+
+- Work on a branch, ideally in its own git worktree: `scripts/dev` reads `.env` from the
+  worktree, then from the main checkout, so every worktree shares one `.env`.
+- Open a pull request to `master`. CI (`.github/workflows/ci.yml`) builds the workspace, runs
+  clippy with `-D warnings` and the tests, the YouTube worker's typecheck, lint and tests, the
+  guardrails, and the streamer tools' sidecar checks.
+- CI doesn't run `scripts/snap-diff` (it needs a GPU adapter and builds the base twice): run it
+  locally before merging a change that could move pixels.
+- The website (`apps/site`) deploys from `master` by `.github/workflows/site.yml` when a push
+  touches it; see `apps/site/README.md`.
+
+## Licences and third-party notices
+
+ghost-tv is MIT (`LICENSE`). Code copied into the repo keeps its licence beside it (for example
+`crates/ghost-kernel/LICENSE.opencode-rune`, `tools/oxlint/anti-slop/LICENSE`).
+
+Releases ship a `THIRD_PARTY_NOTICES.md` listing every library and asset they include, with its
+licence. It isn't kept in the repo: the release workflow generates it with `scripts/notices` (from
+`licenses/notices.md`, `licenses/about.toml` for cargo-about 0.9.3, and the lockfiles). To see it
+locally, run `npm ci`, `bun install` in `sidecars/`, then `scripts/notices`; it writes
+`target/THIRD_PARTY_NOTICES.md`. CI runs it when dependencies change, so a dependency under a
+licence that isn't accepted fails the pull request (`.github/workflows/notices.yml`).

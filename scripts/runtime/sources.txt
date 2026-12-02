@@ -1,0 +1,37 @@
+# Pinned inputs of the LGPL libmpv + FFmpeg runtime (docs/runtime-builds.md).
+# scripts/runtime/fetch-sources.sh reads this file; the workflow's source cache is keyed on it.
+#
+# Columns: name version kind platforms sha256 url[|mirror...]
+#   kind:      src  = a source we build; its tarball is part of the LGPL source offer
+#              git  = as src, cloned with submodules at a pinned commit (sha256 column = commit),
+#                     packed into a reproducible tarball (no upstream tarball has the submodules)
+#              tool = a build tool, verified but not part of the source offer
+#   platforms: linux, windows or both (comma-separated)
+# Bump: change version and url, set sha256 to "-", run
+#   scripts/runtime/fetch-sources.sh --print-sha <platform> <dir>
+# and paste the printed digest. Never take a digest from anywhere but a download you just made.
+
+# ---- shipped (shared libraries) -----------------------------------------------------------------
+ffmpeg            9.0.3      src  linux,windows  ca9648b3add91f598ae8fecdddc18d8e58adc210efff22fd14a3ed39664aa7da  https://ffmpeg.org/releases/ffmpeg-9.0.3.tar.xz
+mpv               0.42.0     src  linux,windows  bcfebbfa2b65a6d88dc97ea18117831072373e38b5785a2afb874ed4df5070dd  https://github.com/mpv-player/mpv/archive/v0.42.0/mpv-0.42.0.tar.gz
+
+# ---- linked statically into libmpv / libavcodec ---------------------------------------------------
+libplacebo        7.387.0    git  linux,windows  275f7dea27924cdd34ab2e6c20e448b6bc4fab65  https://github.com/haasn/libplacebo.git|https://code.videolan.org/videolan/libplacebo.git
+libass            0.17.5     src  linux,windows  2dca25c0e0c837ddf00b52011b3f82cac1e4ddd3ad018227806b0c2288864acc  https://github.com/libass/libass/releases/download/0.17.5/libass-0.17.5.tar.xz
+freetype          2.14.3     src  linux,windows  36bc4f1cc413335368ee656c42afca65c5a3987e8768cc28cf11ba775e785a5f  https://downloads.sourceforge.net/project/freetype/freetype2/2.14.3/freetype-2.14.3.tar.xz|https://download.savannah.gnu.org/releases/freetype/freetype-2.14.3.tar.xz
+harfbuzz          15.2.0     src  linux,windows  e2ec49090744383cdbe7df808c1cedaafba06a97be8dc4211fe546ba585f12cb  https://github.com/harfbuzz/harfbuzz/releases/download/15.2.0/harfbuzz-15.2.0.tar.xz
+fribidi           1.0.18     src  linux,windows  1de5e8073d035388b71d0b2d452b1da1f8caeea8a7702997b401fe1b6250727f  https://github.com/fribidi/fribidi/releases/download/v1.0.18/fribidi-1.0.18.tar.xz
+dav1d             1.5.5      src  linux,windows  ca96b1d0ba3f01f55de7231d775892b64994ba061aaeeaaa4f662a390b3abf9e  https://downloads.videolan.org/pub/videolan/dav1d/1.5.5/dav1d-1.5.5.tar.xz
+libdisplay-info   0.2.0      src  linux          5a2f002a16f42dd3540c8846f80a90b8f4bdcd067a94b9d2087bc2feae974176  https://gitlab.freedesktop.org/emersion/libdisplay-info/-/releases/0.2.0/downloads/libdisplay-info-0.2.0.tar.xz
+zlib              1.3.2      src  windows        d7a0654783a4da529d1bb793b7ad9c3318020af77667bcae35f95d0e42a792f3  https://github.com/madler/zlib/releases/download/v1.3.2/zlib-1.3.2.tar.xz
+
+# ---- headers / code generators only (nothing of them is shipped except generated protocol code) ----
+nv-codec-headers  12.1.14.1  src  linux,windows  043e46265517855f13bcb98b3a225b2761b2a83983b1645fa1d05876f1c3a781  https://github.com/FFmpeg/nv-codec-headers/releases/download/n12.1.14.1/nv-codec-headers-12.1.14.1.tar.gz
+wayland-protocols 1.50       src  linux          4460c20cfcf68b994a5ee206ed15fc19ad312f16c96075186e83b0e3f4aa48a5  https://gitlab.freedesktop.org/wayland/wayland-protocols/-/releases/1.50/downloads/wayland-protocols-1.50.tar.xz
+# Built only to link against (the host's libwayland-client.so.0 and libpipewire-0.3.so.0 are used at
+# run time): AlmaLinux 8 ships wayland 1.21 and PipeWire 0.3.6, older than mpv 0.42 accepts.
+wayland           1.23.1     src  linux          864fb2a8399e2d0ec39d56e9d9b753c093775beadc6022ce81f441929a81e5ed  https://gitlab.freedesktop.org/wayland/wayland/-/releases/1.23.1/downloads/wayland-1.23.1.tar.xz
+pipewire          1.0.9      src  linux          a295b3856bc7f55f70be5273f6bad4410cc7893f9ae376f0c04c64357ff824ce  https://gitlab.freedesktop.org/pipewire/pipewire/-/archive/1.0.9/pipewire-1.0.9.tar.gz
+
+# ---- tools ----------------------------------------------------------------------------------------
+llvm-mingw        20261117   tool windows        e7a15a49a2ea95e9f3d8a9d0cfabe5052a4b10fb4777cc54de5a8c27b64bb701  https://github.com/mstorsjo/llvm-mingw/releases/download/20261117/llvm-mingw-20261117-ucrt-ubuntu-22.04-x86_64.tar.xz

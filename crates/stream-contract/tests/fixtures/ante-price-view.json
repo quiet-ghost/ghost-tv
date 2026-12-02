@@ -1,0 +1,202 @@
+{
+  "currency": "USD",
+  "stake": {
+    "kind": "valid",
+    "text": "$0.50"
+  },
+  "columns": [
+    "Boost 1 · USD",
+    "Boost 2 · USD",
+    "Boost 3 · USD",
+    "Boost 4 · USD"
+  ],
+  "rows": [
+    {
+      "slug": "studio-one-golden-reels",
+      "title": "Golden Reels",
+      "provider": "Studio One",
+      "url": "https://rainbet.com/casino/slots/studio-one-golden-reels",
+      "evidence": "priced",
+      "multipliers": "1.5× / 2×",
+      "cells": [
+        {
+          "kind": "priced",
+          "label": "Boost",
+          "price": {
+            "kind": "shown",
+            "text": "$0.75"
+          }
+        },
+        {
+          "kind": "priced",
+          "label": "Super boost",
+          "price": {
+            "kind": "shown",
+            "text": "$1.00"
+          }
+        },
+        {
+          "kind": "not-available"
+        },
+        {
+          "kind": "not-available"
+        }
+      ]
+    },
+    {
+      "slug": "studio-two-lucky-sevens",
+      "title": "Lucky Sevens",
+      "provider": "Studio Two",
+      "url": "https://rainbet.com/casino/slots/studio-two-lucky-sevens",
+      "evidence": "undocumented",
+      "multipliers": "Undocumented",
+      "cells": [
+        {
+          "kind": "undocumented",
+          "label": "Chance ×2",
+          "reason": "The rules name the mode but omit its cost."
+        },
+        {
+          "kind": "not-available"
+        },
+        {
+          "kind": "not-available"
+        },
+        {
+          "kind": "not-available"
+        }
+      ]
+    },
+    {
+      "slug": "studio-one-night-train",
+      "title": "Night Train",
+      "provider": "Studio One",
+      "url": "https://rainbet.com/casino/slots/studio-one-night-train",
+      "evidence": "priced",
+      "multipliers": "1.25× / 20× / 100×",
+      "cells": [
+        {
+          "kind": "priced",
+          "label": "Ante",
+          "price": {
+            "kind": "shown",
+            "text": "$0.625"
+          }
+        },
+        {
+          "kind": "priced",
+          "label": "Super Spin 1",
+          "price": {
+            "kind": "shown",
+            "text": "$10.00"
+          }
+        },
+        {
+          "kind": "priced",
+          "label": "Super Spin 2",
+          "price": {
+            "kind": "shown",
+            "text": "$50.00"
+          }
+        },
+        {
+          "kind": "undocumented",
+          "label": null,
+          "reason": ""
+        }
+      ]
+    },
+    {
+      "slug": "studio-two-plain-fruit",
+      "title": "Plain Fruit",
+      "provider": "Studio Two",
+      "url": "https://rainbet.com/casino/slots/studio-two-plain-fruit",
+      "evidence": "none",
+      "multipliers": "N/A",
+      "cells": [
+        {
+          "kind": "not-available"
+        },
+        {
+          "kind": "not-available"
+        },
+        {
+          "kind": "not-available"
+        },
+        {
+          "kind": "not-available"
+        }
+      ]
+    },
+    {
+      "slug": "studio-two-unreviewed-coins",
+      "title": "Unreviewed Coins",
+      "provider": "Studio Two",
+      "url": "https://rainbet.com/casino/slots/studio-two-unreviewed-coins",
+      "evidence": "undocumented",
+      "multipliers": "Undocumented",
+      "cells": [
+        {
+          "kind": "undocumented",
+          "label": null,
+          "reason": ""
+        },
+        {
+          "kind": "undocumented",
+          "label": null,
+          "reason": ""
+        },
+        {
+          "kind": "undocumented",
+          "label": null,
+          "reason": ""
+        },
+        {
+          "kind": "undocumented",
+          "label": null,
+          "reason": ""
+        }
+      ]
+    },
+    {
+      "slug": "studio-one-unreviewed-gems",
+      "title": "Unreviewed Gems",
+      "provider": "Studio One",
+      "url": "https://rainbet.com/casino/slots/studio-one-unreviewed-gems",
+      "evidence": "undocumented",
+      "multipliers": "Undocumented",
+      "cells": [
+        {
+          "kind": "undocumented",
+          "label": null,
+          "reason": ""
+        },
+        {
+          "kind": "undocumented",
+          "label": null,
+          "reason": ""
+        },
+        {
+          "kind": "undocumented",
+          "label": null,
+          "reason": ""
+        },
+        {
+          "kind": "undocumented",
+          "label": null,
+          "reason": ""
+        }
+      ]
+    }
+  ],
+  "matches": "Reviewed games first · 6 matches",
+  "summary": "2 priced · 1 without boosts · 3 Undocumented · 6 indexed games",
+  "empty": "No matching games. Try another name or provider.",
+  "page": 1,
+  "pages": 1,
+  "providers": [
+    "Studio One",
+    "Studio Two"
+  ],
+  "refreshedAt": "2026-11-10T12:00:00.000Z"
+}

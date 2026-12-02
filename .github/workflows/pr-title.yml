@@ -1,0 +1,28 @@
+# Squash merges make the title the commit release-please reads, so it must be conventional:
+# `type(scope)!: summary`.
+name: PR title
+
+on:
+  pull_request:
+    branches: [master]
+    types: [opened, edited, reopened, synchronize]
+
+permissions: {}
+
+jobs:
+  title:
+    name: Conventional PR title
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - name: Check the title
+        env:
+          TITLE: ${{ github.event.pull_request.title }}
+        run: |
+          types='feat|fix|perf|refactor|docs|test|build|ci|chore|revert|style'
+          if [[ "$TITLE" =~ ^($types)(\([a-z0-9._/-]+\))?!?:\ [^[:space:]] ]]; then
+            echo "Conventional: $TITLE"
+          else
+            echo "::error title=PR title isn't a conventional commit::\"$TITLE\" should read \"type(scope): summary\", for example \"fix(youtube): resume where playback stopped\" (types: ${types//|/, }). Squash merging makes it the commit release-please reads; see docs/releasing.md."
+            exit 1
+          fi

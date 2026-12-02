@@ -1,0 +1,12 @@
+[package]
+name = "ghost-sys"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Safe wrappers over the few OS process calls ghost-tv makes that std has no safe API for."
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[lints]
+workspace = true

@@ -1,0 +1,21 @@
+Build d3d11_helpers.c whenever d3d-hwaccel is on (mpv 0.42.0, also on master as of 2026-12-01).
+
+vf_d3d11vpp.c, built with d3d-hwaccel, calls mp_params_to_dxgi_colorspace() and
+d3d11_get_csp_name() from d3d11_helpers.c, which meson.build only compiles for the D3D11 video
+output, ANGLE or Vulkan. A build with D3D11VA/DXVA2 decoding but none of those (ghost-tv renders
+through OpenGL) fails to link. Compiling the helpers also runs the DXGI_DEBUG_D3D11 header check
+that d3d11_helpers.h relies on.
+
+--- a/meson.build
++++ b/meson.build
+@@ -1386,7 +1386,9 @@
+     sources += files('video/filter/vf_gpu.c')
+ endif
+ 
+-if features['d3d11'] or features['egl-angle-win32'] or (features['vulkan'] and win32)
++# vf_d3d11vpp (d3d-hwaccel) uses these helpers too, also without the d3d11 video output.
++if (features['d3d11'] or features['egl-angle-win32'] or (features['vulkan'] and win32) or
++    (win32 and get_option('d3d-hwaccel').allowed()))
+     sources += files('video/out/gpu/d3d11_helpers.c')
+     features += {'dxgi-debug-d3d11': cc.has_header_symbol('d3d11sdklayers.h', 'DXGI_DEBUG_D3D11')}
+ endif

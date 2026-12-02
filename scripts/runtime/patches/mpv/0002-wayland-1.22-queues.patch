@@ -1,0 +1,27 @@
+Use wl_display_create_queue() instead of wl_display_create_queue_with_name() (mpv 0.42.0).
+
+The named variant is new in libwayland-client 1.23; the name only shows up in libwayland's debug
+output. Ubuntu 24.04 ships 1.22 and Debian 12 ships 1.21, and a program linking a libmpv that
+references the symbol fails to link there. With this patch libmpv needs nothing newer from
+libwayland-client than those have (CI's Linux smoke test links on Ubuntu 24.04).
+
+--- a/video/out/wayland_common.c
++++ b/video/out/wayland_common.c
+@@ -3350,7 +3350,7 @@
+         wp_color_management_surface_feedback_v1_get_preferred(wl->color_surface_feedback);
+     struct wp_image_description_info_v1 *description_info =
+         wp_image_description_v1_get_information(image_description);
+-    struct wl_event_queue *image_description_info_queue = wl_display_create_queue_with_name(wl->display, "image description info queue");
++    struct wl_event_queue *image_description_info_queue = wl_display_create_queue(wl->display);
+     wl->image_description_info_done = false;
+     wl_proxy_set_queue((struct wl_proxy *)description_info, image_description_info_queue);
+     wp_image_description_info_v1_add_listener(description_info, &image_description_info_listener, wd);
+@@ -4618,7 +4618,7 @@
+     if (wl->color_manager) {
+         wl->color_surface_feedback = wp_color_manager_v1_get_surface_feedback(wl->color_manager, wl->callback_surface);
+         wp_color_management_surface_feedback_v1_add_listener(wl->color_surface_feedback, &surface_feedback_listener, wl);
+-        wl->color_queue = wl_display_create_queue_with_name(wl->display, "image description creator queue");
++        wl->color_queue = wl_display_create_queue(wl->display);
+     } else {
+         MP_VERBOSE(wl, "Compositor doesn't support the %s protocol!\n",
+                    wp_color_manager_v1_interface.name);

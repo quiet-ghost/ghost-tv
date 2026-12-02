@@ -1,0 +1,116 @@
+[workspace]
+resolver = "3"
+members = [
+    "apps/desktop",
+    "crates/browser-signin",
+    "crates/ghost-images",
+    "crates/ghost-kernel",
+    "crates/ghost-player",
+    "crates/ghost-sys",
+    "crates/ghost-update",
+    "crates/ghost-ui",
+    "crates/media-core",
+    "crates/media-ui",
+    "crates/mpv-surface",
+    "crates/stream-contract",
+    "crates/twitch-core",
+    "modules/stream-legacy",
+    "modules/twitch",
+    "modules/youtube",
+]
+
+[workspace.package]
+version = "0.0.1"
+edition = "2024"
+license = "MIT"
+
+# Lints for every crate (each sets `[lints] workspace = true`; arch-check enforces it). The unsafe
+# allowlist (scripts/unsafe-allowlist.txt) names the only crates that may `#![allow(unsafe_code)]`.
+[workspace.lints.rust]
+unsafe_code = "deny"
+unsafe_op_in_unsafe_fn = "deny"
+unused_must_use = "deny"
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "warn"
+dbg_macro = "deny"
+todo = "deny"
+undocumented_unsafe_blocks = "deny"
+await_holding_lock = "deny"
+let_underscore_must_use = "warn"
+disallowed_methods = "deny"
+
+[workspace.dependencies]
+rune = { git = "https://github.com/anomalyco/rune", rev = "79a187d0e481d638f6a61864063f94492e02ff04" }
+rune-kit = { git = "https://github.com/anomalyco/rune", rev = "79a187d0e481d638f6a61864063f94492e02ff04" }
+rune-theme-opencode = { git = "https://github.com/anomalyco/rune", rev = "79a187d0e481d638f6a61864063f94492e02ff04" }
+
+# Rune patches: Cargo does not inherit them from a dependency. Keep every rev equal to the rune rev.
+[patch.crates-io]
+wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "79a187d0e481d638f6a61864063f94492e02ff04" }
+winit = { git = "https://github.com/anomalyco/rune", rev = "79a187d0e481d638f6a61864063f94492e02ff04" }
+sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "79a187d0e481d638f6a61864063f94492e02ff04" }
+accesskit_windows = { git = "https://github.com/anomalyco/rune", rev = "79a187d0e481d638f6a61864063f94492e02ff04" }
+accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "79a187d0e481d638f6a61864063f94492e02ff04" }
+parley_engine = { git = "https://github.com/anomalyco/rune", rev = "79a187d0e481d638f6a61864063f94492e02ff04" }
+naga = { git = "https://github.com/anomalyco/rune", rev = "79a187d0e481d638f6a61864063f94492e02ff04" }
+accesskit_atspi_common = { git = "https://github.com/anomalyco/rune", rev = "79a187d0e481d638f6a61864063f94492e02ff04" }
+
+# Lean deps in dev, full -O3 on the crates that draw, shape text and decode images every frame
+# (opencode-rune's split), so debug builds still scroll smoothly.
+[profile.dev]
+debug = 1
+
+[profile.dev.package."*"]
+debug = false
+opt-level = 2
+
+# The app and player run per video frame (poll, readback); unoptimised they cost ~2.5x the CPU
+# of a release build. Optimised here, `scripts/dev` measures close to what ships.
+[profile.dev.package.ghost-tv]
+opt-level = 2
+[profile.dev.package.mpv-surface]
+opt-level = 3
+
+[profile.dev.package.rune]
+opt-level = 3
+[profile.dev.package.rune-text]
+opt-level = 3
+[profile.dev.package.rune-image]
+opt-level = 3
+[profile.dev.package.rune-media]
+opt-level = 3
+[profile.dev.package.parley_engine]
+opt-level = 3
+# Image decoders also run per emote frame on the streamer tools' fetch threads (stream-legacy's
+# chat); unoptimised they are ~10x slower.
+[profile.dev.package.image]
+opt-level = 3
+[profile.dev.package.image-webp]
+opt-level = 3
+[profile.dev.package.png]
+opt-level = 3
+[profile.dev.package.gif]
+opt-level = 3
+[profile.dev.package.fdeflate]
+opt-level = 3
+[profile.dev.package.zune-jpeg]
+opt-level = 3
+
+# wgpu runs extra per-frame checks under debug assertions. (Rune's own crates keep theirs: its
+# dev tooling, `--snap` and the rest, is built only with them, and its crates must agree.)
+[profile.dev.package.wgpu]
+debug-assertions = false
+[profile.dev.package.wgpu-core]
+debug-assertions = false
+[profile.dev.package.wgpu-hal]
+debug-assertions = false
+[profile.dev.package.wgpu-types]
+debug-assertions = false
+[profile.dev.package.naga]
+debug-assertions = false
+
+[profile.release]
+lto = "thin"
+codegen-units = 16

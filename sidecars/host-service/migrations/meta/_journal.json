@@ -1,0 +1,69 @@
+{
+  "version": "7",
+  "dialect": "sqlite",
+  "entries": [
+    {
+      "idx": 0,
+      "version": "6",
+      "when": 1794323486159,
+      "tag": "0000_ordinary_the_order",
+      "breakpoints": true
+    },
+    {
+      "idx": 1,
+      "version": "6",
+      "when": 1794325802064,
+      "tag": "0001_naive_newton_destine",
+      "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "6",
+      "when": 1794328023847,
+      "tag": "0002_glossy_guardian",
+      "breakpoints": true
+    },
+    {
+      "idx": 3,
+      "version": "6",
+      "when": 1794329155398,
+      "tag": "0003_glamorous_red_wolf",
+      "breakpoints": true
+    },
+    {
+      "idx": 4,
+      "version": "6",
+      "when": 1794353241434,
+      "tag": "0004_powerful_paibok",
+      "breakpoints": true
+    },
+    {
+      "idx": 5,
+      "version": "6",
+      "when": 1794444499672,
+      "tag": "0005_majestic_victor_mancha",
+      "breakpoints": true
+    },
+    {
+      "idx": 6,
+      "version": "6",
+      "when": 1794446236763,
+      "tag": "0006_chubby_gravity",
+      "breakpoints": true
+    },
+    {
+      "idx": 7,
+      "version": "6",
+      "when": 1794626321184,
+      "tag": "0007_salty_richard_fisk",
+      "breakpoints": true
+    },
+    {
+      "idx": 8,
+      "version": "6",
+      "when": 1794628828424,
+      "tag": "0008_chat_log_fts",
+      "breakpoints": true
+    }
+  ]
+}

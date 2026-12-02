@@ -1,0 +1,63 @@
+{
+  "rows": [
+    {
+      "id": "f4",
+      "game": "Wanted Dead or a Wild",
+      "provider": "Hacksaw Gaming",
+      "currency": "USD",
+      "stake": "$1.00",
+      "payout": "$0.00",
+      "multiplier": "—",
+      "pnl": "—",
+      "pnlTone": "even",
+      "status": "pending",
+      "statusLabel": "Pending",
+      "at": "2026-11-10 09:00:00"
+    },
+    {
+      "id": "f3",
+      "game": "Wanted Dead or a Wild",
+      "provider": "Hacksaw Gaming",
+      "currency": "USD",
+      "stake": "$1.00",
+      "payout": "$0.00",
+      "multiplier": "0.00×",
+      "pnl": "−$1.00",
+      "pnlTone": "loss",
+      "status": "complete",
+      "statusLabel": "Complete",
+      "at": "2026-11-09 20:00:00"
+    },
+    {
+      "id": "f2",
+      "game": "Gates of Olympus",
+      "provider": "Pragmatic Play",
+      "currency": "USD",
+      "stake": "$2.00",
+      "payout": "$25.00",
+      "multiplier": "12.50×",
+      "pnl": "$23.00",
+      "pnlTone": "profit",
+      "status": "complete",
+      "statusLabel": "Complete",
+      "at": "2026-11-08 20:00:00"
+    },
+    {
+      "id": "f1",
+      "game": "Gates of Olympus",
+      "provider": "Pragmatic Play",
+      "currency": "USD",
+      "stake": "$2.00",
+      "payout": "$0.00",
+      "multiplier": "0.00×",
+      "pnl": "−$2.00",
+      "pnlTone": "loss",
+      "status": "complete",
+      "statusLabel": "Complete",
+      "at": "2026-11-07 20:00:00"
+    }
+  ],
+  "total": 4,
+  "page": 1,
+  "pageSize": 50
+}

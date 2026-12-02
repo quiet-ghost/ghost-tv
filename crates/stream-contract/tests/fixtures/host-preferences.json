@@ -1,0 +1,189 @@
+{
+  "revision": 1,
+  "enabledTools": [
+    "reports",
+    "imports",
+    "account"
+  ],
+  "homeLayouts": {
+    "active": 1,
+    "layouts": [
+      {
+        "name": "Default",
+        "split": 0.72,
+        "panels": [
+          {
+            "id": "now",
+            "column": "main",
+            "visible": true
+          },
+          {
+            "id": "workspace",
+            "column": "main",
+            "visible": true
+          },
+          {
+            "id": "health",
+            "column": "main",
+            "visible": true
+          },
+          {
+            "id": "activity",
+            "column": "side",
+            "visible": true,
+            "filter": {
+              "kind": "all"
+            }
+          },
+          {
+            "id": "stats",
+            "column": "side",
+            "visible": true
+          },
+          {
+            "id": "chat",
+            "column": "side",
+            "visible": false
+          },
+          {
+            "id": "mod_actions",
+            "column": "side",
+            "visible": false
+          },
+          {
+            "id": "automod",
+            "column": "side",
+            "visible": false
+          },
+          {
+            "id": "unban_requests",
+            "column": "side",
+            "visible": false
+          },
+          {
+            "id": "active_mods",
+            "column": "side",
+            "visible": false
+          },
+          {
+            "id": "goals",
+            "column": "side",
+            "visible": false
+          },
+          {
+            "id": "preview",
+            "column": "main",
+            "visible": false
+          },
+          {
+            "id": "rewards",
+            "column": "side",
+            "visible": false
+          },
+          {
+            "id": "whispers",
+            "column": "side",
+            "visible": false
+          }
+        ]
+      },
+      {
+        "name": "Just chatting",
+        "split": 0.6,
+        "panels": [
+          {
+            "id": "now",
+            "column": "main",
+            "visible": true
+          },
+          {
+            "id": "workspace",
+            "column": "main",
+            "visible": true
+          },
+          {
+            "id": "activity",
+            "column": "side",
+            "visible": true,
+            "filter": {
+              "kind": "all"
+            }
+          },
+          {
+            "id": "activity_2",
+            "column": "side",
+            "filter": {
+              "kind": "only",
+              "kinds": [
+                "cheer",
+                "raid"
+              ]
+            }
+          },
+          {
+            "id": "chat",
+            "column": "side",
+            "visible": true
+          },
+          {
+            "id": "health",
+            "column": "side",
+            "visible": false
+          },
+          {
+            "id": "stats",
+            "column": "side",
+            "visible": true
+          },
+          {
+            "id": "mod_actions",
+            "column": "side",
+            "visible": false
+          },
+          {
+            "id": "automod",
+            "column": "side",
+            "visible": false
+          },
+          {
+            "id": "unban_requests",
+            "column": "side",
+            "visible": false
+          },
+          {
+            "id": "active_mods",
+            "column": "side",
+            "visible": false
+          },
+          {
+            "id": "goals",
+            "column": "side",
+            "visible": false
+          },
+          {
+            "id": "preview",
+            "column": "main",
+            "visible": false
+          },
+          {
+            "id": "rewards",
+            "column": "side",
+            "visible": false
+          },
+          {
+            "id": "whispers",
+            "column": "side",
+            "visible": false
+          }
+        ]
+      }
+    ]
+  },
+  "quickActions": [
+    "poll",
+    "shield",
+    "slow",
+    "clip"
+  ],
+  "recentEmotes": []
+}

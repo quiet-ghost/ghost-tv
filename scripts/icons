@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+# Renders the logo (assets/brand/{left,right}/logo.svg) to the brand PNGs, the 1024 px master, the
+# Linux icon-theme PNGs, the Windows .ico and the site's favicons and icons.
+# The logic is in scripts/icons.ts, so it runs the same on every platform (`node scripts/icons.ts`).
+set -euo pipefail
+exec node "$(dirname "${BASH_SOURCE[0]}")/icons.ts" "$@"

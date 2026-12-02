@@ -1,0 +1,17 @@
+# <path> <ceiling>: line ceilings for Rust files above 1,500 lines (scripts/file-size.ts).
+# Ceilings only go down. Refresh with `node scripts/file-size.ts --update`.
+apps/desktop/src/app.rs 1746
+# stream-legacy (P5): the standalone app's files at their size after the move (handlers take the
+# shell). P6 splits them out module by module.
+modules/stream-legacy/src/app/scenes.rs 2500
+modules/stream-legacy/src/app/pages/home.rs 2440
+modules/stream-legacy/src/app/pages/reports.rs 2225
+modules/stream-legacy/src/app/pages/chat/user_card.rs 2124
+modules/stream-legacy/src/app/pages/chat/messages.rs 2093
+modules/stream-legacy/src/app/pages/home_dashboard.rs 1961
+modules/stream-legacy/src/app/pages/chat/emotes.rs 1908
+modules/stream-legacy/src/app/pages/hunts/mod.rs 1819
+modules/stream-legacy/src/app/pages/calls.rs 1773
+modules/stream-legacy/src/app/pages/chat/settings.rs 1644
+modules/stream-legacy/src/app/pages/chat/logs.rs 1616
+modules/stream-legacy/src/app/pages/moderation.rs 1515

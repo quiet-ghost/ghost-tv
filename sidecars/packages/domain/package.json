@@ -1,0 +1,18 @@
+{
+  "name": "@ghost-stream/domain",
+  "private": true,
+  "license": "MIT",
+  "type": "module",
+  "exports": {
+    "./*": "./src/*"
+  },
+  "dependencies": {
+    "decimal.js": "10.6.0",
+    "papaparse": "5.7.0",
+    "re2js": "2.8.6",
+    "zod": "4.6.5"
+  },
+  "devDependencies": {
+    "@types/papaparse": "5.5.2"
+  }
+}

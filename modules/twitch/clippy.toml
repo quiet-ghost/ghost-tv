@@ -1,0 +1,16 @@
+# Clippy reads only the nearest clippy.toml, so this repeats the root's test settings
+# (docs/architecture-plan.md §11, "As built in P0").
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+
+# A module's code runs on the UI thread unless it says otherwise: no sleeping, no blocking file or
+# network calls there (§11). Its own threads (Streamlink's reader) allow them where they need them.
+disallowed-methods = [
+  { path = "std::thread::sleep", reason = "views run on the UI thread; wake with Tx::wake_after instead" },
+  { path = "std::fs::read", reason = "no blocking file I/O on the UI thread" },
+  { path = "std::fs::read_to_string", reason = "no blocking file I/O on the UI thread" },
+  { path = "std::fs::write", reason = "no blocking file I/O on the UI thread" },
+  { path = "std::fs::File::open", reason = "no blocking file I/O on the UI thread" },
+  { path = "std::fs::File::create", reason = "no blocking file I/O on the UI thread" },
+  { path = "std::net::TcpStream::connect", reason = "no blocking network calls on the UI thread" },
+]

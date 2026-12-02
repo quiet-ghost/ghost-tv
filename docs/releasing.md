@@ -1,0 +1,420 @@
+# Releasing ghost-tv
+
+How a release is made, end to end, what it publishes so installed copies update themselves, and
+what the owner sets up once. Stable channel only; Linux first, Windows once the Windows app builds.
+The pieces: release-please (versions and the changelog), `scripts/appimage/` (the AppImage),
+`.github/workflows/release.yml` (the release), and the updater, `crates/ghost-update`, shown in the
+app by `apps/desktop/src/shell/update.rs`.
+
+```
+pull requests (conventional titles) ─▶ master ─▶ release PR "chore(master): release X.Y.Z"
+   ─▶ merge ─▶ draft release + tag vX.Y.Z ─▶ Release workflow ─▶ published release, feed, site
+```
+
+- [The steps](#the-steps)
+- [The release workflow](#the-release-workflow)
+- [The Linux AppImage](#the-linux-appimage)
+- [How updates work](#how-updates-work)
+- [The feed](#the-feed)
+- [Update signing keys](#update-signing-keys)
+- [What the owner sets up](#what-the-owner-sets-up)
+- [Windows](#windows)
+- [Checking the updater by hand](#checking-the-updater-by-hand)
+- [Checking the Windows updater](#checking-the-windows-updater)
+- [CI cost](#ci-cost)
+
+## The steps
+
+1. **Merge pull requests with conventional titles**: `feat: …`, `fix(youtube): …`, `ci: …`. The
+   `PR title` check enforces it (`.github/workflows/pr-title.yml`). Squash merging makes the
+   title the commit on master, and the commits are what the version and the changelog come from.
+   `feat` bumps the minor version, `fix` and `perf` the patch; before 1.0 a breaking change (`!`)
+   bumps the minor too.
+2. **release-please keeps a release pull request open** (`.github/workflows/release-please.yml`,
+   on every push to master): "chore(master): release X.Y.Z". It bumps the one version everything shares
+   (`Cargo.toml`'s `[workspace.package] version`, which every crate inherits, plus `Cargo.lock`,
+   `sidecars/youtube-worker/package.json` and `package-lock.json`) and adds the release's entries
+   to `CHANGELOG.md`. Configuration: `release-please-config.json`; the last released version:
+   `.release-please-manifest.json`.
+3. **Merge the release pull request** when you want to release. release-please then creates a
+   **draft** GitHub Release with its notes and the tag `vX.Y.Z`, and starts the release workflow on
+   the tag (a tag made with the workflow's own token can't start it by itself).
+4. **The release workflow** (`.github/workflows/release.yml`, "Release") builds the AppImage,
+   tests it on clean Ubuntu 22.04 and 24.04, writes and signs the update feed, attaches every file
+   to the draft and publishes it. Then it uploads the debug info to Sentry and puts the new
+   downloads on the site.
+5. **Check the release**: the release page, <https://ghost-tv.quietghost.dev>, and an installed
+   copy updating to it (DEV-827's smoke test).
+
+A tag pushed by hand (`git tag v0.1.1 && git push origin v0.1.1`) also runs the workflow; it
+creates the draft itself, with the notes from `CHANGELOG.md`. The tag must be on master and equal
+`Cargo.toml`'s version, or the run stops before building.
+
+### The first release: v0.1.0
+
+The manifest starts at `0.0.1` (the app's version until now), and with `feat` commits since,
+release-please proposes **0.1.0**. Its notes start with `.github/release-notes/v0.1.0.md`, the
+"viewer preview" introduction: a file `.github/release-notes/vX.Y.Z.md` goes at the top of that
+version's notes, for any release. If release-please ever proposes another version than the one
+you want, merge a commit whose body has a `Release-As: X.Y.Z` line.
+
+### The streamer tools stay out of the notes
+
+Streamer-tools work lands on master during 0.1.x as `feat(stream): …` and `fix(stream): …`, but
+the viewer build doesn't have it. release-please can't filter by scope (its changelog sections go
+by type), so `scripts/release/notes.ts hide-stream` takes those entries out of the release pull
+request's `CHANGELOG.md` and description after each release-please run, and the release workflow
+does the same to the release's notes. Remove both steps when the streamer tools ship (0.2.0,
+DEV-849). Types that aren't user-facing (`docs`, `ci`, `chore`, `refactor`, `test`, `build`,
+`style`) never appear in the notes.
+
+## The release workflow
+
+| Job | What it does |
+| --- | --- |
+| Plan | Decides the kind of run (below) and the version. |
+| Linux AppImage (build) | Restores runtime.yml's LGPL libmpv/FFmpeg package from its cache (or builds it the same way), builds the app in the manylinux_2_28 container and the AppImage (`scripts/appimage/build.sh`), generates `THIRD_PARTY_NOTICES.md`. |
+| AppImage on ubuntu-22.04 / 24.04 | `scripts/appimage/smoke.sh` on each runner, and again in a clean `ubuntu` container with only the libraries a desktop has (no libva, so the bundled fallback is used). |
+| Windows installer | Placeholder, skipped (see [Windows](#windows)). |
+| Feed, checksums, GitHub Release | `stable.json` and its minisign signature, `SHA256SUMS`, the notes; uploads everything to the draft and publishes it. |
+| Sentry | Creates the Sentry release `ghost-tv@X.Y.Z` and uploads the app's debug info (DEV-715). |
+| Site downloads | Writes `apps/site/public/release.json` from the feed, commits it to master as `chore(site): downloads for vX.Y.Z`, and runs the Site workflow. |
+
+**Kinds of run:**
+
+- **release**: a tag `vX.Y.Z`. Everything above. Only this kind uses the `release` environment.
+- **test**: a tag `v0.0.0-test.N`. Builds, signs the feed with a throwaway key and fills a draft
+  release that stays a draft. No Sentry, no site. Delete the draft and the tag afterwards
+  (`gh release delete v0.0.0-test.N --cleanup-tag`).
+- **dry run**: a pull request that changes `scripts/appimage/`, `scripts/release/` or the
+  workflow, or Actions › Release › Run workflow on a branch. Builds and tests the AppImage, writes
+  and signs the feed with a throwaway key, and keeps it all as the run's artifacts (`appimage`,
+  `debug-linux`, `release-files`). Nothing is published.
+
+**What a release has attached:** `ghost-tv-X.Y.Z-x86_64.AppImage`, `stable.json` and
+`stable.json.minisig`, `SHA256SUMS`, `THIRD_PARTY_NOTICES.md`, the LGPL source offer
+`libmpv-<mpv>-ffmpeg-<ffmpeg>-lgpl-linux-x64-sources.tar` (the exact sources and build scripts),
+and yt-dlp's source `yt-dlp-<version>.tar.gz`.
+
+## The Linux AppImage
+
+`scripts/appimage/build.sh` builds it from a clean checkout, locally or in CI (usage at its top):
+
+```sh
+gh run download <runtime.yml run id> -n runtime-linux-x64 -D .runtime/artifact   # or build it: docs/runtime-builds.md
+GHOST_TV_CHANNEL=dev scripts/appimage/build.sh --runtime .runtime/artifact/libmpv-*-linux-x64.tar.xz   # no update keys here
+scripts/appimage/smoke.sh target/appimage/dist/ghost-tv-*-x86_64.AppImage
+```
+
+It needs Docker, Node and npm, Bun, cargo-about 0.9.3, curl, unzip and xz. A release build needs
+the update keys (`GHOST_TV_UPDATE_PUBKEY`, `GHOST_TV_UPDATE_PUBKEY_SPARE`); without them, set
+`GHOST_TV_CHANNEL=dev`, which also keeps that build's updater off. The app is built in the
+same `manylinux_2_28` container as the runtime (`scripts/appimage/build-app.sh`), so the AppImage
+needs glibc 2.28 or newer (any distribution since 2018), like the runtime, Node and Streamlink.
+
+| In the AppImage | From |
+| --- | --- |
+| `usr/bin/ghost-tv` | the viewer build (`--no-default-features`), stripped; RUNPATH `$ORIGIN/../lib`; its debug info goes to Sentry, not into the AppImage |
+| `usr/lib/libmpv.so.2`, `libav*`, `libsw*` | runtime.yml's LGPL package (`lib/*.so.*`) |
+| `usr/lib/fallback/va/` | libva 2.13 from the build container, used only where the system has no libva (`AppRun`) |
+| `usr/lib/ghost-tv/youtube-worker/` | the worker bundle (`dist/`) and the packages `@sentry/node` needs, without `sentry` and `@sentry/bundler-plugins` (`scripts/appimage/worker-files.ts`, DEV-843) |
+| `usr/lib/ghost-tv/node/bin/node` | Node.js, which runs the worker until it's a compiled Bun sidecar (P8, DEV-699) |
+| `usr/lib/ghost-tv/tools/yt-dlp/` | yt-dlp's onedir build (`yt-dlp_linux.zip`) |
+| `usr/lib/ghost-tv/tools/streamlink/` | Streamlink's official AppImage, extracted (no nested FUSE) |
+| `usr/lib/ghost-tv/tools/qjs` | QuickJS-NG, where the app's resolver looks for it (DEV-842) |
+| `ghost-tv.desktop`, icons, `dev.quietghost.ghost_tv.metainfo.xml` | `scripts/appimage/`, `assets/icons/hicolor` |
+| `usr/share/licenses/ghost-tv/` | `LICENSE`, `THIRD_PARTY_NOTICES.md` (`scripts/notices`; Settings › About reads it here), the runtime's licences and manifest, Node's and QuickJS-NG's licences |
+
+`AppRun` (`scripts/appimage/AppRun`) points the app at the bundled worker, Node, yt-dlp and
+Streamlink through `GHOST_TV_WORKER`, `PATH`, `GHOST_TV_YTDLP` and `GHOST_TV_STREAMLINK`; a value
+already set wins, except one the previous AppImage set before an update's Restart (it points into
+that image's mount). `GHOST_TV_LIBMPV_DIR` puts your own libmpv and FFmpeg first (the LGPL
+replacement path; `--appimage-extract` works too). There's no update information (zsync): the
+app's updater replaces the whole AppImage from the signed feed. `ghost-tv --version` prints the
+version and channel without opening a window.
+
+The AppStream id is `dev.quietghost.ghost_tv` (reverse-DNS, as AppStream asks), while the desktop
+entry stays `ghost-tv.desktop`, matching the window's app id so desktops show the right icon.
+
+**Pinned downloads:** Node, yt-dlp (and its source), Streamlink, QuickJS-NG, appimagetool and the
+AppImage runtime are pinned with their SHA-256 in `scripts/appimage/pins.txt`; how to update one is
+at its top. Until the signed tools list (DEV-841) updates yt-dlp and Streamlink between releases,
+a yt-dlp fix reaches users only with a new release.
+
+### What the AppImage needs from the system
+
+Following the AppImage excludelist and DEV-840's notes (`smoke.sh` checks this list):
+
+- **Always from the system** (the excludelist): glibc, `libstdc++`, `libgcc_s`, `libz`, `libEGL`,
+  `libgbm`, `libdrm`, `libasound`, `libwayland-client`/`-cursor`/`-egl`, `libfontconfig`.
+- **Also from the system** (not on the excludelist, but every desktop has them and bundling would
+  break them): `libxkbcommon` (every Wayland or X desktop), `libpulse` (also on PipeWire systems,
+  through pipewire-pulse), `libpipewire-0.3` (it loads the system's plugins and must match its
+  daemon), `libgnutls` (FFmpeg's `https`; a bundled one would read the wrong system paths).
+- **The system's if it has one, else bundled:** `libva`, `libva-drm`, `libva-wayland`. The system's
+  matches its VA-API drivers; a bundled libva older than the drivers can't load them. Without a
+  system libva there are no drivers anyway, and the bundled 2.13 (what FFmpeg and libmpv were
+  built against) only lets libmpv load; decoding is in software then.
+- Never bundled: VA-API drivers, `libcuda`/NVDEC (FFmpeg loads them from the system at run time).
+
+A system without `libpipewire-0.3` (some older or minimal installs) can't start the AppImage; the
+fix is installing PipeWire's client library (`libpipewire-0.3-0` on Debian and Ubuntu).
+
+**Size (a 0.0.1 build, 2026-12-01):** 159 MB (squashfs, zstd level 19), 466 MB unpacked:
+Streamlink 122 MB, Node 122 MB, yt-dlp 95 MB, the app 47 MB, the worker 42 MB, libmpv and FFmpeg
+37 MB, QuickJS-NG 2.5 MB. Node and the worker become one Bun binary with P8.
+
+## How updates work
+
+A shipped build (a release build without `GHOST_TV_CHANNEL`) checks 10 seconds after it starts
+and then every 6 hours, while Settings › General › "Check for updates" is on (the default). It
+reads
+
+```text
+https://github.com/quiet-ghost/ghost-tv/releases/latest/download/stable.json
+https://github.com/quiet-ghost/ghost-tv/releases/latest/download/stable.json.minisig
+```
+
+`releases/latest` is the newest release that isn't a prerelease. The owner and the repository's
+name are built into the app, so re-creating the repository public (DEV-819) under the same
+`quiet-ghost/ghost-tv` keeps every installed copy working.
+
+The app refuses the feed unless its minisign signature verifies against one of the two public
+keys built into it, and refuses a download unless its size and SHA-256 match the signed feed.
+Versions only go forward. Then:
+
+- **"Update ghost-tv automatically" off** (the default): the app says the update is available.
+  Its Update button downloads, checks and replaces the app in place, then offers Restart.
+- **On**: it downloads, checks and replaces the app in the background; the new version runs from
+  the next start, or at once with Restart.
+- **Linux**: the AppImage at `$APPIMAGE` is replaced by one `rename(2)`; the old file stays as
+  `<name>.previous` until the new version has been up for 10 seconds. If the new version's first
+  start never gets that far, the next launch puts the old file back and starts it.
+- **Windows**: the new install folder is unpacked beside `%LOCALAPPDATA%\Programs\ghost-tv`, and
+  the folders swap once the app has exited; the old folder is kept until the new version has been
+  up for 10 seconds, with the same roll-back.
+- A cargo build, Flatpak, Snap or a folder the app can't write only shows "available" with the
+  release page.
+
+Debug builds, headless runs, smoke runs and tests never check, unless a debug build is given a test
+feed (`GHOST_TV_UPDATE_FEED`, below).
+
+## The feed
+
+Each release attaches `stable.json` (schema 1) and its signature `stable.json.minisig`:
+
+```json
+{
+  "schema": 1,
+  "app": "ghost-tv",
+  "channel": "stable",
+  "version": "0.1.1",
+  "notes_url": "https://github.com/quiet-ghost/ghost-tv/releases/tag/v0.1.1",
+  "targets": {
+    "linux-x86_64": {
+      "url": "https://github.com/quiet-ghost/ghost-tv/releases/download/v0.1.1/ghost-tv-0.1.1-x86_64.AppImage",
+      "size": 104857600,
+      "sha256": "<64 hex digits>",
+      "rollout_percent": 100,
+      "required": false
+    },
+    "windows-x86_64": {
+      "url": "https://github.com/quiet-ghost/ghost-tv/releases/download/v0.1.1/ghost-tv-0.1.1-windows-x86_64.zip",
+      "size": 73400320,
+      "sha256": "<64 hex digits>",
+      "rollout_percent": 100
+    }
+  }
+}
+```
+
+- `version` is semver, with or without a `v`. An install updates only to a newer one.
+- A target's name is `<os>-<arch>` as Rust names them (`linux-x86_64`, `linux-aarch64`,
+  `windows-x86_64`). Every URL must be `https://`.
+- `size` (1 byte to 2 GiB) and `sha256` (lowercase or uppercase hex) are the file's exact length
+  and hash.
+- `rollout_percent` (0–100) offers the release to that share of installs. Each install picks a
+  bucket 0–99 once, so raising the share only adds installs.
+- `required: true` offers it to every install whatever the rollout. Use it, with a newer
+  version, to pull everyone off a bad release; there are no downgrades.
+- Unknown fields are ignored, so later releases can add some. Changing what a field means needs
+  `schema: 2`, which older installs refuse (they keep running and stop updating).
+- The **Linux** target is the AppImage itself.
+- The **Windows** target is a zip of the install folder's contents, `ghost-tv.exe` at the
+  zip's top (not inside a folder). Entries may not leave the folder (`..`, absolute paths) or be
+  links. It's unpacked whole and replaces the whole folder, so it must hold everything the app
+  needs (libmpv, the worker, the tools that ship in it).
+
+The release workflow writes it (`scripts/release/feed.ts`), one target per platform the release
+ships, every one at `rollout_percent: 100`, and signs the file exactly as uploaded:
+
+```sh
+minisign -S -s ghost-tv-update.key -m stable.json -t "ghost-tv 0.1.1 stable"
+```
+
+minisign's default (prehashed) signatures, as the app refuses legacy ones (`-l`). Before
+publishing, the workflow checks the signature against `GHOST_TV_UPDATE_PUBKEY`, the key built
+into the app: a signing key that doesn't match stops the release. The site's `release.json` is
+written from the same feed (`scripts/release/site.ts`), so the download page and the updater offer
+the same files and checksums.
+
+**A release build sets no `GHOST_TV_CHANNEL`**: the updater runs only in a build without one. A
+test or dry run without the update keys sets the channel to its kind, which lets it build without
+them and keeps its updater off.
+
+## Update signing keys
+
+Two minisign key pairs: the **current** key signs every release, and the **spare** waits offline.
+Both public keys are built into every release, so if the current secret key leaks, a release signed
+with the spare can carry a new pair of keys to every install.
+
+### Making them (once, on a trusted machine)
+
+```sh
+minisign -G -p ghost-tv-update.pub -s ghost-tv-update.key              # the current key
+minisign -G -p ghost-tv-update-spare.pub -s ghost-tv-update-spare.key  # the spare
+```
+
+Each asks for a passphrase that encrypts its secret key. Use a long, different one for each.
+
+### Where they go
+
+| What | Where |
+| --- | --- |
+| Current secret key (the whole `ghost-tv-update.key` file) | GitHub Actions secret `MINISIGN_SECRET_KEY` in the repository's `release` environment, which only runs for tags on `master` |
+| Its passphrase | Secret `MINISIGN_PASSWORD` in the same environment |
+| Spare secret key and its passphrase | **Offline only**: the owner's password manager, plus a paper copy. Never in GitHub, never on a build machine |
+| Current public key (the `RW…` line of `ghost-tv-update.pub`) | GitHub Actions variable `GHOST_TV_UPDATE_PUBKEY` |
+| Spare public key (the `RW…` line of `ghost-tv-update-spare.pub`) | GitHub Actions variable `GHOST_TV_UPDATE_PUBKEY_SPARE` |
+
+Public keys aren't secret, so they're variables, not secrets. Keep a copy of both `.pub` files and
+of the current secret key in the password manager as well, then delete the key files from the
+machine they were made on.
+
+The build reads the public keys at compile time from the environment variables of the same names
+(the bare `RW…` line, or the whole `.pub` file). **A release build without them fails to compile**
+(`apps/desktop/src/shell/update.rs`), unless `GHOST_TV_CHANNEL` is set, which marks a local
+build that never updates (`scripts/dev --release` sets `GHOST_TV_CHANNEL=dev`). A build without
+them carries placeholder keys whose secret keys never existed, so it can never install an update.
+
+### If the current key leaks
+
+1. Make a new pair (`minisign -G`) to become the next current key, and a new spare.
+2. Sign the next release's `stable.json` with the **spare** secret key (offline), with the
+   build carrying the new current and new spare public keys.
+3. After that release, put the new current secret key in the `release` environment and the new
+   public keys in the variables. Installs that took the rotation release trust only the new keys.
+
+## What the owner sets up
+
+Once, in the repository's settings on GitHub:
+
+1. **Settings › General › Pull Requests:** allow **squash merging** and turn off merge commits, so
+   each pull request's title is its one commit on master.
+2. **Settings › Actions › General › Workflow permissions:** turn on **"Allow GitHub Actions to
+   create and approve pull requests"**, or release-please can't open its pull request.
+3. **Settings › Environments › New environment `release`:**
+   - *Deployment branches and tags:* "Selected branches and tags", with the tag rule `v*`, so only
+     tag runs can use its secrets. (Add yourself as a required reviewer if each release should
+     wait for your approval before it signs and publishes.)
+   - *Environment secrets:*
+
+     | Secret | What |
+     | --- | --- |
+     | `MINISIGN_SECRET_KEY` | the whole current secret key file (`ghost-tv-update.key`, both lines) |
+     | `MINISIGN_PASSWORD` | its passphrase |
+     | `SENTRY_AUTH_TOKEN` | a Sentry organization auth token (Settings › Auth Tokens; its `org:ci` scope covers releases and debug files) |
+
+4. **Settings › Secrets and variables › Actions › Variables** (repository variables, so dry runs
+   build the same app):
+
+   | Variable | What |
+   | --- | --- |
+   | `GHOST_TV_UPDATE_PUBKEY` | the current public key, the `RW…` line of `ghost-tv-update.pub` |
+   | `GHOST_TV_UPDATE_PUBKEY_SPARE` | the spare's public key, the `RW…` line of `ghost-tv-update-spare.pub` |
+   | `GHOST_TV_SENTRY_DSN_APP` | the DSN of the Sentry project `ghost-tv-app` (DEV-854) |
+   | `GHOST_TV_SENTRY_DSN_WORKER` | the DSN of `ghost-tv-worker` |
+   | `SENTRY_ORG` | the Sentry organization's slug |
+   | `SENTRY_PROJECT_APP` | `ghost-tv-app` (where the Rust debug info goes) |
+   | `SENTRY_PROJECT_WORKER` | `ghost-tv-worker` (the Sentry release is created there too) |
+
+   A release run stops before building if a `GHOST_TV_*` variable is missing (a release build
+   can't compile without the update keys, DEV-824); without the Sentry ones it publishes and warns
+   that no debug info was uploaded.
+
+The keys themselves: [Update signing keys](#update-signing-keys).
+
+## Windows
+
+The workflow has a skipped placeholder job, `windows`. When the Windows app builds (DEV-806):
+
+- build the per-user installer (DEV-836) and the update zip (the install folder's contents,
+  `ghost-tv.exe` at its top, with `THIRD_PARTY_NOTICES.md` beside it for Settings › About) on
+  `windows-latest` from runtime.yml's `runtime-windows-x64` package (link with `-L native=<package>/lib`; ship `bin/libmpv-2.dll`,
+  `av*.dll`, `sw*.dll`; `docs/runtime-builds.md`), with the same `GHOST_TV_*` settings, and the
+  tools' Windows builds: yt-dlp's `yt-dlp_win.zip`, Streamlink's portable zip without `ffmpeg\`,
+  `qjs.exe`, and the worker (a compiled sidecar once P8 is done, else Node for Windows);
+- sign it as DEV-835/DEV-850 decide (unsigned for 0.1.0);
+- upload the installer, the zip and the PDBs (DEV-838) as a `windows` artifact;
+- in `publish`: download it, add `--target windows-x86_64=<zip>` to `feed.ts`, attach the
+  installer and the zip and list them in `SHA256SUMS`; in `sentry`: upload the PDBs; in `smoke`: add a `windows-latest` leg;
+- the site's hero line already says "for Linux and Windows"; until Windows ships, `site.js` should
+  name only the platforms `release.json` lists.
+
+## Checking the updater by hand
+
+A debug build checks a local feed when `GHOST_TV_UPDATE_FEED` names one (loopback `http://` is
+allowed only there):
+
+```sh
+# A throwaway key pair, with no passphrase (-W): never a release key.
+minisign -G -W -p /tmp/t.pub -s /tmp/t.key
+# Build with it, and pretend to be an AppImage in a scratch folder.
+cp target/debug/ghost-tv /tmp/upd/ghost-tv.AppImage
+GHOST_TV_UPDATE_PUBKEY="$(tail -1 /tmp/t.pub)" GHOST_TV_UPDATE_PUBKEY_SPARE="$(tail -1 /tmp/t.pub)" cargo build -p ghost-tv
+# Serve /tmp/feed/stable.json (version above the app's, a linux-x86_64 target pointing at
+# http://127.0.0.1:8000/new.AppImage with its size and sha256) and its signature:
+minisign -S -s /tmp/t.key -m /tmp/feed/stable.json && (cd /tmp/feed && python3 -m http.server 8000)
+APPIMAGE=/tmp/upd/ghost-tv.AppImage GHOST_TV_UPDATE_FEED=http://127.0.0.1:8000/stable.json target/debug/ghost-tv
+```
+
+The notice appears about 10 seconds after the window. `cargo test -p ghost-update` covers the same
+path end to end against a loopback server (`crates/ghost-update/tests/loopback.rs`).
+
+## Checking the Windows updater
+
+The folder swap is unit-tested on Linux and compiled and tested on Windows CI, but only a real
+Windows machine shows how the exiting app and virus scanners hold files. Once DEV-836's installer
+exists, on a Windows 10 and a Windows 11 machine:
+
+1. Install version N per-user (`%LOCALAPPDATA%\Programs\ghost-tv`). Publish N+1 to a test feed
+   (or a draft release with a debug build and `GHOST_TV_UPDATE_FEED`).
+2. Off (default): the notice says N+1 is available. Update: progress, then "ready". In Explorer,
+   `.ghost-tv.staged` sits beside the install folder; the install is untouched.
+3. Restart: the window closes and N+1 opens within a few seconds. `.ghost-tv.updates\apply.log`
+   says "is in place". `.ghost-tv.old-<pid>` exists until N+1 has been up 10 seconds, then is gone.
+4. Quit instead of Restart (with the update ready): the next start is N+1.
+5. Turn on "Update ghost-tv automatically", publish N+2: it downloads without asking and shows
+   Restart.
+6. Hold a file open in the install folder (`notepad` on a `.txt` in it) and Restart: the log shows
+   the swap retrying; close Notepad within two minutes and it completes. Hold it past two minutes:
+   the log says the install is unchanged, N+1 still starts as before, and the next start says why.
+7. Roll-back: publish a build that exits before its window shows (a test-only build), update to
+   it, launch twice: the second launch puts N back, starts it, and N says the update didn't start.
+8. A copy outside `%LOCALAPPDATA%` (an unzipped folder elsewhere) only links the release page.
+9. SmartScreen or Defender prompts on the helper (`ghost-tv-update-<pid>.exe`, a copy of the new
+   `ghost-tv.exe`): note them for DEV-835's signing decision.
+
+## CI cost
+
+The repository is private, so Actions minutes count (Linux 1×, Windows 2×).
+
+- **Release PR** and **PR title**: about a minute each per run (GitHub rounds each job up to a
+  minute).
+- **Release**, Linux only: about 27 billed minutes a run (measured 2026-12-02 on a dry run and a
+  test tag): the build job takes 21–23 minutes, 15 of them the app's release build in the
+  container (no Rust cache, to keep the repository's 10 GB cache for CI); the two smoke jobs about a
+  minute each; the feed and release under a minute. The runtime comes from runtime.yml's cache; a
+  cache miss adds its build (about 25 minutes).
+- A pull request that changes `scripts/appimage/`, `scripts/release/` or `release.yml` runs the
+  same dry run, about 27 minutes again per push.

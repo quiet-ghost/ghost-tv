@@ -1,0 +1,200 @@
+#!/usr/bin/env bash
+# Run the development build of ghost-tv.
+#
+#   scripts/dev                 build what changed (worker, app) and run the debug build
+#   scripts/dev --release       the same with optimisations (smoother video, slower to build)
+#   scripts/dev --watch         rebuild and restart whenever apps/, crates/, modules/, sidecars/ sources or assets change
+#   scripts/dev --stream        also build the streamer tools' service (sidecars/, Bun) whatever the settings say
+#   scripts/dev --viewer        build without the streamer tools (--no-default-features), as v0.1.0 ships
+#   scripts/dev -- --scene grid any arguments after -- go to the app
+#
+# Builds are labelled "dev" in the window's corner either way. With streamer tools on (Settings ›
+# General, saved in ghost-tv's settings.json) or --stream, the Bun service is built too, and the app
+# starts it from sidecars/build/service.
+set -euo pipefail
+
+root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+cd "$root"
+
+release=0
+watch=0
+stream=0
+viewer=0
+args=()
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --release) release=1 ;;
+    --watch) watch=1 ;;
+    --stream) stream=1 ;;
+    --viewer) viewer=1 ;;
+    -h|--help) sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    --) shift; args=("$@"); break ;;
+    *) echo "dev: unknown option $1 (see scripts/dev --help)" >&2; exit 2 ;;
+  esac
+  shift
+done
+if [[ $viewer == 1 && $stream == 1 ]]; then
+  echo "dev: --viewer builds without the streamer tools, so --stream has nothing to run." >&2
+  exit 2
+fi
+
+need() {
+  command -v "$1" >/dev/null 2>&1 || { echo "dev: $1 isn't installed. $2" >&2; exit 1; }
+}
+need cargo "Install Rust with rustup (rust-toolchain.toml picks the version)."
+need node "Install Node.js 22.18 or newer."
+need npm "Install npm with Node.js."
+command -v yt-dlp >/dev/null 2>&1 || [[ -n "${GHOST_TV_YTDLP:-}" ]] \
+  || echo "dev: yt-dlp isn't installed, so videos won't play (pacman -S yt-dlp)." >&2
+[[ -e /usr/lib/libmpv.so ]] || ldconfig -p 2>/dev/null | grep -q libmpv.so \
+  || { echo "dev: libmpv isn't installed (pacman -S mpv)." >&2; exit 1; }
+# yt-dlp's JavaScript runtime for YouTube's challenges on its fallback path: the app prefers `deno`
+# on PATH, then QuickJS-NG (GHOST_TV_QJS). Without deno, fetch a pinned qjs once into target/ and
+# check its sha256 (the release asset's digest). Anything else just warns: the fast path needs none.
+qjs_version=v0.18.0
+qjs_sha256=85ded23b9fabe8c1644fc40a8d2bbdd71157affcbd807359c618cc717ee24d7d # qjs-linux-x86_64
+fetch_qjs() {
+  local dir="$root/target/dev-tools" file="$root/target/dev-tools/qjs-$qjs_version"
+  if [[ ! -x "$file" ]]; then
+    command -v curl >/dev/null 2>&1 || return 1
+    echo "dev: fetching QuickJS-NG $qjs_version for yt-dlp (no deno on PATH)…"
+    mkdir -p "$dir"
+    curl -fsSL --retry 2 -o "$file.part" \
+      "https://github.com/quickjs-ng/quickjs/releases/download/$qjs_version/qjs-linux-x86_64" || { rm -f "$file.part"; return 1; }
+    if ! echo "$qjs_sha256  $file.part" | sha256sum --check --status; then
+      rm -f "$file.part"
+      echo "dev: QuickJS-NG's download doesn't match its pinned sha256; not using it." >&2
+      return 1
+    fi
+    chmod +x "$file.part" && mv "$file.part" "$file"
+  fi
+  export GHOST_TV_QJS="$file"
+}
+if [[ -z "${GHOST_TV_QJS:-}" ]] && ! command -v deno >/dev/null 2>&1; then
+  if [[ "$(uname -sm)" == "Linux x86_64" ]]; then
+    fetch_qjs || echo "dev: no JavaScript runtime for yt-dlp, so videos that need its fallback won't resolve (install deno, or set GHOST_TV_QJS)." >&2
+  else
+    echo "dev: no deno on PATH; set GHOST_TV_QJS to a QuickJS-NG qjs so videos that need yt-dlp's fallback resolve." >&2
+  fi
+fi
+
+command -v streamlink >/dev/null 2>&1 || [[ -n "${GHOST_TV_STREAMLINK:-}" ]] \
+  || echo "dev: streamlink isn't installed, so Twitch streams won't play (pacman -S streamlink)." >&2
+
+# An override of the built-in Twitch client id (TWITCH_CLIENT_ID) and the Sentry DSNs for crash reports (SENTRY_DSN_APP,
+# SENTRY_DSN_WORKER) come from env files git ignores. Worktrees have no .env of their own, so these
+# are read in order, and the first file to set a variable wins:
+#   1. .env in this checkout (worktree or main)
+#   2. .env in the main checkout, found through git's common dir, so every worktree shares it
+#   3. ${XDG_CONFIG_HOME:-~/.config}/ghost-tv/dev.env, for values kept outside any checkout
+# Only TWITCH_* and SENTRY_DSN_* lines are read, as plain KEY=value (never run as shell), values
+# are never printed, and a variable already set in the environment wins over all of them.
+load_env_file() {
+  local file=$1 line key value
+  [[ -f "$file" ]] || return 0
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    [[ $line =~ ^((TWITCH|SENTRY_DSN)_[A-Z0-9_]+)=(.*)$ ]] || continue
+    key=${BASH_REMATCH[1]}
+    value=${BASH_REMATCH[3]%$'\r'}
+    if [[ $value =~ ^\"(.*)\"$ || $value =~ ^\'(.*)\'$ ]]; then
+      value=${BASH_REMATCH[1]}
+    fi
+    [[ -n "${!key:-}" ]] || export "$key=$value"
+  done < "$file"
+}
+load_env_file .env
+common_dir=$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null || true)
+if [[ -n "$common_dir" ]]; then
+  main_checkout=$(dirname "$common_dir")
+  [[ "$main_checkout" -ef . ]] || load_env_file "$main_checkout/.env"
+fi
+load_env_file "${XDG_CONFIG_HOME:-$HOME/.config}/ghost-tv/dev.env"
+unset common_dir main_checkout
+
+if [[ $watch == 1 ]]; then
+  need inotifywait "Install inotify-tools for --watch."
+fi
+
+# The YouTube.js worker: install packages when the lockfile changed, build when a source did.
+build_worker() {
+  if [[ ! -d node_modules ]] || [[ package-lock.json -nt node_modules/.package-lock.json ]]; then
+    echo "dev: installing worker packages…"
+    npm ci --no-audit --no-fund
+  fi
+  if [[ ! -f sidecars/youtube-worker/dist/main.js ]] \
+    || [[ -n "$(find sidecars/youtube-worker/src sidecars/youtube-worker/build.ts sidecars/youtube-worker/tsconfig.json sidecars/youtube-worker/package.json -newer sidecars/youtube-worker/dist/main.js -print -quit)" ]]; then
+    echo "dev: building the worker…"
+    npm run --silent build
+  fi
+}
+
+# The streamer tools' service (sidecars/: host-service, overlay, packages), on Bun. Built when
+# streamer tools are on in the settings this app reads, or with --stream; a viewer-only install
+# (the default) needs no Bun at all.
+service_bin="$root/sidecars/build/service/ghost-stream-service"
+streamer_tools_on() {
+  local settings="${XDG_CONFIG_HOME:-$HOME/.config}/ghost-tv/settings.json"
+  [[ -f "$settings" ]] || return 1
+  node -e 'const s = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")); process.exit(s.streamer_tools === true ? 0 : 1)' "$settings" 2>/dev/null
+}
+build_stream() {
+  [[ $viewer == 0 ]] || return 0
+  [[ $stream == 1 ]] || streamer_tools_on || return 0
+  need bun "Install Bun 1.4.5 (mise use bun@1.4.5) for the streamer tools, or turn them off in Settings › General."
+  if [[ ! -f sidecars/node_modules/.ghost-tv-installed ]] || [[ sidecars/bun.lock -nt sidecars/node_modules/.ghost-tv-installed ]]; then
+    echo "dev: installing the streamer service's packages…"
+    (cd sidecars && bun install --frozen-lockfile) && touch sidecars/node_modules/.ghost-tv-installed
+  fi
+  if [[ ! -x "$service_bin" ]] || [[ -n "$(find sidecars/host-service sidecars/overlay sidecars/packages sidecars/scripts/build sidecars/package.json \
+      \( -name node_modules -o -name dist \) -prune -o -newer "$service_bin" -print -quit)" ]]; then
+    echo "dev: building the streamer service…"
+    (cd sidecars && bun run --silent build:service)
+  fi
+}
+# The app starts the service from here (a service built earlier also serves streamer tools turned
+# on while the app runs).
+export GHOST_STREAM_SERVICE="$service_bin"
+
+export GHOST_TV_CHANNEL=dev
+export RUNE_PERF_WARN="${RUNE_PERF_WARN:-1}"
+build_flags=()
+bin=target/debug/ghost-tv
+if [[ $release == 1 ]]; then
+  build_flags=(--release)
+  bin=target/release/ghost-tv
+fi
+# The viewer build: the `streamer-tools` feature off (apps/desktop/Cargo.toml), so no Stream mode,
+# no tray and no Settings › Streamer tools row.
+if [[ $viewer == 1 ]]; then
+  build_flags+=(--no-default-features)
+fi
+
+if [[ $watch == 0 ]]; then
+  build_worker
+  build_stream
+  exec cargo run "${build_flags[@]}" -p ghost-tv -- "${args[@]}"
+fi
+
+pid=""
+stop() {
+  if [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null; then
+    kill "$pid" 2>/dev/null || true
+    wait "$pid" 2>/dev/null || true
+  fi
+  pid=""
+}
+trap 'stop; exit 0' INT TERM
+while true; do
+  stop
+  if build_worker && build_stream && cargo build "${build_flags[@]}" -p ghost-tv; then
+    "$bin" "${args[@]}" &
+    pid=$!
+    echo "dev: running (pid $pid); edit a file to rebuild, Ctrl+C to quit."
+  else
+    echo "dev: the build failed; waiting for a change." >&2
+  fi
+  inotifywait -qq -r -e close_write,create,delete,move \
+    --exclude '(/target/|/node_modules/|/dist/|/build/|/data/|\.swp$|~$)' \
+    apps crates modules sidecars/youtube-worker/src sidecars/host-service sidecars/overlay/src sidecars/packages assets Cargo.toml || true
+  echo "dev: change detected, rebuilding…"
+done

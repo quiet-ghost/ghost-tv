@@ -1,0 +1,62 @@
+{
+  "revision": 0,
+  "preferences": {
+    "version": 1,
+    "appearance": {
+      "theme": {
+        "kind": "dark"
+      },
+      "fontFamily": "Segoe UI",
+      "fontSize": 13,
+      "lineHeight": 1.35,
+      "compact": true,
+      "timestamps": true,
+      "timestampSeconds": false,
+      "clock": "24h",
+      "boldNames": true,
+      "badges": true,
+      "alternatingRows": false,
+      "separators": false,
+      "showDeleted": true,
+      "animatedEmotes": true,
+      "fadeIn": true,
+      "channelTabs": true,
+      "emoteScale": 1
+    },
+    "pauseOnHover": false,
+    "highlightMentions": true,
+    "highlightReplies": true,
+    "highlightFirstMessages": true,
+    "highlightOwnMessages": false,
+    "highlights": [],
+    "ignores": [],
+    "filters": [],
+    "notifications": {
+      "sound": false,
+      "desktop": false,
+      "volume": 0.3
+    },
+    "logging": {
+      "kind": "off",
+      "retentionDays": 7,
+      "limit": "1gb",
+      "channels": {
+        "kind": "all",
+        "except": []
+      }
+    },
+    "recentMessages": true,
+    "favorites": [],
+    "commands": [],
+    "shortcuts": {
+      "search": "Ctrl+F",
+      "mentions": "Alt+M",
+      "newTab": "Ctrl+Alt+T",
+      "splitRight": "Ctrl+Alt+H",
+      "splitDown": "Ctrl+Alt+V",
+      "nextPane": "Ctrl+Alt+ArrowRight",
+      "previousPane": "Ctrl+Alt+ArrowLeft",
+      "settings": "Ctrl+Alt+S"
+    }
+  }
+}

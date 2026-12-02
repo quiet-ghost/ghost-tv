@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+# Renders every scene with a base build and this tree's, and reports pixel differences.
+# Options: see scripts/snap-diff.ts (the logic is there, so it runs the same on every platform).
+set -euo pipefail
+exec node "$(dirname "${BASH_SOURCE[0]}")/snap-diff.ts" "$@"

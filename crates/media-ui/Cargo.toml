@@ -1,0 +1,16 @@
+[package]
+name = "media-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+rune = { workspace = true }
+rune-kit = { workspace = true }
+ghost-kernel = { path = "../ghost-kernel" }
+ghost-ui = { path = "../ghost-ui" }
+ghost-images = { path = "../ghost-images" }
+media-core = { path = "../media-core" }
+
+[lints]
+workspace = true

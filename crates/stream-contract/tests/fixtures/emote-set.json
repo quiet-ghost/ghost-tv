@@ -1,0 +1,168 @@
+{
+  "channelId": "1001",
+  "emotes": [
+    {
+      "name": "Kappa",
+      "provider": "twitch",
+      "scope": "user",
+      "group": "Twitch",
+      "images": {
+        "small": "https://static-cdn.jtvnw.net/emoticons/v2/kappa/static/dark/1.0",
+        "large": "https://static-cdn.jtvnw.net/emoticons/v2/kappa/static/dark/2.0",
+        "still": "https://static-cdn.jtvnw.net/emoticons/v2/kappa/static/dark/1.0",
+        "largeStill": "https://static-cdn.jtvnw.net/emoticons/v2/kappa/static/dark/2.0"
+      },
+      "animated": false,
+      "zeroWidth": false,
+      "listed": true
+    },
+    {
+      "name": "memberaHype",
+      "provider": "twitch",
+      "scope": "user",
+      "group": "MemberA",
+      "images": {
+        "small": "https://static-cdn.jtvnw.net/emoticons/v2/memberahype/animated/dark/1.0",
+        "large": "https://static-cdn.jtvnw.net/emoticons/v2/memberahype/animated/dark/2.0",
+        "still": "https://static-cdn.jtvnw.net/emoticons/v2/memberahype/static/dark/1.0",
+        "largeStill": "https://static-cdn.jtvnw.net/emoticons/v2/memberahype/static/dark/2.0"
+      },
+      "animated": true,
+      "zeroWidth": false,
+      "listed": true
+    },
+    {
+      "name": "EZ",
+      "provider": "7tv",
+      "scope": "global",
+      "group": "Global",
+      "images": {
+        "small": "https://cdn.7tv.app/emote/ez/1x_static.webp",
+        "large": "https://cdn.7tv.app/emote/ez/2x_static.webp",
+        "still": "https://cdn.7tv.app/emote/ez/1x_static.webp",
+        "largeStill": "https://cdn.7tv.app/emote/ez/2x_static.webp"
+      },
+      "animated": false,
+      "zeroWidth": false,
+      "listed": true
+    },
+    {
+      "name": "catJAM",
+      "provider": "7tv",
+      "scope": "channel",
+      "group": "Channel",
+      "images": {
+        "small": "https://cdn.7tv.app/emote/catjam/1x.webp",
+        "large": "https://cdn.7tv.app/emote/catjam/2x.webp",
+        "still": "https://cdn.7tv.app/emote/catjam/1x_static.webp",
+        "largeStill": "https://cdn.7tv.app/emote/catjam/2x_static.webp"
+      },
+      "animated": true,
+      "zeroWidth": false,
+      "listed": true
+    },
+    {
+      "name": "RainTime",
+      "provider": "7tv",
+      "scope": "channel",
+      "group": "Channel",
+      "images": {
+        "small": "https://cdn.7tv.app/emote/raintime/1x_static.webp",
+        "large": "https://cdn.7tv.app/emote/raintime/2x_static.webp",
+        "still": "https://cdn.7tv.app/emote/raintime/1x_static.webp",
+        "largeStill": "https://cdn.7tv.app/emote/raintime/2x_static.webp"
+      },
+      "animated": false,
+      "zeroWidth": true,
+      "listed": true
+    },
+    {
+      "name": "monkaS",
+      "provider": "bttv",
+      "scope": "global",
+      "group": "Global",
+      "images": {
+        "small": "https://cdn.betterttv.net/emote/monkas/1x.png",
+        "large": "https://cdn.betterttv.net/emote/monkas/2x.png",
+        "still": "https://cdn.betterttv.net/emote/monkas/1x.png",
+        "largeStill": "https://cdn.betterttv.net/emote/monkas/2x.png"
+      },
+      "animated": false,
+      "zeroWidth": false,
+      "listed": true
+    },
+    {
+      "name": "LULW",
+      "provider": "ffz",
+      "scope": "channel",
+      "group": "Channel",
+      "images": {
+        "small": "https://cdn.frankerfacez.com/emote/lulw/1",
+        "large": "https://cdn.frankerfacez.com/emote/lulw/2",
+        "still": "https://cdn.frankerfacez.com/emote/lulw/1",
+        "largeStill": "https://cdn.frankerfacez.com/emote/lulw/2"
+      },
+      "animated": false,
+      "zeroWidth": false,
+      "listed": true
+    }
+  ],
+  "providers": [
+    {
+      "provider": "twitch",
+      "scope": "user",
+      "state": {
+        "kind": "ready",
+        "count": 2
+      }
+    },
+    {
+      "provider": "7tv",
+      "scope": "global",
+      "state": {
+        "kind": "ready",
+        "count": 1
+      }
+    },
+    {
+      "provider": "7tv",
+      "scope": "channel",
+      "state": {
+        "kind": "ready",
+        "count": 2
+      }
+    },
+    {
+      "provider": "bttv",
+      "scope": "global",
+      "state": {
+        "kind": "ready",
+        "count": 1
+      }
+    },
+    {
+      "provider": "bttv",
+      "scope": "channel",
+      "state": {
+        "kind": "unavailable",
+        "message": "Emote metadata could not be loaded or validated. Chat stays readable; retry the provider refresh later."
+      }
+    },
+    {
+      "provider": "ffz",
+      "scope": "global",
+      "state": {
+        "kind": "ready",
+        "count": 0
+      }
+    },
+    {
+      "provider": "ffz",
+      "scope": "channel",
+      "state": {
+        "kind": "ready",
+        "count": 1
+      }
+    }
+  ]
+}

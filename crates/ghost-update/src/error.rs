@@ -1,0 +1,87 @@
+//! Messages complete "Couldn't update: …"; the app adds that the running version still works.
+
+use std::fmt;
+use std::path::PathBuf;
+
+use crate::feed::FeedError;
+use crate::keys::{KeyError, SignatureError};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fetch {
+    Feed,
+    Signature,
+    Download,
+}
+
+impl Fetch {
+    fn what(self) -> &'static str {
+        match self {
+            Fetch::Feed => "the update feed",
+            Fetch::Signature => "the update feed's signature",
+            Fetch::Download => "the update",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum UpdateError {
+    Network { fetch: Fetch, detail: String },
+    Status { fetch: Fetch, status: u16 },
+    TooLarge { fetch: Fetch, limit: u64 },
+    InsecureUrl { url: String },
+    Feed(FeedError),
+    Signature(SignatureError),
+    Keys(KeyError),
+    Size { expected: u64, actual: u64 },
+    Hash,
+    Archive { detail: String },
+    Io { action: &'static str, path: PathBuf, detail: String },
+    NothingToInstall,
+}
+
+impl UpdateError {
+    pub fn io(action: &'static str, path: impl Into<PathBuf>, error: &std::io::Error) -> Self {
+        UpdateError::Io { action, path: path.into(), detail: error.to_string() }
+    }
+}
+
+impl fmt::Display for UpdateError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            UpdateError::Network { fetch, detail } => write!(f, "{} couldn't be downloaded ({detail})", fetch.what()),
+            UpdateError::Status { fetch, status } => write!(f, "{} couldn't be downloaded (HTTP {status})", fetch.what()),
+            UpdateError::TooLarge { fetch, limit } => write!(f, "{} is larger than expected (over {limit} bytes)", fetch.what()),
+            UpdateError::InsecureUrl { url } => write!(f, "{url} isn't an HTTPS address, so ghost-tv won't download from it"),
+            UpdateError::Feed(e) => write!(f, "the update feed isn't valid ({e})"),
+            UpdateError::Signature(e) => write!(f, "{e}"),
+            UpdateError::Keys(e) => write!(f, "{e}"),
+            UpdateError::Size { expected, actual } => {
+                write!(f, "the download is {actual} bytes, but the signed feed says {expected}, so it was discarded")
+            }
+            UpdateError::Hash => write!(f, "the download's SHA-256 doesn't match the signed feed, so it was discarded"),
+            UpdateError::Archive { detail } => write!(f, "the update archive can't be unpacked ({detail})"),
+            UpdateError::Io { action, path, detail } => write!(f, "couldn't {action} {} ({detail})", path.display()),
+            UpdateError::NothingToInstall => write!(f, "there is no update to install"),
+        }
+    }
+}
+
+impl std::error::Error for UpdateError {}
+
+impl From<FeedError> for UpdateError {
+    fn from(e: FeedError) -> Self {
+        UpdateError::Feed(e)
+    }
+}
+
+impl From<SignatureError> for UpdateError {
+    fn from(e: SignatureError) -> Self {
+        UpdateError::Signature(e)
+    }
+}
+
+impl From<KeyError> for UpdateError {
+    fn from(e: KeyError) -> Self {
+        UpdateError::Keys(e)
+    }
+}

@@ -1,0 +1,32 @@
+//! One module per sidebar page: its state, the calls it makes, how results apply, and its view.
+
+pub mod ante;
+pub mod calls;
+pub mod chat;
+pub mod giveaways;
+pub mod home;
+pub mod home_dashboard;
+pub mod home_layout;
+pub mod home_live;
+pub mod home_quick;
+pub mod home_switcher;
+pub mod hunts;
+pub mod imports;
+pub mod members;
+pub mod moderation;
+pub mod obs;
+pub mod panel_automod;
+pub mod panel_goals;
+pub mod panel_modactions;
+pub mod panel_moderation;
+pub mod panel_mods;
+pub mod panel_preview;
+pub mod panel_rewards;
+pub mod panel_stats;
+pub mod panel_unban;
+pub mod panel_whispers;
+pub mod picker;
+pub mod reports;
+pub mod wallet;
+pub mod widgets;
+pub mod workspaces;

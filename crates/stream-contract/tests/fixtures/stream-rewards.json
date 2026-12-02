@@ -1,0 +1,68 @@
+{
+  "rewards": [
+    {
+      "id": "6f1d0c52-0001-4d1a-9b7e-000000000002",
+      "title": "Hydrate",
+      "prompt": "",
+      "cost": 500,
+      "backgroundColor": "#31748F",
+      "enabled": true,
+      "paused": false,
+      "inStock": true,
+      "userInputRequired": false,
+      "maxPerStream": null,
+      "maxPerUserPerStream": null,
+      "globalCooldownSeconds": 300,
+      "skipQueue": false,
+      "manageable": true
+    },
+    {
+      "id": "6f1d0c52-0001-4d1a-9b7e-000000000003",
+      "title": "Song request",
+      "prompt": "",
+      "cost": 2500,
+      "backgroundColor": "#C4A7E7",
+      "enabled": true,
+      "paused": true,
+      "inStock": true,
+      "userInputRequired": true,
+      "maxPerStream": null,
+      "maxPerUserPerStream": null,
+      "globalCooldownSeconds": null,
+      "skipQueue": false,
+      "manageable": true
+    },
+    {
+      "id": "6f1d0c52-0001-4d1a-9b7e-000000000001",
+      "title": "Pick the next slot",
+      "prompt": "Name a slot from tonight's hunt",
+      "cost": 5000,
+      "backgroundColor": "#9147FF",
+      "enabled": true,
+      "paused": false,
+      "inStock": true,
+      "userInputRequired": true,
+      "maxPerStream": null,
+      "maxPerUserPerStream": 1,
+      "globalCooldownSeconds": null,
+      "skipQueue": false,
+      "manageable": true
+    },
+    {
+      "id": "6f1d0c52-0001-4d1a-9b7e-000000000009",
+      "title": "Highlight my message",
+      "prompt": "",
+      "cost": 100,
+      "backgroundColor": "#EBBCBA",
+      "enabled": true,
+      "paused": false,
+      "inStock": true,
+      "userInputRequired": true,
+      "maxPerStream": null,
+      "maxPerUserPerStream": null,
+      "globalCooldownSeconds": null,
+      "skipQueue": false,
+      "manageable": false
+    }
+  ]
+}

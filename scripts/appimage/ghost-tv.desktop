@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=ghost-tv
+GenericName=Video Player
+Comment=YouTube and Twitch in one fast desktop app
+Exec=ghost-tv
+Icon=ghost-tv
+Terminal=false
+Categories=AudioVideo;Video;Player;TV;
+Keywords=YouTube;Twitch;video;stream;live;
+StartupWMClass=ghost-tv

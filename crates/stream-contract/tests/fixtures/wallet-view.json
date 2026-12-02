@@ -1,0 +1,116 @@
+{
+  "period": "2026-11-06 – 2026-11-10",
+  "combined": {
+    "kind": "ready",
+    "headline": {
+      "label": "Gaming + cash rewards",
+      "amount": "$21.25",
+      "tone": "profit"
+    },
+    "totals": {
+      "deposits": "$50.00",
+      "withdrawals": "$0.00",
+      "rewards": "$1.25",
+      "gamingPnl": "$20.00",
+      "gamingTone": "profit",
+      "rewardsInclusive": "$21.25",
+      "netFunding": "$50.00",
+      "balanceResult": null,
+      "difference": null
+    }
+  },
+  "native": [
+    {
+      "currency": "$ USD",
+      "totals": {
+        "deposits": "$50.00",
+        "withdrawals": "$0.00",
+        "rewards": "$1.25",
+        "gamingPnl": "$20.00",
+        "gamingTone": "profit",
+        "rewardsInclusive": "$21.25",
+        "netFunding": "$50.00",
+        "balanceResult": null,
+        "difference": null
+      }
+    }
+  ],
+  "unresolved": 1,
+  "balanceReady": false,
+  "coverage": {
+    "withdrawals": "Imported",
+    "cashRewards": true
+  },
+  "settings": {
+    "withdrawals": {
+      "kind": "imported"
+    },
+    "rewardsAreCash": true,
+    "balances": {
+      "from": "2026-11-06",
+      "to": "2026-11-10",
+      "opening": {
+        "USD": "0"
+      },
+      "closing": {
+        "USD": "71.25"
+      },
+      "completeCoverage": true
+    }
+  },
+  "balanceCurrencies": [
+    "USD"
+  ],
+  "imported": {
+    "deposits": 1,
+    "withdrawals": 1,
+    "rewards": 1
+  },
+  "movements": {
+    "rows": [
+      {
+        "id": "w1",
+        "kind": "withdrawal",
+        "type": "Withdrawal",
+        "status": "pending",
+        "amount": "$20.00",
+        "currency": "USD",
+        "at": "2026-11-09 21:00:00",
+        "transfer": {
+          "method": "crypto",
+          "external": null
+        },
+        "counted": false
+      },
+      {
+        "id": "r1",
+        "kind": "reward",
+        "type": "Rakeback",
+        "status": "complete",
+        "amount": "$1.25",
+        "currency": "USD",
+        "at": "2026-11-08 12:00:00",
+        "transfer": null,
+        "counted": true
+      },
+      {
+        "id": "d1",
+        "kind": "deposit",
+        "type": "Deposit",
+        "status": "complete",
+        "amount": "$50.00",
+        "currency": "USD",
+        "at": "2026-11-06 18:00:00",
+        "transfer": {
+          "method": "crypto",
+          "external": "0.0005 BTC"
+        },
+        "counted": true
+      }
+    ],
+    "total": 3,
+    "inPeriod": 3,
+    "page": 1,
+    "pageSize": 50
+  }
+}

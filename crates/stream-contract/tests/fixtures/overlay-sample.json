@@ -1,0 +1,135 @@
+{
+  "sample": true,
+  "colors": {
+    "background": "#191724",
+    "panel": "#1f1d2e",
+    "text": "#e0def4",
+    "muted": "#908caa",
+    "accent": "#c4a7e7"
+  },
+  "opacity": 0.96,
+  "textScale": 1,
+  "rowCount": 4,
+  "display": {
+    "kind": "hunt",
+    "title": "Bonus hunt preview",
+    "metrics": [
+      {
+        "label": "Start cost",
+        "value": "$1,000.00"
+      },
+      {
+        "label": "Winnings",
+        "value": "$180.00"
+      },
+      {
+        "label": "Total bonuses",
+        "value": "4"
+      },
+      {
+        "label": "Remaining bonuses",
+        "value": "3"
+      },
+      {
+        "label": "Run average",
+        "value": "360.00×"
+      },
+      {
+        "label": "Required average",
+        "value": "182.22×"
+      }
+    ],
+    "missingRates": null,
+    "sections": [
+      {
+        "kind": "card",
+        "card": {
+          "label": "Current game",
+          "title": "Sweet Bonanza",
+          "initial": "S",
+          "badge": null,
+          "value": "Opening bonus",
+          "bet": "Bet $1.00 USD",
+          "detail": "Next · The Dog House · $1.50 USD"
+        }
+      },
+      {
+        "kind": "card",
+        "card": {
+          "label": "Previous win",
+          "title": "Gates of Olympus",
+          "initial": "G",
+          "badge": null,
+          "value": "$180.00 USD · 360.00×",
+          "bet": "Bet $0.50 USD",
+          "detail": null
+        }
+      },
+      {
+        "kind": "pair",
+        "cards": [
+          {
+            "label": "Best win",
+            "title": "Gates of Olympus",
+            "initial": "G",
+            "badge": null,
+            "value": "$180.00 USD",
+            "bet": "Bet $0.50 USD",
+            "detail": null
+          },
+          {
+            "label": "Best multiplier",
+            "title": "Gates of Olympus",
+            "initial": "G",
+            "badge": null,
+            "value": "360.00×",
+            "bet": "Bet $0.50 USD",
+            "detail": null
+          }
+        ]
+      },
+      {
+        "kind": "games",
+        "rows": [
+          {
+            "position": 1,
+            "title": "Gates of Olympus",
+            "badge": null,
+            "bet": "$0.50 USD",
+            "payout": "$180.00 USD",
+            "multiplier": "360.00×",
+            "current": false
+          },
+          {
+            "position": 2,
+            "title": "Sweet Bonanza",
+            "badge": null,
+            "bet": "$1.00 USD",
+            "payout": null,
+            "multiplier": null,
+            "current": true
+          },
+          {
+            "position": 3,
+            "title": "The Dog House",
+            "badge": null,
+            "bet": "$1.50 USD",
+            "payout": null,
+            "multiplier": null,
+            "current": false
+          },
+          {
+            "position": 4,
+            "title": "Big Bass Bonanza",
+            "badge": null,
+            "bet": "$2.00 USD",
+            "payout": null,
+            "multiplier": null,
+            "current": false
+          }
+        ],
+        "footer": "1–4 of 4 bonuses"
+      }
+    ]
+  }
+}

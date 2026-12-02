@@ -1,0 +1,13 @@
+{
+  "status": {
+    "kind": "signed-out",
+    "owner": {
+      "userId": "1001",
+      "login": "sampleviewer"
+    }
+  },
+  "twitch": {
+    "kind": "failed",
+    "message": "Twitch did not confirm revoking the token. It expires on its own within hours; remove the app in Twitch Settings → Connections to end it sooner."
+  }
+}

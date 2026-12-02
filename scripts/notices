@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+# Generates THIRD_PARTY_NOTICES.md for a release (default target/THIRD_PARTY_NOTICES.md; --out <file>).
+# The logic is in scripts/notices.ts, so it runs the same on every platform (`node scripts/notices.ts`).
+set -euo pipefail
+exec node "$(dirname "${BASH_SOURCE[0]}")/notices.ts" "$@"

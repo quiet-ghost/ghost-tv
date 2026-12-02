@@ -1,0 +1,165 @@
+{
+  "currency": "$ USD",
+  "valuation": "Native USD amounts",
+  "coverage": {
+    "records": "4",
+    "from": "2026-11-07 20:00:00",
+    "to": "2026-11-10 09:00:00"
+  },
+  "summary": {
+    "bets": "3",
+    "wagered": "$5.00",
+    "returned": "$25.00",
+    "pnl": "$20.00",
+    "pnlTone": "profit",
+    "rtp": "500.00%",
+    "hitRate": "33.33%",
+    "profitableRate": "33.33%",
+    "averageStake": "$1.67",
+    "largestPayout": "$25.00",
+    "maxMultiplier": "12.50×",
+    "games": "2",
+    "providers": "2",
+    "pending": 1,
+    "rollback": 0
+  },
+  "games": [
+    {
+      "bets": "2",
+      "wagered": "$4.00",
+      "returned": "$25.00",
+      "pnl": "$21.00",
+      "pnlTone": "profit",
+      "rtp": "625.00%",
+      "hitRate": "50.00%",
+      "profitableRate": "50.00%",
+      "averageStake": "$2.00",
+      "largestPayout": "$25.00",
+      "maxMultiplier": "12.50×",
+      "game": "Gates of Olympus",
+      "provider": "Pragmatic Play",
+      "lastPlayed": "2026-11-08 20:00:00",
+      "form": "Small sample",
+      "formKey": "small-sample",
+      "ranks": {
+        "game": 0,
+        "bets": 1,
+        "wagered": 1,
+        "pnl": 1,
+        "rtp": 1,
+        "lastPlayed": 0
+      }
+    },
+    {
+      "bets": "1",
+      "wagered": "$1.00",
+      "returned": "$0.00",
+      "pnl": "−$1.00",
+      "pnlTone": "loss",
+      "rtp": "0.00%",
+      "hitRate": "0.00%",
+      "profitableRate": "0.00%",
+      "averageStake": "$1.00",
+      "largestPayout": "$0.00",
+      "maxMultiplier": "0.00×",
+      "game": "Wanted Dead or a Wild",
+      "provider": "Hacksaw Gaming",
+      "lastPlayed": "2026-11-10 09:00:00",
+      "form": "Small sample",
+      "formKey": "small-sample",
+      "ranks": {
+        "game": 1,
+        "bets": 0,
+        "wagered": 0,
+        "pnl": 0,
+        "rtp": 0,
+        "lastPlayed": 1
+      }
+    }
+  ],
+  "series": [
+    {
+      "date": "2026-11-07",
+      "label": "Nov 7",
+      "bets": "1",
+      "wagered": "$2.00",
+      "returned": "$0.00",
+      "pnl": "−$2.00",
+      "pnlTone": "loss",
+      "cumulativePnl": "−$2.00",
+      "cumulativeTone": "loss",
+      "rtp": "0.00%",
+      "pnlValue": -2,
+      "cumulativeValue": -2,
+      "rtpValue": 0
+    },
+    {
+      "date": "2026-11-08",
+      "label": "Nov 8",
+      "bets": "1",
+      "wagered": "$2.00",
+      "returned": "$25.00",
+      "pnl": "$23.00",
+      "pnlTone": "profit",
+      "cumulativePnl": "$21.00",
+      "cumulativeTone": "profit",
+      "rtp": "1,250.00%",
+      "pnlValue": 23,
+      "cumulativeValue": 21,
+      "rtpValue": 1250
+    },
+    {
+      "date": "2026-11-09",
+      "label": "Nov 9",
+      "bets": "1",
+      "wagered": "$1.00",
+      "returned": "$0.00",
+      "pnl": "−$1.00",
+      "pnlTone": "loss",
+      "cumulativePnl": "$20.00",
+      "cumulativeTone": "profit",
+      "rtp": "0.00%",
+      "pnlValue": -1,
+      "cumulativeValue": 20,
+      "rtpValue": 0
+    }
+  ],
+  "axes": {
+    "cumulative": {
+      "low": -2,
+      "high": 21,
+      "baseline": 0,
+      "lowLabel": "−$2.00",
+      "highLabel": "$21.00",
+      "baselineLabel": "$0.00"
+    },
+    "daily": {
+      "low": -2,
+      "high": 23,
+      "baseline": 0,
+      "lowLabel": "−$2.00",
+      "highLabel": "$23.00",
+      "baselineLabel": "$0.00"
+    },
+    "rtp": {
+      "low": 0,
+      "high": 1250,
+      "baseline": 100,
+      "lowLabel": "0.00%",
+      "highLabel": "1,250.00%",
+      "baselineLabel": "100.00%"
+    }
+  },
+  "temperature": {
+    "minimumBets": 50,
+    "smallSamples": 2,
+    "hot": {
+      "count": 0,
+      "games": []
+    },
+    "cold": {
+      "count": 0,
+      "games": []
+    }
+  }
+}

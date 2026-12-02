@@ -1,0 +1,23 @@
+[package]
+name = "stream-contract"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "Rust types for the ghost-stream service API, generated from the Zod contract (packages/contract)."
+
+[dependencies]
+regress = "0.12"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+uuid = { version = "1", features = ["serde"] }
+
+[build-dependencies]
+prettyplease = "0.2"
+schemars = "0.8"
+serde_json = "1"
+syn = "2"
+typify = "=0.8.0"
+
+[lints]
+workspace = true

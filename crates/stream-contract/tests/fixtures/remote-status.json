@@ -1,0 +1,10 @@
+{
+  "consented": true,
+  "enabled": true,
+  "route": "e27598a45c806abc",
+  "state": {
+    "kind": "online",
+    "url": "https://e27598a45c806abc.fixture.opentunnel.xyz"
+  },
+  "notice": "Hosting makes this install reachable from the internet through OpenTunnel (opentunnel.xyz unless OPENTUNNEL_API is set). Traffic is encrypted end to end, and every request still needs a paired member's session; the owner tools stay on this device. Stop hosting at any time."
+}

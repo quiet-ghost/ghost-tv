@@ -1,0 +1,123 @@
+//! The YouTube.js worker process: one Node child speaking JSON lines on stdin/stdout. Replies
+//! come back on a reader thread and wake the window; the UI thread only writes small requests.
+
+use crate::Reports;
+use crate::protocol::{Envelope, Request, SessionUpdate, WorkerError, WorkerResult};
+use rune::Waker;
+use std::io::{BufRead, BufReader, Write};
+use std::path::PathBuf;
+use std::process::{Child, ChildStdin, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, mpsc};
+
+pub struct Reply {
+    pub id: Option<u64>,
+    pub outcome: Result<WorkerResult, WorkerError>,
+    pub session_update: Option<SessionUpdate>,
+}
+
+pub struct Worker {
+    child: Child,
+    stdin: ChildStdin,
+    next_id: u64,
+    replies: mpsc::Receiver<Reply>,
+    /// Set as the app ends the worker, so its exit isn't taken for a crash.
+    closing: Arc<AtomicBool>,
+}
+
+/// shortcut: the worker runs from the source tree (`sidecars/youtube-worker/dist/main.js`, built with `npm run
+/// build`) or `GHOST_TV_WORKER`; packaging installs it beside the binary later.
+fn script() -> PathBuf {
+    std::env::var_os("GHOST_TV_WORKER")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../../sidecars/youtube-worker/dist/main.js")))
+}
+
+impl Worker {
+    pub fn spawn(waker: Waker, reports: Reports) -> Result<Self, String> {
+        let script = script();
+        if !script.exists() {
+            return Err(format!(
+                "The YouTube worker isn't built ({} is missing). Run `npm ci && npm run build` in the project folder.",
+                script.display()
+            ));
+        }
+        let mut child = (reports.node)(&script)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .map_err(|e| format!("Couldn't start Node.js for the YouTube worker ({e}). Install Node 22.18 or newer."))?;
+        let stdin = child.stdin.take().ok_or("the worker has no stdin")?;
+        let stdout = child.stdout.take().ok_or("the worker has no stdout")?;
+        let (tx, replies) = mpsc::channel();
+        let closing = Arc::new(AtomicBool::new(false));
+        let closed = closing.clone();
+        std::thread::Builder::new()
+            .name("yt-worker-read".into())
+            .spawn(move || {
+                for line in BufReader::new(stdout).lines() {
+                    let Ok(line) = line else { break };
+                    let reply = match serde_json::from_str::<Envelope>(&line) {
+                        Ok(env) => Reply {
+                            id: env.id.and_then(|id| id.parse().ok()),
+                            outcome: match (env.ok, env.result, env.error) {
+                                (true, Some(result), _) => Ok(result),
+                                (_, _, Some(error)) => Err(error),
+                                _ => Err(WorkerError { code: "invalid_reply".into(), message: "The worker sent an empty reply.".into() }),
+                            },
+                            session_update: env.session_update,
+                        },
+                        // Never echo the line: it may hold a session cookie.
+                        Err(e) => Reply {
+                            id: None,
+                            outcome: Err(WorkerError { code: "invalid_reply".into(), message: format!("The worker sent a reply this app can't read ({e}).") }),
+                            session_update: None,
+                        },
+                    };
+                    if tx.send(reply).is_err() {
+                        break;
+                    }
+                    waker();
+                }
+                // The app closing ends the worker too: only a stop while it runs is reported.
+                if !closed.load(Ordering::Relaxed) {
+                    (reports.error)("worker", "The YouTube worker stopped while the app was running", None);
+                }
+                tx.send(Reply {
+                    id: None,
+                    outcome: Err(WorkerError { code: "worker_exited".into(), message: "The YouTube worker stopped. Restart the app.".into() }),
+                    session_update: None,
+                }).ok();
+                waker();
+            })
+            .map_err(|e| e.to_string())?;
+        Ok(Self { child, stdin, next_id: 1, replies, closing })
+    }
+
+    /// Queues a request. Returns its id, which its reply carries: the worker answers in order,
+    /// except a browser import (it can wait on the keyring's prompt), answered when it's done.
+    pub fn send(&mut self, request: Request<'_>) -> Result<u64, String> {
+        let id = self.next_id;
+        self.next_id += 1;
+        let mut line = request.to_json(id).to_string();
+        line.push('\n');
+        self.stdin
+            .write_all(line.as_bytes())
+            .and_then(|()| self.stdin.flush())
+            .map_err(|e| format!("Couldn't send {} to the YouTube worker: {e}", request.method()))?;
+        Ok(id)
+    }
+
+    pub fn drain(&self) -> Vec<Reply> {
+        self.replies.try_iter().collect()
+    }
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        self.closing.store(true, Ordering::Relaxed);
+        self.child.kill().ok();
+        self.child.wait().ok();
+    }
+}

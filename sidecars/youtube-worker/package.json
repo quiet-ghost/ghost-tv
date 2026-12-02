@@ -1,0 +1,25 @@
+{
+  "name": "@ghost-tv/youtube-worker",
+  "version": "0.1.0",
+  "private": true,
+  "license": "MIT",
+  "type": "module",
+  "scripts": {
+    "build": "tsc -p tsconfig.json && node build.ts",
+    "typecheck": "tsc -p tsconfig.json && tsc -p tsconfig.test.json",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@sentry/node": "^11.20.0",
+    "effect": "4.1.7",
+    "tough-cookie": "^6.0.2",
+    "youtubei.js": "18.3.0"
+  },
+  "devDependencies": {
+    "@effect/vitest": "4.1.7",
+    "@types/node": "^24.0.0",
+    "esbuild": "^0.28.2",
+    "typescript": "~5.9.3",
+    "vitest": "^5.1.2"
+  }
+}

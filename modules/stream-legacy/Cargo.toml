@@ -1,0 +1,30 @@
+[package]
+name = "ghost-module-stream-legacy"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "The standalone streamer app (ghost-stream) as one transitional module, until P6 splits it."
+
+[dependencies]
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+ghost-kernel = { path = "../../crates/ghost-kernel" }
+ghost-ui = { path = "../../crates/ghost-ui" }
+stream-contract = { path = "../../crates/stream-contract" }
+# Lists installed font families for chat appearance (the same fontique Rune loads installed families with).
+fontique = { version = "0.12", default-features = false, features = [
+  "std",
+  "system",
+  "fontconfig-dlopen",
+] }
+# Zero-width emotes are stacked over their base emote into one image (first frames, PNG/GIF/WebP).
+image = { version = "0.25", default-features = false, features = ["png", "gif", "webp"] }
+rune = { workspace = true, features = ["native-file-dialog"] }
+rune-kit.workspace = true
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+ureq = { version = "3", features = ["json"] }
+uuid = { version = "1", features = ["v4"] }
+
+[lints]
+workspace = true

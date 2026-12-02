@@ -1,0 +1,121 @@
+#!/usr/bin/env bash
+# Builds the Linux AppImage from a clean checkout, locally and in CI (docs/releasing.md).
+#
+# Usage: scripts/appimage/build.sh --runtime <package.tar.xz> [--app <dir>] [--out <dir>]
+#   --runtime  runtime.yml's LGPL libmpv/FFmpeg package
+#   --app      build-app.sh's output; without it, build-app.sh runs in Docker
+#   --out      default target/appimage/dist: the AppImage, ghost-tv.debug, THIRD_PARTY_NOTICES.md
+#              and yt-dlp's source tarball
+# Needs node, npm, bun, cargo-about 0.9.3, curl, unzip and xz.
+set -euo pipefail
+cd "$(dirname "${BASH_SOURCE[0]}")/../.."
+repo=$PWD
+here=scripts/appimage
+
+runtime= app= out=target/appimage/dist
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --runtime) runtime=$2; shift 2 ;;
+    --app) app=$2; shift 2 ;;
+    --out) out=$2; shift 2 ;;
+    *) echo "build.sh: unknown argument $1 (see the usage at the top of $here/build.sh)" >&2; exit 2 ;;
+  esac
+done
+[ -f "$runtime" ] || { echo "build.sh: --runtime <package.tar.xz> is required (docs/runtime-builds.md, \"Using the artifacts\")" >&2; exit 2; }
+
+version=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml)
+[ -n "$version" ] || { echo "build.sh: no version in Cargo.toml's [workspace.package]" >&2; exit 1; }
+work=target/appimage
+appdir=$work/AppDir
+mkdir -p "$work" "$out"
+
+# ── Inputs: pinned downloads, the runtime, the app ─────────────────────────────────────────
+"$here/fetch.sh" "$work/downloads"
+pin() { awk -v n="$1" '$1 == n { print $1 "-" $2 }' "$here/pins.txt"; }
+download() { local p; p=$(pin "$1"); ls "$work/downloads/$p".*; }
+
+rm -rf "$work/runtime" && mkdir -p "$work/runtime"
+tar -xJf "$runtime" -C "$work/runtime" --strip-components=1
+
+if [ -z "$app" ]; then
+  app=$work/app
+  image=$(sed -n 's/^  MANYLINUX_IMAGE: //p' .github/workflows/runtime.yml)
+  docker run --rm -v "$repo:/w" -w /w -e HOST_UID="$(id -u)" -e HOST_GID="$(id -g)" \
+    -e GHOST_TV_CHANNEL -e GHOST_TV_SENTRY_DSN_APP -e GHOST_TV_SENTRY_DSN_WORKER \
+    -e GHOST_TV_UPDATE_PUBKEY -e GHOST_TV_UPDATE_PUBKEY_SPARE \
+    "$image" "$here/build-app.sh" "$work/runtime" "$app"
+fi
+
+# ── AppDir ─────────────────────────────────────────────────────────────────────────────────
+rm -rf "$appdir"
+mkdir -p "$appdir/usr/bin" "$appdir/usr/lib/ghost-tv/tools" "$appdir/usr/share/applications" \
+  "$appdir/usr/share/metainfo" "$appdir/usr/share/licenses/ghost-tv"
+licences=$appdir/usr/share/licenses/ghost-tv
+
+install -m 0755 "$app/ghost-tv" "$appdir/usr/bin/ghost-tv"
+install -m 0755 "$here/AppRun" "$appdir/AppRun"
+
+# Only the shared libraries and their SONAME links.
+cp -a "$work/runtime"/lib/*.so.* "$appdir/usr/lib/"
+cp -a "$work/runtime/licenses" "$licences/runtime"
+cp "$work/runtime/manifest.json" "$licences/runtime/manifest.json"
+cp -a "$app/fallback" "$appdir/usr/lib/fallback"
+
+# The YouTube worker and the Node that runs it.
+npm ci --no-audit --no-fund
+npm run build --workspace @ghost-tv/youtube-worker
+node "$here/worker-files.ts" "$appdir/usr/lib/ghost-tv/youtube-worker"
+mkdir -p "$appdir/usr/lib/ghost-tv/node/bin" "$licences/node"
+rm -rf "$work/node" && mkdir -p "$work/node"
+tar -xJf "$(download node)" -C "$work/node" --strip-components=1 --wildcards '*/bin/node' '*/LICENSE'
+install -m 0755 "$work/node/bin/node" "$appdir/usr/lib/ghost-tv/node/bin/node"
+cp "$work/node/LICENSE" "$licences/node/LICENSE"
+
+# The tools (their licence files stay inside their own folders).
+unzip -q "$(download yt-dlp)" -d "$appdir/usr/lib/ghost-tv/tools/yt-dlp"
+chmod 0755 "$appdir/usr/lib/ghost-tv/tools/yt-dlp/yt-dlp_linux"
+install -m 0755 "$(download qjs)" "$appdir/usr/lib/ghost-tv/tools/qjs"
+mkdir -p "$licences/quickjs-ng" && cp "$(download qjs-license)" "$licences/quickjs-ng/LICENSE"
+streamlink_image=$(realpath "$(download streamlink)")
+rm -rf "$work/streamlink" && mkdir -p "$work/streamlink"
+chmod +x "$streamlink_image"
+(cd "$work/streamlink" && "$streamlink_image" --appimage-extract >/dev/null)
+mv "$work/streamlink/squashfs-root" "$appdir/usr/lib/ghost-tv/tools/streamlink"
+
+# Desktop entry, icons, AppStream metadata.
+cp "$here/ghost-tv.desktop" "$appdir/ghost-tv.desktop"
+cp "$here/ghost-tv.desktop" "$appdir/usr/share/applications/ghost-tv.desktop"
+mkdir -p "$appdir/usr/share/icons" && cp -r assets/icons/hicolor "$appdir/usr/share/icons/"
+cp assets/icons/hicolor/256x256/apps/ghost-tv.png "$appdir/ghost-tv.png"
+ln -s ghost-tv.png "$appdir/.DirIcon"
+sed -e "s/@VERSION@/$version/g" -e "s/@DATE@/$(date -u +%F)/g" "$here/ghost-tv.metainfo.xml" \
+  > "$appdir/usr/share/metainfo/dev.quietghost.ghost_tv.metainfo.xml"
+if command -v desktop-file-validate >/dev/null; then desktop-file-validate "$appdir/ghost-tv.desktop"; fi
+if command -v appstreamcli >/dev/null; then appstreamcli validate --no-net --explain "$appdir/usr/share/metainfo/dev.quietghost.ghost_tv.metainfo.xml"; fi
+
+# Licences: ghost-tv's own and the third-party notices.
+cp LICENSE "$licences/LICENSE"
+(cd sidecars && bun install --frozen-lockfile)
+node scripts/notices.ts --out "$licences/THIRD_PARTY_NOTICES.md"
+
+# ── Pack ───────────────────────────────────────────────────────────────────────────────────
+# appimagetool runs extracted (no FUSE), with the pinned runtime and no zsync update info: the
+# updater replaces the whole file.
+tool=$work/appimagetool
+if [ ! -x "$tool/AppRun" ]; then
+  rm -rf "$tool" "$work/squashfs-root"
+  tool_image=$(realpath "$(download appimagetool)")
+  chmod +x "$tool_image"
+  (cd "$work" && "$tool_image" --appimage-extract >/dev/null && mv squashfs-root appimagetool)
+fi
+image=$out/ghost-tv-$version-x86_64.AppImage
+rm -f "$image"
+# 128K blocks: 1M saves 12 MB but adds ~0.1 s to each yt-dlp or Streamlink start.
+ARCH=x86_64 VERSION=$version "$tool/AppRun" --no-appstream --comp zstd \
+  --mksquashfs-opt -Xcompression-level --mksquashfs-opt 19 \
+  --runtime-file "$(download appimage-runtime)" "$appdir" "$image"
+
+cp "$app/ghost-tv.debug" "$out/ghost-tv.debug"
+cp "$licences/THIRD_PARTY_NOTICES.md" "$out/THIRD_PARTY_NOTICES.md"
+cp "$(download yt-dlp-source)" "$out/yt-dlp-$(awk '$1 == "yt-dlp-source" { print $2 }' "$here/pins.txt").tar.gz"
+ls -la "$out"
