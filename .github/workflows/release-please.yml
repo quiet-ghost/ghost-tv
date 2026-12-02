@@ -41,7 +41,7 @@ jobs:
       - uses: actions/checkout@v4
         if: steps.release.outputs.pr != ''
         with:
-          ref: ${{ fromJSON(steps.release.outputs.pr).headBranchName }}
+          ref: ${{ fromJSON(steps.release.outputs.pr || '{}').headBranchName }}
       - uses: actions/setup-node@v4
         if: steps.release.outputs.pr != ''
         with:
@@ -50,7 +50,7 @@ jobs:
         if: steps.release.outputs.pr != ''
         env:
           GH_TOKEN: ${{ github.token }}
-          PR: ${{ fromJSON(steps.release.outputs.pr).number }}
+          PR: ${{ fromJSON(steps.release.outputs.pr || '{}').number }}
         run: |
           node scripts/release/notes.ts hide-stream CHANGELOG.md
           if ! git diff --quiet CHANGELOG.md; then
