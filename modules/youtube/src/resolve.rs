@@ -11,6 +11,7 @@
 use crate::Reports;
 use crate::js_runtime::JsRuntime;
 use ghost_player::{Dvr, Opened, PlayError, Source, Stream};
+use ghost_sys::tools::Tool;
 use media_core::Video;
 use rune::Waker;
 use serde_json::Value;
@@ -226,11 +227,6 @@ fn error_of(stderr: &[u8]) -> String {
     if message.is_empty() { "yt-dlp couldn't get this video's streams.".into() } else { message.chars().take(300).collect() }
 }
 
-fn which(name: &str) -> Option<PathBuf> {
-    let path = std::env::var_os("PATH")?;
-    std::env::split_paths(&path).map(|d| d.join(name)).find(|p| p.is_file())
-}
-
 /// yt-dlp's arguments: no user config, and `runtime` for YouTube's JavaScript challenges.
 /// yt-dlp enables only Deno by default, and `--ignore-config` keeps a user's config from enabling
 /// another, so the runtime is always passed explicitly (see [`JsRuntime`]). Formats are picked by
@@ -241,9 +237,9 @@ pub fn ytdlp_args(runtime: &JsRuntime) -> Vec<String> {
     args
 }
 
-/// yt-dlp: `GHOST_TV_YTDLP`, then PATH (the system package).
+/// yt-dlp: `GHOST_TV_YTDLP`, then the managed and shipped copies, then PATH (`ghost_sys::tools`).
 pub fn ytdlp() -> Option<PathBuf> {
-    std::env::var_os("GHOST_TV_YTDLP").map(PathBuf::from).or_else(|| which("yt-dlp"))
+    Tool::YtDlp.find()
 }
 
 /// yt-dlp's `visionos` player client answers in ~1.4 s with URLs YouTube accepts at once, up to
@@ -291,12 +287,14 @@ fn run_with(ytdlp: &PathBuf, args: &[String], via: Via, id: &str) -> Result<Reso
             cmd.arg("--cookies").arg(path);
         }
     }
-    let output = cmd
-        .args(args)
+    cmd.args(args)
         .args(["-J", "--no-warnings", "--no-playlist", "--socket-timeout", "10", "--"])
         .arg(id)
         .stdin(Stdio::null())
-        .output()
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let output = ghost_sys::spawn_helper(&mut cmd)
+        .and_then(std::process::Child::wait_with_output)
         .map_err(|e| format!("Couldn't run yt-dlp ({}): {e}", ytdlp.display()))?;
     if !output.status.success() {
         return Err(error_of(&output.stderr));
@@ -315,15 +313,25 @@ struct CookieFile {
     path: PathBuf,
 }
 
+/// Cookie files are `<prefix><pid>-<n><suffix>`, which is what the leftover sweep matches.
+const COOKIE_PREFIX: &str = "ghost-tv-cookies-";
+const COOKIE_SUFFIX: &str = ".txt";
+
 impl CookieFile {
     fn write(header: &str) -> std::io::Result<Self> {
         use std::io::Write;
-        use std::os::unix::fs::OpenOptionsExt;
         use std::sync::atomic::{AtomicU64, Ordering};
         static NEXT: AtomicU64 = AtomicU64::new(0);
-        let dir = std::env::var_os("XDG_RUNTIME_DIR").map_or_else(std::env::temp_dir, PathBuf::from);
-        let path = dir.join(format!("ghost-tv-cookies-{}-{}.txt", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
-        let mut file = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path)?;
+        static SWEEP: std::sync::Once = std::sync::Once::new();
+        let dir = ghost_sys::dirs::run();
+        // On Windows the run folder is ordinary disk, so a crash's cookie file would stay for good.
+        SWEEP.call_once(|| {
+            for (path, e) in ghost_sys::remove_leftovers(&dir, COOKIE_PREFIX, COOKIE_SUFFIX) {
+                eprintln!("ghost-tv: couldn't delete a YouTube cookie file an earlier run left ({}: {e}); it holds a session, so delete it yourself. Playback is unaffected.", path.display());
+            }
+        });
+        let path = dir.join(format!("{COOKIE_PREFIX}{}-{}{COOKIE_SUFFIX}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+        let mut file = ghost_sys::create_private_file(&path)?;
         let file_guard = Self { path };
         file.write_all(netscape_cookies(header).as_bytes())?;
         Ok(file_guard)
@@ -332,7 +340,11 @@ impl CookieFile {
 
 impl Drop for CookieFile {
     fn drop(&mut self) {
-        std::fs::remove_file(&self.path).ok();
+        if let Err(e) = std::fs::remove_file(&self.path)
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            eprintln!("ghost-tv: couldn't delete the YouTube cookie file {} ({e}); it holds a session. The next launch tries again, or delete it yourself.", self.path.display());
+        }
     }
 }
 
@@ -462,7 +474,7 @@ impl Resolver {
         let Some(ytdlp) = self.ytdlp.clone() else {
             self.failed.insert(
                 video_id.to_owned(),
-                "yt-dlp isn't installed, so videos can't play. Install it (pacman -S yt-dlp) or set GHOST_TV_YTDLP.".into(),
+                format!("yt-dlp isn't installed, so videos can't play. {}", Tool::YtDlp.how_to_get()),
             );
             return;
         };
@@ -560,10 +572,14 @@ mod tests {
 
     #[test]
     fn a_cookie_file_is_private_and_removed_when_dropped() {
-        use std::os::unix::fs::PermissionsExt;
         let file = CookieFile::write("SID=x").unwrap();
         let path = file.path.clone();
-        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        assert!(path.starts_with(ghost_sys::dirs::run()), "{}", path.display());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        }
         drop(file);
         assert!(!path.exists());
     }

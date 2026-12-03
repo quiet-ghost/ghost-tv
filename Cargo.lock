@@ -1467,6 +1467,7 @@ dependencies = [
  "ghost-images",
  "ghost-kernel",
  "ghost-player",
+ "ghost-sys",
  "ghost-ui",
  "media-core",
  "media-ui",
@@ -1491,6 +1492,7 @@ name = "ghost-sys"
 version = "0.0.1"
 dependencies = [
  "libc",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -1516,8 +1518,10 @@ dependencies = [
  "sentry",
  "serde",
  "serde_json",
+ "sha2",
  "twitch-core",
  "ureq",
+ "zeroize",
 ]
 
 [[package]]

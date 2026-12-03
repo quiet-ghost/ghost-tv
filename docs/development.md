@@ -120,7 +120,8 @@ What works today, in detail.
   checked for more shelves. Home and Subscriptions leave Shorts out of their grids.
 - Refresh: the button by Settings on your feeds, or **F5** / **Ctrl+R** on any page of videos, asks
   YouTube for the page again (the worker caches no feeds) and starts at the top.
-- The session is kept in the OS keyring (Secret Service), never in a file.
+- The session is kept in the OS keyring (Secret Service; Credential Manager on Windows), never in
+  a file.
 - **Twitch** (live), switched to with YouTube | Twitch at the top of the guide:
   - Twitch opens on **Following**, the live channels you follow, after you approve ghost-tv with a
     code at twitch.tv/activate. Its tokens are kept in the keyring too.
@@ -267,6 +268,11 @@ Development reports name the Rust functions and the worker's TypeScript files di
 in the binary; the worker runs with `--enable-source-maps`). Release reports carry addresses and
 the worker bundle's positions, which Sentry turns into functions and source lines with the files
 each release uploads (`docs/releasing.md`, "Sentry").
+
+The worker loads Sentry only with reports on, and sets up just the integrations it uses
+(`instrument.ts`), not Sentry's defaults, which hook some 40 server frameworks, databases and AI
+SDKs. A release build's worker then answers its first request after about 315 ms at 121 MiB
+(105 ms and 104 MiB with reports off); nearly all of the difference is loading Sentry's modules.
 
 Volume is kept within Sentry's free Developer plan, whose monthly quotas are small (anything past
 a quota is dropped until the next month):

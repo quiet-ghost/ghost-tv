@@ -21,20 +21,139 @@ required checks in branch protection yet. They become required before the Window
 | stream-contract | yes | 13 pass | — | — |
 | ghost-module-stream-legacy | yes | 352 pass, 1 ignored | — (its host service ships for Windows in 0.2.0) | DEV-845 |
 | ghost-update | yes | unit and loopback tests (the folder swap's logic; real-machine checks in docs/releasing.md) | — | DEV-837 |
-| ghost-sys | yes | 2 pass | a stopgap backend: `terminate` kills the child (no clean stop) and logs it, `end_with_parent` does nothing (Job Objects) | DEV-832 |
+| ghost-sys | yes | pass (Job Objects, stopping a helper, folders, tool lookup) | — (below) | DEV-832 |
 | mpv-surface | yes | unit tests pass (with the pipe's C runtime descriptors); a test pattern and a piped clip play headless (below) | the GPU-only path needs a GPU, so CI runs only the readback path | DEV-829 (libmpv DLL: DEV-840) |
-| browser-signin | yes | unit tests, and a DPAPI round trip (`CryptProtectData`, then the import's `CryptUnprotectData`) | — (cookie import on Windows: below; not yet tried against a real browser profile) | DEV-830 |
+| browser-signin | yes | unit tests, and a DPAPI round trip (`CryptProtectData`, then the import's `CryptUnprotectData`) | — (cookie import on Windows: below; not yet tried against a real browser profile). The sign-in profile is in the temp folder (`XDG_RUNTIME_DIR` on Linux) | DEV-830 |
 | twitch-core | yes | unit tests | — | DEV-830 |
 | ghost-player | yes | 6 pass | — (piped streams: below) | DEV-858 |
-| ghost-module-youtube | **no** | — | the cookie file's `OpenOptionsExt::mode` (`resolve.rs`; its test reads `PermissionsExt::mode`). Not compile errors: `XDG_RUNTIME_DIR` | DEV-833 |
-| ghost-module-twitch | **no** | — | Streamlink's run config and config folder use `OpenOptionsExt::mode` and `DirBuilderExt::mode` (`relay.rs`). Not compile errors: `xdg-open`, `XDG_*` folders, ghost-sys's stopgap | DEV-832, DEV-833 |
-| ghost-tv (apps/desktop) | **no** | — | only the two modules: with their mode calls left out, the app checks and passes clippy on Windows. Not compile errors: XDG paths, the vault in the Secret Service | DEV-831, DEV-833 |
+| ghost-module-youtube | yes | pass | — (the worker's own `.exe`: DEV-834) | DEV-834 |
+| ghost-module-twitch | yes | pass | — | — |
+| ghost-tv (apps/desktop) | yes | pass, with a Credential Manager round trip (below) | — | DEV-831 |
 
-Recorded 2026-12-02 with a local `cargo check --target x86_64-pc-windows-msvc` (and clippy): the
-Unix file-mode calls above (one in the YouTube module and its test, two in the Twitch relay) are
-the only compile errors left in the workspace. The modules write secrets to those files, so the
-Windows side needs its own answer for who may read them, not just a `cfg` (DEV-833). The "not compile errors" entries come
-from reading the source: they build, but do the Linux thing.
+Since 2026-12-03 the whole workspace builds and passes clippy for `x86_64-pc-windows-msvc`, and CI
+requires it, with the viewer build (`--no-default-features`). What is left is behaviour, not
+compile errors: the worker's `.exe` (DEV-834) and the installer (DEV-836). None of this has run on
+a real Windows desktop yet:
+CI builds, lints and runs the unit tests, and has no window, browser, yt-dlp or Streamlink.
+
+## Processes, folders and the shell (DEV-832, DEV-833)
+
+Everything that differs from Linux here is in `crates/ghost-sys`.
+
+**Helpers.** yt-dlp, Streamlink and the YouTube worker start through `ghost_sys::spawn_helper`:
+no console window (`CREATE_NO_WINDOW`), and each in a Job Object of its own made with
+`KILL_ON_JOB_CLOSE`. Windows closes the job's handle when ghost-tv ends, a crash included, and
+that ends the helper and everything it started. The child is put in its job right after it
+starts, not before, so a helper that starts a process of its own in that instant could leave it
+outside; none does.
+
+**Stopping one.** Windows has no SIGTERM, and a helper has no window to ask. `ghost_sys::terminate`
+ends the helper's job, so Streamlink and the headless browser it started stop together, at once
+(the browser's temporary profile is not cleaned up as it is on Linux). A child that is not a
+helper (the sign-in browser) is asked to close its windows with `WM_CLOSE`, as its close button
+would, and killed only if it has none; the caller's deadline follows up as on Linux.
+
+**Tools.** `ghost_sys::tools` looks for yt-dlp, Streamlink and QuickJS in this order: the tool's
+variable (`GHOST_TV_YTDLP`, `GHOST_TV_STREAMLINK`, `GHOST_TV_QJS`), the managed folder
+(`%LOCALAPPDATA%\ghost-tv\tools`), `tools\` next to the executable, then `PATH`, with `.exe`
+names. The managed folder is skipped when its base isn't the user's own (no `LOCALAPPDATA` or
+`USERPROFILE`, so it would be in the temp folder, or a relative path), and so are relative `PATH`
+entries. In a tools folder a tool is `<name>.exe` or `<name>\<name>.exe`; Streamlink may also be
+`streamlink\bin\streamlink.exe` (its portable build). Nothing writes the managed folder yet.
+
+**Folders.** `ghost_sys::dirs`:
+
+| What | Windows | Linux |
+| --- | --- | --- |
+| Settings | `%APPDATA%\ghost-tv` | `$XDG_CONFIG_HOME/ghost-tv` |
+| Queue, recent searches, recently opened | `%LOCALAPPDATA%\ghost-tv` | `$XDG_STATE_HOME/ghost-tv` |
+| Managed tools | `%LOCALAPPDATA%\ghost-tv\tools` | `$XDG_DATA_HOME/ghost-tv/tools` |
+| Thumbnails | `%LOCALAPPDATA%\ghost-tv\cache\thumbs` | `$XDG_CACHE_HOME/ghost-tv/thumbs` |
+| Secrets handed to a helper | `%LOCALAPPDATA%\ghost-tv\run` | `$XDG_RUNTIME_DIR` |
+
+Without those variables the folders are under `%USERPROFILE%\AppData`, then the temp folder. The
+install is elsewhere (`%LOCALAPPDATA%\Programs\ghost-tv`), so an update's folder swap never
+touches them. The app writes no log file of its own (crash reports go to Sentry); the updater keeps
+`apply.log` beside the install.
+
+**Secret files.** The cookie file yt-dlp reads and Streamlink's run config are mode 0600 on Linux.
+Windows has no modes, so they go in `%LOCALAPPDATA%\ghost-tv\run`: the profile's access list,
+which new files inherit, admits only that user, SYSTEM and administrators. No explicit ACL is
+set. They are deleted as on Linux (after the lookup; once Streamlink has read its config).
+Unlike `$XDG_RUNTIME_DIR`, that folder isn't wiped at logout, so before its first cookie file or
+Streamlink config each run deletes the ones (`ghost-tv-cookies-<pid>-<n>.txt`,
+`ghost-tv-streamlink-<pid>-<n>.conf`) whose process no longer runs: what a crash left. Those of a
+running ghost-tv (another channel's build) are kept. A file that can't be deleted is logged.
+
+**Single instance.** `rune::single_instance`, Windows only: the first process holds a named pipe
+for the user's session, a later launch hands itself over, the running window comes forward, and
+the later process exits before it opens anything. A build with a channel (`dev`, `dry-run`) uses
+its own name and runs beside the installed app. Headless runs (`--snap`) don't take part.
+
+**Links** open with `ShellExecute` (`xdg-open` on Linux), and on both only `http`, `https` and
+`mailto` ones.
+
+**The viewer build has no tray**: closing the window quits, as on Linux.
+
+**The worker** is started with `node --import file:///C:/…/instrument.js`: Node reads a bare
+`C:\…` there as a URL with the scheme `c:`.
+
+**Streamlink's account header.** Streamlink loads its `--config` file, then the person's
+`config.twitch`, then its command line, and for a repeated header the last one wins. So with
+ghost-tv's own Twitch session, a person's own `Authorization` header in `config.twitch` would
+replace ghost-tv's (the stream plays as another account, or fails on a stale token);
+`--no-config` would drop ghost-tv's `--config` too. Linux keeps the header in the private config
+and points Streamlink at an empty config folder, since a command line there is readable by anyone
+(`/proc`). Windows passes it as an argument (`--twitch-api-header=Authorization=OAuth …`), read
+last, so ghost-tv's wins, and writes no token file; a standard user can't read another user's
+process arguments. Changing `APPDATA` instead would also hide a Python user install from
+Streamlink. Streamlink's log lines are shown with the token masked.
+
+## Sessions in Credential Manager (DEV-831)
+
+The viewer keeps three secrets, in `apps/desktop/src/shell/vault.rs` (the one place their names
+are defined). On Linux each is one Secret Service item, under the same service names as before.
+On Windows each is a generic credential (Rune's `credentials::Credentials::system`:
+`CredWriteW`/`CredReadW`/`CredDeleteW`, `CRED_TYPE_GENERIC`, `CRED_PERSIST_LOCAL_MACHINE`: kept
+for this user on this PC, never roamed), shown in Credential Manager › Windows Credentials ›
+Generic Credentials:
+
+| Secret | Target name | Size |
+| --- | --- | --- |
+| YouTube session (the youtube.com cookie header) | `ghost-tv.youtube-session` | usually 2–4 KB; the worker caps it at 64 KiB |
+| Twitch tokens (JSON: access and refresh token) | `ghost-tv.twitch-session` | about 100 bytes |
+| Twitch web session (JSON: token and login) | `ghost-tv.twitch-web-session` | about 100 bytes |
+
+Debug and release builds, and every release channel, share these entries, as they do on Linux.
+
+A generic credential holds at most 2,560 bytes (`CRED_MAX_CREDENTIAL_BLOB_SIZE`), so a larger
+secret is split (`shell/vault/split.rs`): its parts are `<target>.part-a1` … `.part-aN` (or
+`-b…`), and the target itself holds `ghost-tv-split v1 <a|b> <N> <bytes> <sha-256>`, with `N` at
+most 32 and `bytes` at most `N` × 2,560 (anything else is a damaged head). A save writes the half
+the target doesn't name, then the target, which Windows replaces whole; then it deletes the other
+half's parts. A save that stops part-way leaves the old session readable. Parts that don't match
+their digest (two ghost-tv processes saving at once) read as damaged: the person signs in again.
+Sign-out deletes the target first, then both halves' parts. Up to 32 parts (80 KiB); a larger
+session isn't saved.
+
+Any entry starting `ghost-tv-split ` is a head, whatever its version, and no secret may start
+that way. A head of a version this build doesn't know (saved by a newer ghost-tv, then
+downgraded) reads as an error saying so: the person is signed out with that notice, and the
+entry is left as it is (only a new sign-in replaces it).
+
+A save or sign-out that fails reports to Sentry (never the secret), and the first failure of its
+kind for each session in a run shows a toast; a later successful save of that session lets it
+toast again, so a store that stays down doesn't toast on every renewed session. A failed save
+names the session, says playback still works and the session lasts until ghost-tv closes, and
+that sign-in is asked again next launch. A sign-out whose target couldn't be deleted says the
+next launch signs in with it again, and which entry to delete; one that deleted the target but
+not every part says the person is signed out, and names the `.part-*` entries left.
+
+CI's Windows job runs an ignored test (`credential_manager_keeps_a_split_secret_and_deletes_every_part`,
+with `--ignored`) that writes a split secret under a throwaway `ghost-tv.test-<pid>-<time>` target
+in the runner's Credential Manager, reads it back, shrinks it, deletes it and checks no part is
+left; a plain `cargo test` never touches Credential Manager. Not checked on a real desktop yet: a session saved and restored across launches, and how
+the entries look in Credential Manager.
 
 ## The player on Windows (DEV-829)
 
@@ -146,7 +265,3 @@ Fixed while setting up the job (portable code that should already have worked): 
 `worker-bundle.test.ts` turned file URLs into paths with `URL.pathname` (`/D:/…` on Windows), and
 the worker bundle test passed `--import` a bare `D:\…` path. stream-legacy's `paths.rs` tests used
 drive-less paths, which are not absolute on Windows.
-
-Seen but not fixed here: the app starts the worker with `node --import <instrument.js path>`
-(`apps/desktop/src/telemetry/mod.rs`). On Windows, Node needs a `file://` URL for `--import`
-(DEV-833 or DEV-834).

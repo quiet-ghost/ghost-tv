@@ -1,5 +1,5 @@
-//! What the app remembers between launches: settings (`$XDG_CONFIG_HOME/ghost-tv/settings.json`),
-//! the play queue (`$XDG_STATE_HOME/ghost-tv/queue.json`), recent searches (`searches.json`
+//! What the app remembers between launches: settings (`settings.json` in the config folder),
+//! the play queue (`queue.json` in the state folder), recent searches (`searches.json`
 //! beside it) and what was opened recently (`recent.json`, the command palette's Recent). All are small files read once at launch and written behind changes, on a thread,
 //! atomically. No secrets: the session lives in
 //! the keyring.
@@ -178,54 +178,49 @@ impl Default for Settings {
     }
 }
 
-/// This app's folder under an XDG base. Folders from before the rename (`ghost-tv`) move
+/// One of this app's folders. A folder from before the rename (`streamlink-yt`, beside it) moves
 /// over the first time.
-fn dir(var: &str, fallback: &str) -> PathBuf {
-    let base = base_dir(var, fallback);
-    let (old, new) = (base.join("streamlink-yt"), base.join(crate::APP_ID));
+fn migrated(new: PathBuf) -> PathBuf {
+    let old = new.with_file_name("streamlink-yt");
     if !new.exists() && old.is_dir() {
         std::fs::rename(&old, &new).ok();
     }
     new
 }
 
-fn base_dir(var: &str, fallback: &str) -> PathBuf {
-    std::env::var_os(var)
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute())
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(fallback)))
-        .unwrap_or_else(std::env::temp_dir)
+fn config_dir() -> PathBuf {
+    migrated(ghost_sys::dirs::config())
+}
+
+fn state_dir() -> PathBuf {
+    migrated(ghost_sys::dirs::state())
 }
 
 /// The folders settings and state are kept in, for Settings › About.
 pub fn folders() -> &'static (PathBuf, PathBuf) {
     static FOLDERS: std::sync::OnceLock<(PathBuf, PathBuf)> = std::sync::OnceLock::new();
-    FOLDERS.get_or_init(|| (base_dir("XDG_CONFIG_HOME", ".config").join(crate::APP_ID), base_dir("XDG_STATE_HOME", ".local/state").join(crate::APP_ID)))
+    FOLDERS.get_or_init(|| (ghost_sys::dirs::config(), ghost_sys::dirs::state()))
 }
 
 fn settings_path() -> PathBuf {
-    dir("XDG_CONFIG_HOME", ".config").join("settings.json")
+    config_dir().join("settings.json")
 }
 
 fn queue_path() -> PathBuf {
-    dir("XDG_STATE_HOME", ".local/state").join("queue.json")
+    state_dir().join("queue.json")
 }
 
 fn searches_path() -> PathBuf {
-    dir("XDG_STATE_HOME", ".local/state").join("searches.json")
+    state_dir().join("searches.json")
 }
 
 fn visits_path() -> PathBuf {
-    dir("XDG_STATE_HOME", ".local/state").join("recent.json")
+    state_dir().join("recent.json")
 }
 
-/// Where thumbnails and channel art are kept (`$XDG_CACHE_HOME/ghost-tv/thumbs`).
+/// Where thumbnails and channel art are kept (`thumbs` in the cache folder).
 pub fn thumbs_dir() -> PathBuf {
-    let base = std::env::var_os("XDG_CACHE_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))
-        .unwrap_or_else(std::env::temp_dir);
-    base.join(crate::APP_ID).join("thumbs")
+    ghost_sys::dirs::cache().join("thumbs")
 }
 
 /// Reads a JSON file. A file that can't be read as `T` is moved aside (`.unreadable`) rather than
@@ -280,12 +275,12 @@ pub fn load() -> (Settings, Queue) {
     (read(&settings_path()), read(&queue_path()))
 }
 
-/// The recent searches (`$XDG_STATE_HOME/ghost-tv/searches.json`), newest first.
+/// The recent searches (`searches.json` in the state folder), newest first.
 pub fn load_searches() -> Vec<String> {
     read(&searches_path())
 }
 
-/// What was opened recently (`$XDG_STATE_HOME/ghost-tv/recent.json`), newest first.
+/// What was opened recently (`recent.json` in the state folder), newest first.
 pub fn load_visits() -> Vec<Visit> {
     read(&visits_path())
 }

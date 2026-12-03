@@ -5,12 +5,12 @@
 //! YouTube worker reports to its own project: [`worker_command`] passes it its DSN and the same
 //! decision.
 
+mod file_url;
 mod scrub;
 
 use scrub::Scrub;
 use sentry::protocol::{Event, Level};
 use std::collections::BTreeMap;
-use std::ffi::OsString;
 use std::path::Path;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -129,7 +129,7 @@ fn scrubbed<T: serde::Serialize + serde::de::DeserializeOwned>(report: T) -> Opt
         return None;
     }
     static HOME: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
-    let home = HOME.get_or_init(|| std::env::var("HOME").ok().filter(|h| h.len() > 1));
+    let home = HOME.get_or_init(|| ghost_sys::dirs::home().and_then(|h| h.into_os_string().into_string().ok()).filter(|h| h.len() > 1));
     let accounts = ACCOUNTS.read().unwrap_or_else(|e| e.into_inner());
     Scrub { home: home.as_deref(), accounts: &accounts }.report(report)
 }
@@ -271,7 +271,7 @@ pub fn worker_command(script: &Path) -> Command {
         cmd.arg("--enable-source-maps");
     }
     if let Some(dsn) = dsn {
-        cmd.arg("--import").arg(OsString::from(instrument))
+        cmd.arg("--import").arg(file_url::import_specifier(&instrument))
             .env(WORKER_DSN.var, dsn)
             .env("GHOST_TV_SENTRY", "on")
             .env("GHOST_TV_SENTRY_RELEASE", release())

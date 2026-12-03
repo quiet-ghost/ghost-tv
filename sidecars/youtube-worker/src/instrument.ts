@@ -36,9 +36,24 @@ if (env["GHOST_TV_SENTRY"] === "on" && dsn !== "") {
       urlQueryParams: false,
       genAI: { inputs: false, outputs: false },
     },
-    // Neither the installed packages (Modules) nor the device, culture, app or cloud contexts.
-    integrations: (defaults) => [
-      ...defaults.filter(({ name }) => name !== "Modules" && name !== "Context"),
+    // Only what a process that calls out with fetch needs: Sentry's defaults also hook some 40
+    // server frameworks, databases and AI SDKs, each at a cost to the worker's start.
+    defaultIntegrations: false,
+    integrations: [
+      Sentry.eventFiltersIntegration(),
+      Sentry.functionToStringIntegration(),
+      Sentry.linkedErrorsIntegration(),
+      Sentry.dedupeIntegration(),
+      Sentry.systemErrorIntegration(),
+      Sentry.consoleIntegration(),
+      Sentry.httpIntegration(),
+      Sentry.nativeNodeFetchIntegration(),
+      Sentry.onUncaughtExceptionIntegration(),
+      Sentry.onUnhandledRejectionIntegration(),
+      Sentry.contextLinesIntegration(),
+      Sentry.childProcessIntegration(),
+      Sentry.processSessionIntegration(),
+      // Neither the device, culture, app nor cloud contexts.
       Sentry.nodeContextIntegration({ app: false, device: false, culture: false, cloudResource: false }),
     ],
     beforeSend: (event) => {

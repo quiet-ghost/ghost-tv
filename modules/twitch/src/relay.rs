@@ -5,6 +5,7 @@
 //! qualities, waiting for the channel to go live), which the watch page shows.
 
 use ghost_player::{Opened, Pipe, PlayError, Source};
+use ghost_sys::tools::Tool;
 use media_core::{Platform, Video};
 use rune::Waker;
 use std::io::{BufRead, BufReader};
@@ -42,21 +43,26 @@ const FLAGS: &[&str] = &[
     "1",
 ];
 
-/// Streamlink: `GHOST_TV_STREAMLINK`, then PATH (the system package).
+/// Streamlink: `GHOST_TV_STREAMLINK`, then the managed and shipped copies, then PATH
+/// (`ghost_sys::tools`).
 pub fn streamlink() -> Option<PathBuf> {
-    std::env::var_os("GHOST_TV_STREAMLINK").map(PathBuf::from).or_else(|| {
-        let path = std::env::var_os("PATH")?;
-        std::env::split_paths(&path).map(|d| d.join("streamlink")).find(|p| p.is_file())
-    })
+    Tool::Streamlink.find()
+}
+
+/// What to say when [`streamlink`] finds none.
+pub fn missing() -> String {
+    format!("Streamlink isn't installed, so Twitch streams can't play. {}", Tool::Streamlink.how_to_get())
 }
 
 /// Streamlink's arguments for `login`'s live stream. `cap` limits the height (`best` among the
-/// streams at or under it); `config` is this run's private config file (see [`Relay::spawn`]);
-/// `browser` is the Chromium Streamlink computes integrity tokens in, when one was found.
-pub fn args(login: &str, cap: Option<u32>, config: &Path, browser: Option<&Path>) -> Vec<String> {
+/// streams at or under it); `config` is this run's private config file and `options` the run's
+/// options that go on the command line instead (see [`Options`]); `browser` is the Chromium
+/// Streamlink computes integrity tokens in, when one was found.
+pub fn args(login: &str, cap: Option<u32>, config: &Path, options: &[String], browser: Option<&Path>) -> Vec<String> {
     let mut args: Vec<String> = vec!["--config".into(), config.display().to_string()];
     args.extend(["--loglevel", "info", "--logformat", LOG_FORMAT].map(String::from));
     args.extend(FLAGS.iter().map(|f| (*f).to_owned()));
+    args.extend(options.iter().cloned());
     if let Some(browser) = browser {
         args.extend(["--webbrowser-executable".to_owned(), browser.display().to_string()]);
     }
@@ -136,24 +142,86 @@ pub fn heights(names: &[String]) -> Vec<u32> {
     hs
 }
 
-/// This run's Streamlink config: an owner-only file in `$XDG_RUNTIME_DIR`, deleted once Streamlink
-/// has read it (its first log line) or when the run ends. Passing `--config` keeps the person's
-/// general Streamlink config (player options) out of this app's runs; their Twitch plugin config
-/// (`config.twitch`) still applies, which is where Streamlink users keep their account header.
-/// Secrets for Streamlink go in here, never on its command line (argv is readable by anyone).
+/// The config line that carries the signed-in account (`twitch-api-header=Authorization=OAuth …`).
+const ACCOUNT_HEADER: &str = "twitch-api-header=";
+
+/// Where this run's options go: Streamlink loads the `--config` file first, then the person's
+/// `config.twitch`, then its command line, and for a repeated header the last one wins. So a
+/// person's own `Authorization` header in `config.twitch` would replace ghost-tv's.
+///
+/// - Linux: everything in the private file, and Streamlink is pointed at an empty config folder
+///   so no `config.twitch` loads. The header can't go on the command line: anyone can read a
+///   process's arguments there (`/proc`).
+/// - Windows: the account header goes on the command line, read last, so it wins, and no token
+///   file is written. A standard user can't read another user's process arguments there, the
+///   same people who can't read the run folder. Pointing Streamlink at another config folder
+///   would mean changing `APPDATA`, which also hides a Python user install from it.
+#[derive(Debug, PartialEq)]
+struct Options {
+    /// Lines for the private config file.
+    file: Vec<String>,
+    /// Arguments after the fixed flags.
+    args: Vec<String>,
+    /// Whether the account header is in `file`, so `config.twitch` must not load.
+    isolate: bool,
+}
+
+impl Options {
+    fn split(lines: &[String], windows: bool) -> Self {
+        let (header, rest): (Vec<&String>, Vec<&String>) = lines.iter().partition(|l| l.starts_with(ACCOUNT_HEADER));
+        if windows {
+            Options { file: rest.into_iter().cloned().collect(), args: header.into_iter().map(|l| format!("--{l}")).collect(), isolate: false }
+        } else {
+            Options { file: lines.to_vec(), args: Vec::new(), isolate: !header.is_empty() }
+        }
+    }
+}
+
+/// The secret parts of the account header lines (the header's value, and the token at its end),
+/// to keep out of anything shown or logged: Streamlink echoes an option it rejects.
+fn secrets(lines: &[String]) -> Vec<String> {
+    let mut secrets = Vec::new();
+    for line in lines {
+        let Some(value) = line.strip_prefix(ACCOUNT_HEADER).and_then(|h| h.split_once('=')).map(|(_, v)| v.trim()) else { continue };
+        secrets.extend([value, value.rsplit(' ').next().unwrap_or(value)].into_iter().filter(|s| !s.is_empty()).map(str::to_owned));
+    }
+    // Longest first, so a token inside its header's value doesn't leave the rest behind.
+    secrets.sort_by_key(|s| std::cmp::Reverse(s.len()));
+    secrets.dedup();
+    secrets
+}
+
+fn redact(line: &str, secrets: &[String]) -> String {
+    secrets.iter().fold(line.to_owned(), |line, secret| line.replace(secret.as_str(), "********"))
+}
+
+/// This run's Streamlink config: an owner-only file in `ghost_sys::dirs::run`, deleted once
+/// Streamlink has read it (its first log line) or when the run ends. Passing `--config` keeps the
+/// person's general Streamlink config (player options) out of this app's runs; their Twitch
+/// plugin config (`config.twitch`) still loads, unless [`Options`] isolates the run.
 struct RunConfig {
     path: PathBuf,
 }
 
+/// Run configs are `<prefix><pid>-<n><suffix>`, which is what the leftover sweep matches.
+const CONFIG_PREFIX: &str = "ghost-tv-streamlink-";
+const CONFIG_SUFFIX: &str = ".conf";
+
 impl RunConfig {
     fn write(lines: &[String]) -> std::io::Result<Self> {
         use std::io::Write;
-        use std::os::unix::fs::OpenOptionsExt;
         use std::sync::atomic::{AtomicU64, Ordering};
         static NEXT: AtomicU64 = AtomicU64::new(0);
-        let dir = std::env::var_os("XDG_RUNTIME_DIR").map_or_else(std::env::temp_dir, PathBuf::from);
-        let path = dir.join(format!("ghost-tv-streamlink-{}-{}.conf", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
-        let mut file = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path)?;
+        static SWEEP: std::sync::Once = std::sync::Once::new();
+        let dir = ghost_sys::dirs::run();
+        // On Windows the run folder is ordinary disk, so a crash's config would stay for good.
+        SWEEP.call_once(|| {
+            for (path, e) in ghost_sys::remove_leftovers(&dir, CONFIG_PREFIX, CONFIG_SUFFIX) {
+                eprintln!("ghost-tv: couldn't delete a Streamlink config an earlier run left ({}: {e}); it may hold the Twitch session, so delete it yourself. Playback is unaffected.", path.display());
+            }
+        });
+        let path = dir.join(format!("{CONFIG_PREFIX}{}-{}{CONFIG_SUFFIX}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+        let mut file = ghost_sys::create_private_file(&path)?;
         let config = Self { path };
         file.write_all(b"# ghost-tv: this run's options\n")?;
         for line in lines {
@@ -166,9 +234,8 @@ impl RunConfig {
 
 /// An empty, owner-only folder for Streamlink's `XDG_CONFIG_HOME`, so it loads no plugin config.
 fn empty_config_home() -> std::io::Result<PathBuf> {
-    use std::os::unix::fs::DirBuilderExt;
-    let dir = std::env::var_os("XDG_RUNTIME_DIR").map_or_else(std::env::temp_dir, PathBuf::from).join("ghost-tv-streamlink-home");
-    match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
+    let dir = ghost_sys::dirs::run().join("ghost-tv-streamlink-home");
+    match ghost_sys::create_private_dir(&dir) {
         Ok(()) => Ok(dir),
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && dir.is_dir() => Ok(dir),
         Err(e) => Err(e),
@@ -177,7 +244,11 @@ fn empty_config_home() -> std::io::Result<PathBuf> {
 
 impl Drop for RunConfig {
     fn drop(&mut self) {
-        std::fs::remove_file(&self.path).ok();
+        if let Err(e) = std::fs::remove_file(&self.path)
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            eprintln!("ghost-tv: couldn't delete Streamlink's config {} ({e}); it may hold the Twitch session. The next launch tries again, or delete it yourself.", self.path.display());
+        }
     }
 }
 
@@ -189,8 +260,8 @@ pub struct Relay {
 }
 
 impl Relay {
-    /// Starts Streamlink for `login` and returns the pipe end mpv reads. `config_lines` go into
-    /// the run's private config (`twitch-api-header=…` for the signed-in account).
+    /// Starts Streamlink for `login` and returns the pipe end mpv reads. `config_lines` are the
+    /// run's options (`twitch-api-header=…` for the signed-in account), placed by [`Options`].
     pub fn spawn(
         streamlink: &Path,
         login: &str,
@@ -198,28 +269,26 @@ impl Relay {
         config_lines: &[String],
         waker: Waker,
     ) -> Result<(Relay, Pipe), String> {
-        let config = RunConfig::write(config_lines).map_err(|e| format!("Couldn't write Streamlink's options ({e})."))?;
+        let options = Options::split(config_lines, cfg!(windows));
+        let secrets = secrets(config_lines);
+        let config = RunConfig::write(&options.file).map_err(|e| format!("Couldn't write Streamlink's options ({e})."))?;
         let browser = browser_signin::find_browser();
         let (reader, writer) = std::io::pipe().map_err(|e| format!("Couldn't open a pipe for the stream ({e})."))?;
         let mut cmd = Command::new(streamlink);
         // If ghost-tv dies without dropping the relay (a crash, SIGKILL), the kernel kills
-        // Streamlink too (SIGKILL: it catches SIGTERM and has been seen hanging in its shutdown).
+        // Streamlink too (SIGKILL: it catches SIGTERM and has been seen hanging in its shutdown;
+        // on Windows `spawn_helper`'s job does it).
         // One waiting for an offline channel never writes, so it never gets EPIPE and would
         // otherwise run forever.
         ghost_sys::end_with_parent(&mut cmd);
-        // With ghost-tv's own Twitch session, the person's `config.twitch` must not add a second
-        // Authorization header (Streamlink would send both). Streamlink finds plugin configs under
-        // `$XDG_CONFIG_HOME/streamlink/`, so this run looks in an empty folder instead.
-        if config_lines.iter().any(|l| l.starts_with("twitch-api-header=")) {
+        // Streamlink finds plugin configs under `$XDG_CONFIG_HOME/streamlink/`, so an isolated run
+        // looks in an empty folder instead (see `Options`).
+        if options.isolate {
             let empty = empty_config_home().map_err(|e| format!("Couldn't prepare Streamlink's options ({e})."))?;
             cmd.env("XDG_CONFIG_HOME", empty);
         }
-        let mut child = cmd
-            .args(args(login, cap, &config.path, browser.as_deref()))
-            .stdin(Stdio::null())
-            .stdout(writer)
-            .stderr(Stdio::piped())
-            .spawn()
+        cmd.args(args(login, cap, &config.path, &options.args, browser.as_deref())).stdin(Stdio::null()).stdout(writer).stderr(Stdio::piped());
+        let mut child = ghost_sys::spawn_helper(&mut cmd)
             .map_err(|e| format!("Couldn't run Streamlink ({}): {e}", streamlink.display()))?;
         let stderr = child.stderr.take();
         let (tx, events) = mpsc::channel();
@@ -228,6 +297,7 @@ impl Relay {
             let Some(stderr) = stderr else { return };
             for line in BufReader::new(stderr).lines() {
                 let Ok(line) = line else { break };
+                let line = redact(&line, &secrets);
                 // Streamlink has read its config once it logs anything.
                 config.take();
                 if std::env::var_os("GHOST_TV_STREAMLINK_LOG").is_some() {
@@ -507,7 +577,7 @@ mod tests {
 
     #[test]
     fn the_arguments_are_the_owners_flags_with_a_private_config_and_a_height_cap() {
-        let a = args("xqc", Some(720), Path::new("/run/user/1000/x.conf"), Some(Path::new("/usr/bin/chromium")));
+        let a = args("xqc", Some(720), Path::new("/run/user/1000/x.conf"), &[], Some(Path::new("/usr/bin/chromium")));
         let joined = a.join(" ");
         assert!(joined.starts_with("--config /run/user/1000/x.conf --loglevel info --logformat "));
         for flag in [
@@ -520,8 +590,45 @@ mod tests {
         }
         assert!(joined.ends_with("--stdout -- twitch.tv/xqc best"));
         assert!(!joined.contains("disable-ads"), "deprecated: always on since Streamlink 7.5");
-        let uncapped = args("xqc", None, Path::new("c"), None).join(" ");
+        let uncapped = args("xqc", None, Path::new("c"), &[], None).join(" ");
         assert!(!uncapped.contains("sorting-excludes") && !uncapped.contains("webbrowser-executable"));
+    }
+
+    const HEADER: &str = "twitch-api-header=Authorization=OAuth abcdef123456";
+
+    #[test]
+    fn linux_keeps_the_account_header_in_the_file_and_skips_the_persons_plugin_config() {
+        let lines = [HEADER.to_owned()];
+        assert_eq!(Options::split(&lines, false), Options { file: lines.to_vec(), args: vec![], isolate: true });
+        assert_eq!(Options::split(&[], false), Options { file: vec![], args: vec![], isolate: false }, "signed out: the person's own config.twitch applies");
+    }
+
+    #[test]
+    fn windows_passes_the_account_header_as_an_argument_and_writes_no_token() {
+        let lines = [HEADER.to_owned(), "twitch-low-latency".to_owned()];
+        let options = Options::split(&lines, true);
+        assert_eq!(options, Options { file: vec!["twitch-low-latency".into()], args: vec![format!("--{HEADER}")], isolate: false });
+        let a = args("xqc", None, Path::new("c"), &options.args, None);
+        let at = a.iter().position(|x| *x == format!("--{HEADER}")).expect("the header is an argument");
+        assert!(at < a.iter().position(|x| x == "--").expect("the URL follows --"), "an option, before the URL: {a:?}");
+    }
+
+    #[test]
+    fn this_platform_places_the_header_as_documented() {
+        let options = Options::split(&[HEADER.to_owned()], cfg!(windows));
+        assert_eq!(options.args.is_empty(), cfg!(unix));
+        assert_eq!(options.file.iter().any(|l| l.contains("OAuth")), cfg!(unix));
+    }
+
+    #[test]
+    fn the_token_never_reaches_the_log() {
+        let secrets = secrets(&[HEADER.to_owned(), "twitch-low-latency".to_owned()]);
+        let echoed = "error: argument --twitch-api-header: invalid keyvalue value: 'Authorization=OAuth abcdef123456'";
+        let shown = redact(echoed, &secrets);
+        assert!(!shown.contains("abcdef123456"), "{shown}");
+        assert_eq!(redact("token abcdef123456 alone", &secrets), "token ******** alone");
+        assert_eq!(redact("[cli][info] Opening stream: 1080p60 (hls)", &secrets), "[cli][info] Opening stream: 1080p60 (hls)");
+        assert!(super::secrets(&[]).is_empty());
     }
 
     #[test]

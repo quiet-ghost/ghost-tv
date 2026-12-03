@@ -121,7 +121,7 @@ mod tests {
         let k = &s.kernel;
         let mut modules = vec!["shell", "youtube", "twitch", "watch"];
         let mut modes = vec!["youtube", "twitch"];
-        let mut ingest = vec!["shell.update", "youtube.catalog", "youtube.sign-in", "watch.images", "watch.playback", "watch.streams", "twitch.poll", "twitch.sign-in", "shell.connect"];
+        let mut ingest = vec!["shell.update", "youtube.catalog", "youtube.sign-in", "watch.images", "watch.playback", "watch.streams", "twitch.poll", "twitch.sign-in", "shell.connect", "shell.vault"];
         if cfg!(feature = "streamer-tools") {
             modules.push("stream-legacy");
             modes.push("stream");
