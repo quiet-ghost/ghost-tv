@@ -268,6 +268,11 @@ in the binary; the worker runs with `--enable-source-maps`). Release reports car
 the worker bundle's positions, which Sentry turns into functions and source lines with the files
 each release uploads (`docs/releasing.md`, "Sentry").
 
+The worker loads Sentry only with reports on, and sets up just the integrations it uses
+(`instrument.ts`), not Sentry's defaults, which hook some 40 server frameworks, databases and AI
+SDKs. A release build's worker then answers its first request after about 315 ms at 121 MiB
+(105 ms and 104 MiB with reports off); nearly all of the difference is loading Sentry's modules.
+
 Volume is kept within Sentry's free Developer plan, whose monthly quotas are small (anything past
 a quota is dropped until the next month):
 
