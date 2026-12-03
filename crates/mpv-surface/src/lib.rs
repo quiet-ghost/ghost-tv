@@ -130,6 +130,50 @@ pub struct Stats {
     pub skipped: u64,
     /// Frames mpv timed but nobody drew or pushed, under [`Player::set_max_fps`].
     pub paced: u64,
+    /// Frames read back, at a glance: the first [`GLANCES_KEPT`]; none on the GPU-only path.
+    pub glances: Vec<Glance>,
+}
+
+/// Glances [`Stats`] keeps between two [`Player::take_stats`]: an embedder that never takes them
+/// doesn't hold a glance for every frame of a session.
+pub const GLANCES_KEPT: usize = 1024;
+
+/// A frame read back, at a glance: a few samples, enough to tell a picture from black and one
+/// picture from the next.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Glance {
+    /// The brightest sample: luma, or the brightest channel of a BGRA pixel.
+    pub brightest: u8,
+    /// A hash of the samples.
+    pub digest: u64,
+}
+
+impl Glance {
+    /// Nothing brighter than a few code values above black.
+    pub fn black(&self) -> bool {
+        self.brightest <= 8
+    }
+
+    /// For headless checks of a clip that moves: the frames read back show a picture, the frames
+    /// after the first picture aren't all black, and the picture changes. Returns how many
+    /// different pictures there were; an error says which part failed.
+    pub fn check_moving(glances: &[Glance]) -> Result<usize, String> {
+        let Some(first) = glances.iter().position(|g| !g.black()) else {
+            return Err(format!("all {} frames read back were black", glances.len()));
+        };
+        let after = &glances[first + 1..];
+        if after.is_empty() {
+            return Err(format!("only the last of {} frames read back showed a picture", glances.len()));
+        }
+        if after.iter().all(Glance::black) {
+            return Err(format!("the {} frames read back after the first picture were all black", after.len()));
+        }
+        let distinct = glances[first..].iter().map(|g| g.digest).collect::<std::collections::HashSet<_>>().len();
+        if distinct < 2 {
+            return Err(format!("the picture never changed over {} frames read back", glances.len() - first));
+        }
+        Ok(distinct)
+    }
 }
 
 struct Handle(*mut mpv_handle);
@@ -585,6 +629,8 @@ fn render_thread(shared: &Arc<Shared>, ready: mpsc::Sender<Result<(), String>>) 
         if reader.ready() {
             reader.collect(&gl, shared);
         }
+        // mpv's context waits for the pass to have read the target before anything else touches it.
+        reader.wait_sampled();
         // Checked each frame until Rune's GPU answers (a lock and a read); switching paths
         // counts as a resize below.
         if gpu == GpuPath::Untried && !element.contains(&0) {
@@ -680,7 +726,7 @@ fn render_thread(shared: &Arc<Shared>, ready: mpsc::Sender<Result<(), String>>) 
                 // The pixel buffer holds one frame: the last one leaves it now, done or not. It
                 // had the time mpv took to render this one.
                 reader.collect(&gl, shared);
-                if let Some(target) = target.as_ref().filter(|_| reader.packed(&gl))
+                if let Some(target) = target.as_ref().filter(|_| reader.packed(&gl, &context))
                     && let Reader::Packed(packed) = &mut reader
                     && let Err(e) = packed.start(&gl, target, frame_id, ms(t1 - t0))
                 {
@@ -809,9 +855,9 @@ enum Reader {
 
 impl Reader {
     /// Whether frames go through [`readback::Packed`], starting it for the first one.
-    fn packed(&mut self, gl: &Gl) -> bool {
+    fn packed(&mut self, gl: &Gl, context: &Context) -> bool {
         if matches!(self, Self::Untried) {
-            *self = match readback::Packed::new(gl) {
+            *self = match readback::Packed::new(gl, context) {
                 Ok(packed) => Self::Packed(Box::new(packed)),
                 Err(e) => {
                     eprintln!("mpv-surface: frames can't be packed as NV12 on the GPU, reading them back as BGRA instead (playback is unchanged, it costs more CPU): {e}");
@@ -831,13 +877,22 @@ impl Reader {
         matches!(self, Self::Packed(packed) if packed.ready())
     }
 
+    fn wait_sampled(&mut self) {
+        if let Self::Packed(packed) = self {
+            packed.wait_sampled();
+        }
+    }
+
     /// Pushes the frame being copied, if there is one, waiting for the GPU if it isn't done.
     fn collect(&mut self, gl: &Gl, shared: &Shared) {
         let Self::Packed(packed) = self else { return };
-        match packed.collect(gl) {
-            Ok(Some(frame)) => deliver(shared, frame.frame, frame.frame_id, frame.render_ms, frame.copy_ms),
-            Ok(None) => {}
-            Err(e) => self.fall_back(gl, &e),
+        let watched = match packed.collect(gl) {
+            Ok(Some(frame)) => packed.watch(deliver(shared, frame.frame, frame.frame_id, frame.render_ms, frame.copy_ms)),
+            Ok(None) => Ok(()),
+            Err(e) => Err(e),
+        };
+        if let Err(e) = watched {
+            self.fall_back(gl, &e);
         }
     }
 
@@ -848,7 +903,7 @@ impl Reader {
     }
 
     fn fall_back(&mut self, gl: &Gl, why: &str) {
-        eprintln!("mpv-surface: packing frames as NV12 on the GPU failed, reading them back as BGRA from now on (playback goes on, at most one frame was lost, it costs more CPU): {why}");
+        eprintln!("mpv-surface: packing frames as NV12 on the GPU failed, reading them back as BGRA from now on (playback goes on; it costs more CPU): {why}");
         self.end(gl, Self::Plain);
     }
 
@@ -859,20 +914,25 @@ impl Reader {
     }
 }
 
-/// Pushes a frame that was read back, and counts it.
-fn deliver(shared: &Shared, frame: rune::native_surface::ByteFrame, frame_id: u64, render_ms: f32, copy_ms: f32) {
+/// Pushes a frame that was read back, and counts it. Returns it at a glance.
+fn deliver(shared: &Shared, frame: rune::native_surface::ByteFrame, frame_id: u64, render_ms: f32, copy_ms: f32) -> Glance {
     if frame_id == 60 {
         readback::dump_if_asked(&frame);
     }
+    let glance = readback::glance(&frame);
     match shared.surface.push_bytes(frame, frame_id) {
         Ok(()) => {
             let mut stats = lock(&shared.stats);
             stats.frames += 1;
             stats.render_ms.push(render_ms);
             stats.readback_ms.push(copy_ms);
+            if stats.glances.len() < GLANCES_KEPT {
+                stats.glances.push(glance);
+            }
         }
         Err(e) => lock(&shared.status).phase = Phase::Failed(e),
     }
+    glance
 }
 
 fn ms(d: Duration) -> f32 {
@@ -881,7 +941,21 @@ fn ms(d: Duration) -> f32 {
 
 #[cfg(test)]
 mod tests {
-    use super::paced_frame_shows;
+    use super::{Glance, paced_frame_shows};
+
+    #[test]
+    fn a_moving_clip_shows_a_picture_that_changes_and_doesnt_go_black() {
+        let g = |brightest, digest| Glance { brightest, digest };
+        let (black, a, b) = (g(0, 1), g(200, 2), g(180, 3));
+        assert_eq!(Glance::check_moving(&[black, black, a, b, a]), Ok(2), "black before the first picture is fine");
+        assert_eq!(Glance::check_moving(&[a, black, black, b]), Ok(3), "a dark scene that ends is fine");
+        assert!(Glance::check_moving(&[a, black, black, black]).is_err(), "black after the first picture, for good");
+        assert!(Glance::check_moving(&[black, black]).is_err(), "no picture at all");
+        assert!(Glance::check_moving(&[a, a, a]).is_err(), "a picture that never changes");
+        assert!(Glance::check_moving(&[black, a]).is_err(), "nothing after the picture to look at");
+        assert!(Glance::check_moving(&[]).is_err());
+        assert!(g(8, 0).black() && !g(9, 0).black());
+    }
 
     /// The frames of a `rate` fps video shown under a cap of `cap`, out of `n`.
     fn shown(rate: f64, cap: u32, n: usize) -> usize {

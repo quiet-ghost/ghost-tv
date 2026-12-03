@@ -9,7 +9,7 @@ use windows::Win32::Graphics::Gdi::{GetDC, HDC, ReleaseDC};
 use windows::Win32::Graphics::OpenGL::{
     ChoosePixelFormat, HGLRC, PFD_DOUBLEBUFFER, PFD_DRAW_TO_WINDOW, PFD_MAIN_PLANE, PFD_SUPPORT_OPENGL, PFD_TYPE_RGBA,
     PIXELFORMATDESCRIPTOR, SetPixelFormat, wglCreateContext, wglDeleteContext, wglGetCurrentDC, wglGetProcAddress,
-    wglMakeCurrent,
+    wglMakeCurrent, wglShareLists,
 };
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -119,6 +119,53 @@ impl Context {
             wglMakeCurrent(context.hdc, context.glrc).map_err(|e| format!("wglMakeCurrent failed: {}", e.message()))?;
             Ok(context)
         }
+    }
+}
+
+impl Context {
+    /// A second context sharing this one's objects (textures, buffers, programs, fences; not
+    /// framebuffers or vertex arrays), on the same window, not current. It must be dropped before
+    /// this one.
+    pub fn share(&self) -> Result<SharedContext, String> {
+        // SAFETY: this live DC, whose pixel format is set; the new context has no objects yet,
+        // as wglShareLists requires, and is deleted here if sharing fails.
+        unsafe {
+            let side = wglCreateContext(self.hdc).map_err(|e| format!("wglCreateContext (second context) failed: {}", e.message()))?;
+            if let Err(e) = wglShareLists(self.glrc, side) {
+                wglDeleteContext(side).ok();
+                return Err(format!("wglShareLists failed: {}", e.message()));
+            }
+            Ok(SharedContext { hdc: self.hdc, main: self.glrc, side })
+        }
+    }
+}
+
+/// A context sharing objects with the render thread's ([`Context::share`]), for GL work of ours
+/// that mpv's context shouldn't see. [`Self::enter`] makes it current and [`Self::leave`] makes
+/// the render thread's current again. Its GL entry points are the render thread's: same window,
+/// pixel format and driver.
+pub struct SharedContext {
+    hdc: HDC,
+    main: HGLRC,
+    side: HGLRC,
+}
+
+impl SharedContext {
+    pub fn enter(&self) -> Result<(), String> {
+        // SAFETY: the live DC and context `Context::share` made, on the render thread.
+        unsafe { wglMakeCurrent(self.hdc, self.side) }.map_err(|e| format!("wglMakeCurrent couldn't switch to the readback's GL context: {}", e.message()))
+    }
+
+    pub fn leave(&self) -> Result<(), String> {
+        // SAFETY: the render thread's live DC and context.
+        unsafe { wglMakeCurrent(self.hdc, self.main) }.map_err(|e| format!("wglMakeCurrent couldn't switch back to mpv's GL context: {}", e.message()))
+    }
+}
+
+impl Drop for SharedContext {
+    fn drop(&mut self) {
+        // SAFETY: the context `Context::share` made, deleted once, on the thread that made it.
+        unsafe { wglDeleteContext(self.side) }.ok();
     }
 }
 

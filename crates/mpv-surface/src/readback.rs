@@ -1,14 +1,16 @@
 //! Reading rendered frames back for Rune, when they can't stay on the GPU.
 //!
-//! [`Packed`] is the cheap way: a shader pass packs the frame as NV12 (1.5 bytes a pixel, where
-//! BGRA is 4), `glReadPixels` copies it into a pixel buffer without waiting for the GPU, and the
-//! bytes are collected once a fence says the copy is done. Rune turns NV12 back into RGB on its
-//! GPU. A size NV12 can't hold (an odd one) goes through the same buffer as BGRA.
+//! [`Packed`] is the cheap way: a shader pass, in a second GL context sharing objects with mpv's,
+//! packs the frame as NV12 (1.5 bytes a pixel, where BGRA is 4), `glReadPixels` copies it into a
+//! pixel buffer without waiting for the GPU, and the bytes are collected once a fence says the
+//! copy is done. Rune turns NV12 back into RGB on its GPU. A size NV12 can't hold (an odd one)
+//! goes through the same buffer as BGRA.
 //!
 //! [`sync_bgra`] is the plain way, a `glReadPixels` that waits: what the render thread uses when
 //! [`Packed`] can't start, fails its self-test or fails later.
 
-use crate::gl::{self, Gl, GlPack, Target};
+use crate::Glance;
+use crate::gl::{self, Context, Gl, GlPack, SharedContext, Target};
 use rune::native_surface::{ByteFrame, ColorInfo, Format, Matrix, Transfer};
 use std::ffi::{c_char, c_void};
 use std::ptr;
@@ -74,7 +76,12 @@ fn bgra_frame([w, h]: [u32; 2], bytes: Vec<u8>) -> ByteFrame {
 
 /// Full-range BT.709 Y, Cb, Cr of an RGB colour: what the shader below writes.
 fn ycbcr(rgb: [u8; 3]) -> [u8; 3] {
-    let [r, g, b] = rgb.map(|c| f32::from(c) / 255.0);
+    ycbcr_of(rgb.map(f32::from))
+}
+
+/// [`ycbcr`] of an RGB colour between code values (0.0 to 255.0 each).
+fn ycbcr_of(rgb: [f32; 3]) -> [u8; 3] {
+    let [r, g, b] = rgb.map(|c| c / 255.0);
     let y = KR * r + KG * g + KB * b;
     let code = |v: f32| (v * 255.0).round().clamp(0.0, 255.0) as u8;
     [code(y), code((b - y) / (2.0 * (1.0 - KB)) + 128.0 / 255.0), code((r - y) / (2.0 * (1.0 - KR)) + 128.0 / 255.0)]
@@ -133,43 +140,209 @@ pub(crate) struct Collected {
     pub copy_ms: f32,
 }
 
+/// A GL sync object (`GLsync`); sync objects are shared between the two contexts.
+type Fence = *const c_void;
+
 /// A copy in flight.
 struct Pending {
-    fence: *const c_void,
+    /// Signals when the frame is in the pixel buffer.
+    copied: Fence,
     since: Instant,
     frame_id: u64,
     render_ms: f32,
     start_ms: f32,
 }
 
-/// Everything sized to the frame.
+/// What frames are read from, in the readback's context.
+enum Source {
+    /// The single-channel target the shader packs NV12 into.
+    Nv12(Target),
+    /// A framebuffer the frame's own texture is attached to, read as BGRA. mpv's framebuffer
+    /// can't be used: framebuffers aren't shared between contexts.
+    Bgra { fbo: u32 },
+}
+
+/// Everything sized to the frame, made in the readback's context.
 struct Sized {
     size: [u32; 2],
-    packing: Packing,
-    /// The single-channel target the shader packs NV12 into; BGRA is read from mpv's own.
-    pack: Option<Target>,
+    source: Source,
     buffer: u32,
 }
 
-/// The readback through a conversion pass and a pixel buffer, one frame in flight at a time.
-pub(crate) struct Packed {
+impl Sized {
+    fn packing(&self) -> Packing {
+        match self.source {
+            Source::Nv12(_) => Packing::Nv12,
+            Source::Bgra { .. } => Packing::Bgra,
+        }
+    }
+}
+
+/// The conversion pass and its pixel buffer. Every method runs with the readback's context
+/// current.
+struct Pass {
     pack: GlPack,
     program: u32,
     vao: u32,
     sized: Option<Sized>,
-    pending: Option<Pending>,
 }
 
-impl Packed {
-    /// Builds the shader pass and checks it on a small frame of one colour. An error says why
-    /// this GL can't do it; nothing is left behind.
-    pub fn new(gl: &Gl) -> Result<Self, String> {
+impl Pass {
+    /// Builds the shader pass in the context, which is ours alone: state set here stays set.
+    fn new() -> Result<Self, String> {
         let pack = GlPack::load()?;
         let program = program(&pack)?;
         let mut vao = 0;
-        // SAFETY: a GL call on the current context with an out-pointer to a local.
-        unsafe { (pack.glGenVertexArrays)(1, &mut vao) };
-        let mut packed = Self { pack, program, vao, sized: None, pending: None };
+        // SAFETY: GL calls on the current context with an out-pointer to a local and a program
+        // it just linked.
+        unsafe {
+            (pack.glGenVertexArrays)(1, &mut vao);
+            (pack.glBindVertexArray)(vao);
+            (pack.glUseProgram)(program);
+            // Dithering is on by default, and could nudge a code value.
+            (pack.glDisable)(gl::GL_DITHER);
+        }
+        Ok(Self { pack, program, vao, sized: None })
+    }
+
+    /// Frees what was sized to the last frame.
+    fn release(&mut self, gl: &Gl) {
+        let Some(sized) = self.sized.take() else { return };
+        // SAFETY: a buffer and a framebuffer this context made, each deleted once.
+        unsafe {
+            (self.pack.glDeleteBuffers)(1, &sized.buffer);
+            if let Source::Bgra { fbo } = &sized.source {
+                (gl.glDeleteFramebuffers)(1, fbo);
+            }
+        }
+        if let Source::Nv12(target) = sized.source {
+            target.delete(gl);
+        }
+    }
+
+    /// Sizes the pack target (or the framebuffer frames are read through) and the pixel buffer
+    /// for frames of `size`.
+    fn resize(&mut self, gl: &Gl, size: [u32; 2]) -> Result<(), String> {
+        self.release(gl);
+        let packing = Packing::of(size);
+        let source = match packing {
+            Packing::Nv12 => Source::Nv12(Target::with_format(gl, [size[0], Packing::rows(size[1])], gl::GL_R8, gl::GL_RED, gl::GL_NEAREST)?),
+            Packing::Bgra => {
+                let mut fbo = 0;
+                // SAFETY: a GL call on the current context with an out-pointer to a local.
+                unsafe { (gl.glGenFramebuffers)(1, &mut fbo) };
+                Source::Bgra { fbo }
+            }
+        };
+        let mut buffer = 0;
+        // SAFETY: GL calls on the current context; the buffer gets storage for one frame and no
+        // data.
+        unsafe {
+            (self.pack.glGenBuffers)(1, &mut buffer);
+            (self.pack.glBindBuffer)(gl::GL_PIXEL_PACK_BUFFER, buffer);
+            (self.pack.glBufferData)(gl::GL_PIXEL_PACK_BUFFER, packing.len(size) as isize, ptr::null(), gl::GL_STREAM_READ);
+            (self.pack.glBindBuffer)(gl::GL_PIXEL_PACK_BUFFER, 0);
+        }
+        self.sized = Some(Sized { size, source, buffer });
+        Ok(())
+    }
+
+    /// Packs texture `tex` (a frame of `size`, from either context) into the pixel buffer, once
+    /// `rendered` (mpv's work on it, flushed) is done. Returns a fence for when `tex` has been
+    /// read and one for when the copy is done. `rendered` is deleted either way.
+    fn copy(&mut self, gl: &Gl, tex: u32, size: [u32; 2], rendered: Option<Fence>) -> Result<(Fence, Fence), String> {
+        if let Some(rendered) = rendered {
+            // SAFETY: a fence mpv's context made and flushed, deleted once; this context waits
+            // for it on the GPU (GL 4.6, 5.3: a change made in one context is seen in another
+            // once it's complete and the object is bound again there, as `tex` is below).
+            unsafe {
+                (self.pack.glWaitSync)(rendered, 0, gl::GL_TIMEOUT_IGNORED);
+                (self.pack.glDeleteSync)(rendered);
+            }
+        }
+        if self.sized.as_ref().is_none_or(|s| s.size != size) {
+            self.resize(gl, size)?;
+        }
+        let Some(sized) = &self.sized else { return Err("the pixel buffer wasn't made".into()) };
+        let [w, h] = size.map(|v| v as i32);
+        // SAFETY: GL calls on the current context with objects it made, and `tex`, a live texture
+        // of `size` in the share group. The pixel buffer is bound while glReadPixels runs, so its
+        // pointer argument is an offset into the buffer, which holds exactly the rows read at
+        // pack alignment 1 (set below, and this context's alone).
+        let (sampled, copied, error) = unsafe {
+            (gl.glGetError)();
+            let (format, rows, sampled) = match &sized.source {
+                Source::Nv12(pack) => {
+                    (gl.glBindFramebuffer)(gl::GL_FRAMEBUFFER, pack.fbo);
+                    (gl.glViewport)(0, 0, w, pack.size[1] as i32);
+                    (gl.glBindTexture)(gl::GL_TEXTURE_2D, tex);
+                    (self.pack.glDrawArrays)(gl::GL_TRIANGLES, 0, 3);
+                    (gl.glBindTexture)(gl::GL_TEXTURE_2D, 0);
+                    (gl::GL_RED, pack.size[1] as i32, (self.pack.glFenceSync)(gl::GL_SYNC_GPU_COMMANDS_COMPLETE, 0))
+                }
+                Source::Bgra { fbo } => {
+                    (gl.glBindFramebuffer)(gl::GL_FRAMEBUFFER, *fbo);
+                    (gl.glFramebufferTexture2D)(gl::GL_FRAMEBUFFER, gl::GL_COLOR_ATTACHMENT0, gl::GL_TEXTURE_2D, tex, 0);
+                    (gl::GL_BGRA, h, ptr::null())
+                }
+            };
+            (gl.glPixelStorei)(gl::GL_PACK_ALIGNMENT, 1);
+            (self.pack.glBindBuffer)(gl::GL_PIXEL_PACK_BUFFER, sized.buffer);
+            (gl.glReadPixels)(0, 0, w, rows, format, gl::GL_UNSIGNED_BYTE, ptr::null_mut());
+            (self.pack.glBindBuffer)(gl::GL_PIXEL_PACK_BUFFER, 0);
+            let copied = (self.pack.glFenceSync)(gl::GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+            // BGRA reads `tex` in the copy itself.
+            let sampled = if sampled.is_null() { (self.pack.glFenceSync)(gl::GL_SYNC_GPU_COMMANDS_COMPLETE, 0) } else { sampled };
+            // Without a flush the work, and the fences after it, may sit in this context's queue
+            // where mpv's can't see them.
+            (gl.glFlush)();
+            (sampled, copied, (gl.glGetError)())
+        };
+        if error != 0 || sampled.is_null() || copied.is_null() {
+            // SAFETY: fences this context made, deleted once.
+            unsafe {
+                for fence in [sampled, copied].into_iter().filter(|f| !f.is_null()) {
+                    (self.pack.glDeleteSync)(fence);
+                }
+            }
+            return Err(format!("GL couldn't start copying a {w}x{h} frame into a pixel buffer (error {error:#x})"));
+        }
+        Ok((sampled, copied))
+    }
+
+    fn destroy(mut self, gl: &Gl) {
+        self.release(gl);
+        // SAFETY: names this context made, deleted once.
+        unsafe {
+            (self.pack.glDeleteVertexArrays)(1, &self.vao);
+            (self.pack.glDeleteProgram)(self.program);
+        }
+    }
+}
+
+/// The readback through a conversion pass and a pixel buffer, one frame in flight at a time.
+///
+/// The pass runs in a second GL context sharing objects with mpv's, as render_gl.h suggests for
+/// embedders that draw themselves: a draw in mpv's own context left mpv rendering nothing but
+/// black for the rest of a session in about one start in a hundred on Mesa's llvmpipe. mpv's
+/// context only makes a fence after each frame, waits for the pass to have read the frame before
+/// rendering the next, and maps the pixel buffer.
+pub(crate) struct Packed {
+    side: SharedContext,
+    pass: Pass,
+    pending: Option<Pending>,
+    /// Signals when the pass has read mpv's target: mpv must not render into it before.
+    sampled: Option<Fence>,
+    watch: Watch,
+}
+
+impl Packed {
+    /// Makes the second context, builds the shader pass in it and checks it on a small picture.
+    /// An error says why this GL can't do it; nothing is left behind.
+    pub fn new(gl: &Gl, context: &Context) -> Result<Self, String> {
+        let side = context.share()?;
+        let pass = run(&side, Pass::new)?;
+        let mut packed = Self { side, pass, pending: None, sampled: None, watch: Watch::default() };
         match packed.self_test(gl) {
             Ok(()) => Ok(packed),
             Err(e) => {
@@ -179,23 +352,23 @@ impl Packed {
         }
     }
 
-    /// Converts and collects one known colour, as frames will be.
+    /// Packs and collects [`test_picture`] as frames will be, from a texture the readback's
+    /// context uploads, and checks every luma and chroma byte.
     fn self_test(&mut self, gl: &Gl) -> Result<(), String> {
-        const SIZE: [u32; 2] = [16, 8];
-        const COLOUR: [u8; 3] = [200, 100, 50];
-        let target = Target::new(gl, SIZE)?;
-        gl.clear(target.fbo, SIZE, [COLOUR[0], COLOUR[1], COLOUR[2], 255]);
-        let collected = self.start(gl, &target, 0, 0.0).and_then(|()| self.collect(gl));
-        target.delete(gl);
+        let picture = test_picture();
+        let rgba: Vec<u8> = picture.iter().flat_map(|p| [p[0], p[1], p[2], 255]).collect();
+        let source = run(&self.side, || Ok(upload(gl, TEST_SIZE, &rgba)))?;
+        let collected = self.begin(gl, source, TEST_SIZE, None, 0, 0.0, Instant::now()).and_then(|()| self.collect(gl));
+        self.wait_sampled();
+        let freed = run(&self.side, || {
+            // SAFETY: the texture uploaded above, deleted once; the readback's context ordered
+            // its deletion after the pass that read it.
+            unsafe { (gl.glDeleteTextures)(1, &source) };
+            Ok(())
+        });
         self.release(gl);
-        let frame = collected?.ok_or("no frame came back")?.frame;
-        let [y, cb, cr] = ycbcr(COLOUR);
-        let [luma, chroma] = &frame.planes;
-        let near = |got: &[u8], want: u8| got.iter().all(|g| g.abs_diff(want) <= 2);
-        if frame.format != NV12.0 || !near(luma, y) || !chroma.as_chunks::<2>().0.iter().all(|c| near(&c[..1], cb) && near(&c[1..], cr)) {
-            return Err(format!("RGB {COLOUR:?} came back as Y {:?}, CbCr {:?}, not {:?}", luma.first(), chroma.get(..2), [y, cb, cr]));
-        }
-        Ok(())
+        freed?;
+        check_test_frame(&collected?.ok_or("no frame came back")?.frame, &picture)
     }
 
     pub fn pending(&self) -> bool {
@@ -205,140 +378,268 @@ impl Packed {
     /// Whether the copy in flight should be collected now.
     pub fn ready(&self) -> bool {
         self.pending.as_ref().is_some_and(|p| {
-            // SAFETY: a fence this context made and hasn't deleted; a zero timeout only asks.
-            let state = unsafe { (self.pack.glClientWaitSync)(p.fence, 0, 0) };
+            // SAFETY: a live fence of the share group; a zero timeout only asks.
+            let state = unsafe { (self.pass.pack.glClientWaitSync)(p.copied, 0, 0) };
             due(matches!(state, gl::GL_ALREADY_SIGNALED | gl::GL_CONDITION_SATISFIED), p.since.elapsed())
         })
     }
 
-    /// Frees what was sized to the last frame, with any copy in flight.
-    fn release(&mut self, gl: &Gl) {
-        let (pending, sized) = (self.pending.take(), self.sized.take());
-        // SAFETY: a fence and a buffer this context made, each deleted once.
+    /// Makes mpv's context wait (on the GPU, the render thread doesn't) until the pass has read
+    /// mpv's target. Called before mpv renders into it again, or it's deleted.
+    pub fn wait_sampled(&mut self) {
+        let Some(sampled) = self.sampled.take() else { return };
+        // SAFETY: a live fence of the share group, flushed by the context that made it, deleted
+        // once (GL keeps it until the wait is done).
         unsafe {
-            if let Some(p) = &pending {
-                (self.pack.glDeleteSync)(p.fence);
-            }
-            if let Some(s) = &sized {
-                (self.pack.glDeleteBuffers)(1, &s.buffer);
-            }
+            (self.pass.pack.glWaitSync)(sampled, 0, gl::GL_TIMEOUT_IGNORED);
+            (self.pass.pack.glDeleteSync)(sampled);
         }
-        if let Some(t) = sized.and_then(|s| s.pack) {
-            t.delete(gl);
-        }
-    }
-
-    /// Sizes the pack target and the pixel buffer for frames of `size`.
-    fn resize(&mut self, gl: &Gl, size: [u32; 2]) -> Result<(), String> {
-        self.release(gl);
-        let packing = Packing::of(size);
-        let pack = match packing {
-            Packing::Nv12 => Some(Target::with_format(gl, [size[0], Packing::rows(size[1])], gl::GL_R8, gl::GL_RED, gl::GL_NEAREST)?),
-            Packing::Bgra => None,
-        };
-        let mut buffer = 0;
-        // SAFETY: GL calls on the current context; the buffer gets storage for one frame and no
-        // data, and the binding is put back.
-        unsafe {
-            (self.pack.glGenBuffers)(1, &mut buffer);
-            (self.pack.glBindBuffer)(gl::GL_PIXEL_PACK_BUFFER, buffer);
-            (self.pack.glBufferData)(gl::GL_PIXEL_PACK_BUFFER, packing.len(size) as isize, ptr::null(), gl::GL_STREAM_READ);
-            (self.pack.glBindBuffer)(gl::GL_PIXEL_PACK_BUFFER, 0);
-        }
-        self.sized = Some(Sized { size, packing, pack, buffer });
-        Ok(())
     }
 
     /// Starts copying the frame mpv rendered into `target`; [`Self::collect`] returns it. A copy
     /// still in flight is dropped. On an error the frame is still in `target`.
     pub fn start(&mut self, gl: &Gl, target: &Target, frame_id: u64, render_ms: f32) -> Result<(), String> {
         let t0 = Instant::now();
-        if self.sized.as_ref().is_none_or(|s| s.size != target.size) || self.pending.is_some() {
-            self.resize(gl, target.size)?;
-        }
-        let Some(sized) = &self.sized else { return Err("the pixel buffer wasn't made".into()) };
-        let [w, h] = sized.size.map(|v| v as i32);
-        // SAFETY: GL calls on the current context with objects it made. The pixel buffer is bound
-        // while glReadPixels runs, so its pointer argument is an offset into the buffer, which
-        // holds exactly the rows read at pack alignment 1. State mpv expects at its defaults is
-        // put back.
-        let (fence, error) = unsafe {
-            (gl.glGetError)();
-            let (from, format, rows) = match &sized.pack {
-                Some(pack) => {
-                    // mpv leaves these off, but a frame packed wrongly would only show as colour.
-                    for state in [gl::GL_BLEND, gl::GL_SCISSOR_TEST, gl::GL_DEPTH_TEST, gl::GL_STENCIL_TEST, gl::GL_CULL_FACE] {
-                        (self.pack.glDisable)(state);
-                    }
-                    (self.pack.glColorMask)(1, 1, 1, 1);
-                    (gl.glBindFramebuffer)(gl::GL_FRAMEBUFFER, pack.fbo);
-                    (gl.glViewport)(0, 0, w, pack.size[1] as i32);
-                    (self.pack.glUseProgram)(self.program);
-                    (self.pack.glBindVertexArray)(self.vao);
-                    (self.pack.glActiveTexture)(gl::GL_TEXTURE0);
-                    (gl.glBindTexture)(gl::GL_TEXTURE_2D, target.tex);
-                    (self.pack.glDrawArrays)(gl::GL_TRIANGLES, 0, 3);
-                    (gl.glBindTexture)(gl::GL_TEXTURE_2D, 0);
-                    (self.pack.glBindVertexArray)(0);
-                    (self.pack.glUseProgram)(0);
-                    (pack.fbo, gl::GL_RED, pack.size[1] as i32)
-                }
-                None => (target.fbo, gl::GL_BGRA, h),
-            };
-            (gl.glBindFramebuffer)(gl::GL_READ_FRAMEBUFFER, from);
-            (gl.glPixelStorei)(gl::GL_PACK_ALIGNMENT, 1);
-            (self.pack.glBindBuffer)(gl::GL_PIXEL_PACK_BUFFER, sized.buffer);
-            (gl.glReadPixels)(0, 0, w, rows, format, gl::GL_UNSIGNED_BYTE, ptr::null_mut());
-            (self.pack.glBindBuffer)(gl::GL_PIXEL_PACK_BUFFER, 0);
-            (gl.glBindFramebuffer)(gl::GL_FRAMEBUFFER, 0);
-            let fence = (self.pack.glFenceSync)(gl::GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
-            // Without a flush the copy, and the fence after it, may sit in GL's queue.
+        // SAFETY: GL calls on mpv's context, current: a fence after its frame, flushed so the
+        // readback's context can wait for it.
+        let rendered = unsafe {
+            let fence = (self.pass.pack.glFenceSync)(gl::GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
             (gl.glFlush)();
-            let error = (gl.glGetError)();
-            if error != 0 && !fence.is_null() {
-                (self.pack.glDeleteSync)(fence);
-            }
-            (fence, error)
+            fence
         };
-        if error != 0 || fence.is_null() {
-            return Err(format!("GL couldn't start copying a {w}x{h} frame into a pixel buffer (error {error:#x})"));
+        if rendered.is_null() {
+            return Err("GL couldn't make a fence after mpv's frame".into());
         }
-        self.pending = Some(Pending { fence, since: Instant::now(), frame_id, render_ms, start_ms: crate::ms(t0.elapsed()) });
-        Ok(())
+        self.begin(gl, target.tex, target.size, Some(rendered), frame_id, render_ms, t0)
+    }
+
+    /// Runs the pass on `tex` in the readback's context, and comes back to mpv's.
+    #[allow(clippy::too_many_arguments)]
+    fn begin(&mut self, gl: &Gl, tex: u32, size: [u32; 2], rendered: Option<Fence>, frame_id: u64, render_ms: f32, t0: Instant) -> Result<(), String> {
+        self.drop_pending();
+        self.wait_sampled();
+        let copied = match self.side.enter() {
+            Ok(()) => self.pass.copy(gl, tex, size, rendered),
+            Err(e) => {
+                if let Some(rendered) = rendered {
+                    // SAFETY: the fence `start` made, deleted once, on mpv's context, still current.
+                    unsafe { (self.pass.pack.glDeleteSync)(rendered) };
+                }
+                return Err(e);
+            }
+        };
+        let left = self.side.leave();
+        let (sampled, copied) = copied?;
+        self.sampled = Some(sampled);
+        self.pending = Some(Pending { copied, since: Instant::now(), frame_id, render_ms, start_ms: crate::ms(t0.elapsed()) });
+        left
     }
 
     /// The frame whose copy is in flight, waiting for the GPU if it isn't done; `None` without
     /// one. On an error that frame is lost.
     pub fn collect(&mut self, gl: &Gl) -> Result<Option<Collected>, String> {
-        let (Some(p), Some(sized)) = (self.pending.take(), &self.sized) else { return Ok(None) };
+        let (Some(p), Some(sized)) = (self.pending.take(), &self.pass.sized) else { return Ok(None) };
         let t0 = Instant::now();
-        let len = sized.packing.len(sized.size);
-        // SAFETY: GL calls on the current context with a fence and a buffer it made. The mapping,
-        // when not null, is `len` readable bytes (the buffer's whole storage) until it's unmapped,
-        // and the slice doesn't outlive that.
-        let (frame, error) = unsafe {
-            (self.pack.glDeleteSync)(p.fence);
-            (self.pack.glBindBuffer)(gl::GL_PIXEL_PACK_BUFFER, sized.buffer);
-            let map = (self.pack.glMapBufferRange)(gl::GL_PIXEL_PACK_BUFFER, 0, len as isize, gl::GL_MAP_READ_BIT);
-            let frame = (!map.is_null()).then(|| sized.packing.frame(sized.size, std::slice::from_raw_parts(map.cast::<u8>(), len)));
-            let intact = map.is_null() || (self.pack.glUnmapBuffer)(gl::GL_PIXEL_PACK_BUFFER) != 0;
-            (self.pack.glBindBuffer)(gl::GL_PIXEL_PACK_BUFFER, 0);
-            (frame.filter(|_| intact), (gl.glGetError)())
+        let len = sized.packing().len(sized.size);
+        let pack = &self.pass.pack;
+        // SAFETY: GL calls on mpv's context with a fence and a buffer of the share group. The
+        // wait makes the readback context's copy complete, and binding the buffer here makes it
+        // visible (GL 4.6, 5.3). The mapping, when not null, is `len` readable bytes (the
+        // buffer's whole storage) until it's unmapped, and the slice doesn't outlive that.
+        let (frame, state, error) = unsafe {
+            let state = (pack.glClientWaitSync)(p.copied, 0, COPY_TIMEOUT_NS);
+            (pack.glDeleteSync)(p.copied);
+            if !matches!(state, gl::GL_ALREADY_SIGNALED | gl::GL_CONDITION_SATISFIED) {
+                return Err(format!("the GPU didn't finish copying a frame within a second (wait returned {state:#x})"));
+            }
+            (pack.glBindBuffer)(gl::GL_PIXEL_PACK_BUFFER, sized.buffer);
+            let map = (pack.glMapBufferRange)(gl::GL_PIXEL_PACK_BUFFER, 0, len as isize, gl::GL_MAP_READ_BIT);
+            let frame = (!map.is_null()).then(|| sized.packing().frame(sized.size, std::slice::from_raw_parts(map.cast::<u8>(), len)));
+            let intact = map.is_null() || (pack.glUnmapBuffer)(gl::GL_PIXEL_PACK_BUFFER) != 0;
+            (pack.glBindBuffer)(gl::GL_PIXEL_PACK_BUFFER, 0);
+            (frame.filter(|_| intact), state, (gl.glGetError)())
         };
         let Some(frame) = frame else {
-            return Err(format!("GL couldn't map the pixel buffer holding a frame (error {error:#x})"));
+            return Err(format!("GL couldn't map the pixel buffer holding a frame (error {error:#x}, wait {state:#x})"));
         };
         Ok(Some(Collected { frame, frame_id: p.frame_id, render_ms: p.render_ms, copy_ms: p.start_ms + crate::ms(t0.elapsed()) }))
     }
 
-    pub fn destroy(mut self, gl: &Gl) {
-        self.release(gl);
-        // SAFETY: names this context made, deleted once.
-        unsafe {
-            (self.pack.glDeleteVertexArrays)(1, &self.vao);
-            (self.pack.glDeleteProgram)(self.program);
+    /// Looks at a frame the pass delivered, early in playback; an error says the pass has failed.
+    pub fn watch(&mut self, glance: Glance) -> Result<(), String> {
+        self.watch.check(glance)
+    }
+
+    /// Drops a copy in flight, if there is one.
+    fn drop_pending(&mut self) {
+        if let Some(p) = self.pending.take() {
+            // SAFETY: a live fence of the share group, deleted once.
+            unsafe { (self.pass.pack.glDeleteSync)(p.copied) };
         }
     }
+
+    /// Frees what was sized to the last frame, with any copy in flight.
+    fn release(&mut self, gl: &Gl) {
+        self.drop_pending();
+        self.wait_sampled();
+        if let Err(e) = run(&self.side, || {
+            self.pass.release(gl);
+            Ok(())
+        }) {
+            eprintln!("mpv-surface: couldn't free the readback's frame-sized GL objects (playback goes on; they stay in GPU memory until the player closes): {e}");
+        }
+    }
+
+    pub fn destroy(mut self, gl: &Gl) {
+        self.release(gl);
+        let Self { side, pass, .. } = self;
+        if let Err(e) = run(&side, || {
+            pass.destroy(gl);
+            Ok(())
+        }) {
+            eprintln!("mpv-surface: couldn't free the readback's shader pass (playback goes on; it stays in GPU memory until the player closes): {e}");
+        }
+    }
+}
+
+/// How long collecting a frame waits for its copy before giving up on the pass.
+const COPY_TIMEOUT_NS: u64 = 1_000_000_000;
+
+/// Runs `f` with `side` current, then makes mpv's context current again.
+fn run<T>(side: &SharedContext, f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    side.enter()?;
+    let out = f();
+    let left = side.leave();
+    let out = out?;
+    left.map(|()| out)
+}
+
+/// A texture of `size` holding `rgba`, sampled linearly as mpv's target is.
+fn upload(gl: &Gl, [w, h]: [u32; 2], rgba: &[u8]) -> u32 {
+    let mut tex = 0;
+    debug_assert_eq!(rgba.len(), w as usize * h as usize * 4);
+    // SAFETY: GL calls on the current context; `rgba` holds w*h RGBA pixels, whose rows are a
+    // multiple of the default unpack alignment of 4.
+    unsafe {
+        (gl.glGenTextures)(1, &mut tex);
+        (gl.glBindTexture)(gl::GL_TEXTURE_2D, tex);
+        (gl.glTexParameteri)(gl::GL_TEXTURE_2D, gl::GL_TEXTURE_MIN_FILTER, gl::GL_LINEAR);
+        (gl.glTexParameteri)(gl::GL_TEXTURE_2D, gl::GL_TEXTURE_MAG_FILTER, gl::GL_LINEAR);
+        (gl.glTexImage2D)(gl::GL_TEXTURE_2D, 0, gl::GL_RGBA8, w as i32, h as i32, 0, gl::GL_RGBA, gl::GL_UNSIGNED_BYTE, rgba.as_ptr().cast());
+        (gl.glBindTexture)(gl::GL_TEXTURE_2D, 0);
+    }
+    tex
+}
+
+/// The self-test's picture size: four 8x4 blocks.
+const TEST_SIZE: [u32; 2] = [16, 8];
+
+/// The self-test's picture, row 0 (the top) first: a different colour in each quarter, so a
+/// flip either way or chroma rows out of place show, and in the bottom-right one red and blue
+/// pixels alternating, so each 2x2 block's chroma is their average only when it's sampled at the
+/// block's middle.
+fn test_picture() -> Vec<[u8; 3]> {
+    let [w, h] = TEST_SIZE;
+    let mut picture = Vec::new();
+    for y in 0..h {
+        for x in 0..w {
+            picture.push(match (x < w / 2, y < h / 2) {
+                (true, true) => [200, 100, 50],
+                (false, true) => [30, 160, 220],
+                (true, false) => [240, 240, 20],
+                (false, false) if (x + y) % 2 == 0 => [255, 0, 0],
+                (false, false) => [0, 0, 255],
+            });
+        }
+    }
+    picture
+}
+
+/// Checks an NV12 frame packed from `picture` (`TEST_SIZE`) byte by byte, within 2 code values.
+fn check_test_frame(frame: &ByteFrame, picture: &[[u8; 3]]) -> Result<(), String> {
+    let [w, h] = TEST_SIZE.map(|v| v as usize);
+    if frame.format != NV12.0 || [frame.width, frame.height] != TEST_SIZE {
+        return Err(format!("a {}x{} {:?} frame came back, not {w}x{h} NV12", frame.width, frame.height, frame.format));
+    }
+    let [luma, chroma] = &frame.planes;
+    for (i, (&got, rgb)) in luma.iter().zip(picture).enumerate() {
+        let want = ycbcr(*rgb)[0];
+        if got.abs_diff(want) > 2 {
+            return Err(format!("pixel ({}, {}) of RGB {rgb:?} came back as Y {got}, not {want}", i % w, i / w));
+        }
+    }
+    for by in 0..h / 2 {
+        for bx in 0..w / 2 {
+            let at = |dx: usize, dy: usize| picture[(by * 2 + dy) * w + bx * 2 + dx].map(f32::from);
+            let corners = [at(0, 0), at(1, 0), at(0, 1), at(1, 1)];
+            let mean = [0, 1, 2].map(|c| corners.iter().map(|p| p[c]).sum::<f32>() / 4.0);
+            let [_, cb, cr] = ycbcr_of(mean);
+            let got = &chroma[by * w + bx * 2..][..2];
+            if got[0].abs_diff(cb) > 2 || got[1].abs_diff(cr) > 2 {
+                return Err(format!("the 2x2 block at ({}, {}) came back as CbCr {got:?}, not {:?}", bx * 2, by * 2, [cb, cr]));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Watches the frames the pass delivers early in playback for the way it has failed: a picture,
+/// then nothing but black (on Mesa's llvmpipe, when the pass drew in mpv's own context).
+#[derive(Default)]
+struct Watch {
+    frames: u32,
+    picture: bool,
+    black: u32,
+}
+
+impl Watch {
+    /// Frames watched after the pass starts: about two seconds at 60 fps.
+    const FRAMES: u32 = 120;
+    /// Black frames in a row after a picture that count as the failure: about a sixth of a
+    /// second at 60 fps. Video that really fades to black this early only costs the CPU the
+    /// plain readback costs.
+    const BLACK: u32 = 10;
+
+    fn check(&mut self, glance: Glance) -> Result<(), String> {
+        if self.frames >= Self::FRAMES {
+            return Ok(());
+        }
+        self.frames += 1;
+        if !glance.black() {
+            self.picture = true;
+            self.black = 0;
+        } else if self.picture {
+            self.black += 1;
+            if self.black >= Self::BLACK {
+                return Err(format!("{} frames in a row came back black after a picture, early in playback", self.black));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// How many points [`glance`] samples, across and down.
+const GLANCE_GRID: [usize; 2] = [16, 9];
+
+/// A frame at a glance: a grid of samples of its luma (NV12) or of its brightest channel (BGRA).
+pub(crate) fn glance(frame: &ByteFrame) -> Glance {
+    let [w, h] = [frame.width as usize, frame.height as usize];
+    let [gw, gh] = GLANCE_GRID;
+    let plane = &frame.planes[0];
+    let (mut brightest, mut digest) = (0u8, 0xcbf2_9ce4_8422_2325u64);
+    for gy in 0..gh {
+        for gx in 0..gw {
+            let i = (gy * 2 + 1) * h / (gh * 2) * w + (gx * 2 + 1) * w / (gw * 2);
+            let v = match frame.format {
+                Format::Bgra => plane.get(i * 4..i * 4 + 3).map_or(0, |p| p[0].max(p[1]).max(p[2])),
+                _ => plane.get(i).copied().unwrap_or(0),
+            };
+            brightest = brightest.max(v);
+            // FNV-1a.
+            digest = (digest ^ u64::from(v)).wrapping_mul(0x100_0000_01b3);
+        }
+    }
+    Glance { brightest, digest }
 }
 
 /// The conversion pass's program, or the driver's reason it won't build.
@@ -474,19 +775,93 @@ mod tests {
         all
     }
 
+    /// The code value (0 to 255) whose light under `transfer` is nearest `light`.
+    fn encoded(light: f32, transfer: Transfer) -> u8 {
+        (0..=255u8).min_by(|a, b| {
+            let off = |c: &u8| (linear(f32::from(*c) / 255.0, transfer) - light).abs();
+            off(a).total_cmp(&off(b))
+        }).unwrap_or(0)
+    }
+
     #[test]
     fn rune_shows_the_rgb_the_conversion_was_given() {
         for want in colours() {
             let [y, cb, cr] = ycbcr(want);
-            let shown = nv12_reference(y, cb, cr, NV12.0, NV12.1);
-            for (got, want) in shown.into_iter().zip(want) {
-                // What Rune draws for the BGRA frame of the same colour.
-                let bgra = linear(f32::from(want) / 255.0, Transfer::Srgb);
-                // Within a code value or two: Cb and Cr top out at 127/255 above their middle, so
-                // pure blue and pure red come back as 254.
-                assert!((got - bgra).abs() < 0.02, "{want:?}: Rune shows {shown:?}");
+            // Rune's reference decoder gives light; compared in code values, as a BGRA frame of
+            // the same colour would be.
+            let shown = nv12_reference(y, cb, cr, NV12.0, NV12.1).map(|light| encoded(light, NV12.1.transfer));
+            // Within 2: Cb and Cr top out at 127/255 above their middle, so pure blue and pure red
+            // come back as 254.
+            assert!(shown.iter().zip(want).all(|(got, want)| got.abs_diff(want) <= 2), "{want:?}: Rune shows {shown:?}");
+        }
+    }
+
+    #[test]
+    fn code_values_near_black_are_told_apart() {
+        // In light, 16 and 22 differ by under 0.003: a tolerance there hides several code values.
+        assert_eq!(encoded(linear(16.0 / 255.0, Transfer::Srgb), Transfer::Srgb), 16);
+        assert_eq!(encoded(linear(22.0 / 255.0, Transfer::Srgb), Transfer::Srgb), 22);
+    }
+
+    /// The NV12 frame a correct pass makes of [`test_picture`], `chroma` choosing each block's
+    /// CbCr from its four pixels.
+    fn packed_test_frame(chroma: impl Fn([[f32; 3]; 4]) -> [f32; 3], flip: bool) -> ByteFrame {
+        let picture = test_picture();
+        let [w, h] = TEST_SIZE.map(|v| v as usize);
+        let row = |y: usize| if flip { h - 1 - y } else { y };
+        let mut bytes: Vec<u8> = (0..h).flat_map(|y| (0..w).map(move |x| (x, y))).map(|(x, y)| ycbcr(picture[row(y) * w + x])[0]).collect();
+        for by in 0..h / 2 {
+            for bx in 0..w / 2 {
+                let at = |dx: usize, dy: usize| picture[row(by * 2 + dy) * w + bx * 2 + dx].map(f32::from);
+                let [_, cb, cr] = ycbcr_of(chroma([at(0, 0), at(1, 0), at(0, 1), at(1, 1)]));
+                bytes.extend([cb, cr]);
             }
         }
+        Packing::Nv12.frame(TEST_SIZE, &bytes)
+    }
+
+    #[test]
+    fn the_self_test_catches_a_flip_misplaced_chroma_and_wrong_averaging() {
+        let mean = |p: [[f32; 3]; 4]| [0, 1, 2].map(|c| p.iter().map(|q| q[c]).sum::<f32>() / 4.0);
+        let picture = test_picture();
+        assert_eq!(check_test_frame(&packed_test_frame(mean, false), &picture), Ok(()));
+        assert!(check_test_frame(&packed_test_frame(mean, true), &picture).is_err(), "upside down");
+        assert!(check_test_frame(&packed_test_frame(|p| p[0], false), &picture).is_err(), "chroma from one pixel, not four");
+        let mut rows_swapped = packed_test_frame(mean, false);
+        let w = TEST_SIZE[0] as usize;
+        rows_swapped.planes[1].rotate_left(w);
+        assert!(check_test_frame(&rows_swapped, &picture).is_err(), "chroma rows out of place");
+        let mut mirrored = packed_test_frame(mean, false);
+        mirrored.planes[0].chunks_mut(w).for_each(<[u8]>::reverse);
+        assert!(check_test_frame(&mirrored, &picture).is_err(), "left and right swapped");
+    }
+
+    #[test]
+    fn the_watch_falls_back_on_black_after_a_picture_early_on() {
+        let (picture, black) = (Glance { brightest: 200, digest: 1 }, Glance { brightest: 0, digest: 0 });
+        let mut watch = Watch::default();
+        for _ in 0..30 {
+            assert_eq!(watch.check(black), Ok(()), "black before any picture: mpv starting up");
+        }
+        let mut watch = Watch::default();
+        assert_eq!(watch.check(picture), Ok(()));
+        let failed = (0..Watch::BLACK).map(|_| watch.check(black)).collect::<Vec<_>>();
+        assert!(failed[..failed.len() - 1].iter().all(Result::is_ok) && failed[failed.len() - 1].is_err(), "{failed:?}");
+        let mut watch = Watch::default();
+        for _ in 0..Watch::FRAMES {
+            assert_eq!(watch.check(picture), Ok(()));
+        }
+        assert!((0..Watch::BLACK * 2).all(|_| watch.check(black).is_ok()), "past the first frames it stops watching");
+    }
+
+    #[test]
+    fn a_glance_sees_black_light_and_change_in_both_packings() {
+        let nv12 = |y: u8| Packing::Nv12.frame([64, 36], &vec![y; 64 * 36 * 3 / 2]);
+        assert!(glance(&nv12(0)).black() && !glance(&nv12(200)).black());
+        assert_ne!(glance(&nv12(100)).digest, glance(&nv12(101)).digest);
+        let bgra = |p: [u8; 4]| bgra_frame([63, 35], p.repeat(63 * 35));
+        assert!(glance(&bgra([0, 0, 0, 255])).black() && !glance(&bgra([0, 0, 90, 255])).black(), "red alone counts");
+        assert!(glance(&ByteFrame { width: 1, height: 1, ..bgra_frame([1, 1], vec![9, 9, 9, 255]) }).brightest == 9);
     }
 
     #[test]

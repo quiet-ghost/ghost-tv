@@ -7,13 +7,15 @@
 //! whether they stay on the GPU (`gpu-only`) or are read back (`readback`). The player also logs
 //! the path it picks on stderr. `--secs N` quits after N seconds, exiting 1 if no frame reached
 //! the surface or mpv failed. `--headless` opens no window (frames are then read back: the GPU-only
-//! path needs Rune's window), for machines without a display such as CI. `--pipe` feeds the file to
+//! path needs Rune's window), for machines without a display such as CI, and also fails unless
+//! the frames show a picture that changes and doesn't go black after the first one (so play a clip
+//! that moves). `--pipe` feeds the file to
 //! mpv through a pipe (`Player::load_pipe`), as the Twitch relay feeds Streamlink's output.
 //! Windows: `--libmpv` names libmpv-2.dll or its folder (default: beside this executable;
 //! `MPV_SURFACE_LIBMPV` works too).
 //! Set `MPV_SURFACE_READBACK=1` to force the readback path.
 
-use mpv_surface::{Options, Phase, Player, Stats};
+use mpv_surface::{Glance, Options, Phase, Player, Stats};
 use rune::{AppSpec, Cx, El, NativeSurface, SurfaceFit, Tx, Waker, col, el};
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -46,8 +48,9 @@ fn args() -> Result<Args, String> {
     Ok(out)
 }
 
-/// What a second of playback looked like; `frames` counts toward the verdict.
-fn report(at: Duration, player: &Player, frames: &mut u64) -> Phase {
+/// What a second of playback looked like; `frames` counts toward the verdict. Returns the phase
+/// and the frames read back in that second, at a glance.
+fn report(at: Duration, player: &Player, frames: &mut u64) -> (Phase, Vec<Glance>) {
     let stats: Stats = player.take_stats();
     let status = player.status();
     *frames += stats.frames;
@@ -56,7 +59,7 @@ fn report(at: Duration, player: &Player, frames: &mut u64) -> Phase {
         "play: t={:>4.1}s {:?} pushed {} frames ({} skipped) at {}x{} path {path} hwdec {} pos {:.1}s",
         at.as_secs_f32(), status.phase, stats.frames, stats.skipped, stats.size[0], stats.size[1], status.hwdec, status.time,
     );
-    status.phase
+    (status.phase, stats.glances)
 }
 
 fn verdict(frames: u64, phase: &Phase) -> ExitCode {
@@ -105,16 +108,27 @@ fn headless(args: &Args) -> ExitCode {
     };
     let started = Instant::now();
     let secs = args.secs.unwrap_or(5.0);
-    let (mut frames, mut phase) = (0, Phase::Idle);
+    let (mut frames, mut phase, mut glances) = (0, Phase::Idle, Vec::new());
     while started.elapsed().as_secs_f64() < secs {
         std::thread::sleep(Duration::from_secs(1));
-        phase = report(started.elapsed(), &player, &mut frames);
+        let seen;
+        (phase, seen) = report(started.elapsed(), &player, &mut frames);
+        glances.extend(seen);
         if matches!(phase, Phase::Failed(_)) {
             break;
         }
     }
     if let Some(why) = surface.last_error() {
         eprintln!("play: the surface reports: {why}");
+    }
+    if frames > 0 && !matches!(phase, Phase::Failed(_)) {
+        match Glance::check_moving(&glances) {
+            Ok(n) => eprintln!("play: {n} different pictures read back"),
+            Err(e) => {
+                eprintln!("play: FAILED: the picture is wrong: {e}");
+                return ExitCode::FAILURE;
+            }
+        }
     }
     verdict(frames, &phase)
 }
@@ -171,7 +185,7 @@ fn poll(s: &mut Play, _: f64, tx: &mut Tx) -> bool {
     }
     s.last = Some(now);
     if let Some(player) = s.player.as_ref() {
-        s.phase = report(now - started, player, &mut s.frames);
+        s.phase = report(now - started, player, &mut s.frames).0;
     }
     let secs = s.args.as_ref().ok().and_then(|a| a.secs);
     if secs.is_some_and(|secs| (now - started).as_secs_f64() >= secs) {

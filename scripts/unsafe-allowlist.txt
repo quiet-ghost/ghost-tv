@@ -1,5 +1,5 @@
 # Crates allowed `unsafe` code (scripts/arch-check.ts, rule 4): `<crate dir> <ceiling>  # why`.
 # The ceiling counts the `unsafe` keyword outside comments and strings; it only goes down. Every
 # other crate root has #![forbid(unsafe_code)].
-crates/mpv-surface 130  # libmpv, EGL, GL and Vulkan FFI; on Windows libmpv-2.dll loaded at run time, WGL, D3D11 and the CRT descriptors mpv reads pipes through
+crates/mpv-surface 148  # libmpv, EGL, GL and Vulkan FFI; on Windows libmpv-2.dll loaded at run time, WGL, D3D11 and the CRT descriptors mpv reads pipes through
 crates/ghost-sys 2  # kill(2) and prctl(2): the app's process calls behind safe functions

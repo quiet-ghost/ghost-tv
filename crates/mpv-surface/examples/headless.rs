@@ -1,11 +1,12 @@
 //! `cargo run -p mpv-surface --example headless -- <file> [--frames N] [--hwdec MODE] [--secs S] [--size WxH]`:
 //! plays a file through ghost-tv's real render path (surfaceless EGL, libmpv's OpenGL render API,
 //! frames pushed to a Rune `NativeSurface`) with no window, and fails unless N frames arrive within
-//! S seconds. CI runs it against the LGPL runtime build (`.github/workflows/runtime.yml`)
-//! on Mesa's software renderer; set `MPV_SURFACE_READBACK=1` there, since the GPU-only path needs
-//! Vulkan.
+//! S seconds. Frames read back must show a picture that changes and doesn't go black after the
+//! first one, so `<file>` must be a clip that moves. CI runs it against the LGPL runtime build
+//! (`.github/workflows/runtime.yml`) on Mesa's software renderer; set `MPV_SURFACE_READBACK=1`
+//! there, since the GPU-only path needs Vulkan.
 
-use mpv_surface::{Options, Phase, Player};
+use mpv_surface::{Glance, Options, Phase, Player};
 use rune::NativeSurface;
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -46,7 +47,7 @@ fn run(file: &str, want: u64, limit: Duration, hwdec: &str, size: [u32; 2]) -> R
     player.set_size(size);
     player.load(file)?;
     let started = Instant::now();
-    let (mut frames, mut zero_copy) = (0, false);
+    let (mut frames, mut zero_copy, mut glances) = (0, false, Vec::new());
     while frames < want {
         if started.elapsed() > limit {
             return Err(format!("{frames} of {want} frames reached the surface in {}s", limit.as_secs()));
@@ -55,6 +56,7 @@ fn run(file: &str, want: u64, limit: Duration, hwdec: &str, size: [u32; 2]) -> R
         let stats = player.take_stats();
         frames += stats.frames;
         zero_copy |= stats.zero_copy;
+        glances.extend(stats.glances);
         match player.status().phase {
             Phase::Failed(e) => return Err(format!("playback failed: {e}")),
             Phase::Ended if frames < want => {
@@ -64,8 +66,13 @@ fn run(file: &str, want: u64, limit: Duration, hwdec: &str, size: [u32; 2]) -> R
         }
     }
     let status = player.status();
+    let pictures = if zero_copy {
+        "pictures not checked on the GPU-only path".to_owned()
+    } else {
+        format!("{} different pictures", Glance::check_moving(&glances).map_err(|e| format!("the picture is wrong: {e}"))?)
+    };
     Ok(format!(
-        "{frames} frames in {:.1}s, video {:?}, hwdec '{}', {}",
+        "{frames} frames in {:.1}s, video {:?}, hwdec '{}', {}, {pictures}",
         started.elapsed().as_secs_f32(),
         status.video_size,
         status.hwdec,
