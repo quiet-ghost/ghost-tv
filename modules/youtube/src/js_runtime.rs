@@ -87,12 +87,17 @@ mod tests {
         PathBuf::from(format!("{p}{EXE_SUFFIX}"))
     }
 
+    /// `p` as an absolute path on this system (Windows wants a drive): PATH lookups skip others.
+    fn abs(p: &str) -> String {
+        if cfg!(windows) { format!("C:{p}") } else { p.to_owned() }
+    }
+
     fn probe(qjs_override: Option<&str>) -> Probe {
         Probe {
             overridden: qjs_override.map(PathBuf::from),
             managed: Some(PathBuf::from("/data/tools")),
             exe_dir: Some(PathBuf::from("/app/bin")),
-            path: Some(std::env::join_paths(["/usr/bin", "/opt/deno"]).unwrap()),
+            path: Some(std::env::join_paths([abs("/usr/bin"), abs("/opt/deno")]).unwrap()),
             suffix: EXE_SUFFIX,
         }
     }
@@ -105,17 +110,17 @@ mod tests {
 
     #[test]
     fn deno_on_path_wins_over_every_qjs() {
-        let r = choose(&probe(Some("/dev/qjs")), &[exe("/opt/deno/deno"), exe("/usr/bin/qjs"), PathBuf::from("/dev/qjs"), exe("/app/bin/tools/qjs")]);
-        assert_eq!(r, JsRuntime::Deno(exe("/opt/deno/deno")));
+        let r = choose(&probe(Some("/dev/qjs")), &[exe(&abs("/opt/deno/deno")), exe(&abs("/usr/bin/qjs")), PathBuf::from("/dev/qjs"), exe("/app/bin/tools/qjs")]);
+        assert_eq!(r, JsRuntime::Deno(exe(&abs("/opt/deno/deno"))));
         // As the lookup joins it: the directory from PATH, then the file.
-        let joined = Path::new("/opt/deno").join(exe("deno"));
+        let joined = Path::new(&abs("/opt/deno")).join(exe("deno"));
         assert_eq!(r.ytdlp_args(), ["--js-runtimes".to_owned(), format!("deno:{}", joined.display())]);
         assert!(r.describe().contains("Deno"));
     }
 
     #[test]
     fn without_deno_the_override_comes_first() {
-        let r = choose(&probe(Some("/dev/qjs")), &[PathBuf::from("/dev/qjs"), exe("/app/bin/tools/qjs"), exe("/usr/bin/qjs")]);
+        let r = choose(&probe(Some("/dev/qjs")), &[PathBuf::from("/dev/qjs"), exe("/app/bin/tools/qjs"), exe(&abs("/usr/bin/qjs"))]);
         assert_eq!(r, JsRuntime::QuickJs(PathBuf::from("/dev/qjs")));
         assert_eq!(r.ytdlp_args(), ["--js-runtimes", "quickjs:/dev/qjs"]);
         assert!(r.describe().contains("QuickJS-NG (/dev/qjs)"));
@@ -125,12 +130,12 @@ mod tests {
     fn without_deno_or_override_the_bundled_qjs_then_path() {
         let managed = choose(&probe(None), &[exe("/data/tools/qjs"), exe("/app/bin/tools/qjs")]);
         assert_eq!(managed, JsRuntime::QuickJs(exe("/data/tools/qjs")), "an updated copy wins over the shipped one");
-        let windows_install = choose(&probe(None), &[exe("/app/bin/tools/qjs"), exe("/usr/bin/qjs")]);
+        let windows_install = choose(&probe(None), &[exe("/app/bin/tools/qjs"), exe(&abs("/usr/bin/qjs"))]);
         assert_eq!(windows_install, JsRuntime::QuickJs(exe("/app/bin/tools/qjs")));
-        let appimage = choose(&probe(None), &[exe("/app/bin/../lib/ghost-tv/tools/qjs"), exe("/usr/bin/qjs")]);
+        let appimage = choose(&probe(None), &[exe("/app/bin/../lib/ghost-tv/tools/qjs"), exe(&abs("/usr/bin/qjs"))]);
         assert_eq!(appimage, JsRuntime::QuickJs(exe("/app/bin/../lib/ghost-tv/tools/qjs")));
-        let on_path = choose(&probe(None), &[exe("/usr/bin/qjs")]);
-        assert_eq!(on_path, JsRuntime::QuickJs(exe("/usr/bin/qjs")));
+        let on_path = choose(&probe(None), &[exe(&abs("/usr/bin/qjs"))]);
+        assert_eq!(on_path, JsRuntime::QuickJs(exe(&abs("/usr/bin/qjs"))));
     }
 
     #[test]
@@ -145,7 +150,7 @@ mod tests {
 
     #[test]
     fn nothing_found_passes_nothing_and_says_what_fails() {
-        let none = choose(&probe(None), &[exe("/usr/bin/node")]);
+        let none = choose(&probe(None), &[exe(&abs("/usr/bin/node"))]);
         assert_eq!(none, JsRuntime::Missing { ignored_override: None });
         assert!(none.ytdlp_args().is_empty());
         let text = none.describe();

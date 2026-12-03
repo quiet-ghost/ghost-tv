@@ -13,13 +13,15 @@ use std::path::Path;
 use std::process::{Child, Command};
 use std::sync::{Mutex, MutexGuard};
 
-use windows_sys::Win32::Foundation::{HWND, LPARAM, WAIT_OBJECT_0};
+use windows_sys::Win32::Foundation::{ERROR_INVALID_PARAMETER, HWND, LPARAM, WAIT_OBJECT_0};
 use windows_sys::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
     JobObjectExtendedLimitInformation, SetInformationJobObject, TerminateJobObject,
 };
-use windows_sys::Win32::System::Threading::{CREATE_NO_WINDOW, WaitForSingleObject};
-use windows_sys::Win32::UI::Shell::ShellExecuteW;
+use windows_sys::Win32::System::Threading::{
+    CREATE_NO_WINDOW, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, WaitForSingleObject,
+};
+use windows_sys::Win32::UI::Shell::{SE_ERR_NOASSOC, ShellExecuteW};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetWindowThreadProcessId, IsWindowVisible, PostMessageW, SW_SHOWNORMAL, WM_CLOSE,
 };
@@ -82,12 +84,15 @@ pub fn spawn_helper(command: &mut Command) -> io::Result<Child> {
 }
 
 fn contain(child: &Child) -> io::Result<Helper> {
+    // Everything that can fail comes before the assignment: once the child is in the job, dropping
+    // the job on an error would kill it.
+    let process = child.as_handle().try_clone_to_owned()?;
     let job = new_job()?;
     // SAFETY: both handles are open: the job was just made, and `child` owns its process handle.
     if unsafe { AssignProcessToJobObject(job.as_raw_handle(), child.as_raw_handle()) } == 0 {
         return Err(io::Error::last_os_error());
     }
-    Ok(Helper { pid: child.id(), process: child.as_handle().try_clone_to_owned()?, job })
+    Ok(Helper { pid: child.id(), process, job })
 }
 
 /// A job that ends its processes when its last handle closes.
@@ -110,9 +115,25 @@ fn new_job() -> io::Result<OwnedHandle> {
     Ok(job)
 }
 
+/// Whether `pid` names a running process, any user's.
+pub fn running(pid: u32) -> bool {
+    // SAFETY: OpenProcess takes plain values. A non-null result is a new handle nothing else owns,
+    // so the `OwnedHandle` is its only owner and closes it.
+    let process = unsafe {
+        let raw = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE, 0, pid);
+        if raw.is_null() { None } else { Some(OwnedHandle::from_raw_handle(raw)) }
+    };
+    match process {
+        Some(process) => !exited(&process),
+        // ERROR_INVALID_PARAMETER is "no such process"; any other failure (access denied: a
+        // protected or another user's process) means one runs.
+        None => io::Error::last_os_error().raw_os_error() != i32::try_from(ERROR_INVALID_PARAMETER).ok(),
+    }
+}
+
 fn exited(process: &OwnedHandle) -> bool {
-    // SAFETY: an open process handle (a duplicate of a `Child`'s, which can be waited on); a zero
-    // timeout only asks.
+    // SAFETY: an open process handle with SYNCHRONIZE access (a duplicate of a `Child`'s, or one
+    // `running` opened with it); a zero timeout only asks.
     unsafe { WaitForSingleObject(process.as_raw_handle(), 0) == WAIT_OBJECT_0 }
 }
 
@@ -148,18 +169,21 @@ unsafe extern "system" fn close_window(window: HWND, closing: LPARAM) -> BOOL {
     1
 }
 
-/// Hands a web or mail link to the shell. Anything else is refused: ShellExecute would run a
-/// program or open a file named by the string.
+/// Hands a link to the shell. `url` is already checked: ShellExecute would also run a program or
+/// open a file the string names.
 pub fn open_url(url: &str) -> io::Result<()> {
-    if !["https://", "http://", "mailto:"].iter().any(|scheme| url.starts_with(scheme)) || url.chars().any(char::is_control) {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "only http, https and mailto links are opened"));
-    }
     let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
     let (verb, target) = (wide("open"), wide(url));
     // SAFETY: both strings are NUL-terminated and outlive the call; the other pointers may be null.
     let result = unsafe { ShellExecuteW(std::ptr::null_mut(), verb.as_ptr(), target.as_ptr(), std::ptr::null(), std::ptr::null(), SW_SHOWNORMAL) };
     // ShellExecute reports success as a value above 32.
-    if result as usize > 32 { Ok(()) } else { Err(io::Error::other(format!("ShellExecute returned {}", result as usize))) }
+    match result as usize {
+        code if code > 32 => Ok(()),
+        code if code == SE_ERR_NOASSOC as usize => Err(io::Error::other(
+            "Windows has no default browser set; choose one in Settings › Apps › Default apps, then try again",
+        )),
+        code => Err(io::Error::other(format!("ShellExecute returned {code}"))),
+    }
 }
 
 // No mode bits on Windows. What keeps these private is where they are: `dirs::run` is under
@@ -178,6 +202,30 @@ pub fn create_private_dir(path: &Path) -> io::Result<()> {
 /// `dirs::run` is ghost-tv's own folder, which nothing else creates.
 fn make_parent(path: &Path) -> io::Result<()> {
     path.parent().map_or(Ok(()), std::fs::create_dir_all)
+}
+
+/// A second handle on the job of the helper `pid`, if it is one.
+#[cfg(test)]
+pub fn job_of(pid: u32) -> io::Result<OwnedHandle> {
+    let helpers = helpers();
+    let helper = helpers.iter().find(|h| h.pid == pid).ok_or_else(|| io::Error::other(format!("process {pid} is no helper")))?;
+    helper.job.try_clone()
+}
+
+/// How many processes run in `job`.
+#[cfg(test)]
+pub fn active_processes(job: &OwnedHandle) -> io::Result<u32> {
+    use windows_sys::Win32::System::JobObjects::{
+        JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JobObjectBasicAccountingInformation, QueryInformationJobObject,
+    };
+    let mut info = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
+    let size = u32::try_from(size_of::<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION>()).map_err(io::Error::other)?;
+    // SAFETY: `job` is an open job handle; `info` is the struct this information class fills,
+    // writable and alive for the call, and `size` is its size. The returned length may be null.
+    let ok = unsafe {
+        QueryInformationJobObject(job.as_raw_handle(), JobObjectBasicAccountingInformation, (&raw mut info).cast(), size, std::ptr::null_mut())
+    };
+    if ok == 0 { Err(io::Error::last_os_error()) } else { Ok(info.ActiveProcesses) }
 }
 
 #[cfg(test)]
@@ -215,12 +263,5 @@ mod tests {
         terminate(&mut child).expect("end the helper");
         child.wait().expect("wait");
         assert!(helpers().iter().all(|h| h.pid != child.id()), "a stopped helper's job is closed");
-    }
-
-    #[test]
-    fn only_web_and_mail_links_are_opened() {
-        for refused in ["C:\\Windows\\System32\\calc.exe", "file:///C:/x.exe", "calc", "", "https://a.example/\nb"] {
-            assert_eq!(open_url(refused).expect_err(refused).kind(), io::ErrorKind::InvalidInput, "{refused}");
-        }
     }
 }

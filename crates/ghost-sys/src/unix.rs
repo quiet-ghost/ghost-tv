@@ -13,6 +13,16 @@ pub fn terminate(child: &mut Child) -> io::Result<()> {
     if unsafe { libc::kill(pid, libc::SIGTERM) } == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
 }
 
+/// Whether `pid` names a process, any user's. A pid that doesn't fit a `pid_t` names none.
+pub fn running(pid: u32) -> bool {
+    let Ok(pid) = libc::pid_t::try_from(pid) else { return false };
+    // SAFETY: kill(2) with signal 0 only checks that `pid` exists and may be signalled; it takes
+    // plain integers and touches no memory of ours.
+    let found = unsafe { libc::kill(pid, 0) } == 0;
+    // EPERM: it runs, as someone this user may not signal.
+    found || io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
 #[cfg(target_os = "linux")]
 pub fn end_with_parent(command: &mut Command) {
     use std::os::unix::process::CommandExt;
@@ -39,6 +49,7 @@ pub fn spawn_helper(command: &mut Command) -> io::Result<Child> {
     command.spawn()
 }
 
+/// `url` is already checked: `xdg-open` would also open a file or a `file:` link.
 pub fn open_url(url: &str) -> io::Result<()> {
     let mut child = Command::new("xdg-open").arg(url).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()?;
     // Reap it on a thread: xdg-open exits once the browser has the page.

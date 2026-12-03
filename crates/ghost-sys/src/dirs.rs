@@ -56,41 +56,53 @@ impl Env<'_> {
         (self.var)(name).filter(|v| !v.is_empty()).map(PathBuf::from)
     }
 
-    /// The folder for `kind` under `layout`.
+    /// The folder for `kind` under `layout`. When the environment names no base for it, the
+    /// folder is under the temp folder, which other users can reach (see [`Env::owned`]).
     pub fn dir(&self, layout: Layout, kind: Kind) -> PathBuf {
+        self.named(layout, kind).unwrap_or_else(|| match layout {
+            // No folder of ghost-tv's own for run files: their names carry its name.
+            Layout::Xdg if kind == Kind::Run => self.temp.to_path_buf(),
+            Layout::Xdg => self.temp.join(APP),
+            Layout::Windows => windows_folder(self.temp, kind),
+        })
+    }
+
+    /// The folder for `kind` only when it is this user's own: the environment names its base and
+    /// it is absolute. `None` where [`Env::dir`] would give the shared temp folder or a path
+    /// relative to the working directory, either of which someone else could have filled.
+    pub fn owned(&self, layout: Layout, kind: Kind) -> Option<PathBuf> {
+        self.named(layout, kind).filter(|dir| dir.is_absolute())
+    }
+
+    /// The folder for `kind`, if the environment names a base for it.
+    fn named(&self, layout: Layout, kind: Kind) -> Option<PathBuf> {
         match layout {
             Layout::Xdg => self.xdg(kind),
             Layout::Windows => self.windows(kind),
         }
     }
 
-    fn xdg(&self, kind: Kind) -> PathBuf {
+    fn xdg(&self, kind: Kind) -> Option<PathBuf> {
         let (var, fallback) = match kind {
             Kind::Config => ("XDG_CONFIG_HOME", ".config"),
             Kind::State => ("XDG_STATE_HOME", ".local/state"),
             Kind::Data => ("XDG_DATA_HOME", ".local/share"),
             Kind::Cache => ("XDG_CACHE_HOME", ".cache"),
-            // No folder of ghost-tv's own: its files there carry its name.
-            Kind::Run => return (self.var)("XDG_RUNTIME_DIR").map_or_else(|| self.temp.to_path_buf(), PathBuf::from),
+            Kind::Run => return (self.var)("XDG_RUNTIME_DIR").map(PathBuf::from),
         };
         // The cache base is taken as given; the others must be absolute, as the XDG spec asks.
         let named = (self.var)(var).map(PathBuf::from).filter(|p| kind == Kind::Cache || p.is_absolute());
         let base = named.or_else(|| (self.var)("HOME").map(|home| PathBuf::from(home).join(fallback)));
-        base.unwrap_or_else(|| self.temp.to_path_buf()).join(APP)
+        base.map(|base| base.join(APP))
     }
 
-    fn windows(&self, kind: Kind) -> PathBuf {
+    fn windows(&self, kind: Kind) -> Option<PathBuf> {
         let (var, fallback) = match kind {
             Kind::Config => ("APPDATA", "Roaming"),
             Kind::State | Kind::Data | Kind::Cache | Kind::Run => ("LOCALAPPDATA", "Local"),
         };
         let base = self.path(var).or_else(|| self.path("USERPROFILE").map(|profile| profile.join("AppData").join(fallback)));
-        let app = base.unwrap_or_else(|| self.temp.to_path_buf()).join(APP);
-        match kind {
-            Kind::Config | Kind::State | Kind::Data => app,
-            Kind::Cache => app.join("cache"),
-            Kind::Run => app.join("run"),
-        }
+        base.map(|base| windows_folder(&base, kind))
     }
 
     /// The person's home folder, if the environment names one.
@@ -99,6 +111,16 @@ impl Env<'_> {
             Layout::Xdg => (self.var)("HOME").map(PathBuf::from),
             Layout::Windows => self.path("USERPROFILE"),
         }
+    }
+}
+
+/// ghost-tv's folder for `kind` under a Windows base.
+fn windows_folder(base: &Path, kind: Kind) -> PathBuf {
+    let app = base.join(APP);
+    match kind {
+        Kind::Config | Kind::State | Kind::Data => app,
+        Kind::Cache => app.join("cache"),
+        Kind::Run => app.join("run"),
     }
 }
 
@@ -173,6 +195,40 @@ mod tests {
             paths(["/home/a/.config/ghost-tv", "/home/a/.local/state/ghost-tv", "/home/a/.local/share/ghost-tv", "/home/a/.cache/ghost-tv", "/tmp"])
         );
         assert_eq!(dirs(Layout::Xdg, &[]), paths(["/tmp/ghost-tv", "/tmp/ghost-tv", "/tmp/ghost-tv", "/tmp/ghost-tv", "/tmp"]));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_a_folder_under_an_absolute_named_base_is_owned() {
+        let owned = |vars: &[(&str, &str)]| {
+            let var = |name: &str| vars.iter().find(|(n, _)| *n == name).map(|(_, v)| OsString::from(v));
+            Env { var: &var, temp: Path::new("/tmp") }.owned(Layout::Xdg, Kind::Data)
+        };
+        assert_eq!(owned(&[("XDG_DATA_HOME", "/d")]), Some(PathBuf::from("/d/ghost-tv")));
+        assert_eq!(owned(&[("HOME", "/home/a")]), Some(PathBuf::from("/home/a/.local/share/ghost-tv")));
+        assert_eq!(owned(&[]), None, "not the shared temp folder");
+        assert_eq!(owned(&[("HOME", "")]), None, "not relative to the working directory");
+        assert_eq!(owned(&[("HOME", "home/a"), ("XDG_DATA_HOME", "d")]), None);
+    }
+
+    #[test]
+    fn a_windows_folder_from_the_temp_fallback_is_not_owned() {
+        let none = |_: &str| None;
+        let env = Env { var: &none, temp: Path::new("/tmp") };
+        for kind in KINDS {
+            assert_eq!(env.owned(Layout::Windows, kind), None, "{kind:?}");
+            assert_eq!(env.owned(Layout::Xdg, kind), None, "{kind:?}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_windows_folder_under_the_profile_is_owned() {
+        let var = |name: &str| (name == "LOCALAPPDATA").then(|| OsString::from(r"C:\Users\A\AppData\Local"));
+        let env = Env { var: &var, temp: Path::new(r"C:\Temp") };
+        assert_eq!(env.owned(Layout::Windows, Kind::Data), Some(PathBuf::from(r"C:\Users\A\AppData\Local\ghost-tv")));
+        let relative = |name: &str| (name == "LOCALAPPDATA").then(|| OsString::from(r"AppData\Local"));
+        assert_eq!(Env { var: &relative, temp: Path::new(r"C:\Temp") }.owned(Layout::Windows, Kind::Data), None);
     }
 
     #[test]

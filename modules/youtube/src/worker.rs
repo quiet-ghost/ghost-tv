@@ -132,6 +132,10 @@ impl Worker {
 impl Drop for Worker {
     fn drop(&mut self) {
         self.closing.store(true, Ordering::Relaxed);
+        // On Windows this ends the worker's job, so whatever it started stops with it. On Unix it
+        // is SIGTERM, and the kill right after keeps the stop as quick as before: the worker has
+        // nothing to clean up, and this runs on the UI thread.
+        ghost_sys::terminate(&mut self.child).ok();
         self.child.kill().ok();
         self.child.wait().ok();
     }

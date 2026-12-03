@@ -313,12 +313,24 @@ struct CookieFile {
     path: PathBuf,
 }
 
+/// Cookie files are `<prefix><pid>-<n><suffix>`, which is what the leftover sweep matches.
+const COOKIE_PREFIX: &str = "ghost-tv-cookies-";
+const COOKIE_SUFFIX: &str = ".txt";
+
 impl CookieFile {
     fn write(header: &str) -> std::io::Result<Self> {
         use std::io::Write;
         use std::sync::atomic::{AtomicU64, Ordering};
         static NEXT: AtomicU64 = AtomicU64::new(0);
-        let path = ghost_sys::dirs::run().join(format!("ghost-tv-cookies-{}-{}.txt", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+        static SWEEP: std::sync::Once = std::sync::Once::new();
+        let dir = ghost_sys::dirs::run();
+        // On Windows the run folder is ordinary disk, so a crash's cookie file would stay for good.
+        SWEEP.call_once(|| {
+            for (path, e) in ghost_sys::remove_leftovers(&dir, COOKIE_PREFIX, COOKIE_SUFFIX) {
+                eprintln!("ghost-tv: couldn't delete a YouTube cookie file an earlier run left ({}: {e}); it holds a session, so delete it yourself. Playback is unaffected.", path.display());
+            }
+        });
+        let path = dir.join(format!("{COOKIE_PREFIX}{}-{}{COOKIE_SUFFIX}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
         let mut file = ghost_sys::create_private_file(&path)?;
         let file_guard = Self { path };
         file.write_all(netscape_cookies(header).as_bytes())?;
@@ -328,7 +340,11 @@ impl CookieFile {
 
 impl Drop for CookieFile {
     fn drop(&mut self) {
-        std::fs::remove_file(&self.path).ok();
+        if let Err(e) = std::fs::remove_file(&self.path)
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            eprintln!("ghost-tv: couldn't delete the YouTube cookie file {} ({e}); it holds a session. The next launch tries again, or delete it yourself.", self.path.display());
+        }
     }
 }
 

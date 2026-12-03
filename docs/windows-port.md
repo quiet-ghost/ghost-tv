@@ -56,7 +56,9 @@ would, and killed only if it has none; the caller's deadline follows up as on Li
 **Tools.** `ghost_sys::tools` looks for yt-dlp, Streamlink and QuickJS in this order: the tool's
 variable (`GHOST_TV_YTDLP`, `GHOST_TV_STREAMLINK`, `GHOST_TV_QJS`), the managed folder
 (`%LOCALAPPDATA%\ghost-tv\tools`), `tools\` next to the executable, then `PATH`, with `.exe`
-names. In a tools folder a tool is `<name>.exe` or `<name>\<name>.exe`; Streamlink may also be
+names. The managed folder is skipped when its base isn't the user's own (no `LOCALAPPDATA` or
+`USERPROFILE`, so it would be in the temp folder, or a relative path), and so are relative `PATH`
+entries. In a tools folder a tool is `<name>.exe` or `<name>\<name>.exe`; Streamlink may also be
 `streamlink\bin\streamlink.exe` (its portable build). Nothing writes the managed folder yet.
 
 **Folders.** `ghost_sys::dirs`:
@@ -78,23 +80,34 @@ touches them. The app writes no log file of its own (crash reports go to Sentry)
 Windows has no modes, so they go in `%LOCALAPPDATA%\ghost-tv\run`: the profile's access list,
 which new files inherit, admits only that user, SYSTEM and administrators. No explicit ACL is
 set. They are deleted as on Linux (after the lookup; once Streamlink has read its config).
+Unlike `$XDG_RUNTIME_DIR`, that folder isn't wiped at logout, so before its first cookie file or
+Streamlink config each run deletes the ones (`ghost-tv-cookies-<pid>-<n>.txt`,
+`ghost-tv-streamlink-<pid>-<n>.conf`) whose process no longer runs: what a crash left. Those of a
+running ghost-tv (another channel's build) are kept. A file that can't be deleted is logged.
 
 **Single instance.** `rune::single_instance`, Windows only: the first process holds a named pipe
 for the user's session, a later launch hands itself over, the running window comes forward, and
 the later process exits before it opens anything. A build with a channel (`dev`, `dry-run`) uses
 its own name and runs beside the installed app. Headless runs (`--snap`) don't take part.
 
-**Links** open with `ShellExecute`, and only `http`, `https` and `mailto` ones.
+**Links** open with `ShellExecute` (`xdg-open` on Linux), and on both only `http`, `https` and
+`mailto` ones.
 
 **The viewer build has no tray**: closing the window quits, as on Linux.
 
 **The worker** is started with `node --import file:///C:/…/instrument.js`: Node reads a bare
 `C:\…` there as a URL with the scheme `c:`.
 
-Known gap: with ghost-tv's own Twitch session, Linux points Streamlink at an empty config folder
-so a person's own `config.twitch` can't add a second Authorization header. On Windows that
-would mean changing `APPDATA` for Streamlink, which also hides a Python user install from it, so
-it isn't done.
+**Streamlink's account header.** Streamlink loads its `--config` file, then the person's
+`config.twitch`, then its command line, and for a repeated header the last one wins. So with
+ghost-tv's own Twitch session, a person's own `Authorization` header in `config.twitch` would
+replace ghost-tv's (the stream plays as another account, or fails on a stale token);
+`--no-config` would drop ghost-tv's `--config` too. Linux keeps the header in the private config
+and points Streamlink at an empty config folder, since a command line there is readable by anyone
+(`/proc`). Windows passes it as an argument (`--twitch-api-header=Authorization=OAuth …`), read
+last, so ghost-tv's wins, and writes no token file; a standard user can't read another user's
+process arguments. Changing `APPDATA` instead would also hide a Python user install from
+Streamlink. Streamlink's log lines are shown with the token masked.
 
 ## The player on Windows (DEV-829)
 

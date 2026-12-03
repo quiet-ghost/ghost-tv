@@ -1,14 +1,16 @@
 //! Finding the programs ghost-tv runs. Each is looked for in this order, first found wins:
 //!
 //! 1. its environment variable (`GHOST_TV_YTDLP`, …): development, or a copy the person prefers;
-//! 2. the managed tools folder (`tools` in [`crate::dirs::data`]), where updated tools go;
+//! 2. the managed tools folder (`tools` in [`crate::dirs::data`]), where updated tools go; only
+//!    when that folder is the user's own ([`crate::dirs::Env::owned`]), never the temp fallback;
 //! 3. the copy the package ships: `tools\` next to the executable on Windows,
 //!    `usr/lib/ghost-tv/tools/` beside `usr/bin/` in the AppImage;
-//! 4. `PATH`.
+//! 4. `PATH`'s absolute directories (a relative one would depend on the working directory).
 //!
 //! In a tools folder a tool is `<name>` or `<name>/<name>` (a tool that ships as a folder), with
 //! `.exe` on Windows; Streamlink's portable build keeps its launcher in `streamlink/bin/`.
 
+use crate::dirs::{Env, Kind, Layout};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
@@ -42,8 +44,11 @@ impl Tool {
     /// Where it is on this machine. An override is returned as given, even when it names no
     /// file: running it then fails with an error that shows the path.
     pub fn find(self) -> Option<PathBuf> {
-        let probe = Probe::of_process(self);
-        probe.overridden.clone().or_else(|| probe.installed(self, Path::is_file)).or_else(|| probe.on_path(self.name(), Path::is_file))
+        self.find_in(&Probe::of_process(self), Path::is_file)
+    }
+
+    fn find_in(self, probe: &Probe, is_file: impl Fn(&Path) -> bool) -> Option<PathBuf> {
+        probe.overridden.clone().or_else(|| probe.installed(self, &is_file)).or_else(|| probe.on_path(self.name(), &is_file))
     }
 
     /// What to tell someone who doesn't have it, after saying what won't work.
@@ -84,11 +89,18 @@ pub struct Probe {
 impl Probe {
     /// This process's environment and install location, for `tool`.
     pub fn of_process(tool: Tool) -> Self {
+        Self::from_env(tool, &|name| std::env::var_os(name))
+    }
+
+    /// `tool`'s lookup in the environment `var` reads, with this process's install location.
+    /// An empty override counts as unset.
+    fn from_env(tool: Tool, var: &dyn Fn(&str) -> Option<OsString>) -> Self {
+        let temp = std::env::temp_dir();
         Probe {
-            overridden: std::env::var_os(tool.env()).filter(|v| !v.is_empty()).map(PathBuf::from),
-            managed: Some(crate::dirs::data().join("tools")),
+            overridden: var(tool.env()).filter(|v| !v.is_empty()).map(PathBuf::from),
+            managed: Env { var, temp: &temp }.owned(Layout::HOST, Kind::Data).map(|data| data.join("tools")),
             exe_dir: std::env::current_exe().ok().and_then(|exe| exe.parent().map(Path::to_path_buf)),
-            path: std::env::var_os("PATH"),
+            path: var("PATH"),
             suffix: std::env::consts::EXE_SUFFIX,
         }
     }
@@ -100,10 +112,10 @@ impl Probe {
         self.managed.iter().cloned().chain(shipped).flat_map(|folder| layouts.iter().map(move |layout| folder.join(layout))).find(|p| is_file(p))
     }
 
-    /// The first `name` (with the executable suffix) in `PATH`'s directories.
+    /// The first `name` (with the executable suffix) in `PATH`'s absolute directories.
     pub fn on_path(&self, name: &str, is_file: impl Fn(&Path) -> bool) -> Option<PathBuf> {
         let file = format!("{name}{}", self.suffix);
-        std::env::split_paths(self.path.as_ref()?).map(|dir| dir.join(&file)).find(|p| is_file(p))
+        std::env::split_paths(self.path.as_ref()?).filter(|dir| dir.is_absolute()).map(|dir| dir.join(&file)).find(|p| is_file(p))
     }
 }
 
@@ -116,30 +128,35 @@ pub fn on_path(name: &str) -> Option<PathBuf> {
 mod tests {
     use super::*;
 
+    /// `path` as an absolute path on this system: Windows wants a drive.
+    fn abs(path: &str) -> String {
+        if cfg!(windows) { format!("C:{path}") } else { path.to_owned() }
+    }
+
     fn probe(suffix: &'static str) -> Probe {
         Probe {
             overridden: None,
             managed: Some(PathBuf::from("/data/tools")),
             exe_dir: Some(PathBuf::from("/app/bin")),
-            path: Some(std::env::join_paths(["/usr/bin", "/opt/bin"]).expect("join PATH")),
+            path: Some(std::env::join_paths([abs("/usr/bin"), abs("/opt/bin")]).expect("join PATH")),
             suffix,
         }
     }
 
-    /// What `tool` resolves to (without an override) when exactly `files` exist.
+    /// What `tool` resolves to under `probe` when exactly `files` exist.
     fn found(probe: &Probe, tool: Tool, files: &[&str]) -> Option<PathBuf> {
-        let exists = |p: &Path| files.iter().any(|f| Path::new(f) == p);
-        probe.installed(tool, exists).or_else(|| probe.on_path(tool.name(), exists))
+        tool.find_in(probe, |p: &Path| files.iter().any(|f| Path::new(f) == p))
     }
 
     #[test]
     fn the_managed_copy_wins_then_the_shipped_one_then_path() {
-        let everywhere = ["/usr/bin/yt-dlp", "/app/bin/tools/yt-dlp", "/data/tools/yt-dlp"];
+        let usr_bin = abs("/usr/bin/yt-dlp");
+        let everywhere = [usr_bin.as_str(), "/app/bin/tools/yt-dlp", "/data/tools/yt-dlp"];
         let p = probe("");
         assert_eq!(found(&p, Tool::YtDlp, &everywhere), Some("/data/tools/yt-dlp".into()));
         assert_eq!(found(&p, Tool::YtDlp, &everywhere[..2]), Some("/app/bin/tools/yt-dlp".into()));
-        assert_eq!(found(&p, Tool::YtDlp, &everywhere[..1]), Some("/usr/bin/yt-dlp".into()));
-        assert_eq!(found(&p, Tool::YtDlp, &["/opt/bin/yt-dlp"]), Some("/opt/bin/yt-dlp".into()));
+        assert_eq!(found(&p, Tool::YtDlp, &everywhere[..1]), Some(usr_bin.clone().into()));
+        assert_eq!(found(&p, Tool::YtDlp, &[&abs("/opt/bin/yt-dlp")]), Some(abs("/opt/bin/yt-dlp").into()));
         assert_eq!(found(&p, Tool::YtDlp, &["/app/bin/../lib/ghost-tv/tools/yt-dlp"]), Some("/app/bin/../lib/ghost-tv/tools/yt-dlp".into()), "the AppImage's layout");
         assert_eq!(found(&p, Tool::YtDlp, &[]), None);
     }
@@ -147,11 +164,12 @@ mod tests {
     #[test]
     fn windows_names_end_in_exe() {
         let p = probe(".exe");
-        assert_eq!(found(&p, Tool::YtDlp, &["/usr/bin/yt-dlp"]), None, "a file without .exe isn't the program");
-        assert_eq!(found(&p, Tool::YtDlp, &["/usr/bin/yt-dlp.exe"]), Some("/usr/bin/yt-dlp.exe".into()));
+        assert_eq!(found(&p, Tool::YtDlp, &[&abs("/usr/bin/yt-dlp")]), None, "a file without .exe isn't the program");
+        assert_eq!(found(&p, Tool::YtDlp, &[&abs("/usr/bin/yt-dlp.exe")]), Some(abs("/usr/bin/yt-dlp.exe").into()));
         assert_eq!(found(&p, Tool::Qjs, &["/app/bin/tools/qjs.exe"]), Some("/app/bin/tools/qjs.exe".into()));
         assert_eq!(found(&p, Tool::Streamlink, &["/data/tools/streamlink.exe"]), Some("/data/tools/streamlink.exe".into()));
-        assert_eq!(p.on_path("chatterino", |f| f == Path::new("/opt/bin/chatterino.exe")), Some("/opt/bin/chatterino.exe".into()));
+        let chatterino = abs("/opt/bin/chatterino.exe");
+        assert_eq!(p.on_path("chatterino", |f| f == Path::new(&chatterino)), Some(chatterino.clone().into()));
     }
 
     #[test]
@@ -166,6 +184,59 @@ mod tests {
     fn nothing_is_found_without_a_path_or_folders() {
         let bare = Probe::default();
         assert_eq!(found(&bare, Tool::Streamlink, &["/usr/bin/streamlink"]), None);
+    }
+
+    #[test]
+    fn relative_path_entries_are_skipped() {
+        let p = Probe { path: Some(std::env::join_paths([".", "bin", "", &abs("/usr/bin")]).expect("join PATH")), ..Probe::default() };
+        let everywhere = |f: &Path| f.file_name() == Some("yt-dlp".as_ref());
+        assert_eq!(p.on_path("yt-dlp", everywhere), Some(Path::new(&abs("/usr/bin")).join("yt-dlp")));
+        let relative_only = Probe { path: Some(OsString::from("bin")), ..Probe::default() };
+        assert_eq!(relative_only.on_path("yt-dlp", everywhere), None);
+    }
+
+    /// An environment with a data folder and PATH as a person's would have them, then `extra`.
+    fn environment(extra: &[(&'static str, String)]) -> impl Fn(&str) -> Option<OsString> + use<> {
+        let mut vars: Vec<(&'static str, String)> = vec![
+            ("XDG_DATA_HOME", "/d".to_owned()),
+            ("LOCALAPPDATA", r"C:\d".to_owned()),
+            ("PATH", abs("/usr/bin")),
+        ];
+        vars.extend(extra.iter().cloned());
+        move |name: &str| vars.iter().rev().find(|(n, _)| *n == name).map(|(_, v)| OsString::from(v))
+    }
+
+    fn managed_yt_dlp() -> PathBuf {
+        let data = if cfg!(windows) { PathBuf::from(r"C:\d") } else { PathBuf::from("/d") };
+        data.join("ghost-tv").join("tools").join(format!("yt-dlp{}", std::env::consts::EXE_SUFFIX))
+    }
+
+    #[test]
+    fn the_override_wins_even_over_files_that_exist() {
+        let env = environment(&[("GHOST_TV_YTDLP", "/dev/yt-dlp".to_owned())]);
+        let probe = Probe::from_env(Tool::YtDlp, &env);
+        let managed = managed_yt_dlp();
+        assert_eq!(Tool::YtDlp.find_in(&probe, |p| p == managed), Some(PathBuf::from("/dev/yt-dlp")), "taken as given, even naming no file");
+    }
+
+    #[test]
+    fn an_empty_override_counts_as_unset() {
+        let env = environment(&[("GHOST_TV_YTDLP", String::new())]);
+        let probe = Probe::from_env(Tool::YtDlp, &env);
+        assert_eq!(probe.overridden, None);
+        let managed = managed_yt_dlp();
+        assert_eq!(Tool::YtDlp.find_in(&probe, |p| p == managed), Some(managed.clone()), "the managed copy is next");
+    }
+
+    #[test]
+    fn no_managed_folder_without_a_home_of_ones_own() {
+        let bare = |name: &str| (name == "PATH").then(|| OsString::from(abs("/usr/bin")));
+        assert_eq!(Probe::from_env(Tool::YtDlp, &bare).managed, None, "not under the shared temp folder");
+        let empty_home = |name: &str| match name {
+            "HOME" | "USERPROFILE" => Some(OsString::new()),
+            _ => None,
+        };
+        assert_eq!(Probe::from_env(Tool::YtDlp, &empty_home).managed, None, "not relative to the working directory");
     }
 
     #[test]
