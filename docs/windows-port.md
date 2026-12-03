@@ -49,7 +49,8 @@ or `… copying frames through the CPU instead: <why>`):
   D3D12.
 - **Readback:** `glReadPixels` into a byte frame. Used when the extension is missing, when GL and
   Rune are on different GPUs, when any step of the GPU path fails, or when `MPV_SURFACE_READBACK`
-  is set.
+  is set to anything but `0`. Frames read back are rendered at the video's size inside the
+  player, never larger.
 
 libmpv is `libmpv-2.dll`, loaded at run time from beside the executable, from
 `MPV_SURFACE_LIBMPV`, or from the path an embedder passes to `load_libmpv`. `PATH` is never

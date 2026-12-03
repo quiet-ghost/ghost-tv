@@ -93,6 +93,7 @@ pub const MPV_RENDER_PARAM_ADVANCED_CONTROL: c_int = 10;
 pub const MPV_RENDER_PARAM_NEXT_FRAME_INFO: c_int = 11;
 pub const MPV_RENDER_PARAM_BLOCK_FOR_TARGET_TIME: c_int = 12;
 pub const MPV_RENDER_PARAM_SKIP_RENDERING: c_int = 13;
+pub const MPV_RENDER_PARAM_DRM_DISPLAY_V2: c_int = 16;
 pub const MPV_RENDER_UPDATE_FRAME: u64 = 1;
 
 /// `mpv_render_frame_info` (render.h): the next frame's flags and display time, in
@@ -105,6 +106,17 @@ pub struct mpv_render_frame_info {
 }
 
 pub const MPV_RENDER_API_TYPE_OPENGL: &std::ffi::CStr = c"opengl";
+
+/// `mpv_opengl_drm_params_v2` (render_gl.h). mpv's VA-API interop reads only `render_fd`.
+#[cfg(not(windows))]
+#[repr(C)]
+pub struct mpv_opengl_drm_params_v2 {
+    pub fd: c_int,
+    pub crtc_id: c_int,
+    pub connector_id: c_int,
+    pub atomic_request_ptr: *mut *mut c_void,
+    pub render_fd: c_int,
+}
 
 #[cfg(windows)]
 pub use crate::win::libmpv::*;
@@ -168,6 +180,8 @@ mod egl {
     pub const EGL_CONTEXT_MINOR_VERSION: EGLint = 0x30FB;
     pub const EGL_CONTEXT_OPENGL_PROFILE_MASK: EGLint = 0x30FD;
     pub const EGL_CONTEXT_OPENGL_CORE_PROFILE_BIT: EGLint = 0x1;
+    pub const EGL_DEVICE_EXT: EGLint = 0x322C;
+    pub const EGL_DRM_RENDER_NODE_FILE_EXT: EGLint = 0x3377;
 
     #[link(name = "EGL")]
     unsafe extern "C" {

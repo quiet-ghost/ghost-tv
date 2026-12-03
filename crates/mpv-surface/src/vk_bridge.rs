@@ -32,6 +32,7 @@ pub struct Bridge {
     memory_fd: ash::khr::external_memory_fd::Device,
     semaphore_fd: ash::khr::external_semaphore_fd::Device,
     memory_types: vk::PhysicalDeviceMemoryProperties,
+    driver: vk::DriverId,
 }
 
 /// The image mpv renders into: optimal tiling, shared with GL as an opaque fd.
@@ -119,6 +120,8 @@ impl Bridge {
                 }
             }
             let physical = chosen.ok_or("no GPU shares memory between OpenGL and Vulkan here")?;
+            let mut driver = vk::PhysicalDeviceDriverProperties::default();
+            instance.get_physical_device_properties2(physical, &mut vk::PhysicalDeviceProperties2::default().push_next(&mut driver));
             // Blits need a graphics queue.
             let family = instance
                 .get_physical_device_queue_family_properties(physical)
@@ -143,6 +146,7 @@ impl Bridge {
                 memory_fd: ash::khr::external_memory_fd::Device::new(&instance, &device),
                 semaphore_fd: ash::khr::external_semaphore_fd::Device::new(&instance, &device),
                 memory_types: instance.get_physical_device_memory_properties(physical),
+                driver: driver.driver_id,
                 _entry: entry,
                 instance,
                 device,
@@ -152,6 +156,11 @@ impl Bridge {
                 fence,
             })
         }
+    }
+
+    /// The Vulkan driver behind the device.
+    pub fn driver(&self) -> vk::DriverId {
+        self.driver
     }
 
     fn device_local(&self, bits: u32) -> Option<u32> {
@@ -399,6 +408,126 @@ impl Bridge {
         unsafe {
             self.device.destroy_semaphore(sems.rendered, None);
             self.device.destroy_semaphore(sems.blitted, None);
+        }
+    }
+}
+
+impl Bridge {
+    /// The pixels of a linear BGRA dmabuf as tightly packed rows, read the way Rune reads one
+    /// (wgpu-hal's `texture_from_dmabuf_fd`: imported with an explicit linear modifier into the
+    /// first memory type that takes it, then copied out of `UNDEFINED` layout).
+    pub fn read_dmabuf(&self, fd: OwnedFd, offset: u32, pitch: u32, size: [u32; 2]) -> Result<Vec<u8>, String> {
+        use std::os::fd::IntoRawFd;
+        let len = size[0] as usize * size[1] as usize * 4;
+        let (mut image, mut memory) = (vk::Image::null(), vk::DeviceMemory::null());
+        let (mut buffer, mut host) = (vk::Buffer::null(), vk::DeviceMemory::null());
+        let mut cmd = vk::CommandBuffer::null();
+        let mut fd = Some(fd);
+        // SAFETY: creation, one submission and its wait on this live device; every handle made is
+        // freed below once the queue is idle (destroying a null handle does nothing), and the
+        // mapped range is read only after the copy into it has finished.
+        unsafe {
+            let read = (|| -> Result<Vec<u8>, String> {
+                let layout = vk::SubresourceLayout { offset: offset.into(), row_pitch: pitch.into(), size: 0, array_pitch: 0, depth_pitch: 0 };
+                let mut drm = vk::ImageDrmFormatModifierExplicitCreateInfoEXT::default().drm_format_modifier(LINEAR).plane_layouts(std::slice::from_ref(&layout));
+                let mut external = vk::ExternalMemoryImageCreateInfo::default().handle_types(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
+                let info = vk::ImageCreateInfo::default()
+                    .image_type(vk::ImageType::TYPE_2D)
+                    .format(vk::Format::B8G8R8A8_UNORM)
+                    .extent(vk::Extent3D { width: size[0], height: size[1], depth: 1 })
+                    .mip_levels(1)
+                    .array_layers(1)
+                    .samples(vk::SampleCountFlags::TYPE_1)
+                    .tiling(vk::ImageTiling::DRM_FORMAT_MODIFIER_EXT)
+                    .usage(vk::ImageUsageFlags::TRANSFER_SRC)
+                    .sharing_mode(vk::SharingMode::EXCLUSIVE)
+                    .initial_layout(vk::ImageLayout::UNDEFINED)
+                    .push_next(&mut external)
+                    .push_next(&mut drm);
+                image = self.device.create_image(&info, None).map_err(vk_err("dmabuf image creation"))?;
+                let req = self.device.get_image_memory_requirements(image);
+                let raw = fd.take().ok_or("the dmabuf was already taken")?.into_raw_fd();
+                let mut props = vk::MemoryFdPropertiesKHR::default();
+                let imported = self
+                    .memory_fd
+                    .get_memory_fd_properties(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT, raw, &mut props)
+                    .map_err(vk_err("dmabuf properties"))
+                    .and_then(|()| {
+                        let bits = req.memory_type_bits & props.memory_type_bits;
+                        let index = (0..32).find(|i| bits & (1 << i) != 0).ok_or("no memory type takes the dmabuf")?;
+                        let mut dedicated = vk::MemoryDedicatedAllocateInfo::default().image(image);
+                        let mut import = vk::ImportMemoryFdInfoKHR::default().handle_type(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT).fd(raw);
+                        let info = vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(index).push_next(&mut dedicated).push_next(&mut import);
+                        self.device.allocate_memory(&info, None).map_err(vk_err("dmabuf import"))
+                    });
+                // Vulkan owns the descriptor only once the import succeeds.
+                memory = imported.inspect_err(|_| {
+                    libc::close(raw);
+                })?;
+                self.device.bind_image_memory(image, memory, 0).map_err(vk_err("dmabuf binding"))?;
+
+                buffer = self
+                    .device
+                    .create_buffer(&vk::BufferCreateInfo::default().size(len as u64).usage(vk::BufferUsageFlags::TRANSFER_DST), None)
+                    .map_err(vk_err("buffer creation"))?;
+                let req = self.device.get_buffer_memory_requirements(buffer);
+                let visible = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+                let fits = |i: &u32, flags: vk::MemoryPropertyFlags| req.memory_type_bits & (1 << i) != 0 && self.memory_types.memory_types[*i as usize].property_flags.contains(flags);
+                // Cached when it can be: the CPU reads every pixel, and uncached reads crawl.
+                let index = (0..self.memory_types.memory_type_count)
+                    .find(|i| fits(i, visible | vk::MemoryPropertyFlags::HOST_CACHED))
+                    .or_else(|| (0..self.memory_types.memory_type_count).find(|i| fits(i, visible)))
+                    .ok_or("no host-visible memory to read into")?;
+                host = self.device.allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(index), None).map_err(vk_err("memory allocation"))?;
+                self.device.bind_buffer_memory(buffer, host, 0).map_err(vk_err("buffer binding"))?;
+
+                cmd = self
+                    .device
+                    .allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(self.pool).level(vk::CommandBufferLevel::PRIMARY).command_buffer_count(1))
+                    .map_err(vk_err("command buffer allocation"))?[0];
+                self.device.begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default()).map_err(vk_err("recording"))?;
+                let take = vk::ImageMemoryBarrier::default()
+                    .dst_access_mask(vk::AccessFlags::TRANSFER_READ)
+                    .old_layout(vk::ImageLayout::UNDEFINED)
+                    .new_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
+                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .image(image)
+                    .subresource_range(COLOR);
+                self.device.cmd_pipeline_barrier(cmd, vk::PipelineStageFlags::TOP_OF_PIPE, vk::PipelineStageFlags::TRANSFER, vk::DependencyFlags::empty(), &[], &[], &[take]);
+                let region = vk::BufferImageCopy::default()
+                    .image_subresource(vk::ImageSubresourceLayers { aspect_mask: vk::ImageAspectFlags::COLOR, mip_level: 0, base_array_layer: 0, layer_count: 1 })
+                    .image_extent(vk::Extent3D { width: size[0], height: size[1], depth: 1 });
+                self.device.cmd_copy_image_to_buffer(cmd, image, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, buffer, &[region]);
+                let to_host = vk::BufferMemoryBarrier::default()
+                    .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                    .dst_access_mask(vk::AccessFlags::HOST_READ)
+                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .buffer(buffer)
+                    .size(vk::WHOLE_SIZE);
+                self.device.cmd_pipeline_barrier(cmd, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::HOST, vk::DependencyFlags::empty(), &[], &[to_host], &[]);
+                self.device.end_command_buffer(cmd).map_err(vk_err("recording"))?;
+
+                let cmds = [cmd];
+                self.device.queue_submit(self.queue, &[vk::SubmitInfo::default().command_buffers(&cmds)], self.fence).map_err(vk_err("read submission"))?;
+                let waited = self.device.wait_for_fences(&[self.fence], true, FENCE_TIMEOUT_NS).map_err(vk_err("read wait"));
+                self.device.reset_fences(&[self.fence]).map_err(vk_err("fence reset"))?;
+                waited?;
+                let mapped = self.device.map_memory(host, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()).map_err(vk_err("buffer mapping"))?;
+                let pixels = std::slice::from_raw_parts(mapped as *const u8, len).to_vec();
+                self.device.unmap_memory(host);
+                Ok(pixels)
+            })();
+            self.device.device_wait_idle().ok();
+            if cmd != vk::CommandBuffer::null() {
+                self.device.free_command_buffers(self.pool, &[cmd]);
+            }
+            self.device.destroy_buffer(buffer, None);
+            self.device.free_memory(host, None);
+            self.device.destroy_image(image, None);
+            self.device.free_memory(memory, None);
+            read
         }
     }
 }

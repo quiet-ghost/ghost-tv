@@ -19,6 +19,7 @@ pub use Egl as Context;
 pub use crate::win::wgl::Context;
 
 pub const GL_FRAMEBUFFER: u32 = 0x8D40;
+pub const GL_COLOR_BUFFER_BIT: u32 = 0x4000;
 pub const GL_TEXTURE_2D: u32 = 0x0DE1;
 pub const GL_RGBA8: i32 = 0x8058;
 pub const GL_RGBA: u32 = 0x1908;
@@ -73,6 +74,21 @@ gl_fns! { Gl {
     glClearColor: fn(f32, f32, f32, f32);
     glClear: fn(u32);
 } }
+
+impl Gl {
+    /// Fills `fbo` with one colour (RGBA bytes).
+    #[cfg(not(windows))]
+    pub fn clear(&self, fbo: u32, size: [u32; 2], rgba: [u8; 4]) {
+        let [r, g, b, a] = rgba.map(|c| f32::from(c) / 255.0);
+        // SAFETY: GL calls on the current context with a framebuffer it made.
+        unsafe {
+            (self.glBindFramebuffer)(GL_FRAMEBUFFER, fbo);
+            (self.glViewport)(0, 0, size[0] as i32, size[1] as i32);
+            (self.glClearColor)(r, g, b, a);
+            (self.glClear)(GL_COLOR_BUFFER_BIT);
+        }
+    }
+}
 
 // GL_EXT_memory_object(_fd) and GL_EXT_semaphore(_fd): GL sharing memory and sync with Vulkan.
 #[cfg(not(windows))]
@@ -230,6 +246,56 @@ impl Egl {
             }
             Ok(Self { display, context })
         }
+    }
+
+    /// The render node of the GPU this context runs on (`/dev/dri/renderD128`), when EGL says
+    /// (`EGL_EXT_device_query` and `EGL_EXT_device_drm_render_node`).
+    pub fn render_node(&self) -> Option<String> {
+        let ext = EglDevice::load().ok()?;
+        let mut device: EGLAttrib = 0;
+        // SAFETY: EGL queries on this live display and on the device it returns; the string is
+        // EGL's, copied below before anything can free it.
+        let node = unsafe {
+            if (ext.eglQueryDisplayAttribEXT)(self.display, EGL_DEVICE_EXT, &mut device) == 0 || device == 0 {
+                return None;
+            }
+            (ext.eglQueryDeviceStringEXT)(device as *mut c_void, EGL_DRM_RENDER_NODE_FILE_EXT)
+        };
+        (!node.is_null()).then(|| from_cstr(node))
+    }
+}
+
+// EGL_EXT_device_query: which GPU an EGL display runs on.
+#[cfg(not(windows))]
+gl_fns! { EglDevice {
+    eglQueryDisplayAttribEXT: fn(EGLDisplay, EGLint, *mut EGLAttrib) -> u32;
+    eglQueryDeviceStringEXT: fn(*mut c_void, EGLint) -> *const c_char;
+} }
+
+/// What mpv needs to open a VA-API display on the render thread's GPU: with libmpv's render API
+/// there's no X11 or Wayland display to open one from, and without it `hwdec=auto` decodes with
+/// `vaapi-copy`, which copies every decoded picture through system memory.
+#[cfg(not(windows))]
+pub struct VaDisplay {
+    _node: std::fs::File,
+    pub params: Box<mpv_opengl_drm_params_v2>,
+}
+
+#[cfg(not(windows))]
+impl VaDisplay {
+    /// None on NVIDIA's driver, which decodes with nvdec and needs no display: one there would
+    /// only load its VA-API shim (and CUDA with it), about 140 MB, for nothing.
+    pub fn open(egl: &Egl) -> Option<Self> {
+        use std::os::fd::AsRawFd;
+        let path = egl.render_node()?;
+        let name = path.rsplit('/').next()?;
+        let driver = std::fs::read_link(format!("/sys/class/drm/{name}/device/driver")).ok()?;
+        if driver.file_name().is_some_and(|d| d == "nvidia") {
+            return None;
+        }
+        let node = std::fs::OpenOptions::new().read(true).write(true).open(&path).ok()?;
+        let params = Box::new(mpv_opengl_drm_params_v2 { fd: -1, crtc_id: -1, connector_id: -1, atomic_request_ptr: ptr::null_mut(), render_fd: node.as_raw_fd() });
+        Some(Self { _node: node, params })
     }
 }
 
