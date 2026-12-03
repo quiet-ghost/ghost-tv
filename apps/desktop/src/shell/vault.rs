@@ -13,7 +13,8 @@ use ghost_kernel::host::VAULT_STORE;
 use ghost_kernel::{Pending, VaultError, VaultKey};
 use rune::Waker;
 use rune::credentials::Credentials;
-use split::{Saved, SplitError};
+use rune::credentials::CredentialError;
+use split::{Outcome, SplitError};
 use std::fmt;
 use std::sync::{LazyLock, Mutex, OnceLock, PoisonError, mpsc};
 
@@ -126,49 +127,77 @@ fn detail(e: &SplitError) -> String {
 }
 
 pub fn save_slot(slot: Slot, secret: String) {
-    std::thread::spawn(move || report(save_in(&store(), LIMIT, slot, &secret)));
+    std::thread::spawn(move || {
+        let result = save_in(&store(), LIMIT, slot, &secret);
+        report(|r| r.saved(slot, result));
+    });
 }
 
 pub fn clear_slot(slot: Slot) {
-    std::thread::spawn(move || report(clear_in(&store(), LIMIT, slot)));
+    std::thread::spawn(move || {
+        let result = clear_in(&store(), LIMIT, slot);
+        report(|r| r.cleared(result));
+    });
 }
 
 fn save_in(store: &dyn split::Entries, limit: Option<usize>, slot: Slot, secret: &str) -> Result<(), WriteError> {
     let _one = exclusive();
     match split::write(store, slot.service, slot.account, secret.as_bytes(), limit) {
-        Ok(Saved::Clean) => Ok(()),
-        Ok(Saved::Leftovers(e)) => {
+        Ok(Outcome::Clean) => Ok(()),
+        Ok(Outcome::Leftovers(e)) => {
             // Saved; the parts left behind are never read and go with the next save or sign-out.
             eprintln!("ghost-tv: the {} was saved, but parts of an earlier save couldn't be removed ({e}).", slot.what);
             Ok(())
         }
-        Err(cause) => Err(WriteError::Save { what: slot.what, cause }),
+        Err(cause) => Err(WriteError::Save { slot, cause }),
     }
 }
 
 fn clear_in(store: &dyn split::Entries, limit: Option<usize>, slot: Slot) -> Result<(), WriteError> {
     let _one = exclusive();
-    split::delete(store, slot.service, limit).map_err(|cause| WriteError::Clear { what: slot.what, service: slot.service, cause })
+    match split::delete(store, slot.service, limit) {
+        Ok(Outcome::Clean) => Ok(()),
+        Ok(Outcome::Leftovers(cause)) => Err(WriteError::Leftovers { slot, cause }),
+        Err(cause) => Err(WriteError::Clear { slot, cause }),
+    }
 }
 
 /// A secret that couldn't be saved or removed. Its message names the secret and says what still
 /// works; it never holds the secret itself.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WriteError {
-    Save { what: &'static str, cause: SplitError },
-    Clear { what: &'static str, service: &'static str, cause: SplitError },
+    Save { slot: Slot, cause: SplitError },
+    /// The slot's entry is still there: the next launch signs in with it.
+    Clear { slot: Slot, cause: SplitError },
+    /// Signed out (the slot's entry is gone), but some of its parts are left.
+    Leftovers { slot: Slot, cause: CredentialError },
+}
+
+impl WriteError {
+    fn slot(&self) -> Slot {
+        match self {
+            Self::Save { slot, .. } | Self::Clear { slot, .. } | Self::Leftovers { slot, .. } => *slot,
+        }
+    }
 }
 
 impl fmt::Display for WriteError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Save { what, cause } => write!(
+            Self::Save { slot, cause } => write!(
                 f,
-                "Your {what} couldn't be saved to {VAULT_STORE} ({cause}). Playback still works and you stay signed in until ghost-tv closes; next launch it will ask you to sign in again."
+                "Your {} couldn't be saved to {VAULT_STORE} ({cause}). Playback still works and you stay signed in until ghost-tv closes; next launch it will ask you to sign in again.",
+                slot.what
             ),
-            Self::Clear { what, service, cause } => write!(
+            Self::Clear { slot, cause } => write!(
                 f,
-                "Your {what} couldn't be removed from {VAULT_STORE} ({cause}). You're signed out until ghost-tv closes; to stay signed out, delete the entries named {service} in {VAULT_STORE}."
+                "Your {} couldn't be removed from {VAULT_STORE} ({cause}). You're signed out until ghost-tv closes, but the next launch signs in with it again; to stay signed out, delete the entry named {} in {VAULT_STORE}.",
+                slot.what, slot.service
+            ),
+            Self::Leftovers { slot, cause } => write!(
+                f,
+                "You're signed out of your {}, but some of its saved data is still in {VAULT_STORE} ({cause}). It's removed on the next sign-in or sign-out; to remove it now, delete the entries named {}.part-* in {VAULT_STORE}.",
+                slot.what, slot.service
             ),
         }
     }
@@ -176,8 +205,52 @@ impl fmt::Display for WriteError {
 
 impl std::error::Error for WriteError {}
 
-static FAILED: Mutex<Vec<WriteError>> = Mutex::new(Vec::new());
+/// A failed save or sign-out for the window: every one is reported; `toast` only for the first of
+/// its kind for its slot, so a store that stays down doesn't toast on every renewed session.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Failure {
+    pub error: WriteError,
+    pub toast: bool,
+}
+
+/// Failures waiting for the window, and which (slot, kind) already toasted this run.
+#[derive(Default)]
+struct Reports {
+    failed: Vec<Failure>,
+    toasted: Vec<(&'static str, std::mem::Discriminant<WriteError>)>,
+}
+
+impl Reports {
+    /// A save of `slot` ended; one that worked lets the slot's failures toast again.
+    fn saved(&mut self, slot: Slot, result: Result<(), WriteError>) -> bool {
+        if result.is_ok() {
+            self.toasted.retain(|(service, _)| *service != slot.service);
+        }
+        self.cleared(result)
+    }
+
+    fn cleared(&mut self, result: Result<(), WriteError>) -> bool {
+        let Err(error) = result else { return false };
+        let key = (error.slot().service, std::mem::discriminant(&error));
+        let toast = !self.toasted.contains(&key);
+        if toast {
+            self.toasted.push(key);
+        }
+        self.failed.push(Failure { error, toast });
+        true
+    }
+
+    fn take(&mut self) -> Vec<Failure> {
+        std::mem::take(&mut self.failed)
+    }
+}
+
+static REPORTS: Mutex<Reports> = Mutex::new(Reports { failed: Vec::new(), toasted: Vec::new() });
 static WAKER: OnceLock<Waker> = OnceLock::new();
+
+fn reports() -> std::sync::MutexGuard<'static, Reports> {
+    REPORTS.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 /// Wakes the window when a save or sign-out fails, so [`take_failures`] shows it soon.
 pub fn wake_on_failure(waker: Waker) {
@@ -185,15 +258,20 @@ pub fn wake_on_failure(waker: Waker) {
 }
 
 /// Saves and sign-outs that failed since the last call.
-pub fn take_failures() -> Vec<WriteError> {
-    std::mem::take(&mut *FAILED.lock().unwrap_or_else(PoisonError::into_inner))
+pub fn take_failures() -> Vec<Failure> {
+    reports().take()
 }
 
-fn report(result: Result<(), WriteError>) {
-    let Err(e) = result else { return };
-    eprintln!("ghost-tv: {e}");
-    FAILED.lock().unwrap_or_else(PoisonError::into_inner).push(e);
-    if let Some(waker) = WAKER.get() {
+fn report(record: impl FnOnce(&mut Reports) -> bool) {
+    let failed = {
+        let mut reports = reports();
+        let failed = record(&mut reports);
+        if failed && let Some(f) = reports.failed.last() {
+            eprintln!("ghost-tv: {}", f.error);
+        }
+        failed
+    };
+    if failed && let Some(waker) = WAKER.get() {
         waker();
     }
 }
@@ -203,7 +281,6 @@ mod tests {
     use super::split::tests::Fake;
     use super::split::{BLOB_LIMIT, MAX_PARTS};
     use super::*;
-    use rune::credentials::CredentialError;
 
     const WINDOWS: Option<usize> = Some(BLOB_LIMIT);
 
@@ -266,7 +343,7 @@ mod tests {
         fake.fail_write.set(Some(4));
         let secret = cookie(7_000);
         let e = save_in(&fake, WINDOWS, YOUTUBE, &secret).expect_err("the first write fails");
-        assert_eq!(e, WriteError::Save { what: "YouTube sign-in", cause: SplitError::Store(CredentialError::Failed("CredWriteW failed (1312)".into())) });
+        assert_eq!(e, WriteError::Save { slot: YOUTUBE, cause: SplitError::Store(CredentialError::Failed("CredWriteW failed (1312)".into())) });
         let message = e.to_string();
         assert_eq!(
             message,
@@ -274,8 +351,15 @@ mod tests {
                 "Your YouTube sign-in couldn't be saved to {VAULT_STORE} (credential store failed: CredWriteW failed (1312)). Playback still works and you stay signed in until ghost-tv closes; next launch it will ask you to sign in again."
             )
         );
-        assert!(!message.contains("LOGIN_INFO") && !format!("{e:?}").contains("LOGIN_INFO"), "no secret in the message");
+        assert_no_secret(&e);
         assert_eq!(read_in(&fake, WINDOWS, YOUTUBE, None), Ok(Some(old)));
+    }
+
+    /// Neither the message nor `Debug` shows any of the test cookie.
+    fn assert_no_secret(e: &WriteError) {
+        for shown in [e.to_string(), format!("{e:?}")] {
+            assert!(!shown.contains("LOGIN_INFO") && !shown.contains("SAPISID") && !shown.contains("xxxx"), "{shown}");
+        }
     }
 
     #[test]
@@ -289,17 +373,36 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_sign_out_says_which_entries_to_delete() {
+    fn a_sign_out_that_cant_remove_the_entry_says_the_next_launch_signs_in_again() {
         let fake = Fake::default();
-        save_in(&fake, WINDOWS, TWITCH_WEB, "{}").expect("saved");
+        save_in(&fake, WINDOWS, YOUTUBE, &cookie(6_000)).expect("saved");
         fake.fail_delete.set(true);
-        let e = clear_in(&fake, WINDOWS, TWITCH_WEB).expect_err("delete fails");
+        let e = clear_in(&fake, WINDOWS, YOUTUBE).expect_err("delete fails");
+        assert_eq!(e, WriteError::Clear { slot: YOUTUBE, cause: SplitError::Store(CredentialError::Denied) });
         assert_eq!(
             e.to_string(),
             format!(
-                "Your Twitch web session couldn't be removed from {VAULT_STORE} (access to the credential store was denied). You're signed out until ghost-tv closes; to stay signed out, delete the entries named ghost-tv.twitch-web-session in {VAULT_STORE}."
+                "Your YouTube sign-in couldn't be removed from {VAULT_STORE} (access to the credential store was denied). You're signed out until ghost-tv closes, but the next launch signs in with it again; to stay signed out, delete the entry named ghost-tv.youtube-session in {VAULT_STORE}."
             )
         );
+        assert_no_secret(&e);
+    }
+
+    #[test]
+    fn a_sign_out_that_leaves_parts_says_you_are_signed_out_and_names_them() {
+        let fake = Fake::default();
+        save_in(&fake, WINDOWS, YOUTUBE, &cookie(6_000)).expect("saved");
+        fake.fail_part_delete.set(true);
+        let e = clear_in(&fake, WINDOWS, YOUTUBE).expect_err("parts stay");
+        assert_eq!(e, WriteError::Leftovers { slot: YOUTUBE, cause: CredentialError::Denied });
+        assert_eq!(
+            e.to_string(),
+            format!(
+                "You're signed out of your YouTube sign-in, but some of its saved data is still in {VAULT_STORE} (access to the credential store was denied). It's removed on the next sign-in or sign-out; to remove it now, delete the entries named ghost-tv.youtube-session.part-* in {VAULT_STORE}."
+            )
+        );
+        assert_no_secret(&e);
+        assert_eq!(read_in(&fake, WINDOWS, YOUTUBE, None), Ok(None), "signed out for good");
     }
 
     #[test]
@@ -311,33 +414,83 @@ mod tests {
         assert_eq!(e.detail, "one of its parts is missing");
     }
 
+    /// A read error ends in a signed-out notice, never a sign-out that clears the store (see
+    /// `app::poll_catalog` and twitch-core's `restored`), so a newer build's session survives.
+    #[test]
+    fn a_session_saved_by_a_newer_ghost_tv_reads_as_an_error_and_is_kept() {
+        let fake = Fake::default();
+        fake.map.borrow_mut().insert(YOUTUBE.service.into(), b"ghost-tv-split v2 a 3 7000 abc".to_vec());
+        let e = read_in(&fake, WINDOWS, YOUTUBE, Some(OLD_YOUTUBE_SERVICE)).expect_err("a newer layout");
+        assert_eq!(
+            e.to_string(),
+            format!(
+                "The saved YouTube sign-in couldn't be read from {VAULT_STORE} (a newer ghost-tv saved it, and it is left as it is; update ghost-tv to use it, or sign in again). Sign in again."
+            )
+        );
+        assert_eq!(fake.map.borrow().len(), 1, "left in place");
+    }
+
     #[test]
     fn an_old_youtube_entry_moves_to_the_new_name() {
         let fake = Fake::default();
-        assert_eq!(split::write(&fake, OLD_YOUTUBE_SERVICE, "youtube", b"SID=1", None), Ok(Saved::Clean));
+        assert_eq!(split::write(&fake, OLD_YOUTUBE_SERVICE, "youtube", b"SID=1", None), Ok(Outcome::Clean));
         assert_eq!(read_in(&fake, None, YOUTUBE, Some(OLD_YOUTUBE_SERVICE)), Ok(Some("SID=1".into())));
         let names: Vec<String> = fake.map.borrow().keys().cloned().collect();
         assert_eq!(names, ["ghost-tv.youtube-session"]);
     }
 
+    fn save_failed(slot: Slot) -> Result<(), WriteError> {
+        Err(WriteError::Save { slot, cause: SplitError::Store(CredentialError::Denied) })
+    }
+
+    #[test]
+    fn a_store_that_stays_down_toasts_once_per_slot_and_kind_until_a_save_works() {
+        let mut r = Reports::default();
+        let toasts = |r: &mut Reports| r.take().iter().map(|f| f.toast).collect::<Vec<_>>();
+        // Renewed sessions keep failing: every failure is reported, the first one toasts.
+        for _ in 0..3 {
+            assert!(r.saved(YOUTUBE, save_failed(YOUTUBE)));
+        }
+        assert_eq!(toasts(&mut r), [true, false, false]);
+        // Another slot, and another kind for the same slot, toast once of their own.
+        assert!(r.saved(TWITCH, save_failed(TWITCH)));
+        assert!(r.cleared(Err(WriteError::Clear { slot: YOUTUBE, cause: SplitError::Store(CredentialError::Denied) })));
+        assert!(r.saved(TWITCH, save_failed(TWITCH)));
+        assert_eq!(toasts(&mut r), [true, true, false]);
+        // A save that works re-arms its slot only.
+        assert!(!r.saved(YOUTUBE, Ok(())));
+        assert!(r.saved(YOUTUBE, save_failed(YOUTUBE)));
+        assert!(r.saved(TWITCH, save_failed(TWITCH)));
+        assert_eq!(toasts(&mut r), [true, false]);
+        // A sign-out that works doesn't.
+        assert!(!r.cleared(Ok(())));
+        assert!(r.saved(YOUTUBE, save_failed(YOUTUBE)));
+        assert_eq!(toasts(&mut r), [false]);
+    }
+
     #[test]
     fn failures_wait_for_the_window_then_go() {
-        report(Err(WriteError::Save { what: "Twitch sign-in", cause: SplitError::Store(CredentialError::Denied) }));
-        report(Ok(()));
-        let failed = take_failures();
-        assert!(failed.iter().any(|e| matches!(e, WriteError::Save { what: "Twitch sign-in", .. })));
-        assert!(take_failures().iter().all(|e| !matches!(e, WriteError::Save { what: "Twitch sign-in", .. })));
+        report(|r| r.saved(TWITCH_WEB, save_failed(TWITCH_WEB)));
+        report(|r| r.cleared(Ok(())));
+        let is_ours = |f: &Failure| f.error.slot() == TWITCH_WEB;
+        assert_eq!(take_failures().iter().filter(|f| is_ours(f)).count(), 1);
+        assert_eq!(take_failures().iter().filter(|f| is_ours(f)).count(), 0);
     }
 
     /// Credential Manager itself: a split secret under a throwaway name is written, read back and
-    /// deleted, leaving nothing. Windows only; CI runs it.
+    /// deleted, leaving nothing.
     #[cfg(windows)]
     #[test]
+    #[ignore = "writes to this PC's Credential Manager (under a throwaway name it deletes); CI's Windows job runs it with --ignored"]
     fn credential_manager_keeps_a_split_secret_and_deletes_every_part() {
+        /// Deletes every name the test may have written, whatever failed.
         struct Cleanup(String);
         impl Drop for Cleanup {
             fn drop(&mut self) {
-                split::delete(&Credentials::system(), &self.0, LIMIT).ok();
+                let store = Credentials::system();
+                for name in split::every_name(&self.0) {
+                    store.delete(&name).ok();
+                }
             }
         }
         let store = Credentials::system();
@@ -346,18 +499,15 @@ mod tests {
         let service = format!("ghost-tv.test-{}-{nanos}", std::process::id());
         let _cleanup = Cleanup(service.clone());
         let secret = cookie(6_000);
-        assert_eq!(split::write(&store, &service, "test", secret.as_bytes(), LIMIT), Ok(Saved::Clean));
+        assert_eq!(split::write(&store, &service, "test", secret.as_bytes(), LIMIT), Ok(Outcome::Clean));
         assert_eq!(split::read(&store, &service), Ok(Some(secret.into_bytes())));
         let small = cookie(100);
-        assert_eq!(split::write(&store, &service, "test", small.as_bytes(), LIMIT), Ok(Saved::Clean));
+        assert_eq!(split::write(&store, &service, "test", small.as_bytes(), LIMIT), Ok(Outcome::Clean));
         assert_eq!(split::read(&store, &service), Ok(Some(small.into_bytes())));
-        assert_eq!(split::delete(&store, &service, LIMIT), Ok(()));
+        assert_eq!(split::delete(&store, &service, LIMIT), Ok(Outcome::Clean));
         assert_eq!(split::read(&store, &service), Ok(None));
-        for half in ["a", "b"] {
-            for i in 1..=MAX_PARTS {
-                let part = format!("{service}.part-{half}{i}");
-                assert_eq!(store.read(&part).map(|c| c.is_some()), Ok(false), "{part} is left");
-            }
+        for name in split::every_name(&service) {
+            assert_eq!(store.read(&name).map(|c| c.is_some()), Ok(false), "{name} is left");
         }
     }
 }

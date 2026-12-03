@@ -55,15 +55,20 @@ impl Module for Core {
     }
 }
 
-/// Sessions the credential store couldn't save or remove: a toast, and a report.
+/// Sessions the credential store couldn't save or remove: each one reported, and a toast for the
+/// first of its kind per session (`vault::Failure::toast`).
 fn poll_vault(s: &mut crate::app::App) -> bool {
     let failed = super::vault::take_failures();
-    for e in &failed {
-        let message = e.to_string();
+    let mut changed = false;
+    for f in failed {
+        let message = f.error.to_string();
         crate::telemetry::error("vault", "A session couldn't be saved to or removed from the credential store", Some(&message));
-        s.show_toast(message);
+        if f.toast {
+            s.show_toast(message);
+            changed = true;
+        }
     }
-    !failed.is_empty()
+    changed
 }
 
 /// The palette and settings open from anywhere, even while typing; Escape closes an overlay

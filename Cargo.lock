@@ -1518,6 +1518,7 @@ dependencies = [
  "sha2",
  "twitch-core",
  "ureq",
+ "zeroize",
 ]
 
 [[package]]

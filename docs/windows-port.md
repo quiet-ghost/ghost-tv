@@ -128,20 +128,31 @@ Debug and release builds, and every release channel, share these entries, as the
 
 A generic credential holds at most 2,560 bytes (`CRED_MAX_CREDENTIAL_BLOB_SIZE`), so a larger
 secret is split (`shell/vault/split.rs`): its parts are `<target>.part-a1` … `.part-aN` (or
-`-b…`), and the target itself holds `ghost-tv-split v1 <a|b> <N> <bytes> <sha-256>`. A save writes
-the half the target doesn't name, then the target, which Windows replaces whole; then it deletes
-the other half's parts. A save that stops part-way leaves the old session readable. Parts that
-don't match their digest (two ghost-tv processes saving at once) read as damaged: the person
-signs in again. Sign-out deletes the target first, then both halves' parts. Up to 32 parts
-(80 KiB); a larger session isn't saved.
+`-b…`), and the target itself holds `ghost-tv-split v1 <a|b> <N> <bytes> <sha-256>`, with `N` at
+most 32 and `bytes` at most `N` × 2,560 (anything else is a damaged head). A save writes the half
+the target doesn't name, then the target, which Windows replaces whole; then it deletes the other
+half's parts. A save that stops part-way leaves the old session readable. Parts that don't match
+their digest (two ghost-tv processes saving at once) read as damaged: the person signs in again.
+Sign-out deletes the target first, then both halves' parts. Up to 32 parts (80 KiB); a larger
+session isn't saved.
 
-A save or sign-out that fails shows a toast and reports to Sentry (never the secret): which
-session, that playback still works and the session lasts until ghost-tv closes, and that sign-in
-is asked again next launch (for a sign-out, which entries to delete by hand).
+Any entry starting `ghost-tv-split ` is a head, whatever its version, and no secret may start
+that way. A head of a version this build doesn't know (saved by a newer ghost-tv, then
+downgraded) reads as an error saying so: the person is signed out with that notice, and the
+entry is left as it is (only a new sign-in replaces it).
 
-CI's Windows job writes a split secret under a throwaway `ghost-tv.test-<pid>-<time>` target in
-the runner's Credential Manager, reads it back, shrinks it, deletes it and checks no part is
-left. Not checked on a real desktop yet: a session saved and restored across launches, and how
+A save or sign-out that fails reports to Sentry (never the secret), and the first failure of its
+kind for each session in a run shows a toast; a later successful save of that session lets it
+toast again, so a store that stays down doesn't toast on every renewed session. A failed save
+names the session, says playback still works and the session lasts until ghost-tv closes, and
+that sign-in is asked again next launch. A sign-out whose target couldn't be deleted says the
+next launch signs in with it again, and which entry to delete; one that deleted the target but
+not every part says the person is signed out, and names the `.part-*` entries left.
+
+CI's Windows job runs an ignored test (`credential_manager_keeps_a_split_secret_and_deletes_every_part`,
+with `--ignored`) that writes a split secret under a throwaway `ghost-tv.test-<pid>-<time>` target
+in the runner's Credential Manager, reads it back, shrinks it, deletes it and checks no part is
+left; a plain `cargo test` never touches Credential Manager. Not checked on a real desktop yet: a session saved and restored across launches, and how
 the entries look in Credential Manager.
 
 ## The player on Windows (DEV-829)
