@@ -25,22 +25,39 @@ pub struct Worker {
     closing: Arc<AtomicBool>,
 }
 
-/// shortcut: the worker runs from the source tree (`sidecars/youtube-worker/dist/main.js`, built with `npm run
-/// build`) or `GHOST_TV_WORKER`; packaging installs it beside the binary later.
+/// `GHOST_TV_WORKER` (the AppImage's `AppRun` sets it), else a debug build's source tree
+/// (`sidecars/youtube-worker/dist/main.js`, built with `npm run build`), else where the package
+/// puts it. A release build never names the build machine's source tree.
 fn script() -> PathBuf {
-    std::env::var_os("GHOST_TV_WORKER")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../../sidecars/youtube-worker/dist/main.js")))
+    #[cfg(debug_assertions)]
+    let default = PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../../sidecars/youtube-worker/dist/main.js"));
+    #[cfg(not(debug_assertions))]
+    let default = bundled(&std::env::current_exe().unwrap_or_default());
+    std::env::var_os("GHOST_TV_WORKER").map_or(default, PathBuf::from)
+}
+
+/// The worker in the AppImage's layout: `usr/lib/ghost-tv/youtube-worker/` beside `usr/bin/`.
+/// shortcut: Linux's layout only; the Windows package sets `GHOST_TV_WORKER` or adds its own.
+#[cfg(any(test, not(debug_assertions)))]
+fn bundled(exe: &std::path::Path) -> PathBuf {
+    let root = exe.parent().and_then(std::path::Path::parent).unwrap_or(std::path::Path::new(""));
+    root.join("lib").join("ghost-tv").join("youtube-worker").join("dist").join("main.js")
+}
+
+/// What to do about a missing worker: build it (development), or reinstall (a package).
+fn missing(script: &std::path::Path) -> String {
+    if cfg!(debug_assertions) {
+        format!("The YouTube worker isn't built ({} is missing). Run `npm ci && npm run build` in the project folder.", script.display())
+    } else {
+        format!("The YouTube worker is missing from this install ({}), so YouTube can't load. Reinstall ghost-tv.", script.display())
+    }
 }
 
 impl Worker {
     pub fn spawn(waker: Waker, reports: Reports) -> Result<Self, String> {
         let script = script();
         if !script.exists() {
-            return Err(format!(
-                "The YouTube worker isn't built ({} is missing). Run `npm ci && npm run build` in the project folder.",
-                script.display()
-            ));
+            return Err(missing(&script));
         }
         let mut child = (reports.node)(&script)
             .stdin(Stdio::piped())
@@ -119,5 +136,18 @@ impl Drop for Worker {
         self.closing.store(true, Ordering::Relaxed);
         self.child.kill().ok();
         self.child.wait().ok();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::{Path, PathBuf};
+
+    #[test]
+    fn a_release_build_looks_for_the_worker_where_the_appimage_puts_it() {
+        assert_eq!(
+            super::bundled(Path::new("/tmp/.mount_ghost/usr/bin/ghost-tv")),
+            PathBuf::from("/tmp/.mount_ghost/usr/lib/ghost-tv/youtube-worker/dist/main.js")
+        );
     }
 }

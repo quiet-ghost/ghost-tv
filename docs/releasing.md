@@ -18,6 +18,7 @@ pull requests (conventional titles) ─▶ master ─▶ release PR "chore(maste
 - [The feed](#the-feed)
 - [Sentry](#sentry)
 - [Update signing keys](#update-signing-keys)
+- [Release mode](#release-mode)
 - [What the owner sets up](#what-the-owner-sets-up)
 - [Windows](#windows)
 - [Checking the updater by hand](#checking-the-updater-by-hand)
@@ -75,7 +76,7 @@ DEV-849). Types that aren't user-facing (`docs`, `ci`, `chore`, `refactor`, `tes
 | --- | --- |
 | Plan | Decides the kind of run (below) and the version. |
 | Linux AppImage (build) | Restores runtime.yml's LGPL libmpv/FFmpeg package from its cache (or builds it the same way), builds the app in the manylinux_2_28 container and the AppImage (`scripts/appimage/build.sh`), generates `THIRD_PARTY_NOTICES.md`. |
-| AppImage on ubuntu-22.04 / 24.04 | `scripts/appimage/smoke.sh` on each runner, and again in a clean `ubuntu` container with only the libraries a desktop has (no libva, so the bundled fallback is used). |
+| AppImage on ubuntu-22.04 / 24.04 | `scripts/appimage/smoke.sh` on each runner, and again in a clean `ubuntu` container with only the libraries a desktop has (no libva, so the bundled fallback is used); `scripts/appimage/release-mode.sh` on each runner ([Release mode](#release-mode)). |
 | Windows installer | Placeholder, skipped (see [Windows](#windows)). |
 | Feed, checksums, GitHub Release | `stable.json` and its minisign signature, `SHA256SUMS`, the notes; uploads everything to the draft and publishes it. |
 | Sentry | Checks the debug files, then (release runs only) creates the Sentry release `ghost-tv@X.Y.Z` and uploads the app's debug info and sources and the worker's source maps ([Sentry](#sentry)). |
@@ -351,6 +352,39 @@ them carries placeholder keys whose secret keys never existed, so it can never i
    build carrying the new current and new spare public keys.
 3. After that release, put the new current secret key in the `release` environment and the new
    public keys in the variables. Installs that took the rotation release trust only the new keys.
+
+## Release mode
+
+A shipped build is the viewer (`--no-default-features`) built in release mode without
+`GHOST_TV_CHANNEL`. What it does differently from a development build, and what keeps it so:
+
+| What | In a shipped build | Kept so by |
+| --- | --- | --- |
+| Corner badge, Settings › About | the version (`v0.1.0`, `Version 0.1.0`), never a `dev` tag | `channel_for`, `corner` and `version_label` tests |
+| `--version` | `ghost-tv 0.1.0`, answered before anything else starts | `release-mode.sh` |
+| Crash reports | off until Settings › General turns them on; nothing reaches Sentry before | `consent` test; `release-mode.sh` (a loopback DSN receives nothing) |
+| Updater | checks the signed feed; off in debug, headless, smoke and channel builds; `GHOST_TV_UPDATE_FEED` ignored | `decide` test; `release-mode.sh` |
+| Scenes (`--scene`, `--list-scenes`), `GHOST_TV_SCENE_IMAGES`, `GHOST_TV_SCENE_DEMO` | none: no scenes, and no headless tooling (Rune's `tooling` feature is off) | `scenes_in` test; `release-mode.sh` |
+| `GHOST_TV_SMOKE*` | ignored | `allowed` test (`smoke.rs`); `release-mode.sh` |
+| `GHOST_TV_KEYRING=memory`, `GHOST_TV_THEME`, `GHOST_TV_APPEARANCE`, `GHOST_TV_ACCENT` | ignored: the OS keyring and the saved theme | `in_memory` test (ghost-kernel) |
+| Twitch client id | the built-in one; `TWITCH_CLIENT_ID` still overrides it | `client_id_from` test (twitch-core) |
+| Streamer tools | not compiled in: no Stream mode, tray, Settings row or service; `settings.json` keeps `streamer_tools` | `a_viewer_build_has_no_streamer_tools` (CI's viewer job); `release-mode.sh` (no `stream-legacy` in the binary) |
+| YouTube worker | `GHOST_TV_WORKER` (`AppRun` sets it), else `usr/lib/ghost-tv/youtube-worker/`; never the source tree | `bundled` test; `release-mode.sh` |
+| Files | `ghost-tv/` under `$XDG_CONFIG_HOME`, `$XDG_STATE_HOME` and `$XDG_CACHE_HOME`, owner-only temporary files in `$XDG_RUNTIME_DIR`, an update's `<AppImage>.previous` | `release-mode.sh` (a start in an empty home) |
+| Logs | errors and warnings only; `GHOST_TV_MPV_LOG` and `GHOST_TV_STREAMLINK_LOG` add the tools' logs when set | review |
+
+`scripts/appimage/release-mode.sh <AppImage or binary> [version] [channel]` runs the checks that
+work without a display: every run has an empty home and XDG folders, the debug-only variables set,
+and a loopback server as the update feed and the Sentry DSNs. The release workflow runs it on the
+AppImage; a dry run's build has a channel until the update keys are repository variables. Locally,
+a shipped build with the placeholder keys:
+
+```sh
+GHOST_TV_UPDATE_PUBKEY=RWTwIshkJQ0TQTFHoJEi4rZgV+OLPWj632jgYecawfTZ3SXgvoS1/BOw \
+GHOST_TV_UPDATE_PUBKEY_SPARE=RWR644rk/BhYCC6xe3k2aReXEsdPhjGcgXQIih+JI7ttxOJFBTZHtUp4 \
+  cargo build --release --locked -p ghost-tv --no-default-features
+scripts/appimage/release-mode.sh target/release/ghost-tv 0.1.0
+```
 
 ## What the owner sets up
 

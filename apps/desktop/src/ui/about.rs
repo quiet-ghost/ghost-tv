@@ -78,13 +78,18 @@ fn line(key: &str, words: &str, links: &[(&str, &str)], faint: bool, k: &Kit) ->
     })
 }
 
+/// About's version line: a shipped build's names no channel.
+fn version_label(channel: Option<&str>) -> String {
+    match channel {
+        Some(channel) => format!("Version {} ({channel} build)", env!("CARGO_PKG_VERSION")),
+        None => format!("Version {}", env!("CARGO_PKG_VERSION")),
+    }
+}
+
 fn version(sh: &Shell, k: &Kit) -> El {
     let t = Tint::of(k);
     let copied = sh.app().settings_page.as_ref().is_some_and(|p| p.copied_at.is_some());
-    let label = match crate::channel() {
-        Some(channel) => format!("Version {} ({channel} build)", env!("CARGO_PKG_VERSION")),
-        None => format!("Version {}", env!("CARGO_PKG_VERSION")),
-    };
+    let label = version_label(crate::channel());
     let copy = label.clone();
     row()
         .key("setting-version")
@@ -158,4 +163,14 @@ pub fn view(sh: &Shell, cx: &mut Cx<Shell>) -> El {
         )
         .child(line("settings-about-copyright", "\u{00a9} 2026 quietghost", &[], true, k));
     col().key("settings-about").w_full().items_center().child(content)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_shipped_build_names_no_channel() {
+        let version = env!("CARGO_PKG_VERSION");
+        assert_eq!(super::version_label(crate::channel_for(None, false)), format!("Version {version}"));
+        assert_eq!(super::version_label(Some("dev")), format!("Version {version} (dev build)"));
+    }
 }

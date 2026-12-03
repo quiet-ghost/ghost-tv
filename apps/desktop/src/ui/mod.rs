@@ -446,12 +446,24 @@ fn version_badge(k: &Kit) -> El {
     let tint = Ink::of(k);
     let badge = row().key("version").pin(Some(12.0), None, None, Some(8.0)).items_center().opacity(0.8);
     // The demo scenes record what a shipped build shows, though they run a debug build.
-    match crate::channel().filter(|_| !crate::app::demo::on()) {
-        Some(channel) => badge.child(
+    match corner(crate::channel().filter(|_| !crate::app::demo::on())) {
+        Corner::Tag(channel) => badge.child(
             row().px(5.0).py(1.0).radius(4.0).fill(tint.selected).child(text(channel).font(k.ty.small_medium).color(tint.accent)),
         ),
-        None => badge.child(text(crate::VERSION).font(k.ty.small).color(k.c.text_weak)),
+        Corner::Version(version) => badge.child(text(version).font(k.ty.small).color(k.c.text_weak)),
     }
+}
+
+/// What the bottom-left corner shows.
+#[derive(Debug, PartialEq, Eq)]
+enum Corner {
+    /// A development or CI build's channel (`dev`, `dry-run`).
+    Tag(&'static str),
+    Version(&'static str),
+}
+
+fn corner(channel: Option<&'static str>) -> Corner {
+    channel.map_or(Corner::Version(crate::VERSION), Corner::Tag)
 }
 
 #[cfg(test)]
@@ -475,6 +487,13 @@ mod tests {
         rt.pointer_down(x, y);
         rt.pointer_up(x, y);
         rt.frame(1.0 / 60.0);
+    }
+
+    #[test]
+    fn a_shipped_build_shows_its_version_in_the_corner() {
+        use super::{Corner, corner};
+        assert_eq!(corner(crate::channel_for(None, false)), Corner::Version(concat!("v", env!("CARGO_PKG_VERSION"))));
+        assert_eq!(corner(crate::channel_for(None, true)), Corner::Tag("dev"));
     }
 
     #[test]

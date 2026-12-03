@@ -208,7 +208,7 @@ scripts/dev --release   # optimised build: smoother video, slower to compile
 scripts/dev --watch     # rebuilds and restarts on every save (needs inotify-tools)
 scripts/dev --stream    # also builds the streamer service, whatever the settings say
 scripts/dev --viewer    # the viewer build v0.1.0 ships: no streamer tools (--no-default-features)
-scripts/dev -- --scene grid   # arguments after -- go to the app
+scripts/dev -- --scene grid   # arguments after -- go to the app (scenes: debug builds only)
 cargo clippy -p ghost-tv --no-default-features --all-targets -- -D warnings   # and cargo test: the
                                               # viewer build (CI's viewer job; snap-diff --viewer)
 ```

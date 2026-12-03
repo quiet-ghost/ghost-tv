@@ -58,11 +58,20 @@ const CONTEXTS: &[&str] = &["os", "rust", "app", "trace"];
 
 /// Development builds (`scripts/dev`, debug builds) report without asking.
 pub fn dev() -> bool {
-    crate::channel() == Some("dev")
+    is_dev(crate::channel())
+}
+
+fn is_dev(channel: Option<&str>) -> bool {
+    channel == Some("dev")
 }
 
 fn environment() -> &'static str {
     if dev() { "dev" } else { "release" }
+}
+
+/// Whether reports may go: a development build always, any other only once the person opted in.
+fn consent(channel: Option<&str>, opted_in: bool) -> bool {
+    is_dev(channel) || opted_in
 }
 
 fn release() -> String {
@@ -76,7 +85,7 @@ pub fn active() -> bool {
 
 /// Reports go when this is a development build or the person opted in.
 pub fn set_consent(opted_in: bool) {
-    CONSENT.store(dev() || opted_in, Ordering::Relaxed);
+    CONSENT.store(consent(crate::channel(), opted_in), Ordering::Relaxed);
 }
 
 fn consented() -> bool {
@@ -296,6 +305,14 @@ mod tests {
 
     const RUNTIME: &str = "https://runtime@sentry.invalid/1";
     const BUILT_IN: &str = "https://built-in@sentry.invalid/2";
+
+    #[test]
+    fn a_shipped_build_reports_only_after_the_person_opts_in() {
+        assert!(!consent(None, false), "a shipped build sends nothing before consent");
+        assert!(consent(None, true));
+        assert!(!consent(Some("dry-run"), false), "CI's builds ask like a shipped one");
+        assert!(consent(Some("dev"), false), "development builds report without asking");
+    }
 
     #[test]
     fn the_runtime_dsn_overrides_the_one_built_in() {
