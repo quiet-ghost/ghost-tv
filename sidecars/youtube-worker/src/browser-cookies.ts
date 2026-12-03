@@ -3,6 +3,7 @@ import { copyFileSync, existsSync, mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 
 /**
@@ -46,6 +47,23 @@ export class CookieDatabaseUnreadable extends Schema.TaggedError<CookieDatabaseU
   cause: Schema.Defect(),
 }) {}
 
+/**
+ * The running browser holds the cookie database locked, so it couldn't be copied. Chromium on
+ * Windows keeps an exclusive lock on it while it runs; closing the browser releases it.
+ */
+export class CookieDatabaseLocked extends Schema.TaggedError<CookieDatabaseLocked>()("CookieDatabaseLocked", {}) {}
+
+/**
+ * Whether copying a file failed because another process holds it locked: `EBUSY` (a sharing or
+ * lock violation), and on Windows also the access errors a locked file can give.
+ */
+export function isLockedFileError(cause: unknown, platform: NodeJS.Platform = process.platform): boolean {
+  const code = Option.match(decodeErrnoCode(cause), { onNone: () => null, onSome: (error) => error.code });
+  return code === "EBUSY" || (platform === "win32" && (code === "EPERM" || code === "EACCES"));
+}
+
+const decodeErrnoCode = Schema.decodeUnknownOption(Schema.Struct({ code: Schema.String }));
+
 const MetaVersionRow = Schema.UndefinedOr(Schema.Struct({ value: Schema.Union([Schema.String, Schema.Number, Schema.Null]) }));
 const ChromiumRowList = Schema.Array(Schema.Struct({
   host_key: Schema.String, name: Schema.String, value: Schema.String, encrypted_value: Schema.Uint8Array,
@@ -78,18 +96,21 @@ function query<I, T>(
  */
 export function withPrivateCopy<T>(
   runtimeDir: string, source: string, read: (db: DatabaseSync) => Effect.Effect<T, CookieDatabaseUnreadable>,
-): Effect.Effect<T, CookieDatabaseUnreadable> {
+): Effect.Effect<T, CookieDatabaseUnreadable | CookieDatabaseLocked> {
   return Effect.acquireUseRelease(
     unreadable(() => mkdtempSync(join(runtimeDir, "ghost-tv-cookies-"))),
     (scratch) => Effect.acquireUseRelease(
-      unreadable(() => {
-        const copy = join(scratch, "cookies.db");
-        copyFileSync(source, copy);
-        for (const suffix of ["-wal", "-journal"]) {
-          if (existsSync(source + suffix)) copyFileSync(source + suffix, copy + suffix);
-        }
-        return new DatabaseSync(copy);
-      }),
+      Effect.try({
+        try: () => {
+          const copy = join(scratch, "cookies.db");
+          copyFileSync(source, copy);
+          for (const suffix of ["-wal", "-journal"]) {
+            if (existsSync(source + suffix)) copyFileSync(source + suffix, copy + suffix);
+          }
+          return copy;
+        },
+        catch: (cause) => isLockedFileError(cause) ? new CookieDatabaseLocked() : new CookieDatabaseUnreadable({ cause }),
+      }).pipe(Effect.flatMap((copy) => unreadable(() => new DatabaseSync(copy)))),
       read,
       (db) => Effect.sync(() => db.close()),
     ),
@@ -103,7 +124,9 @@ export function chromiumCookieFile(profileDir: string): string | null {
 }
 
 /** The site's rows from a Chromium profile, oldest first; null when it has no cookie database. */
-export function readChromiumRows(runtimeDir: string, profileDir: string, site: CookieSite): Effect.Effect<ChromiumRows | null, CookieDatabaseUnreadable> {
+export function readChromiumRows(
+  runtimeDir: string, profileDir: string, site: CookieSite,
+): Effect.Effect<ChromiumRows | null, CookieDatabaseUnreadable | CookieDatabaseLocked> {
   return Effect.suspend(() => {
     const source = chromiumCookieFile(profileDir);
     if (source === null) return Effect.succeed(null);
@@ -127,7 +150,9 @@ export function readChromiumRows(runtimeDir: string, profileDir: string, site: C
  * without a database. Only the default container's cookies: other containers and partitioned
  * third-party cookies carry `originAttributes` and are separate sessions.
  */
-export function readFirefoxRows(runtimeDir: string, profileDir: string, site: CookieSite): Effect.Effect<StoredCookie[] | null, CookieDatabaseUnreadable> {
+export function readFirefoxRows(
+  runtimeDir: string, profileDir: string, site: CookieSite,
+): Effect.Effect<StoredCookie[] | null, CookieDatabaseUnreadable | CookieDatabaseLocked> {
   return Effect.suspend(() => {
     const source = join(profileDir, "cookies.sqlite");
     if (!existsSync(source)) return Effect.succeed(null);
@@ -150,11 +175,27 @@ export function chromiumKey(password: string): Buffer {
 export const V10_KEY = chromiumKey("peanuts");
 const IV = Buffer.alloc(16, 0x20);
 
-/** The encryption a Chromium value uses: its 3-byte prefix, or "plain" for an unencrypted value. */
-export function chromiumScheme(cookie: StoredCookie): "plain" | "v10" | "v11" | "other" {
+/**
+ * The encryption a Chromium value uses: its 3-byte prefix, or "plain" for an unencrypted value.
+ * "v20" is app-bound encryption (Chrome on Windows): only the browser's own elevated service can
+ * unwrap its key, so it is never read.
+ */
+export function chromiumScheme(cookie: StoredCookie): "plain" | "v10" | "v11" | "v20" | "other" {
   if (cookie.value !== "" || cookie.encrypted.length === 0) return "plain";
   const prefix = Buffer.from(cookie.encrypted.subarray(0, 3)).toString("latin1");
-  return prefix === "v10" || prefix === "v11" ? prefix : "other";
+  return prefix === "v10" || prefix === "v11" || prefix === "v20" ? prefix : "other";
+}
+
+/** A decrypted value's text: past the host hash (DB v24+) when `hashed`, cookie-safe, else null. */
+function plainValue(host: string, plain: Buffer, hashed: boolean): string | null {
+  let rest = plain;
+  if (hashed) {
+    const digest = createHash("sha256").update(host).digest();
+    if (rest.length < 32 || !rest.subarray(0, 32).equals(digest)) return null;
+    rest = rest.subarray(32);
+  }
+  const value = rest.toString("utf8");
+  return COOKIE_VALUE.test(value) ? value : null;
 }
 
 /**
@@ -166,14 +207,33 @@ export function decryptChromium(cookie: StoredCookie, key: Buffer, hashed: boole
   if (bytes.length < 4) return null;
   try {
     const decipher = createDecipheriv("aes-128-cbc", key, IV);
-    let plain = Buffer.concat([decipher.update(bytes.subarray(3)), decipher.final()]);
-    if (hashed) {
-      const digest = createHash("sha256").update(cookie.host).digest();
-      if (plain.length < 32 || !plain.subarray(0, 32).equals(digest)) return null;
-      plain = plain.subarray(32);
-    }
-    const value = plain.toString("utf8");
-    return COOKIE_VALUE.test(value) ? value : null;
+    return plainValue(cookie.host, Buffer.concat([decipher.update(bytes.subarray(3)), decipher.final()]), hashed);
+  } catch {
+    return null;
+  }
+}
+
+const GCM_NONCE = 12;
+const GCM_TAG = 16;
+
+/**
+ * A Windows "v10" value decrypted with Chromium's AES-256 key (from `Local State`): the prefix, a
+ * 12-byte nonce, the ciphertext and a 16-byte GCM tag. Null when the key or tag is wrong or the
+ * value isn't cookie-safe text. Secret.
+ */
+export function decryptChromiumGcm(cookie: StoredCookie, key: Buffer, hashed: boolean): string | null {
+  const plain = openGcm(cookie.encrypted, key);
+  return plain === null ? null : plainValue(cookie.host, plain, hashed);
+}
+
+/** The plaintext of a prefixed AES-256-GCM value (`v10`, nonce, ciphertext, tag), or null when it doesn't authenticate. Secret. */
+export function openGcm(encrypted: Uint8Array, key: Buffer): Buffer | null {
+  const bytes = Buffer.from(encrypted);
+  if (key.length !== 32 || bytes.length < 3 + GCM_NONCE + GCM_TAG) return null;
+  try {
+    const decipher = createDecipheriv("aes-256-gcm", key, bytes.subarray(3, 3 + GCM_NONCE));
+    decipher.setAuthTag(bytes.subarray(bytes.length - GCM_TAG));
+    return Buffer.concat([decipher.update(bytes.subarray(3 + GCM_NONCE, bytes.length - GCM_TAG)), decipher.final()]);
   } catch {
     return null;
   }

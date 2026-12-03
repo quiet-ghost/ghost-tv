@@ -9,10 +9,11 @@ import * as Layer from "effect/Layer";
 import * as Match from "effect/Match";
 import * as Schema from "effect/Schema";
 import {
-  type CookieDatabaseUnreadable, type CookieSite, type CookieValues, type StoredCookie, V10_KEY, chromiumKey, chromiumScheme,
-  decryptChromium, keep, readChromiumRows, readFirefoxRows, sessionFrom,
+  type ChromiumRows, type CookieDatabaseLocked, type CookieDatabaseUnreadable, type CookieSite, type CookieValues, type StoredCookie,
+  V10_KEY, chromiumKey, chromiumScheme, decryptChromium, decryptChromiumGcm, keep, readChromiumRows, readFirefoxRows, sessionFrom,
 } from "./browser-cookies.js";
 import { Keyring, safeStorageLabel } from "./chromium-keyring.js";
+import type { CookieKey } from "./worker-protocol.js";
 
 /** A profile of a browser the person uses, picked to import a session from. */
 export type ImportSource = {
@@ -22,6 +23,8 @@ export type ImportSource = {
   /** Keyring `application` names to try for a Chromium profile's key, in order. */
   keyring: readonly string[];
   site: CookieSite;
+  /** Chromium's cookie key as the app read it (Windows); absent where the keyring holds it (Linux). */
+  cookieKey?: CookieKey | undefined;
 };
 
 /** The profile has no cookie database yet. */
@@ -41,8 +44,45 @@ export class KeyringTimedOut extends Schema.TaggedError<KeyringTimedOut>()("Keyr
 /** Values encrypted some other way (a newer scheme than v11). */
 export class UnsupportedEncryption extends Schema.TaggedError<UnsupportedEncryption>()("UnsupportedEncryption", {}) {}
 
+/**
+ * The site's cookies use app-bound encryption ("v20", Chrome on Windows): only the browser's own
+ * service can unwrap their key, so nothing is read.
+ */
+export class AppBoundEncryption extends Schema.TaggedError<AppBoundEncryption>()("AppBoundEncryption", {}) {}
+
+/** Windows: the values need the key in `Local State`, and the app couldn't read it (`reason`). */
+export class CookieKeyUnavailable extends Schema.TaggedError<CookieKeyUnavailable>()("CookieKeyUnavailable", {
+  reason: Schema.Literals(["no_local_state", "bad_local_state", "no_key", "unprotect_failed"]),
+}) {}
+
 /** Why an import couldn't read the profile. Never carries a value. */
-export type ImportFailure = NoCookieDatabase | KeyringUnavailable | KeyringTimedOut | NoSecretTool | UnsupportedEncryption;
+export type ImportFailure = NoCookieDatabase | KeyringUnavailable | KeyringTimedOut | NoSecretTool | UnsupportedEncryption
+  | AppBoundEncryption | CookieKeyUnavailable | CookieDatabaseLocked;
+
+/**
+ * The site's values from a Windows Chromium profile's rows: "v10" decrypted with the key the app
+ * read from `Local State`. Any "v20" (app-bound) value fails the whole read, so a partial session
+ * is never taken for the real one. `unsupported`: values in another scheme were skipped.
+ */
+type WindowsCookies = { cookies: CookieValues; unsupported: boolean };
+
+function windowsCookies(read: ChromiumRows, cookieKey: CookieKey): Effect.Effect<WindowsCookies, AppBoundEncryption | CookieKeyUnavailable> {
+  return Effect.suspend((): Effect.Effect<WindowsCookies, AppBoundEncryption | CookieKeyUnavailable> => {
+    const schemes = read.rows.map(chromiumScheme);
+    if (schemes.includes("v20")) return Effect.fail(new AppBoundEncryption());
+    if (cookieKey.kind === "unavailable" && schemes.includes("v10")) return Effect.fail(new CookieKeyUnavailable({ reason: cookieKey.reason }));
+    const key = cookieKey.kind === "aes256_gcm" ? Buffer.from(cookieKey.key, "hex") : null;
+    const cookies: CookieValues = new Map();
+    let unsupported = false;
+    for (const row of read.rows) {
+      const scheme = chromiumScheme(row);
+      const value = scheme === "plain" ? row.value : scheme === "v10" && key !== null ? decryptChromiumGcm(row, key, read.hashed) : null;
+      if (scheme !== "plain" && scheme !== "v10") unsupported = true;
+      if (value !== null) keep(cookies, row.name, value);
+    }
+    return Effect.succeed({ cookies, unsupported });
+  });
+}
 
 /** How long an import waits for the keyring (its unlock prompt) before giving up, importing nothing. */
 export const KEYRING_UNLOCK_TIMEOUT = Duration.seconds(60);
@@ -54,10 +94,13 @@ export class BrowserSessions extends Context.Service<BrowserSessions, {
   /**
    * The session a throwaway sign-in profile holds, or null while it isn't signed in (or hasn't
    * flushed its cookies to disk yet): YouTube's cookie header, or Twitch's `auth-token`. The native
-   * app launches that browser with `--password-store=basic`, so its values are "v10" with the fixed
-   * key and no keyring is involved. `userDataDir` is the browser's `--user-data-dir`.
+   * app launches that browser with `--password-store=basic`, so on Linux its values are "v10" with
+   * the fixed key and no keyring is involved; on Windows the app passes the profile's `cookieKey`.
+   * `userDataDir` is the browser's `--user-data-dir`.
    */
-  readonly signInSession: (userDataDir: string, site: CookieSite) => Effect.Effect<string | null, CookieDatabaseUnreadable>;
+  readonly signInSession: (
+    userDataDir: string, site: CookieSite, cookieKey?: CookieKey,
+  ) => Effect.Effect<string | null, CookieDatabaseUnreadable | CookieDatabaseLocked | AppBoundEncryption | CookieKeyUnavailable>;
   /**
    * Reads the site's session from a browser profile once: only the site's cookies (see
    * `CookieSite`), from a private copy of the database deleted right after. Chromium's v11 values
@@ -74,7 +117,15 @@ export class BrowserSessions extends Context.Service<BrowserSessions, {
     /** Private database copies go to the session's runtime folder, owner-only. */
     const runtimeDir = yield* Config.String("XDG_RUNTIME_DIR").pipe(Config.withDefault(tmpdir()));
 
-    const signInSession = Effect.fn("BrowserSessions.signInSession")(function* (userDataDir: string, site: CookieSite) {
+    const signInSession = Effect.fn("BrowserSessions.signInSession")(function* (userDataDir: string, site: CookieSite, cookieKey?: CookieKey) {
+      if (cookieKey !== undefined) {
+        // The running browser holds its database locked on Windows: not signed in as far as this
+        // read can tell. The read after the window closes decides.
+        const read = yield* readChromiumRows(runtimeDir, join(userDataDir, "Default"), site).pipe(
+          Effect.catchTag("CookieDatabaseLocked", () => Effect.succeed(null)));
+        if (read === null) return null;
+        return sessionFrom(site, (yield* windowsCookies(read, cookieKey)).cookies);
+      }
       const read = yield* readChromiumRows(runtimeDir, join(userDataDir, "Default"), site);
       if (read === null) return null;
       const cookies: CookieValues = new Map();
@@ -127,13 +178,19 @@ export class BrowserSessions extends Context.Service<BrowserSessions, {
       }
       const read = yield* readChromiumRows(runtimeDir, source.profileDir, source.site);
       if (read === null) return yield* new NoCookieDatabase();
+      if (source.cookieKey !== undefined) {
+        const { cookies, unsupported } = yield* windowsCookies(read, source.cookieKey);
+        const session = sessionFrom(source.site, cookies);
+        if (session === null && unsupported) return yield* new UnsupportedEncryption();
+        return session;
+      }
       const v11 = read.rows.filter((r) => chromiumScheme(r) === "v11");
       const v11Key = v11.length === 0 ? null : yield* awaitV11Key(v11, read.hashed, source.keyring, onKeyringPrompt);
       const cookies: CookieValues = new Map();
       let unsupported = false;
       for (const row of read.rows) {
         const scheme = chromiumScheme(row);
-        if (scheme === "other") unsupported = true;
+        if (scheme === "other" || scheme === "v20") unsupported = true;
         const value = scheme === "plain" ? row.value
           : scheme === "v10" ? decryptChromium(row, V10_KEY, read.hashed)
           : scheme === "v11" && v11Key !== null ? decryptChromium(row, v11Key, read.hashed)
@@ -160,5 +217,22 @@ export function importFailureMessage(failure: ImportFailure): string {
       "The browser's cookies are encrypted with a key kept in the system keyring, and reading it needs secret-tool (from libsecret), which isn't installed. Install it, or sign in in a new window instead.",
     UnsupportedEncryption: () =>
       "The browser encrypts its cookies in a way ghost-tv can't read yet. Sign in in a new window instead.",
+    AppBoundEncryption: () => APP_BOUND_MESSAGE,
+    CookieKeyUnavailable: ({ reason }) => `The browser's cookie key couldn't be read from its Local State file (${cookieKeyProblem(reason)}), so nothing was imported. Open the browser once, close it, and import again, or sign in in a new window instead.`,
+    CookieDatabaseLocked: () =>
+      "The browser is open and keeps its cookie database locked, so nothing was imported. Close the browser completely (check the system tray too) and import again, or sign in in a new window instead.",
   });
+}
+
+/** What the person reads when a profile's cookies use app-bound encryption. */
+export const APP_BOUND_MESSAGE = "This browser protects its cookies from other apps (app-bound encryption), so ghost-tv can't read them and nothing was imported. Sign in in a new window instead.";
+
+/** Why the app couldn't read a profile's cookie key, in the person's words. */
+export function cookieKeyProblem(reason: CookieKeyUnavailable["reason"]): string {
+  switch (reason) {
+    case "no_local_state": return "the file is missing";
+    case "bad_local_state": return "the file isn't valid";
+    case "no_key": return "it holds no key";
+    case "unprotect_failed": return "Windows wouldn't unlock it for this user";
+  }
 }

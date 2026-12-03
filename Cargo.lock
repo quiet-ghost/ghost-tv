@@ -598,8 +598,10 @@ dependencies = [
 name = "browser-signin"
 version = "0.0.1"
 dependencies = [
+ "base64 0.22.1",
  "ghost-sys",
  "serde_json",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

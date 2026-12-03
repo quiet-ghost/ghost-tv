@@ -4,16 +4,21 @@
 //! either's (docs/architecture-plan.md §4). A read is asked and answered as typed messages
 //! ([`ReadSession`], [`SessionRead`]), so the service that needs a session needn't know who reads it.
 //!
-//! Platform seam: browser locations and the private folder mode are Linux's today;
-//! Windows' come with its milestone.
+//! Platform seam: profile folders and the sign-in browser are found per platform (`browsers`,
+//! `signin`). On Windows the app also unwraps Chromium's cookie key with DPAPI ([`cookie_key_field`]);
+//! on Linux the worker asks the keyring. The only `unsafe` is the Windows calls in `win`.
 
-#![forbid(unsafe_code)]
+#![allow(unsafe_code)]
 
 mod browsers;
+mod cookie_key;
 mod session;
 mod signin;
+#[cfg(windows)]
+mod win;
 
 pub use browsers::*;
+pub use cookie_key::*;
 pub use session::*;
 pub use signin::*;
 

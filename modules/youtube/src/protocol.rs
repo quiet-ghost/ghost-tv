@@ -239,13 +239,17 @@ impl Request<'_> {
             }),
             Request::Section(section) => json!({ "id": id, "method": "section", "section": section.wire() }),
             Request::NextPage { cursor } => json!({ "id": id, "method": "next_page", "cursor": cursor }),
-            Request::BrowserSession { profile_dir, site } => {
-                json!({ "id": id, "method": "browser_session", "profile_dir": profile_dir, "site": site.wire() })
+            Request::BrowserSession { profile_dir, site } => with_cookie_key(
+                json!({ "id": id, "method": "browser_session", "profile_dir": profile_dir, "site": site.wire() }),
+                std::path::Path::new(profile_dir),
+            ),
+            Request::BrowserImport { profile, site } => {
+                let j = json!({
+                    "id": id, "method": "browser_import", "engine": profile.engine.wire(),
+                    "profile_dir": profile.dir.to_string_lossy(), "keyring": profile.keyring, "site": site.wire(),
+                });
+                if profile.engine == browser_signin::Engine::Chromium { with_cookie_key(j, &profile.dir) } else { j }
             }
-            Request::BrowserImport { profile, site } => json!({
-                "id": id, "method": "browser_import", "engine": profile.engine.wire(),
-                "profile_dir": profile.dir.to_string_lossy(), "keyring": profile.keyring, "site": site.wire(),
-            }),
             Request::Disconnect => json!({ "id": id, "method": "disconnect" }),
             Request::Channel { channel_id, tab, sort } => json!({
                 "id": id, "method": "channel", "channel_id": channel_id, "tab": tab.wire(), "sort": sort.wire(),
@@ -276,6 +280,15 @@ impl Request<'_> {
             Request::Cancel { .. } => "cancel",
         }
     }
+}
+
+/// Adds Chromium's cookie key for `dir` where the app reads it itself (Windows). Secret: the
+/// request goes only down the worker's private pipe.
+fn with_cookie_key(mut request: Value, dir: &std::path::Path) -> Value {
+    if let (Some(fields), Some(key)) = (request.as_object_mut(), browser_signin::cookie_key_field(dir)) {
+        fields.insert("cookie_key".to_owned(), key);
+    }
+    request
 }
 
 #[cfg(test)]
@@ -351,7 +364,10 @@ mod tests {
         let mut profile = browser_signin::Profile::sample("Helium", "Default", browser_signin::Engine::Chromium, false);
         profile.dir = "/home/u/.config/net.imput.helium/Default".into();
         profile.keyring = &["chromium", "helium"];
-        let j = Request::BrowserImport { profile: &profile, site: Site::Twitch }.to_json(3);
+        let mut j = Request::BrowserImport { profile: &profile, site: Site::Twitch }.to_json(3);
+        // Windows adds the profile's cookie key (here: unavailable, there's no Local State).
+        let key = j.as_object_mut().and_then(|o| o.remove("cookie_key"));
+        assert_eq!(key.is_some(), cfg!(windows));
         assert_eq!(
             j,
             json!({ "id": "3", "method": "browser_import", "engine": "chromium",

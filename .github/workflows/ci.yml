@@ -124,6 +124,7 @@ jobs:
       PORTABLE: >-
         -p ghost-kernel -p ghost-ui -p ghost-images -p media-core -p media-ui -p stream-contract
         -p ghost-module-stream-legacy -p ghost-sys -p mpv-surface -p ghost-update -p ghost-player
+        -p browser-signin -p twitch-core
     steps:
       - uses: actions/checkout@v4
       - name: Toolchain (the channel rust-toolchain.toml pins) with clippy
@@ -196,16 +197,6 @@ jobs:
         if: ${{ !cancelled() }}
         continue-on-error: true
         run: cargo check --workspace --all-targets --locked --keep-going
-      - name: browser-signin (builds; its keyring and tests wait for DEV-830)
-        id: browser-signin
-        if: ${{ !cancelled() }}
-        continue-on-error: true
-        run: cargo check -p browser-signin --all-targets --locked
-      - name: twitch-core (builds; tests wait for DEV-830)
-        id: twitch-core
-        if: ${{ !cancelled() }}
-        continue-on-error: true
-        run: cargo check -p twitch-core --all-targets --locked
       - name: ghost-module-youtube (expected to fail, Unix file modes on the cookie file; DEV-833)
         id: youtube
         if: ${{ !cancelled() }}
@@ -226,8 +217,6 @@ jobs:
         env:
           RESULTS: |
             whole workspace|${{ steps.workspace.outcome }}
-            browser-signin|${{ steps.browser-signin.outcome }}
-            twitch-core|${{ steps.twitch-core.outcome }}
             ghost-module-youtube|${{ steps.youtube.outcome }}
             ghost-module-twitch|${{ steps.twitch.outcome }}
             ghost-tv (app)|${{ steps.app.outcome }}
@@ -261,15 +250,8 @@ jobs:
       - run: npm ci --no-audit --no-fund
       - run: npm run typecheck
       - run: npm run lint
-      # The Linux keyring's tests (a fake `secret-tool` shell script; POSIX-only profile paths in
-      # the worker protocol) wait for the Windows cookie import, DEV-830.
-      - name: Worker tests (required, without the Linux keyring's)
-        run: npx vitest run --exclude src/chromium-keyring.test.ts --exclude src/browser-session.test.ts
-        working-directory: sidecars/youtube-worker
-      - name: Worker keyring and browser import tests (expected to fail, DEV-830)
-        if: ${{ !cancelled() }}
-        continue-on-error: true
-        run: npx vitest run src/chromium-keyring.test.ts src/browser-session.test.ts
+      - name: Worker tests (required)
+        run: npx vitest run
         working-directory: sidecars/youtube-worker
       - if: ${{ !cancelled() }}
         run: npm run build
