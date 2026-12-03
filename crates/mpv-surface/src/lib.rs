@@ -9,9 +9,11 @@
 //! - GPU only (`zero_copy`). Linux: into Vulkan memory GL imports, blitted into a linear dmabuf
 //!   Rune imports. Windows: into a D3D11 texture GL renders to through `WGL_NV_DX_interop2`,
 //!   copied into a texture Rune's D3D12 device opens by name. No pixel crosses the CPU.
-//! - Readback: into a GL framebuffer, read back as BGRA and pushed as bytes. Used when the GPU-only
-//!   path can't start, fails its start-up self-test or later, on a GPU where Rune shows shared
-//!   frames wrongly (Intel's Vulkan driver), or when `MPV_SURFACE_READBACK` asks for it.
+//! - Readback (`readback`): into a GL framebuffer, read back and pushed as bytes. Used when the
+//!   GPU-only path can't start, fails its start-up self-test or later, on a GPU where Rune shows
+//!   shared frames wrongly (Intel's Vulkan driver), or when `MPV_SURFACE_READBACK` asks for it.
+//!   Frames are packed as NV12 on the GPU and copied without waiting for it; where that can't
+//!   start or fails, they're read as BGRA, waiting.
 //!
 //! `MPV_SURFACE_READBACK=1` (any value but `0`) always reads back; `MPV_SURFACE_READBACK=0` tries
 //! the GPU-only path even on a GPU where it's off by default.
@@ -27,6 +29,7 @@
 
 mod ffi;
 mod gl;
+mod readback;
 #[cfg(not(windows))]
 mod vk_bridge;
 #[cfg(windows)]
@@ -51,7 +54,6 @@ pub use zero_copy::probe as probe_zero_copy;
 #[cfg(windows)]
 pub use win::libmpv::load as load_libmpv;
 use rune::NativeSurface;
-use rune::native_surface::{ByteFrame, ColorInfo, Format};
 use std::ffi::{c_char, c_int, c_void};
 use std::ptr;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, mpsc};
@@ -550,6 +552,7 @@ fn render_thread(shared: &Arc<Shared>, ready: mpsc::Sender<Result<(), String>>) 
     }
     let mut zero: Option<ZeroCopy> = None;
     let mut target: Option<Target> = None;
+    let mut reader = Reader::Untried;
     let mut frame_id = 0u64;
     // When the last frame drawn under a frame-rate cap shows (`mpv_get_time_us` microseconds).
     let mut last_shown: Option<i64> = None;
@@ -562,13 +565,26 @@ fn render_thread(shared: &Arc<Shared>, ready: mpsc::Sender<Result<(), String>>) 
         let (update, element, video, max_fps) = {
             let mut ctl = lock(&shared.ctl);
             while !ctl.update && !ctl.quit && wanted(ctl.size, ctl.video, &zero) == current(&zero, &target) {
-                ctl = shared.wake.wait(ctl).unwrap_or_else(|e| e.into_inner());
+                if !reader.pending() {
+                    ctl = shared.wake.wait(ctl).unwrap_or_else(|e| e.into_inner());
+                    continue;
+                }
+                // A frame is being copied: look in on it, so it shows even if none follows (a
+                // pause, a seek, the end).
+                let (guard, wait) = shared.wake.wait_timeout(ctl, readback::POLL).unwrap_or_else(|e| e.into_inner());
+                ctl = guard;
+                if wait.timed_out() {
+                    break;
+                }
             }
             if ctl.quit {
                 break;
             }
             (std::mem::take(&mut ctl.update), ctl.size, ctl.video, ctl.max_fps)
         };
+        if reader.ready() {
+            reader.collect(&gl, shared);
+        }
         // Checked each frame until Rune's GPU answers (a lock and a read); switching paths
         // counts as a resize below.
         if gpu == GpuPath::Untried && !element.contains(&0) {
@@ -577,6 +593,7 @@ fn render_thread(shared: &Arc<Shared>, ready: mpsc::Sender<Result<(), String>>) 
                     if let Some(t) = target.take() {
                         t.delete(&gl);
                     }
+                    reader.reset(&gl);
                     zero = Some(z);
                     gpu = GpuPath::Tried;
                 }
@@ -655,12 +672,25 @@ fn render_thread(shared: &Arc<Shared>, ready: mpsc::Sender<Result<(), String>>) 
                 Ok(false)
             }
             None => {
-                let bytes = read_back(&gl, fbo, size);
-                if frame_id == 60 {
-                    dump_if_asked(&bytes, size);
+                {
+                    let mut stats = lock(&shared.stats);
+                    stats.zero_copy = false;
+                    stats.size = size;
                 }
-                let frame = ByteFrame { width: w, height: h, format: Format::Bgra, color: ColorInfo::default(), planes: [bytes, Vec::new()] };
-                shared.surface.push_bytes(frame, frame_id).map(|()| true)
+                // The pixel buffer holds one frame: the last one leaves it now, done or not. It
+                // had the time mpv took to render this one.
+                reader.collect(&gl, shared);
+                if let Some(target) = target.as_ref().filter(|_| reader.packed(&gl))
+                    && let Reader::Packed(packed) = &mut reader
+                    && let Err(e) = packed.start(&gl, target, frame_id, ms(t1 - t0))
+                {
+                    reader.fall_back(&gl, &e);
+                }
+                // A frame whose copy has started is delivered when it's collected.
+                if !reader.pending() {
+                    deliver(shared, readback::sync_bgra(&gl, fbo, size), frame_id, ms(t1 - t0), ms(t1.elapsed()));
+                }
+                continue;
             }
         };
         let t2 = Instant::now();
@@ -680,6 +710,7 @@ fn render_thread(shared: &Arc<Shared>, ready: mpsc::Sender<Result<(), String>>) 
             }
         }
     }
+    reader.reset(&gl);
     // SAFETY: clear the callback, then free the render context with its GL context current,
     // before the mpv handle is destroyed (render.h, mpv_render_context_free).
     unsafe {
@@ -727,8 +758,6 @@ fn paced_frame_shows(fps: u32, last: Option<i64>, shows_at: Option<i64>) -> bool
     at < last || at - last >= interval * 3 / 4
 }
 
-const GL_FRAMEBUFFER_READ: u32 = 0x8CA8;
-
 /// What `MPV_SURFACE_READBACK` asks for.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum Readback {
@@ -768,30 +797,81 @@ fn fall_back(zero: &mut Option<ZeroCopy>, gl: &Gl, why: &str) {
     }
 }
 
-/// The frame in `fbo` as tightly packed BGRA rows, top first.
-fn read_back(gl: &Gl, fbo: u32, [w, h]: [u32; 2]) -> Vec<u8> {
-    let len = w as usize * h as usize * 4;
-    // Not zero-filled first: glReadPixels writes every byte, and a frame-sized memset is as much
-    // work again as the copy itself.
-    let mut bytes: Vec<u8> = Vec::with_capacity(len);
-    // SAFETY: `bytes` has room for exactly w*h BGRA pixels at pack alignment 1, which
-    // glReadPixels writes in full before `set_len` exposes them.
-    unsafe {
-        (gl.glBindFramebuffer)(GL_FRAMEBUFFER_READ, fbo);
-        (gl.glPixelStorei)(gl::GL_PACK_ALIGNMENT, 1);
-        (gl.glReadPixels)(0, 0, w as i32, h as i32, gl::GL_BGRA, gl::GL_UNSIGNED_BYTE, bytes.as_mut_ptr().cast());
-        bytes.set_len(len);
-    }
-    bytes
+/// How frames that are read back are read.
+enum Reader {
+    /// Not started: no frame has been read back yet.
+    Untried,
+    /// Packed as NV12 and copied without waiting for the GPU.
+    Packed(Box<readback::Packed>),
+    /// Read as BGRA, waiting for the GPU: `Packed` couldn't start, or failed.
+    Plain,
 }
 
-/// Debugging aid: `MPV_SURFACE_DUMP=<path>` writes one pushed BGRA frame as a binary PPM.
-fn dump_if_asked(bgra: &[u8], [w, h]: [u32; 2]) {
-    let Some(path) = std::env::var_os("MPV_SURFACE_DUMP") else { return };
-    let mut out = format!("P6\n{w} {h}\n255\n").into_bytes();
-    out.extend(bgra.as_chunks::<4>().0.iter().flat_map(|p| [p[2], p[1], p[0]]));
-    if let Err(e) = std::fs::write(&path, out) {
-        eprintln!("mpv-surface: couldn't write {}: {e}", path.to_string_lossy());
+impl Reader {
+    /// Whether frames go through [`readback::Packed`], starting it for the first one.
+    fn packed(&mut self, gl: &Gl) -> bool {
+        if matches!(self, Self::Untried) {
+            *self = match readback::Packed::new(gl) {
+                Ok(packed) => Self::Packed(Box::new(packed)),
+                Err(e) => {
+                    eprintln!("mpv-surface: frames can't be packed as NV12 on the GPU, reading them back as BGRA instead (playback is unchanged, it costs more CPU): {e}");
+                    Self::Plain
+                }
+            };
+        }
+        matches!(self, Self::Packed(_))
+    }
+
+    fn pending(&self) -> bool {
+        matches!(self, Self::Packed(packed) if packed.pending())
+    }
+
+    /// Whether a frame's copy is done, or has taken long enough to wait for.
+    fn ready(&self) -> bool {
+        matches!(self, Self::Packed(packed) if packed.ready())
+    }
+
+    /// Pushes the frame being copied, if there is one, waiting for the GPU if it isn't done.
+    fn collect(&mut self, gl: &Gl, shared: &Shared) {
+        let Self::Packed(packed) = self else { return };
+        match packed.collect(gl) {
+            Ok(Some(frame)) => deliver(shared, frame.frame, frame.frame_id, frame.render_ms, frame.copy_ms),
+            Ok(None) => {}
+            Err(e) => self.fall_back(gl, &e),
+        }
+    }
+
+    /// Frees what the packed readback holds, with any frame it's copying; the next frame read
+    /// back starts it again. One that failed stays failed.
+    fn reset(&mut self, gl: &Gl) {
+        self.end(gl, Self::Untried);
+    }
+
+    fn fall_back(&mut self, gl: &Gl, why: &str) {
+        eprintln!("mpv-surface: packing frames as NV12 on the GPU failed, reading them back as BGRA from now on (playback goes on, at most one frame was lost, it costs more CPU): {why}");
+        self.end(gl, Self::Plain);
+    }
+
+    fn end(&mut self, gl: &Gl, then: Self) {
+        if matches!(self, Self::Packed(_)) && let Self::Packed(packed) = std::mem::replace(self, then) {
+            packed.destroy(gl);
+        }
+    }
+}
+
+/// Pushes a frame that was read back, and counts it.
+fn deliver(shared: &Shared, frame: rune::native_surface::ByteFrame, frame_id: u64, render_ms: f32, copy_ms: f32) {
+    if frame_id == 60 {
+        readback::dump_if_asked(&frame);
+    }
+    match shared.surface.push_bytes(frame, frame_id) {
+        Ok(()) => {
+            let mut stats = lock(&shared.stats);
+            stats.frames += 1;
+            stats.render_ms.push(render_ms);
+            stats.readback_ms.push(copy_ms);
+        }
+        Err(e) => lock(&shared.status).phase = Phase::Failed(e),
     }
 }
 

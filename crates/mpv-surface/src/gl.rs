@@ -1,6 +1,6 @@
 //! A desktop-GL context nobody sees for libmpv's render API (surfaceless EGL; on Windows a hidden
 //! WGL one, `crate::win::wgl`), and the few GL calls the render thread makes itself (an FBO to
-//! render into and a readback).
+//! render into and a readback; `crate::readback` adds a conversion pass and a pixel buffer).
 
 #[cfg(not(windows))]
 use crate::ffi::*;
@@ -31,6 +31,27 @@ pub const GL_PACK_ALIGNMENT: u32 = 0x0D05;
 pub const GL_TEXTURE_MIN_FILTER: u32 = 0x2801;
 pub const GL_TEXTURE_MAG_FILTER: u32 = 0x2800;
 pub const GL_LINEAR: i32 = 0x2601;
+pub const GL_NEAREST: i32 = 0x2600;
+pub const GL_READ_FRAMEBUFFER: u32 = 0x8CA8;
+pub const GL_R8: i32 = 0x8229;
+pub const GL_RED: u32 = 0x1903;
+pub const GL_TEXTURE0: u32 = 0x84C0;
+pub const GL_TRIANGLES: u32 = 0x0004;
+pub const GL_VERTEX_SHADER: u32 = 0x8B31;
+pub const GL_FRAGMENT_SHADER: u32 = 0x8B30;
+pub const GL_COMPILE_STATUS: u32 = 0x8B81;
+pub const GL_LINK_STATUS: u32 = 0x8B82;
+pub const GL_PIXEL_PACK_BUFFER: u32 = 0x88EB;
+pub const GL_STREAM_READ: u32 = 0x88E1;
+pub const GL_MAP_READ_BIT: u32 = 0x0001;
+pub const GL_SYNC_GPU_COMMANDS_COMPLETE: u32 = 0x9117;
+pub const GL_ALREADY_SIGNALED: u32 = 0x911A;
+pub const GL_CONDITION_SATISFIED: u32 = 0x911C;
+pub const GL_BLEND: u32 = 0x0BE2;
+pub const GL_SCISSOR_TEST: u32 = 0x0C11;
+pub const GL_DEPTH_TEST: u32 = 0x0B71;
+pub const GL_STENCIL_TEST: u32 = 0x0B90;
+pub const GL_CULL_FACE: u32 = 0x0B44;
 
 macro_rules! gl_fns {
     ($table:ident { $($name:ident : fn($($arg:ty),*) $(-> $ret:ty)?;)* }) => {
@@ -75,9 +96,42 @@ gl_fns! { Gl {
     glClear: fn(u32);
 } }
 
+// What `crate::readback` needs past the table above: a shader pass, a pixel buffer and a fence
+// (GL 3.3). Loaded apart, so a context without them still plays through the plain readback.
+gl_fns! { GlPack {
+    glCreateShader: fn(u32) -> u32;
+    glShaderSource: fn(u32, i32, *const *const c_char, *const i32);
+    glCompileShader: fn(u32);
+    glGetShaderiv: fn(u32, u32, *mut i32);
+    glGetShaderInfoLog: fn(u32, i32, *mut i32, *mut c_char);
+    glDeleteShader: fn(u32);
+    glCreateProgram: fn() -> u32;
+    glAttachShader: fn(u32, u32);
+    glLinkProgram: fn(u32);
+    glGetProgramiv: fn(u32, u32, *mut i32);
+    glGetProgramInfoLog: fn(u32, i32, *mut i32, *mut c_char);
+    glDeleteProgram: fn(u32);
+    glUseProgram: fn(u32);
+    glGenVertexArrays: fn(i32, *mut u32);
+    glBindVertexArray: fn(u32);
+    glDeleteVertexArrays: fn(i32, *const u32);
+    glActiveTexture: fn(u32);
+    glDisable: fn(u32);
+    glColorMask: fn(u8, u8, u8, u8);
+    glDrawArrays: fn(u32, i32, i32);
+    glGenBuffers: fn(i32, *mut u32);
+    glBindBuffer: fn(u32, u32);
+    glBufferData: fn(u32, isize, *const c_void, u32);
+    glMapBufferRange: fn(u32, isize, isize, u32) -> *mut c_void;
+    glUnmapBuffer: fn(u32) -> u8;
+    glDeleteBuffers: fn(i32, *const u32);
+    glFenceSync: fn(u32, u32) -> *const c_void;
+    glClientWaitSync: fn(*const c_void, u32, u64) -> u32;
+    glDeleteSync: fn(*const c_void);
+} }
+
 impl Gl {
     /// Fills `fbo` with one colour (RGBA bytes).
-    #[cfg(not(windows))]
     pub fn clear(&self, fbo: u32, size: [u32; 2], rgba: [u8; 4]) {
         let [r, g, b, a] = rgba.map(|c| f32::from(c) / 255.0);
         // SAFETY: GL calls on the current context with a framebuffer it made.
@@ -327,14 +381,20 @@ pub struct Target {
 
 impl Target {
     pub fn new(gl: &Gl, size: [u32; 2]) -> Result<Self, String> {
+        Self::with_format(gl, size, GL_RGBA8, GL_RGBA, GL_LINEAR)
+    }
+
+    /// A target of another format (`internal`, with `format` naming its channels), sampled with
+    /// `filter`.
+    pub fn with_format(gl: &Gl, size: [u32; 2], internal: i32, format: u32, filter: i32) -> Result<Self, String> {
         let (mut fbo, mut tex) = (0, 0);
         // SAFETY: GL calls on the current context with out-pointers to locals.
         unsafe {
             (gl.glGenTextures)(1, &mut tex);
             (gl.glBindTexture)(GL_TEXTURE_2D, tex);
-            (gl.glTexImage2D)(GL_TEXTURE_2D, 0, GL_RGBA8, size[0] as i32, size[1] as i32, 0, GL_RGBA, GL_UNSIGNED_BYTE, ptr::null());
-            (gl.glTexParameteri)(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-            (gl.glTexParameteri)(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+            (gl.glTexImage2D)(GL_TEXTURE_2D, 0, internal, size[0] as i32, size[1] as i32, 0, format, GL_UNSIGNED_BYTE, ptr::null());
+            (gl.glTexParameteri)(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filter);
+            (gl.glTexParameteri)(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filter);
             (gl.glGenFramebuffers)(1, &mut fbo);
             (gl.glBindFramebuffer)(GL_FRAMEBUFFER, fbo);
             (gl.glFramebufferTexture2D)(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);

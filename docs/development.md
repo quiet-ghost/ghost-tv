@@ -34,6 +34,12 @@ What works today, in detail.
   that isn't available, fails, or is known to show wrongly, frames are read back through the CPU
   instead, at the video's own size inside the player rather than the player's: on Intel's Vulkan
   driver Rune's copy sometimes draws blank and the video flickers, so Intel GPUs read back.
+  Frames read back are packed as NV12 by a shader pass (1.5 bytes a pixel instead of BGRA's 4;
+  Rune turns them back into RGB on its GPU) and copied into a pixel buffer the render thread
+  collects once the GPU is done, at most a 60 fps frame later, instead of waiting in
+  `glReadPixels` (`crates/mpv-surface/src/readback.rs`). If that pass can't start or fails, they
+  are read as BGRA, waiting, and stderr says why. A frame is copied only when mpv has a new one:
+  a 30 fps video on a 240 Hz display copies 30 a second, a paused one none.
   `MPV_SURFACE_READBACK=1` forces readback; `MPV_SURFACE_READBACK=0` tries the GPU-only path even
   on Intel. Hardware decode (NVDEC/VA-API, zero-copy into GL on both) and A/V sync are mpv's. Play/pause, seek bar, mute, full screen, keyboard shortcuts. If the embedded
   renderer can't start, videos open in mpv's own window instead.
@@ -150,13 +156,26 @@ What works today, in detail.
   - "Chat" opens the channel in Chatterino, when it's installed.
   - See `docs/twitch-plan.md`.
 
-Measured on a desktop GPU under Wayland, release build, whole process CPU in steady playback:
+Measured on a desktop GPU under Wayland, release build, whole process CPU in steady playback,
+when frames read back were BGRA from a `glReadPixels` that waits:
 
 | Case | GPU only (default) | CPU readback (`MPV_SURFACE_READBACK=1`) |
 | --- | --- | --- |
 | Local 4K60 file rendered at 3840×2160 (`examples/spike`) | ~7% of one core, 0.3 ms hand-off | ~49%, 2.4 ms readback |
 | Local 4K60 file rendered at 1920×1080 (`examples/spike`) | ~7%, 0.3 ms | ~19%, 0.7 ms |
 | Real YouTube 1080p60 in the app at 1914×1077 | ~8% | ~18% |
+
+The same desktop (NVIDIA, Wayland, 240 Hz), a generated 1080p60 H.264 clip, release build, whole
+process CPU over 10 s of steady playback (median of three runs), before and after frames read back
+became NV12 from a pixel buffer:
+
+| Case | GPU only (default) | Readback before (BGRA, waiting) | Readback now (NV12, pixel buffer) |
+| --- | --- | --- | --- |
+| Read back at 1920×1080 (`examples/spike --render 1920x1080`) | ~6% | ~17%, 0.7 ms on the render thread | ~7%, 0.2 ms |
+| Read back at 1280×720 (`examples/play`) | ~5.5% | ~8.4% | ~6.1% |
+
+Of the ~17%, about 11 points were Rune uploading the BGRA frame on its own thread and 6 the
+render thread; they are now about 3.6 and 2.3.
 
 On an Intel laptop (Core Ultra 7 258V, Arc 140V, Mesa 26.2, Wayland at 2880×1800), local 1080p60
 file in `examples/spike`, release build (debug within a few points), whole process CPU:
@@ -168,7 +187,8 @@ file in `examples/spike`, release build (debug within a few points), whole proce
 
 Readback there renders at the video's 1920×1080, not the player's 2880×1620, and mpv decodes with
 `vaapi` (frames stay on the GPU until the readback), where it used to copy them through the CPU
-(`vaapi-copy`, ~89% at 2880×1620).
+(`vaapi-copy`, ~89% at 2880×1620). The readback column is from the BGRA readback that waits; it
+hasn't been measured again on Intel since frames read back became NV12 from a pixel buffer.
 
 On the GPU path the cost no longer grows with the player's size. What's left is mostly Rune's own
 frame work and mpv's network, demux and audio; decode, scaling and drawing are on the GPU.
