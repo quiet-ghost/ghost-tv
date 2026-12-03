@@ -5,7 +5,7 @@ use crate::cookie_key::CookieKeyError;
 use std::path::PathBuf;
 use windows_sys::Win32::Foundation::{ERROR_SUCCESS, LocalFree};
 use windows_sys::Win32::Security::Cryptography::{CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptUnprotectData};
-use windows_sys::Win32::System::Registry::{HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_RT_REG_EXPAND_SZ, RRF_RT_REG_SZ, RegGetValueW};
+use windows_sys::Win32::System::Registry::{HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RegGetValueW};
 
 /// DPAPI's output: a buffer the call allocated, freed with `LocalFree` when dropped.
 struct LocalBlob(CRYPT_INTEGER_BLOB);
@@ -80,9 +80,10 @@ pub fn app_path(exe: &str) -> Option<PathBuf> {
     [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE].into_iter().find_map(|root| default_value(root, &key))
 }
 
-/// A key's default string value; `REG_EXPAND_SZ` values come back expanded.
+/// A key's default string value. `RRF_RT_REG_SZ` also takes `REG_EXPAND_SZ` values, expanded
+/// (asking for `RRF_RT_REG_EXPAND_SZ` itself would need `RRF_NOEXPAND`).
 fn default_value(root: HKEY, key: &[u16]) -> Option<PathBuf> {
-    let flags = RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ;
+    let flags = RRF_RT_REG_SZ;
     let mut size: u32 = 0;
     // SAFETY: `key` is NUL-terminated and alive for the call; a null value name means the
     // default value; with a null buffer the call only writes the size it needs to `size`.

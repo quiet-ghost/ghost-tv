@@ -13,7 +13,7 @@ import {
   V10_KEY, chromiumKey, chromiumScheme, decryptChromium, decryptChromiumGcm, keep, readChromiumRows, readFirefoxRows, sessionFrom,
 } from "./browser-cookies.js";
 import { Keyring, safeStorageLabel } from "./chromium-keyring.js";
-import type { CookieKey } from "./worker-protocol.js";
+import { type CookieKey, CookieKeyReason } from "./worker-protocol.js";
 
 /** A profile of a browser the person uses, picked to import a session from. */
 export type ImportSource = {
@@ -52,20 +52,21 @@ export class AppBoundEncryption extends Schema.TaggedError<AppBoundEncryption>()
 
 /** Windows: the values need the key in `Local State`, and the app couldn't read it (`reason`). */
 export class CookieKeyUnavailable extends Schema.TaggedError<CookieKeyUnavailable>()("CookieKeyUnavailable", {
-  reason: Schema.Literals(["no_local_state", "bad_local_state", "no_key", "unprotect_failed"]),
+  reason: CookieKeyReason,
 }) {}
 
 /** Why an import couldn't read the profile. Never carries a value. */
 export type ImportFailure = NoCookieDatabase | KeyringUnavailable | KeyringTimedOut | NoSecretTool | UnsupportedEncryption
   | AppBoundEncryption | CookieKeyUnavailable | CookieDatabaseLocked;
 
+/** A Windows profile's values; `unsupported`: values in another scheme were skipped. */
+type WindowsCookies = { cookies: CookieValues; unsupported: boolean };
+
 /**
  * The site's values from a Windows Chromium profile's rows: "v10" decrypted with the key the app
  * read from `Local State`. Any "v20" (app-bound) value fails the whole read, so a partial session
- * is never taken for the real one. `unsupported`: values in another scheme were skipped.
+ * is never taken for the real one.
  */
-type WindowsCookies = { cookies: CookieValues; unsupported: boolean };
-
 function windowsCookies(read: ChromiumRows, cookieKey: CookieKey): Effect.Effect<WindowsCookies, AppBoundEncryption | CookieKeyUnavailable> {
   return Effect.suspend((): Effect.Effect<WindowsCookies, AppBoundEncryption | CookieKeyUnavailable> => {
     const schemes = read.rows.map(chromiumScheme);

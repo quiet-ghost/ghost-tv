@@ -29,6 +29,8 @@ const SearchQuery = Schema.Trim.check(Schema.isMinLength(1), Schema.isMaxLength(
 const AbsolutePath = Schema.String.check(Schema.isMinLength(2), Schema.isMaxLength(4096),
   Schema.isPattern(/^(?:\/|[A-Za-z]:[\\/]|\\\\[^\\/]+[\\/][^\\/]+)/), Schema.isPattern(/^[^\0]*$/));
 const CookieSite = Schema.Literals(["youtube", "twitch"]);
+/** Why the app couldn't read a Chromium profile's cookie key (`browser_signin::CookieKeyError`). */
+export const CookieKeyReason = Schema.Literals(["no_local_state", "bad_local_state", "no_key", "unprotect_failed"]);
 /**
  * Chromium's cookie key, which the app reads itself on Windows (from `Local State`, unwrapped with
  * DPAPI), or why it couldn't. Absent on Linux, where the keyring holds the key. Secret: never
@@ -36,8 +38,7 @@ const CookieSite = Schema.Literals(["youtube", "twitch"]);
  */
 const CookieKey = Schema.Union([
   Schema.Struct({ kind: Schema.Literal("aes256_gcm"), key: matching(/^[0-9a-f]{64}$/) }),
-  Schema.Struct({ kind: Schema.Literal("unavailable"),
-    reason: Schema.Literals(["no_local_state", "bad_local_state", "no_key", "unprotect_failed"]) }),
+  Schema.Struct({ kind: Schema.Literal("unavailable"), reason: CookieKeyReason }),
 ]);
 export type CookieKey = typeof CookieKey.Type;
 
