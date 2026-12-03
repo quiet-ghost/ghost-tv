@@ -1,7 +1,9 @@
-//! The Unix backend (Linux and, for `terminate`, any Unix).
+//! The Unix backend (Linux and, for everything but `end_with_parent`, any Unix).
 
+use std::fs::File;
 use std::io;
-use std::process::{Child, Command};
+use std::path::Path;
+use std::process::{Child, Command, Stdio};
 
 pub fn terminate(child: &mut Child) -> io::Result<()> {
     let pid = child.id();
@@ -9,6 +11,16 @@ pub fn terminate(child: &mut Child) -> io::Result<()> {
     // SAFETY: kill(2) takes plain integers and touches no memory of ours; `pid` is a live child's
     // (the caller checked it isn't reaped).
     if unsafe { libc::kill(pid, libc::SIGTERM) } == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
+}
+
+/// Whether `pid` names a process, any user's. A pid that doesn't fit a `pid_t` names none.
+pub fn running(pid: u32) -> bool {
+    let Ok(pid) = libc::pid_t::try_from(pid) else { return false };
+    // SAFETY: kill(2) with signal 0 only checks that `pid` exists and may be signalled; it takes
+    // plain integers and touches no memory of ours.
+    let found = unsafe { libc::kill(pid, 0) } == 0;
+    // EPERM: it runs, as someone this user may not signal.
+    found || io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
 }
 
 #[cfg(target_os = "linux")]
@@ -30,3 +42,27 @@ pub fn end_with_parent(command: &mut Command) {
 
 #[cfg(not(target_os = "linux"))]
 pub fn end_with_parent(_command: &mut Command) {}
+
+/// A helper needs nothing more here: no console window to hide, and a child that must end with
+/// the app asks for it with `end_with_parent`.
+pub fn spawn_helper(command: &mut Command) -> io::Result<Child> {
+    command.spawn()
+}
+
+/// `url` is already checked: `xdg-open` would also open a file or a `file:` link.
+pub fn open_url(url: &str) -> io::Result<()> {
+    let mut child = Command::new("xdg-open").arg(url).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()?;
+    // Reap it on a thread: xdg-open exits once the browser has the page.
+    std::thread::spawn(move || child.wait());
+    Ok(())
+}
+
+pub fn create_private_file(path: &Path) -> io::Result<File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(path)
+}
+
+pub fn create_private_dir(path: &Path) -> io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    std::fs::DirBuilder::new().mode(0o700).create(path)
+}

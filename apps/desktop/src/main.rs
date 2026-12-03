@@ -28,7 +28,7 @@ macro_rules! scene {
     };
 }
 
-/// The app's name: window title, binary, and its folders under the XDG bases.
+/// The app's name: window title, binary, and its folders (`ghost_sys::dirs`).
 pub const APP_ID: &str = "ghost-tv";
 
 /// The window icon: `assets/ghost-tv.png` at 256 px (`scripts/icons` renders it).
@@ -50,6 +50,17 @@ const fn channel_for(built: Option<&'static str>, debug_build: bool) -> Option<&
     }
 }
 
+/// What a second launch looks for to find the first. A build with a channel (development, CI)
+/// has its own, so it runs beside the installed app.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+fn instance_id(channel: Option<&str>) -> String {
+    match channel {
+        // The id becomes part of a pipe's name, where a backslash would start a new part.
+        Some(channel) => format!("{APP_ID}.{}", channel.replace(|c: char| !c.is_ascii_alphanumeric() && c != '-', "-")),
+        None => APP_ID.to_owned(),
+    }
+}
+
 fn main() {
     // First: answering it starts no update, reports or window (the smoke test runs it headless).
     if std::env::args_os().nth(1).is_some_and(|arg| arg == "--version") {
@@ -59,6 +70,12 @@ fn main() {
     // The Windows update helper does its job and exits here.
     #[cfg(windows)]
     ghost_update::folder::run_helper_if_asked();
+    // Windows starts a process per launch: a second one brings the running window forward and
+    // ends here, before it could judge the first one's update or open a window.
+    #[cfg(windows)]
+    if !rune::is_headless() && !rune::single_instance(&instance_id(channel())) {
+        return;
+    }
     // Before the app starts: a new version that didn't start cleanly is undone here.
     shell::update::startup();
     // First, so every thread reports; kept to the end, and flushed in `app::on_close`.
@@ -215,6 +232,16 @@ mod tests {
         assert_eq!(channel_for(None, true), Some("dev"));
         assert_eq!(channel_for(Some("dry-run"), false), Some("dry-run"));
         assert_eq!(channel_for(Some("dev"), false), Some("dev"), "scripts/dev --release");
+    }
+
+    #[test]
+    fn each_channel_is_its_own_single_instance() {
+        use super::instance_id;
+        assert_eq!(instance_id(None), "ghost-tv", "the shipped app");
+        assert_eq!(instance_id(Some("dev")), "ghost-tv.dev");
+        assert_eq!(instance_id(Some("dry-run")), "ghost-tv.dry-run");
+        assert_eq!(instance_id(Some(r"a\b c")), "ghost-tv.a-b-c", "nothing that splits a pipe's name");
+        assert_ne!(instance_id(None), instance_id(Some("dev")));
     }
 
     #[test]

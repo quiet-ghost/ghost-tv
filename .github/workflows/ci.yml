@@ -110,10 +110,11 @@ jobs:
       - run: cargo clippy -p ghost-tv --no-default-features --all-targets --locked -- -D warnings
       - run: cargo test -p ghost-tv --no-default-features --locked
 
-  # Windows port status (DEV-828, parent DEV-806). The crates that are already portable must pass;
-  # the Linux-only ones are still checked, one step each, marked "expected to fail" with
-  # `continue-on-error`, so the run shows where the port stands without failing the job. When a
-  # port issue lands, move its crate into PORTABLE and delete its step. Status: docs/windows-port.md.
+  # Windows port status (DEV-828, parent DEV-806). The whole workspace must build and pass clippy,
+  # and the PORTABLE crates' tests must pass. The two crates whose Windows code is still to come
+  # are checked one step each with `continue-on-error`, so the run shows where the port stands
+  # without failing the job. When a port issue lands, move its crate into PORTABLE and delete its
+  # step. Status: docs/windows-port.md.
   windows-rust:
     name: Windows (Rust port status)
     runs-on: windows-latest
@@ -124,16 +125,22 @@ jobs:
       PORTABLE: >-
         -p ghost-kernel -p ghost-ui -p ghost-images -p media-core -p media-ui -p stream-contract
         -p ghost-module-stream-legacy -p ghost-sys -p mpv-surface -p ghost-update -p ghost-player
+        -p ghost-module-youtube -p ghost-module-twitch -p ghost-tv
     steps:
       - uses: actions/checkout@v4
       - name: Toolchain (the channel rust-toolchain.toml pins) with clippy
         run: rustup toolchain install "$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)" --profile minimal --component clippy
       - uses: Swatinem/rust-cache@v2
-      - name: Portable crates build (required)
-        run: cargo check $PORTABLE --all-targets --locked
-      - name: Portable crates clippy (required)
+      - name: Whole workspace build (required)
+        run: cargo check --workspace --all-targets --locked
+      - name: Whole workspace clippy (required)
         if: ${{ !cancelled() }}
-        run: cargo clippy $PORTABLE --all-targets --locked -- -D warnings
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      # What v0.1.0 ships on Windows: the app without the streamer tools (no tray; closing the
+      # window quits).
+      - name: Viewer build clippy (required)
+        if: ${{ !cancelled() }}
+        run: cargo clippy -p ghost-tv --no-default-features --all-targets --locked -- -D warnings
       - name: Portable crates tests (required)
         if: ${{ !cancelled() }}
         run: cargo test $PORTABLE --locked --no-fail-fast
@@ -190,12 +197,7 @@ jobs:
               fs.writeSync(out, frame);
             }' "$RUNNER_TEMP/clip.y4m"
           target/debug/examples/play.exe "$RUNNER_TEMP/clip.y4m" --pipe --headless --secs 6
-      # Every error in the workspace at once (--keep-going), then each Linux-only crate on its own.
-      - name: Whole workspace build (expected to fail until DEV-806)
-        id: workspace
-        if: ${{ !cancelled() }}
-        continue-on-error: true
-        run: cargo check --workspace --all-targets --locked --keep-going
+      # The crates whose Windows code is still to come, each on its own.
       - name: browser-signin (builds; its keyring and tests wait for DEV-830)
         id: browser-signin
         if: ${{ !cancelled() }}
@@ -206,34 +208,15 @@ jobs:
         if: ${{ !cancelled() }}
         continue-on-error: true
         run: cargo check -p twitch-core --all-targets --locked
-      - name: ghost-module-youtube (expected to fail, Unix file modes on the cookie file; DEV-833)
-        id: youtube
-        if: ${{ !cancelled() }}
-        continue-on-error: true
-        run: cargo check -p ghost-module-youtube --all-targets --locked
-      - name: ghost-module-twitch (expected to fail, Unix file modes on Streamlink's config; DEV-833)
-        id: twitch
-        if: ${{ !cancelled() }}
-        continue-on-error: true
-        run: cargo check -p ghost-module-twitch --all-targets --locked
-      - name: ghost-tv app (expected to fail, the modules above; DEV-833)
-        id: app
-        if: ${{ !cancelled() }}
-        continue-on-error: true
-        run: cargo check -p ghost-tv --all-targets --locked
       - name: Port status summary
         if: ${{ !cancelled() }}
         env:
           RESULTS: |
-            whole workspace|${{ steps.workspace.outcome }}
             browser-signin|${{ steps.browser-signin.outcome }}
             twitch-core|${{ steps.twitch-core.outcome }}
-            ghost-module-youtube|${{ steps.youtube.outcome }}
-            ghost-module-twitch|${{ steps.twitch.outcome }}
-            ghost-tv (app)|${{ steps.app.outcome }}
         run: |
           {
-            echo "### Windows port: Linux-only crates"
+            echo "### Windows port: crates still waiting for their Windows code"
             echo
             echo "| Crate | cargo check |"
             echo "| --- | --- |"
@@ -241,7 +224,7 @@ jobs:
               [ -n "$crate" ] && echo "| $crate | $outcome |"
             done <<< "$RESULTS"
             echo
-            echo "A crate that reports \`success\` builds now: move it into PORTABLE and drop its step."
+            echo "Both build. Their tests join PORTABLE with the Windows cookie import."
           } >> "$GITHUB_STEP_SUMMARY"
 
   windows-scripts:

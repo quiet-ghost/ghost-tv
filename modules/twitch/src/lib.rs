@@ -268,16 +268,8 @@ pub fn set_language(s: &mut Shell, language: Option<String>) {
 
 /// Opens a page in the person's default browser.
 pub fn open_url(url: &str) {
-    let opened = std::process::Command::new("xdg-open")
-        .arg(url)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn();
-    // Reap it on a thread: xdg-open exits once the browser has the page.
-    match opened {
-        Ok(mut child) => drop(std::thread::spawn(move || child.wait())),
-        Err(e) => eprintln!("ghost-tv: couldn't open the browser ({e}); go to {url} yourself."),
+    if let Err(e) = ghost_sys::open_url(url) {
+        eprintln!("ghost-tv: couldn't open the browser ({e}); go to {url} yourself.");
     }
 }
 
