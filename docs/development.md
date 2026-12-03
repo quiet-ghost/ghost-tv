@@ -120,7 +120,8 @@ What works today, in detail.
   checked for more shelves. Home and Subscriptions leave Shorts out of their grids.
 - Refresh: the button by Settings on your feeds, or **F5** / **Ctrl+R** on any page of videos, asks
   YouTube for the page again (the worker caches no feeds) and starts at the top.
-- The session is kept in the OS keyring (Secret Service), never in a file.
+- The session is kept in the OS keyring (Secret Service; Credential Manager on Windows), never in
+  a file.
 - **Twitch** (live), switched to with YouTube | Twitch at the top of the guide:
   - Twitch opens on **Following**, the live channels you follow, after you approve ghost-tv with a
     code at twitch.tv/activate. Its tokens are kept in the keyring too.

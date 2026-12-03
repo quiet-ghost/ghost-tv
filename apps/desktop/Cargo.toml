@@ -36,6 +36,8 @@ media-ui = { path = "../../crates/media-ui" }
 twitch-core = { path = "../../crates/twitch-core" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# The digest that checks a secret split across Credential Manager entries (`shell/vault/split.rs`).
+sha2 = "0.10"
 ureq = "3"
 # Crash and error reports (`telemetry.rs`). The ureq transport over rustls: the app already ships
 # both, where the default reqwest + native-tls would add tokio and OpenSSL.

@@ -38,6 +38,7 @@ impl Module for Core {
         commands(b);
         b.palette_source(PaletteSource { id: "shell.settings", order: 20, listing: Listing::Query, limit: None, rows: palette::settings_rows, run: palette::run_setting });
         b.schedule(INGEST, "shell.connect", |s, _, tx| crate::app::poll_connect(s.app_mut(), tx)).after("twitch.sign-in");
+        b.schedule(INGEST, "shell.vault", |s, _, _| poll_vault(s.app_mut())).after("shell.connect");
         // Browsers are read by the YouTube worker, which the app runs and routes (`app/twitch.rs`).
         b.on_intent(|s, read: &browser_signin::ReadSession, _| s.app_mut().read_session(read));
         // Twitch chat when no chat module takes it.
@@ -52,6 +53,17 @@ impl Module for Core {
         b.schedule(PERSIST, "shell.smoke", |s, _, tx| crate::app::smoke(s.app_mut(), tx)).after("watch.save");
         super::update::register(b);
     }
+}
+
+/// Sessions the credential store couldn't save or remove: a toast, and a report.
+fn poll_vault(s: &mut crate::app::App) -> bool {
+    let failed = super::vault::take_failures();
+    for e in &failed {
+        let message = e.to_string();
+        crate::telemetry::error("vault", "A session couldn't be saved to or removed from the credential store", Some(&message));
+        s.show_toast(message);
+    }
+    !failed.is_empty()
 }
 
 /// The palette and settings open from anywhere, even while typing; Escape closes an overlay
