@@ -1,6 +1,6 @@
 import { createDecipheriv, createHash, pbkdf2Sync } from "node:crypto";
 import { copyFileSync, existsSync, mkdtempSync, rmSync } from "node:fs";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
@@ -53,13 +53,18 @@ export class CookieDatabaseUnreadable extends Schema.TaggedError<CookieDatabaseU
  */
 export class CookieDatabaseLocked extends Schema.TaggedError<CookieDatabaseLocked>()("CookieDatabaseLocked", {}) {}
 
+/** The cookie database (`file`, its name only) couldn't be copied: this account may not read it. */
+export class CookieDatabaseDenied extends Schema.TaggedError<CookieDatabaseDenied>()("CookieDatabaseDenied", {
+  file: Schema.String,
+}) {}
+
 /**
- * Whether copying a file failed because another process holds it locked: `EBUSY` (a sharing or
- * lock violation), and on Windows also the access errors a locked file can give.
+ * Why copying a file failed, from its error code: another process holds it locked (`EBUSY`; libuv
+ * maps Windows' sharing and lock violations to it), access is denied, or anything else.
  */
-export function isLockedFileError(cause: unknown, platform: NodeJS.Platform = process.platform): boolean {
+export function copyFailure(cause: unknown): "locked" | "denied" | "other" {
   const code = Option.match(decodeErrnoCode(cause), { onNone: () => null, onSome: (error) => error.code });
-  return code === "EBUSY" || (platform === "win32" && (code === "EPERM" || code === "EACCES"));
+  return code === "EBUSY" ? "locked" : code === "EPERM" || code === "EACCES" ? "denied" : "other";
 }
 
 const decodeErrnoCode = Schema.decodeUnknownOption(Schema.Struct({ code: Schema.String }));
@@ -96,7 +101,7 @@ function query<I, T>(
  */
 export function withPrivateCopy<T>(
   runtimeDir: string, source: string, read: (db: DatabaseSync) => Effect.Effect<T, CookieDatabaseUnreadable>,
-): Effect.Effect<T, CookieDatabaseUnreadable | CookieDatabaseLocked> {
+): Effect.Effect<T, CookieDatabaseUnreadable | CookieDatabaseLocked | CookieDatabaseDenied> {
   return Effect.acquireUseRelease(
     unreadable(() => mkdtempSync(join(runtimeDir, "ghost-tv-cookies-"))),
     (scratch) => Effect.acquireUseRelease(
@@ -109,7 +114,13 @@ export function withPrivateCopy<T>(
           }
           return copy;
         },
-        catch: (cause) => isLockedFileError(cause) ? new CookieDatabaseLocked() : new CookieDatabaseUnreadable({ cause }),
+        catch: (cause) => {
+          switch (copyFailure(cause)) {
+            case "locked": return new CookieDatabaseLocked();
+            case "denied": return new CookieDatabaseDenied({ file: basename(source) });
+            case "other": return new CookieDatabaseUnreadable({ cause });
+          }
+        },
       }).pipe(Effect.flatMap((copy) => unreadable(() => new DatabaseSync(copy)))),
       read,
       (db) => Effect.sync(() => db.close()),
@@ -126,7 +137,7 @@ export function chromiumCookieFile(profileDir: string): string | null {
 /** The site's rows from a Chromium profile, oldest first; null when it has no cookie database. */
 export function readChromiumRows(
   runtimeDir: string, profileDir: string, site: CookieSite,
-): Effect.Effect<ChromiumRows | null, CookieDatabaseUnreadable | CookieDatabaseLocked> {
+): Effect.Effect<ChromiumRows | null, CookieDatabaseUnreadable | CookieDatabaseLocked | CookieDatabaseDenied> {
   return Effect.suspend(() => {
     const source = chromiumCookieFile(profileDir);
     if (source === null) return Effect.succeed(null);
@@ -152,7 +163,7 @@ export function readChromiumRows(
  */
 export function readFirefoxRows(
   runtimeDir: string, profileDir: string, site: CookieSite,
-): Effect.Effect<StoredCookie[] | null, CookieDatabaseUnreadable | CookieDatabaseLocked> {
+): Effect.Effect<StoredCookie[] | null, CookieDatabaseUnreadable | CookieDatabaseLocked | CookieDatabaseDenied> {
   return Effect.suspend(() => {
     const source = join(profileDir, "cookies.sqlite");
     if (!existsSync(source)) return Effect.succeed(null);
@@ -187,7 +198,7 @@ export function chromiumScheme(cookie: StoredCookie): "plain" | "v10" | "v11" | 
 }
 
 /** A decrypted value's text: past the host hash (DB v24+) when `hashed`, cookie-safe, else null. */
-function plainValue(host: string, plain: Buffer, hashed: boolean): string | null {
+export function plainValue(host: string, plain: Buffer, hashed: boolean): string | null {
   let rest = plain;
   if (hashed) {
     const digest = createHash("sha256").update(host).digest();

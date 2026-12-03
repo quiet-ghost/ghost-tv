@@ -15,7 +15,7 @@ import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 import { CookieDatabaseUnreadable, type CookieSite } from "./browser-cookies.js";
 import {
-  AppBoundEncryption, BrowserSessions, CookieKeyUnavailable, KeyringTimedOut, KeyringUnavailable, NoCookieDatabase, NoSecretTool,
+  AppBoundEncryption, BrowserSessions, CookieKeyUnavailable, CookiesUndecryptable, KeyringTimedOut, KeyringUnavailable, NoCookieDatabase, NoSecretTool,
   UnsupportedEncryption, importFailureMessage, type ImportSource,
 } from "./browser-session.js";
 import { Keyring, type KeyringAnswer } from "./chromium-keyring.js";
@@ -60,6 +60,9 @@ function encrypt(prefix: "v10" | "v11" | "v12", key: Buffer, host: string, value
   const plain = Buffer.concat([createHash("sha256").update(host).digest(), Buffer.from(value)]);
   return Buffer.concat([Buffer.from(prefix), cipher.update(plain), cipher.final()]);
 }
+
+/** A profile folder that is absolute on this platform (never read). */
+const PROFILE_DIR = join(tmpdir(), "u", "chromium", "Default");
 
 const dirs: string[] = [];
 function scratch(name: string): string {
@@ -316,17 +319,31 @@ describe("a Windows Chromium profile (the key read by the app from Local State)"
       windowsSource(dir, "twitch", { kind: "unavailable", reason: "unprotect_failed" }), keyring({})));
     expect(failure).toBeInstanceOf(CookieKeyUnavailable);
     if (!(failure instanceof CookieKeyUnavailable)) return;
-    expect(importFailureMessage(failure)).toContain("(Windows wouldn't unlock it for this user), so nothing was imported");
+    // Another account's profile: opening the browser again wouldn't help.
+    expect(importFailureMessage(failure)).toBe("Windows can only unlock this browser profile's cookie key for the account that "
+      + "created it, so nothing was imported. Sign in in a new window instead.");
+    expect(importFailureMessage(new CookieKeyUnavailable({ reason: "no_local_state" })))
+      .toContain("(the file is missing), so nothing was imported. Open the browser once, close it, and import again");
     expect(JSON.stringify(failure)).not.toContain(TOKEN);
     // Plain values need no key.
     const plain = windowsChromium([[".twitch.tv", "auth-token", TOKEN, "plain"]]);
     expect(yield* importBrowserSession(windowsSource(plain, "twitch", { kind: "unavailable", reason: "no_local_state" }), keyring({}))).toBe(TOKEN);
   }));
 
-  it.effect("is signed out when the key is wrong, and says so when only unknown schemes are there", () => Effect.gen(function* () {
+  it.effect("says the cookies couldn't be decrypted when the key is wrong, and when only unknown schemes are there", () => Effect.gen(function* () {
     const dir = windowsChromium([[".twitch.tv", "auth-token", TOKEN, "v10"]]);
     const wrong = { kind: "aes256_gcm", key: "00".repeat(32) } as const;
-    expect(yield* importBrowserSession(windowsSource(dir, "twitch", wrong), keyring({}))).toBeNull();
+    const failure = yield* Effect.flip(importBrowserSession(windowsSource(dir, "twitch", wrong), keyring({})));
+    expect(failure).toBeInstanceOf(CookiesUndecryptable);
+    if (!(failure instanceof CookiesUndecryptable)) return;
+    expect(importFailureMessage(failure)).toBe("The browser's cookies couldn't be decrypted with this profile's key, so nothing was imported. "
+      + "Sign in in a new window instead.");
+    // A value that authenticates but carries another host's hash is skipped, not an error.
+    const moved = windowsChromium([[".twitch.tv", "auth-token", TOKEN, "v10"]]);
+    const db = new DatabaseSync(join(moved, "Default", "Network", "Cookies"));
+    db.prepare("UPDATE cookies SET host_key = 'twitch.tv'").run();
+    db.close();
+    expect(yield* importBrowserSession(windowsSource(moved, "twitch", COOKIE_KEY), keyring({}))).toBeNull();
     const linuxStyle = chromium([[".twitch.tv", "auth-token", TOKEN, "v11"]]);
     expect(yield* Effect.flip(importBrowserSession(windowsSource(linuxStyle, "twitch", COOKIE_KEY), keyring({}))))
       .toBeInstanceOf(UnsupportedEncryption);
@@ -356,24 +373,31 @@ describe("Windows replies in the worker", () => {
 });
 
 describe("browser_import requests", () => {
-  const request = { id: "4", method: "browser_import", engine: "chromium", profile_dir: "/home/u/.config/chromium/Default",
-    keyring: ["chromium"], site: "twitch" };
+  const windows = process.platform === "win32";
+  const request = { id: "4", method: "browser_import", engine: "chromium", profile_dir: PROFILE_DIR, keyring: ["chromium"], site: "twitch" };
 
   it("parses a profile import", () => {
     expect(Result.isSuccess(parseWorkerRequest(JSON.stringify(request)))).toBe(true);
-    const session = parseWorkerRequest(JSON.stringify({ id: "5", method: "browser_session", profile_dir: "/run/x" }));
+    const session = parseWorkerRequest(JSON.stringify({ id: "5", method: "browser_session", profile_dir: join(tmpdir(), "x") }));
     expect(Result.isSuccess(session) && session.success.method === "browser_session" && session.success.site).toBe("youtube");
   });
 
-  it("takes Windows profile folders and the app's cookie key", () => {
-    for (const profile_dir of ["C:\\Users\\u\\AppData\\Local\\Google\\Chrome\\User Data\\Default", "C:/Users/u/Default",
-      "\\\\server\\share\\Default", "\\\\?\\C:\\Users\\u\\Default", "/x"]) {
+  // Absolute is per platform: `C:/x` is a relative path on Linux, `/x` a drive-relative one on Windows.
+  const windowsPaths = ["C:\\Users\\u\\AppData\\Local\\Google\\Chrome\\User Data\\Default", "C:/Users/u/Default",
+    "\\\\server\\share\\Default", "\\\\?\\C:\\Users\\u\\Default"];
+  const unixPaths = ["/x", "/home/u/.config/chromium/Default"];
+
+  it("takes this platform's absolute profile folders, and the app's cookie key", () => {
+    for (const profile_dir of windows ? windowsPaths : unixPaths) {
       expect(Result.isSuccess(parseWorkerRequest(JSON.stringify({ ...request, profile_dir, cookie_key: COOKIE_KEY }))), profile_dir).toBe(true);
+    }
+    for (const profile_dir of windows ? unixPaths : windowsPaths) {
+      expect(Result.isFailure(parseWorkerRequest(JSON.stringify({ ...request, profile_dir }))), profile_dir).toBe(true);
     }
     const parsed = parseWorkerRequest(JSON.stringify({ ...request, cookie_key: { kind: "unavailable", reason: "no_key" } }));
     expect(Result.isSuccess(parsed) && parsed.success.method === "browser_import" && parsed.success.cookie_key)
       .toEqual({ kind: "unavailable", reason: "no_key" });
-    const session = parseWorkerRequest(JSON.stringify({ id: "6", method: "browser_session", profile_dir: "C:\\Temp\\signin", cookie_key: COOKIE_KEY }));
+    const session = parseWorkerRequest(JSON.stringify({ id: "6", method: "browser_session", profile_dir: join(tmpdir(), "signin"), cookie_key: COOKIE_KEY }));
     expect(Result.isSuccess(session)).toBe(true);
   });
 

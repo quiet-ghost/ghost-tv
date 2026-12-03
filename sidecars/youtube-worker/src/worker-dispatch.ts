@@ -30,8 +30,10 @@ export class WorkerRequests extends Context.Service<WorkerRequests, {
             CookieKeyUnavailable: ({ reason }) => Effect.fail(new ProviderUnavailable({
               message: `The sign-in browser's cookie key couldn't be read (${cookieKeyProblem(reason)}). Close the sign-in window and try again.`,
             })),
+            CookiesUndecryptable: () => Effect.fail(signInUnreadable()),
             CookieDatabaseUnreadable: () => Effect.fail(signInUnreadable()),
             CookieDatabaseLocked: () => Effect.fail(signInUnreadable()),
+            CookieDatabaseDenied: () => Effect.fail(signInUnreadable()),
           }),
           Effect.catchDefect(() => Effect.fail(signInUnreadable())),
           Effect.result,
@@ -49,7 +51,9 @@ export class WorkerRequests extends Context.Service<WorkerRequests, {
             UnsupportedEncryption: (failure) => Effect.fail(new BrowserUnreadable({ message: importFailureMessage(failure) })),
             AppBoundEncryption: (failure) => Effect.fail(new BrowserUnreadable({ message: importFailureMessage(failure) })),
             CookieKeyUnavailable: (failure) => Effect.fail(new BrowserUnreadable({ message: importFailureMessage(failure) })),
+            CookiesUndecryptable: (failure) => Effect.fail(new BrowserUnreadable({ message: importFailureMessage(failure) })),
             CookieDatabaseLocked: (failure) => Effect.fail(new BrowserUnreadable({ message: importFailureMessage(failure) })),
+            CookieDatabaseDenied: (failure) => Effect.fail(new BrowserUnreadable({ message: importFailureMessage(failure) })),
             // SQLite and file errors can name paths and rows: only a fixed message leaves.
             CookieDatabaseUnreadable: () => Effect.fail(databaseUnreadable()),
           }),

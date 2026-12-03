@@ -114,9 +114,13 @@ CI pipes a generated Y4M clip through it headless.
   the import fails with "This browser protects its cookies from other apps (app-bound
   encryption), so ghost-tv can't read them and nothing was imported. Sign in in a new window
   instead." Edge, Brave and the others are read as long as they write `v10`.
-- **Locked database:** Chromium on Windows holds its cookie database locked while it runs, so an
-  import from an open browser fails with a message asking to close it first. The sign-in window
-  is read again once it closes.
+- **Locked database:** Chromium on Windows holds its cookie database locked while it runs (the copy
+  fails with `EBUSY`), so an import from an open browser fails with a message asking to close it
+  first. The sign-in window is read again once it closes. Access errors (`EPERM`, `EACCES`) are
+  reported as such, not as a running browser.
+- **Wrong key:** a `v10` value that fails its GCM check fails the import ("couldn't be decrypted
+  with this profile's key"), rather than reading as signed out. A key DPAPI won't unwrap (another
+  account's profile) gets its own message.
 - **Sign-in window:** the browser is found through `GHOST_TV_BROWSER`, the registry's App Paths and
   the usual install folders, preferring Helium, Chromium, Brave, Vivaldi and Edge over Chrome
   (Chrome's app-bound cookies can't be read).

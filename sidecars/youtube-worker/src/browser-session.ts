@@ -9,8 +9,8 @@ import * as Layer from "effect/Layer";
 import * as Match from "effect/Match";
 import * as Schema from "effect/Schema";
 import {
-  type ChromiumRows, type CookieDatabaseLocked, type CookieDatabaseUnreadable, type CookieSite, type CookieValues, type StoredCookie,
-  V10_KEY, chromiumKey, chromiumScheme, decryptChromium, decryptChromiumGcm, keep, readChromiumRows, readFirefoxRows, sessionFrom,
+  type ChromiumRows, type CookieDatabaseDenied, type CookieDatabaseLocked, type CookieDatabaseUnreadable, type CookieSite, type CookieValues, type StoredCookie,
+  V10_KEY, chromiumKey, chromiumScheme, decryptChromium, keep, openGcm, plainValue, readChromiumRows, readFirefoxRows, sessionFrom,
 } from "./browser-cookies.js";
 import { Keyring, safeStorageLabel } from "./chromium-keyring.js";
 import { type CookieKey, CookieKeyReason } from "./worker-protocol.js";
@@ -55,20 +55,29 @@ export class CookieKeyUnavailable extends Schema.TaggedError<CookieKeyUnavailabl
   reason: CookieKeyReason,
 }) {}
 
+/**
+ * Windows: a "v10" value failed its GCM check with the key from `Local State`, so the key or the
+ * database is wrong. Nothing is imported rather than reading it as signed out.
+ */
+export class CookiesUndecryptable extends Schema.TaggedError<CookiesUndecryptable>()("CookiesUndecryptable", {}) {}
+
 /** Why an import couldn't read the profile. Never carries a value. */
 export type ImportFailure = NoCookieDatabase | KeyringUnavailable | KeyringTimedOut | NoSecretTool | UnsupportedEncryption
-  | AppBoundEncryption | CookieKeyUnavailable | CookieDatabaseLocked;
+  | AppBoundEncryption | CookieKeyUnavailable | CookiesUndecryptable | CookieDatabaseLocked | CookieDatabaseDenied;
 
 /** A Windows profile's values; `unsupported`: values in another scheme were skipped. */
 type WindowsCookies = { cookies: CookieValues; unsupported: boolean };
 
 /**
  * The site's values from a Windows Chromium profile's rows: "v10" decrypted with the key the app
- * read from `Local State`. Any "v20" (app-bound) value fails the whole read, so a partial session
- * is never taken for the real one.
+ * read from `Local State`. Any "v20" (app-bound) value, or a "v10" one that doesn't authenticate,
+ * fails the whole read, so a partial session is never taken for the real one. A value that
+ * decrypts but isn't cookie-safe text (or carries another host's hash) is skipped.
  */
-function windowsCookies(read: ChromiumRows, cookieKey: CookieKey): Effect.Effect<WindowsCookies, AppBoundEncryption | CookieKeyUnavailable> {
-  return Effect.suspend((): Effect.Effect<WindowsCookies, AppBoundEncryption | CookieKeyUnavailable> => {
+type WindowsFailure = AppBoundEncryption | CookieKeyUnavailable | CookiesUndecryptable;
+
+function windowsCookies(read: ChromiumRows, cookieKey: CookieKey): Effect.Effect<WindowsCookies, WindowsFailure> {
+  return Effect.suspend((): Effect.Effect<WindowsCookies, WindowsFailure> => {
     const schemes = read.rows.map(chromiumScheme);
     if (schemes.includes("v20")) return Effect.fail(new AppBoundEncryption());
     if (cookieKey.kind === "unavailable" && schemes.includes("v10")) return Effect.fail(new CookieKeyUnavailable({ reason: cookieKey.reason }));
@@ -77,8 +86,13 @@ function windowsCookies(read: ChromiumRows, cookieKey: CookieKey): Effect.Effect
     let unsupported = false;
     for (const row of read.rows) {
       const scheme = chromiumScheme(row);
-      const value = scheme === "plain" ? row.value : scheme === "v10" && key !== null ? decryptChromiumGcm(row, key, read.hashed) : null;
-      if (scheme !== "plain" && scheme !== "v10") unsupported = true;
+      let value: string | null = null;
+      if (scheme === "plain") value = row.value;
+      else if (scheme === "v10" && key !== null) {
+        const plain = openGcm(row.encrypted, key);
+        if (plain === null) return Effect.fail(new CookiesUndecryptable());
+        value = plainValue(row.host, plain, read.hashed);
+      } else unsupported = true;
       if (value !== null) keep(cookies, row.name, value);
     }
     return Effect.succeed({ cookies, unsupported });
@@ -101,7 +115,7 @@ export class BrowserSessions extends Context.Service<BrowserSessions, {
    */
   readonly signInSession: (
     userDataDir: string, site: CookieSite, cookieKey?: CookieKey,
-  ) => Effect.Effect<string | null, CookieDatabaseUnreadable | CookieDatabaseLocked | AppBoundEncryption | CookieKeyUnavailable>;
+  ) => Effect.Effect<string | null, CookieDatabaseUnreadable | CookieDatabaseLocked | CookieDatabaseDenied | WindowsFailure>;
   /**
    * Reads the site's session from a browser profile once: only the site's cookies (see
    * `CookieSite`), from a private copy of the database deleted right after. Chromium's v11 values
@@ -219,7 +233,13 @@ export function importFailureMessage(failure: ImportFailure): string {
     UnsupportedEncryption: () =>
       "The browser encrypts its cookies in a way ghost-tv can't read yet. Sign in in a new window instead.",
     AppBoundEncryption: () => APP_BOUND_MESSAGE,
-    CookieKeyUnavailable: ({ reason }) => `The browser's cookie key couldn't be read from its Local State file (${cookieKeyProblem(reason)}), so nothing was imported. Open the browser once, close it, and import again, or sign in in a new window instead.`,
+    CookieKeyUnavailable: ({ reason }) => reason === "unprotect_failed"
+      ? "Windows can only unlock this browser profile's cookie key for the account that created it, so nothing was imported. Sign in in a new window instead."
+      : `The browser's cookie key couldn't be read from its Local State file (${cookieKeyProblem(reason)}), so nothing was imported. Open the browser once, close it, and import again, or sign in in a new window instead.`,
+    CookiesUndecryptable: () =>
+      "The browser's cookies couldn't be decrypted with this profile's key, so nothing was imported. Sign in in a new window instead.",
+    CookieDatabaseDenied: ({ file }) =>
+      `ghost-tv isn't allowed to read the browser's cookie database (${file}), so nothing was imported. Check that the profile belongs to your account, or sign in in a new window instead.`,
     CookieDatabaseLocked: () =>
       "The browser is open and keeps its cookie database locked, so nothing was imported. Close the browser completely (check the system tray too) and import again, or sign in in a new window instead.",
   });

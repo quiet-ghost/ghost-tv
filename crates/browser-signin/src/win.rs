@@ -3,6 +3,8 @@
 
 use crate::cookie_key::CookieKeyError;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use zeroize::Zeroize;
 use windows_sys::Win32::Foundation::{ERROR_SUCCESS, LocalFree};
 use windows_sys::Win32::Security::Cryptography::{CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptUnprotectData};
 use windows_sys::Win32::System::Registry::{HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RegGetValueW};
@@ -15,17 +17,20 @@ impl LocalBlob {
         Self(CRYPT_INTEGER_BLOB { cbData: 0, pbData: std::ptr::null_mut() })
     }
 
-    fn to_vec(&self) -> Vec<u8> {
+    fn bytes(&mut self) -> &mut [u8] {
         if self.0.pbData.is_null() {
-            return Vec::new();
+            return &mut [];
         }
-        // SAFETY: DPAPI set `pbData` to a buffer of `cbData` bytes it allocated, alive until drop.
-        unsafe { std::slice::from_raw_parts(self.0.pbData, self.0.cbData as usize) }.to_vec()
+        // SAFETY: DPAPI set `pbData` to a buffer of `cbData` bytes it allocated, alive until drop
+        // and only reached through this `&mut self`.
+        unsafe { std::slice::from_raw_parts_mut(self.0.pbData, self.0.cbData as usize) }
     }
 }
 
 impl Drop for LocalBlob {
     fn drop(&mut self) {
+        // It can hold the unwrapped key: cleared before the memory goes back.
+        self.bytes().zeroize();
         if !self.0.pbData.is_null() {
             // SAFETY: `pbData` came from DPAPI's LocalAlloc and is freed once, here.
             unsafe { LocalFree(self.0.pbData.cast()) };
@@ -49,10 +54,14 @@ pub fn unprotect(blob: &[u8]) -> Result<Vec<u8>, CookieKeyError> {
         CryptUnprotectData(&data, std::ptr::null_mut(), std::ptr::null(), std::ptr::null(), std::ptr::null(), CRYPTPROTECT_UI_FORBIDDEN, &mut out.0)
     };
     if ok == 0 {
-        eprintln!("ghost-tv: Windows couldn't unprotect the browser's cookie key: {}", std::io::Error::last_os_error());
+        // Logged once: the sign-in window's profile is asked every couple of seconds.
+        static LOGGED: AtomicBool = AtomicBool::new(false);
+        if !LOGGED.swap(true, Ordering::Relaxed) {
+            eprintln!("ghost-tv: Windows couldn't unprotect the browser's cookie key: {}", std::io::Error::last_os_error());
+        }
         return Err(CookieKeyError::UnprotectFailed);
     }
-    Ok(out.to_vec())
+    Ok(out.bytes().to_vec())
 }
 
 /// Protects `data` for the current user, as Chromium does, for the round-trip test.
@@ -66,7 +75,7 @@ pub fn protect(data: &[u8]) -> Result<Vec<u8>, CookieKeyError> {
     let ok = unsafe {
         CryptProtectData(&data, std::ptr::null(), std::ptr::null(), std::ptr::null(), std::ptr::null(), CRYPTPROTECT_UI_FORBIDDEN, &mut out.0)
     };
-    if ok == 0 { Err(CookieKeyError::UnprotectFailed) } else { Ok(out.to_vec()) }
+    if ok == 0 { Err(CookieKeyError::UnprotectFailed) } else { Ok(out.bytes().to_vec()) }
 }
 
 fn wide(s: &str) -> Vec<u16> {

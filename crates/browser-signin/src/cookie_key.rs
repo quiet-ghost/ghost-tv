@@ -8,9 +8,17 @@
 use base64::Engine as _;
 use std::fmt;
 use std::path::Path;
+use std::sync::atomic::{AtomicU8, Ordering};
+use zeroize::{Zeroize, Zeroizing};
 
-/// Chromium's AES-256 cookie key. Secret: `Debug` hides it.
+/// Chromium's AES-256 cookie key. Secret: `Debug` hides it, and it's cleared when dropped.
 pub struct CookieKey([u8; 32]);
+
+impl Drop for CookieKey {
+    fn drop(&mut self) {
+        self.0.zeroize();
+    }
+}
 
 impl CookieKey {
     /// Lowercase hex, for the worker request only.
@@ -70,10 +78,20 @@ fn field(read: &Result<CookieKey, CookieKeyError>) -> serde_json::Value {
     match read {
         Ok(key) => serde_json::json!({ "kind": "aes256_gcm", "key": key.hex() }),
         Err(e) => {
-            eprintln!("ghost-tv: couldn't read the browser's cookie key from its Local State ({}); the import will say so", e.wire());
+            static LOGGED: AtomicU8 = AtomicU8::new(0);
+            if first_time(&LOGGED, *e) {
+                eprintln!("ghost-tv: couldn't read the browser's cookie key from its Local State ({}); the import will say so", e.wire());
+            }
             serde_json::json!({ "kind": "unavailable", "reason": e.wire() })
         }
     }
+}
+
+/// Whether `e` is new to `logged` (one bit per reason). The sign-in window is asked every couple
+/// of seconds and its browser writes `Local State` only once it's up, so each reason logs once.
+fn first_time(logged: &AtomicU8, e: CookieKeyError) -> bool {
+    let bit = 1 << e as u8;
+    logged.fetch_or(bit, Ordering::Relaxed) & bit == 0
 }
 
 /// The key for `dir`: its `Local State` (in `dir`, else its parent, the user-data folder of a
@@ -83,7 +101,7 @@ fn read_key(dir: &Path, unprotect: impl FnOnce(&[u8]) -> Result<Vec<u8>, CookieK
     let path = std::iter::once(dir).chain(dir.parent()).map(|d| d.join("Local State")).find(|p| p.is_file()).ok_or(CookieKeyError::NoLocalState)?;
     let text = std::fs::read_to_string(&path).map_err(|_| CookieKeyError::BadLocalState)?;
     let blob = dpapi_blob(&text)?;
-    let key = unprotect(&blob)?;
+    let key = Zeroizing::new(unprotect(&blob)?);
     <[u8; 32]>::try_from(key.as_slice()).map(CookieKey).map_err(|_| CookieKeyError::BadLocalState)
 }
 
@@ -159,6 +177,15 @@ mod tests {
         assert_eq!(read_key(&profile, |_| Err(CookieKeyError::UnprotectFailed)).err(), Some(CookieKeyError::UnprotectFailed));
         assert_eq!(field(&Err(CookieKeyError::UnprotectFailed)), serde_json::json!({ "kind": "unavailable", "reason": "unprotect_failed" }));
         std::fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    #[test]
+    fn each_reason_is_logged_once() {
+        let logged = AtomicU8::new(0);
+        assert!(first_time(&logged, CookieKeyError::NoKey));
+        assert!(!first_time(&logged, CookieKeyError::NoKey));
+        assert!(first_time(&logged, CookieKeyError::UnprotectFailed));
+        assert!(!first_time(&logged, CookieKeyError::UnprotectFailed));
     }
 
     #[test]

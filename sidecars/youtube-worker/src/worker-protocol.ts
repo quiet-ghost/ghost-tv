@@ -23,11 +23,13 @@ const SearchFilters = Schema.Struct({
 } as const)));
 const SearchQuery = Schema.Trim.check(Schema.isMinLength(1), Schema.isMaxLength(200));
 /**
- * An absolute folder: POSIX `/…`, Windows `C:\…` (or `C:/…`), or UNC `\\server\share\…` (`\\?\C:\…`
- * too). Relative paths and drive-relative ones (`C:x`) are refused.
+ * An absolute folder on this platform: `/…` on Unix; on Windows `C:\…` (or `C:/…`) or UNC
+ * `\\server\share\…` (`\\?\C:\…` too). Anything else is relative there: `x`, `.\x`, drive-relative
+ * `C:x`, and on Windows also `\x` and `/x` (relative to the current drive).
  */
+export const ABSOLUTE_PATH = process.platform === "win32" ? /^(?:[A-Za-z]:[\\/]|\\\\[^\\/]+[\\/][^\\/]+)/ : /^\//;
 const AbsolutePath = Schema.String.check(Schema.isMinLength(2), Schema.isMaxLength(4096),
-  Schema.isPattern(/^(?:\/|[A-Za-z]:[\\/]|\\\\[^\\/]+[\\/][^\\/]+)/), Schema.isPattern(/^[^\0]*$/));
+  Schema.isPattern(ABSOLUTE_PATH), Schema.isPattern(/^[^\0]*$/));
 const CookieSite = Schema.Literals(["youtube", "twitch"]);
 /** Why the app couldn't read a Chromium profile's cookie key (`browser_signin::CookieKeyError`). */
 export const CookieKeyReason = Schema.Literals(["no_local_state", "bad_local_state", "no_key", "unprotect_failed"]);

@@ -119,7 +119,10 @@ mod windows_browsers {
     /// encryption, which the worker can't read, so the sign-in window prefers any other.
     const WINDOWS_BROWSERS: &[WindowsBrowser] = &[
         // Helium's folder is assumed to follow Chromium's layout (not checked on a real install).
-        WindowsBrowser { app_paths: None, installs: &[(InstallRoot::LocalAppData, "imput/Helium/Application/chrome.exe")] },
+        WindowsBrowser {
+        app_paths: None,
+        installs: &[(InstallRoot::LocalAppData, "imput/Helium/Application/chrome.exe"), (InstallRoot::ProgramFiles, "imput/Helium/Application/chrome.exe")],
+    },
         // Chromium's `chrome.exe` App Paths entry would usually be Chrome's.
         WindowsBrowser { app_paths: None, installs: &[(InstallRoot::LocalAppData, "Chromium/Application/chrome.exe")] },
         WindowsBrowser {
@@ -200,8 +203,9 @@ fn private_dir() -> std::fs::DirBuilder {
     b
 }
 
+/// Absolute, as the worker requires of the profile folder it's asked about.
 fn runtime_dir() -> PathBuf {
-    std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir)
+    std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).filter(|p| p.is_absolute()).unwrap_or_else(std::env::temp_dir)
 }
 
 impl SignIn {

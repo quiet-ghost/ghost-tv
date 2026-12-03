@@ -1,5 +1,5 @@
 import { describe, expect, it } from "@effect/vitest";
-import { chromiumScheme, decryptChromiumGcm, isLockedFileError, openGcm, type StoredCookie } from "./browser-cookies.js";
+import { chromiumScheme, decryptChromiumGcm, copyFailure, openGcm, type StoredCookie } from "./browser-cookies.js";
 
 const hex = (s: string) => Buffer.from(s, "hex");
 const error = (code: string) => Object.assign(new Error("synthetic"), { code });
@@ -40,14 +40,12 @@ describe("Windows Chromium values (AES-256-GCM)", () => {
   });
 });
 
-describe("a cookie database the browser holds locked", () => {
-  it("is EBUSY anywhere, and access errors only on Windows", () => {
-    expect(isLockedFileError(error("EBUSY"), "linux")).toBe(true);
-    expect(isLockedFileError(error("EBUSY"), "win32")).toBe(true);
-    expect(isLockedFileError(error("EPERM"), "win32")).toBe(true);
-    expect(isLockedFileError(error("EACCES"), "win32")).toBe(true);
-    expect(isLockedFileError(error("EACCES"), "linux")).toBe(false);
-    expect(isLockedFileError(error("ENOENT"), "win32")).toBe(false);
-    expect(isLockedFileError("EBUSY", "win32")).toBe(false);
+describe("why a cookie database couldn't be copied", () => {
+  it("is locked only for EBUSY; access errors are denials, not a running browser", () => {
+    expect(copyFailure(error("EBUSY"))).toBe("locked");
+    expect(copyFailure(error("EPERM"))).toBe("denied");
+    expect(copyFailure(error("EACCES"))).toBe("denied");
+    expect(copyFailure(error("ENOENT"))).toBe("other");
+    expect(copyFailure("EBUSY")).toBe("other");
   });
 });

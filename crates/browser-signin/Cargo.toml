@@ -8,6 +8,7 @@ license.workspace = true
 base64 = "0.22"
 ghost-sys = { path = "../ghost-sys" }
 serde_json = "1"
+zeroize = "1"
 
 # DPAPI for Chromium's cookie key, and the registry's App Paths for installed browsers.
 [target.'cfg(windows)'.dependencies]
