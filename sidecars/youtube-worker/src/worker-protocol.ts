@@ -22,9 +22,27 @@ const SearchFilters = Schema.Struct({
   type: "video", upload_date: "all", duration: "all", prioritize: "relevance", features: [],
 } as const)));
 const SearchQuery = Schema.Trim.check(Schema.isMinLength(1), Schema.isMaxLength(200));
+/**
+ * An absolute folder on this platform: `/…` on Unix; on Windows `C:\…` (or `C:/…`) or UNC
+ * `\\server\share\…` (`\\?\C:\…` too). Anything else is relative there: `x`, `.\x`, drive-relative
+ * `C:x`, and on Windows also `\x` and `/x` (relative to the current drive).
+ */
+export const ABSOLUTE_PATH = process.platform === "win32" ? /^(?:[A-Za-z]:[\\/]|\\\\[^\\/]+[\\/][^\\/]+)/ : /^\//;
 const AbsolutePath = Schema.String.check(Schema.isMinLength(2), Schema.isMaxLength(4096),
-  Schema.isPattern(/^\//), Schema.isPattern(/^[^\0]*$/));
+  Schema.isPattern(ABSOLUTE_PATH), Schema.isPattern(/^[^\0]*$/));
 const CookieSite = Schema.Literals(["youtube", "twitch"]);
+/** Why the app couldn't read a Chromium profile's cookie key (`browser_signin::CookieKeyError`). */
+export const CookieKeyReason = Schema.Literals(["no_local_state", "bad_local_state", "no_key", "unprotect_failed"]);
+/**
+ * Chromium's cookie key, which the app reads itself on Windows (from `Local State`, unwrapped with
+ * DPAPI), or why it couldn't. Absent on Linux, where the keyring holds the key. Secret: never
+ * logged or echoed.
+ */
+const CookieKey = Schema.Union([
+  Schema.Struct({ kind: Schema.Literal("aes256_gcm"), key: matching(/^[0-9a-f]{64}$/) }),
+  Schema.Struct({ kind: Schema.Literal("unavailable"), reason: CookieKeyReason }),
+]);
+export type CookieKey = typeof CookieKey.Type;
 
 /** Validated stdin commands. The connect cookie is secret and must never be logged or echoed. */
 export const WorkerRequest = Schema.Union([
@@ -34,7 +52,8 @@ export const WorkerRequest = Schema.Union([
   Schema.Struct({ id: RequestId, method: Schema.Literal("history_preference"), enabled: Schema.Boolean }),
   /** The throwaway sign-in browser's profile (its --user-data-dir): has the site signed in? */
   Schema.Struct({ id: RequestId, method: Schema.Literal("browser_session"),
-    profile_dir: AbsolutePath, site: CookieSite.pipe(Schema.withDecodingDefaultKey<typeof CookieSite>(Effect.succeed("youtube"))) }),
+    profile_dir: AbsolutePath, site: CookieSite.pipe(Schema.withDecodingDefaultKey<typeof CookieSite>(Effect.succeed("youtube"))),
+    cookie_key: Schema.optionalKey(CookieKey) }),
   /** A profile of a browser the person uses: read the site's session from it, once. */
   Schema.Struct({
     id: RequestId,
@@ -43,6 +62,7 @@ export const WorkerRequest = Schema.Union([
     profile_dir: AbsolutePath,
     keyring: Schema.Array(matching(/^[A-Za-z0-9._-]{1,64}$/)).check(Schema.isMaxLength(8)),
     site: CookieSite,
+    cookie_key: Schema.optionalKey(CookieKey),
   }),
   /** Stops `request` (a browser import) if it's still running: its reply says it was cancelled. */
   Schema.Struct({ id: RequestId, method: Schema.Literal("cancel"), request: RequestId }),

@@ -15,7 +15,8 @@ import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 import { CookieDatabaseUnreadable, type CookieSite } from "./browser-cookies.js";
 import {
-  BrowserSessions, KeyringTimedOut, KeyringUnavailable, NoCookieDatabase, NoSecretTool, importFailureMessage, type ImportSource,
+  AppBoundEncryption, BrowserSessions, CookieKeyUnavailable, CookiesUndecryptable, KeyringTimedOut, KeyringUnavailable, NoCookieDatabase, NoSecretTool,
+  UnsupportedEncryption, importFailureMessage, type ImportSource,
 } from "./browser-session.js";
 import { Keyring, type KeyringAnswer } from "./chromium-keyring.js";
 import { WorkerRequests } from "./worker-dispatch.js";
@@ -29,11 +30,39 @@ const KEYRING_PASSWORD = "synthetic-keyring-password";
 const V11 = pbkdf2Sync(KEYRING_PASSWORD, "saltysalt", 1, 16, "sha1");
 const TOKEN = "abcdefghijklmnopqrstuvwxyz0123";
 
+/** A Windows Chromium value: AES-256-GCM with the key from Local State (`v10`), or app-bound (`v20`). */
+const WINDOWS_KEY = Buffer.from([...Array(32).keys()].map((i) => 0x40 + i));
+const COOKIE_KEY = { kind: "aes256_gcm", key: WINDOWS_KEY.toString("hex") } as const;
+function encryptGcm(prefix: "v10" | "v20", host: string, value: string): Uint8Array {
+  const nonce = Buffer.alloc(12, 0x11);
+  const cipher = createCipheriv("aes-256-gcm", WINDOWS_KEY, nonce);
+  const plain = Buffer.concat([createHash("sha256").update(host).digest(), Buffer.from(value)]);
+  return Buffer.concat([Buffer.from(prefix), nonce, cipher.update(plain), cipher.final(), cipher.getAuthTag()]);
+}
+
+/** A Windows Chromium cookie database (v24) at `<dir>/<sub>/Network/Cookies`. */
+function windowsChromium(rows: [host: string, name: string, value: string, scheme: "v10" | "v20" | "plain"][], sub = "Default"): string {
+  const dir = scratch("windows-chromium-profile-");
+  mkdirSync(join(dir, sub, "Network"), { recursive: true });
+  const db = new DatabaseSync(join(dir, sub, "Network", "Cookies"));
+  db.exec("CREATE TABLE meta (key TEXT, value TEXT); INSERT INTO meta VALUES ('version', '24');");
+  db.exec("CREATE TABLE cookies (creation_utc INTEGER, host_key TEXT, name TEXT, value TEXT, encrypted_value BLOB)");
+  const insert = db.prepare("INSERT INTO cookies VALUES (?, ?, ?, ?, ?)");
+  rows.forEach(([host, name, value, scheme], i) => scheme === "plain"
+    ? insert.run(i, host, name, value, new Uint8Array())
+    : insert.run(i, host, name, "", encryptGcm(scheme, host, value)));
+  db.close();
+  return dir;
+}
+
 function encrypt(prefix: "v10" | "v11" | "v12", key: Buffer, host: string, value: string): Uint8Array {
   const cipher = createCipheriv("aes-128-cbc", key, Buffer.alloc(16, 0x20));
   const plain = Buffer.concat([createHash("sha256").update(host).digest(), Buffer.from(value)]);
   return Buffer.concat([Buffer.from(prefix), cipher.update(plain), cipher.final()]);
 }
+
+/** A profile folder that is absolute on this platform (never read). */
+const PROFILE_DIR = join(tmpdir(), "u", "chromium", "Default");
 
 const dirs: string[] = [];
 function scratch(name: string): string {
@@ -71,8 +100,8 @@ function sessions(lookup: Layer.Layer<Keyring> = keyring({})) {
     Layer.provide(ConfigProvider.layer(ConfigProvider.fromEnv({ env: { XDG_RUNTIME_DIR: runtime } }))));
 }
 
-function readBrowserSession(userDataDir: string, site: CookieSite = "youtube") {
-  return Effect.flatMap(Effect.service(BrowserSessions), (browsers) => browsers.signInSession(userDataDir, site))
+function readBrowserSession(userDataDir: string, site: CookieSite = "youtube", cookieKey?: ImportSource["cookieKey"]) {
+  return Effect.flatMap(Effect.service(BrowserSessions), (browsers) => browsers.signInSession(userDataDir, site, cookieKey))
     .pipe(Effect.provide(sessions()));
 }
 
@@ -255,19 +284,133 @@ describe("importBrowserSession (a browser profile the person uses)", () => {
   }));
 });
 
+function windowsSource(dir: string, site: CookieSite, cookieKey: ImportSource["cookieKey"]): ImportSource {
+  return { engine: "chromium", profileDir: join(dir, "Default"), keyring: ["chrome"], site, cookieKey };
+}
+
+describe("a Windows Chromium profile (the key read by the app from Local State)", () => {
+  it.effect("decrypts v10 values with the key it was given, and never asks the keyring", () => Effect.gen(function* () {
+    const dir = windowsChromium([
+      [".youtube.com", "SAPISID", "w1", "v10"], [".youtube.com", "LOGIN_INFO", "w2", "v10"], [".youtube.com", "PREF", "p", "plain"],
+    ]);
+    const asked: string[] = [];
+    expect(yield* importBrowserSession(windowsSource(dir, "youtube", COOKIE_KEY), keyring({}, asked))).toBe("SAPISID=w1; LOGIN_INFO=w2; PREF=p");
+    expect(asked).toEqual([]);
+    const twitch = windowsChromium([[".twitch.tv", "auth-token", TOKEN, "v10"]]);
+    expect(yield* readBrowserSession(twitch, "twitch", COOKIE_KEY)).toBe(TOKEN);
+  }));
+
+  it.effect("refuses app-bound (v20) values with their own message, importing nothing", () => Effect.gen(function* () {
+    // Even with a usable v10 session beside it: a session missing the app-bound cookies isn't the person's.
+    const dir = windowsChromium([
+      [".youtube.com", "SAPISID", "w1", "v10"], [".youtube.com", "LOGIN_INFO", "w2", "v10"], [".youtube.com", "__Secure-3PSID", "s", "v20"],
+    ]);
+    const failure = yield* Effect.flip(importBrowserSession(windowsSource(dir, "youtube", COOKIE_KEY), keyring({})));
+    expect(failure).toBeInstanceOf(AppBoundEncryption);
+    if (!(failure instanceof AppBoundEncryption)) return;
+    expect(importFailureMessage(failure)).toBe("This browser protects its cookies from other apps (app-bound encryption), "
+      + "so ghost-tv can't read them and nothing was imported. Sign in in a new window instead.");
+    expect(yield* Effect.flip(readBrowserSession(dir, "youtube", COOKIE_KEY))).toBeInstanceOf(AppBoundEncryption);
+  }));
+
+  it.effect("says why the key couldn't be read when v10 values need it", () => Effect.gen(function* () {
+    const dir = windowsChromium([[".twitch.tv", "auth-token", TOKEN, "v10"]]);
+    const failure = yield* Effect.flip(importBrowserSession(
+      windowsSource(dir, "twitch", { kind: "unavailable", reason: "unprotect_failed" }), keyring({})));
+    expect(failure).toBeInstanceOf(CookieKeyUnavailable);
+    if (!(failure instanceof CookieKeyUnavailable)) return;
+    // Another account's profile: opening the browser again wouldn't help.
+    expect(importFailureMessage(failure)).toBe("Windows can only unlock this browser profile's cookie key for the account that "
+      + "created it, so nothing was imported. Sign in in a new window instead.");
+    expect(importFailureMessage(new CookieKeyUnavailable({ reason: "no_local_state" })))
+      .toContain("(the file is missing), so nothing was imported. Open the browser once, close it, and import again");
+    expect(JSON.stringify(failure)).not.toContain(TOKEN);
+    // Plain values need no key.
+    const plain = windowsChromium([[".twitch.tv", "auth-token", TOKEN, "plain"]]);
+    expect(yield* importBrowserSession(windowsSource(plain, "twitch", { kind: "unavailable", reason: "no_local_state" }), keyring({}))).toBe(TOKEN);
+  }));
+
+  it.effect("says the cookies couldn't be decrypted when the key is wrong, and when only unknown schemes are there", () => Effect.gen(function* () {
+    const dir = windowsChromium([[".twitch.tv", "auth-token", TOKEN, "v10"]]);
+    const wrong = { kind: "aes256_gcm", key: "00".repeat(32) } as const;
+    const failure = yield* Effect.flip(importBrowserSession(windowsSource(dir, "twitch", wrong), keyring({})));
+    expect(failure).toBeInstanceOf(CookiesUndecryptable);
+    if (!(failure instanceof CookiesUndecryptable)) return;
+    expect(importFailureMessage(failure)).toBe("The browser's cookies couldn't be decrypted with this profile's key, so nothing was imported. "
+      + "Sign in in a new window instead.");
+    // A value that authenticates but carries another host's hash is skipped, not an error.
+    const moved = windowsChromium([[".twitch.tv", "auth-token", TOKEN, "v10"]]);
+    const db = new DatabaseSync(join(moved, "Default", "Network", "Cookies"));
+    db.prepare("UPDATE cookies SET host_key = 'twitch.tv'").run();
+    db.close();
+    expect(yield* importBrowserSession(windowsSource(moved, "twitch", COOKIE_KEY), keyring({}))).toBeNull();
+    const linuxStyle = chromium([[".twitch.tv", "auth-token", TOKEN, "v11"]]);
+    expect(yield* Effect.flip(importBrowserSession(windowsSource(linuxStyle, "twitch", COOKIE_KEY), keyring({}))))
+      .toBeInstanceOf(UnsupportedEncryption);
+  }));
+});
+
+describe("Windows replies in the worker", () => {
+  const catalog = Layer.succeed(YouTubeCatalog, YouTubeCatalog.of({ execute: () => Effect.die("no catalog requests here") }));
+  const handle = (line: string) => Effect.gen(function* () {
+    const parsed = parseWorkerRequest(line);
+    if (!Result.isSuccess(parsed) || parsed.success.method === "cancel") return yield* Effect.die("a valid request");
+    const requests = yield* WorkerRequests;
+    return yield* requests.handle(parsed.success, () => Effect.void);
+  }).pipe(Effect.provide(WorkerRequests.layer.pipe(Layer.provide(Layer.mergeAll(catalog, sessions())))));
+
+  it.effect("tells the import dialog and the sign-in window about app-bound cookies in their own words", () => Effect.gen(function* () {
+    const dir = windowsChromium([[".twitch.tv", "auth-token", TOKEN, "v20"]]);
+    const imported = yield* handle(JSON.stringify({ id: "1", method: "browser_import", engine: "chromium", profile_dir: join(dir, "Default"),
+      keyring: [], site: "twitch", cookie_key: COOKIE_KEY }));
+    expect(imported).toEqual({ id: "1", ok: false, error: { code: "browser_unreadable", message: "This browser protects its cookies "
+      + "from other apps (app-bound encryption), so ghost-tv can't read them and nothing was imported. Sign in in a new window instead." } });
+    const signIn = yield* handle(JSON.stringify({ id: "2", method: "browser_session", profile_dir: dir, site: "twitch", cookie_key: COOKIE_KEY }));
+    expect(signIn).toMatchObject({ id: "2", ok: false, error: { code: "provider_unavailable" } });
+    expect(JSON.stringify(signIn)).toContain("set GHOST_TV_BROWSER to another Chromium-based browser");
+    expect(JSON.stringify([imported, signIn])).not.toContain(TOKEN);
+  }));
+});
+
 describe("browser_import requests", () => {
-  const request = { id: "4", method: "browser_import", engine: "chromium", profile_dir: "/home/u/.config/chromium/Default",
-    keyring: ["chromium"], site: "twitch" };
+  const windows = process.platform === "win32";
+  const request = { id: "4", method: "browser_import", engine: "chromium", profile_dir: PROFILE_DIR, keyring: ["chromium"], site: "twitch" };
 
   it("parses a profile import", () => {
     expect(Result.isSuccess(parseWorkerRequest(JSON.stringify(request)))).toBe(true);
-    const session = parseWorkerRequest(JSON.stringify({ id: "5", method: "browser_session", profile_dir: "/run/x" }));
+    const session = parseWorkerRequest(JSON.stringify({ id: "5", method: "browser_session", profile_dir: join(tmpdir(), "x") }));
     expect(Result.isSuccess(session) && session.success.method === "browser_session" && session.success.site).toBe("youtube");
+  });
+
+  // Absolute is per platform: `C:/x` is a relative path on Linux, `/x` a drive-relative one on Windows.
+  const windowsPaths = ["C:\\Users\\u\\AppData\\Local\\Google\\Chrome\\User Data\\Default", "C:/Users/u/Default",
+    "\\\\server\\share\\Default", "\\\\?\\C:\\Users\\u\\Default"];
+  const unixPaths = ["/x", "/home/u/.config/chromium/Default"];
+
+  it("takes this platform's absolute profile folders, and the app's cookie key", () => {
+    for (const profile_dir of windows ? windowsPaths : unixPaths) {
+      expect(Result.isSuccess(parseWorkerRequest(JSON.stringify({ ...request, profile_dir, cookie_key: COOKIE_KEY }))), profile_dir).toBe(true);
+    }
+    for (const profile_dir of windows ? unixPaths : windowsPaths) {
+      expect(Result.isFailure(parseWorkerRequest(JSON.stringify({ ...request, profile_dir }))), profile_dir).toBe(true);
+    }
+    const parsed = parseWorkerRequest(JSON.stringify({ ...request, cookie_key: { kind: "unavailable", reason: "no_key" } }));
+    expect(Result.isSuccess(parsed) && parsed.success.method === "browser_import" && parsed.success.cookie_key)
+      .toEqual({ kind: "unavailable", reason: "no_key" });
+    const session = parseWorkerRequest(JSON.stringify({ id: "6", method: "browser_session", profile_dir: join(tmpdir(), "signin"), cookie_key: COOKIE_KEY }));
+    expect(Result.isSuccess(session)).toBe(true);
   });
 
   it("refuses relative paths, odd keyring names and unknown sites", () => {
     for (const bad of [
       { ...request, profile_dir: "relative/Default" },
+      { ...request, profile_dir: "x" },
+      { ...request, profile_dir: ".\\x" },
+      { ...request, profile_dir: "..\\x" },
+      { ...request, profile_dir: "C:x" },
+      { ...request, profile_dir: "\\x" },
+      { ...request, cookie_key: { kind: "aes256_gcm", key: "short" } },
+      { ...request, cookie_key: { kind: "unavailable", reason: "something else" } },
       { ...request, keyring: ["chromium; rm -rf"] },
       { ...request, site: "google" },
       { ...request, engine: "safari" },

@@ -109,7 +109,7 @@ impl App {
             relay::Step::Start => {
                 changed = true;
                 match (relay::streamlink(), &self.waker) {
-                    (None, _) => live.fail("Streamlink isn't installed, so Twitch streams can't play. Install it (pacman -S streamlink) or set GHOST_TV_STREAMLINK.".into()),
+                    (None, _) => live.fail(relay::missing()),
                     (Some(_), None) => live.fail("Playback is still starting. Try again in a moment.".into()),
                     (Some(exe), Some(waker)) => {
                         // The web session's account header (Turbo, subscriptions), when there is one.

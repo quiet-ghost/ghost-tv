@@ -1,7 +1,8 @@
 //! The browsers installed for this user and their profiles, for "Import from <browser>": the
 //! Chromium family (Helium, Chrome, Chromium, Brave, Vivaldi, Edge, Opera) and Firefox's
 //! (Firefox, LibreWolf, Zen, Floorp, Waterfox), in their usual folders, Flatpak's
-//! (`~/.var/app/<id>/…`) and Snap's. Finding them reads only each browser's profile list
+//! (`~/.var/app/<id>/…`) and Snap's on Linux, `%LOCALAPPDATA%` and `%APPDATA%` on Windows.
+//! Finding them reads only each browser's profile list
 //! (`Local State`, `profiles.ini`) and whether a profile has a cookie database; the cookies are
 //! read by the worker, once, when the person picks a profile.
 
@@ -36,13 +37,26 @@ pub enum ImportWait {
     Keyring,
 }
 
-/// Where a browser's folder is.
+/// Where a browser's folder is. Paths are `/`-separated and joined part by part.
 #[derive(Clone, Copy)]
 enum Root {
     /// Under `$XDG_CONFIG_HOME` (`~/.config`).
     Config(&'static str),
     /// Under the home folder.
     Home(&'static str),
+    /// Under `%LOCALAPPDATA%` (Windows).
+    Local(&'static str),
+    /// Under `%APPDATA%` (Windows).
+    Roaming(&'static str),
+}
+
+/// The folders browsers keep their profiles under; a root whose folder is unknown is skipped.
+#[derive(Clone, Debug, Default)]
+pub struct Folders {
+    pub home: Option<PathBuf>,
+    pub config: Option<PathBuf>,
+    pub local: Option<PathBuf>,
+    pub roaming: Option<PathBuf>,
 }
 
 struct Kind {
@@ -54,25 +68,26 @@ struct Kind {
     keyring: &'static [&'static str],
 }
 
-use Root::{Config, Home};
+use Root::{Config, Home, Local, Roaming};
 
 /// The browsers looked for, in the order the chooser lists them.
 const KINDS: &[Kind] = &[
     Kind {
         name: "Helium",
         engine: Engine::Chromium,
-        roots: &[Config("net.imput.helium"), Home(".var/app/net.imput.helium/config/net.imput.helium")],
+        // Its Windows folder is assumed to follow Chromium's layout (not checked on a real install).
+        roots: &[Config("net.imput.helium"), Home(".var/app/net.imput.helium/config/net.imput.helium"), Local("imput/Helium/User Data")],
         // Helium keeps its key as "Chromium Safe Storage" (checked with Helium on Chromium 158).
         keyring: &["chromium", "helium"],
     },
     Kind {
         name: "Google Chrome",
         engine: Engine::Chromium,
-        roots: &[Config("google-chrome"), Home(".var/app/com.google.Chrome/config/google-chrome")],
+        roots: &[Config("google-chrome"), Home(".var/app/com.google.Chrome/config/google-chrome"), Local("Google/Chrome/User Data")],
         keyring: &["chrome"],
     },
-    Kind { name: "Chrome Beta", engine: Engine::Chromium, roots: &[Config("google-chrome-beta")], keyring: &["chrome"] },
-    Kind { name: "Chrome Dev", engine: Engine::Chromium, roots: &[Config("google-chrome-unstable")], keyring: &["chrome"] },
+    Kind { name: "Chrome Beta", engine: Engine::Chromium, roots: &[Config("google-chrome-beta"), Local("Google/Chrome Beta/User Data")], keyring: &["chrome"] },
+    Kind { name: "Chrome Dev", engine: Engine::Chromium, roots: &[Config("google-chrome-unstable"), Local("Google/Chrome Dev/User Data")], keyring: &["chrome"] },
     Kind {
         name: "Chromium",
         engine: Engine::Chromium,
@@ -81,21 +96,26 @@ const KINDS: &[Kind] = &[
             Home(".var/app/org.chromium.Chromium/config/chromium"),
             Home(".var/app/io.github.ungoogled_software.ungoogled_chromium/config/chromium"),
             Home("snap/chromium/common/chromium"),
+            Local("Chromium/User Data"),
         ],
         keyring: &["chromium"],
     },
     Kind {
         name: "Brave",
         engine: Engine::Chromium,
-        roots: &[Config("BraveSoftware/Brave-Browser"), Home(".var/app/com.brave.Browser/config/BraveSoftware/Brave-Browser")],
+        roots: &[
+            Config("BraveSoftware/Brave-Browser"),
+            Home(".var/app/com.brave.Browser/config/BraveSoftware/Brave-Browser"),
+            Local("BraveSoftware/Brave-Browser/User Data"),
+        ],
         keyring: &["brave"],
     },
-    Kind { name: "Brave Beta", engine: Engine::Chromium, roots: &[Config("BraveSoftware/Brave-Browser-Beta")], keyring: &["brave"] },
-    Kind { name: "Brave Nightly", engine: Engine::Chromium, roots: &[Config("BraveSoftware/Brave-Browser-Nightly")], keyring: &["brave"] },
+    Kind { name: "Brave Beta", engine: Engine::Chromium, roots: &[Config("BraveSoftware/Brave-Browser-Beta"), Local("BraveSoftware/Brave-Browser-Beta/User Data")], keyring: &["brave"] },
+    Kind { name: "Brave Nightly", engine: Engine::Chromium, roots: &[Config("BraveSoftware/Brave-Browser-Nightly"), Local("BraveSoftware/Brave-Browser-Nightly/User Data")], keyring: &["brave"] },
     Kind {
         name: "Vivaldi",
         engine: Engine::Chromium,
-        roots: &[Config("vivaldi"), Config("vivaldi-snapshot"), Home(".var/app/com.vivaldi.Vivaldi/config/vivaldi")],
+        roots: &[Config("vivaldi"), Config("vivaldi-snapshot"), Home(".var/app/com.vivaldi.Vivaldi/config/vivaldi"), Local("Vivaldi/User Data")],
         // Vivaldi uses Chrome's entry on Linux (as yt-dlp's table has it).
         keyring: &["chrome", "vivaldi"],
     },
@@ -107,13 +127,24 @@ const KINDS: &[Kind] = &[
             Config("microsoft-edge-beta"),
             Config("microsoft-edge-dev"),
             Home(".var/app/com.microsoft.Edge/config/microsoft-edge"),
+            Local("Microsoft/Edge/User Data"),
+            Local("Microsoft/Edge Beta/User Data"),
+            Local("Microsoft/Edge Dev/User Data"),
         ],
         keyring: &["chromium", "microsoft-edge"],
     },
     Kind {
         name: "Opera",
         engine: Engine::Chromium,
-        roots: &[Config("opera"), Config("opera-beta"), Config("opera-developer"), Home(".var/app/com.opera.Opera/config/opera")],
+        roots: &[
+            Config("opera"),
+            Config("opera-beta"),
+            Config("opera-developer"),
+            Home(".var/app/com.opera.Opera/config/opera"),
+            Roaming("Opera Software/Opera Stable"),
+            Roaming("Opera Software/Opera Beta"),
+            Roaming("Opera Software/Opera Developer"),
+        ],
         keyring: &["chromium", "opera"],
     },
     Kind {
@@ -125,18 +156,19 @@ const KINDS: &[Kind] = &[
             Home(".var/app/org.mozilla.firefox/.mozilla/firefox"),
             Home(".var/app/org.mozilla.firefox/config/mozilla/firefox"),
             Home("snap/firefox/common/.mozilla/firefox"),
+            Roaming("Mozilla/Firefox"),
         ],
         keyring: &[],
     },
     Kind {
         name: "LibreWolf",
         engine: Engine::Firefox,
-        roots: &[Home(".librewolf"), Config("librewolf/librewolf"), Home(".var/app/io.gitlab.librewolf-community/.librewolf")],
+        roots: &[Home(".librewolf"), Config("librewolf/librewolf"), Home(".var/app/io.gitlab.librewolf-community/.librewolf"), Roaming("librewolf")],
         keyring: &[],
     },
-    Kind { name: "Zen", engine: Engine::Firefox, roots: &[Home(".zen"), Config("zen"), Home(".var/app/app.zen_browser.zen/.zen")], keyring: &[] },
-    Kind { name: "Floorp", engine: Engine::Firefox, roots: &[Home(".floorp"), Home(".var/app/one.ablaze.floorp/.floorp")], keyring: &[] },
-    Kind { name: "Waterfox", engine: Engine::Firefox, roots: &[Home(".waterfox")], keyring: &[] },
+    Kind { name: "Zen", engine: Engine::Firefox, roots: &[Home(".zen"), Config("zen"), Home(".var/app/app.zen_browser.zen/.zen"), Roaming("zen")], keyring: &[] },
+    Kind { name: "Floorp", engine: Engine::Firefox, roots: &[Home(".floorp"), Home(".var/app/one.ablaze.floorp/.floorp"), Roaming("Floorp")], keyring: &[] },
+    Kind { name: "Waterfox", engine: Engine::Firefox, roots: &[Home(".waterfox"), Roaming("Waterfox")], keyring: &[] },
 ];
 
 /// A browser profile with a cookie database.
@@ -166,24 +198,48 @@ impl Profile {
     }
 }
 
-/// The profiles on this machine, for `$HOME` and `$XDG_CONFIG_HOME`. Blocking file reads: call
-/// it off the UI thread.
+/// The profiles on this machine: under `$HOME` and `$XDG_CONFIG_HOME` on Unix, `%LOCALAPPDATA%`
+/// and `%APPDATA%` on Windows. Blocking file reads: call it off the UI thread.
 pub fn detect() -> Vec<Profile> {
-    let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else { return Vec::new() };
+    detect_in_folders(&this_users_folders())
+}
+
+#[cfg(not(windows))]
+fn this_users_folders() -> Folders {
+    let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else { return Folders::default() };
     let config = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).filter(|p| p.is_absolute()).unwrap_or_else(|| home.join(".config"));
-    detect_in(&home, &config)
+    Folders { home: Some(home), config: Some(config), ..Folders::default() }
+}
+
+#[cfg(windows)]
+fn this_users_folders() -> Folders {
+    let var = |name: &str| std::env::var_os(name).map(PathBuf::from).filter(|p| p.is_absolute());
+    Folders { local: var("LOCALAPPDATA"), roaming: var("APPDATA"), ..Folders::default() }
 }
 
 pub fn detect_in(home: &Path, config: &Path) -> Vec<Profile> {
+    detect_in_folders(&Folders { home: Some(home.to_path_buf()), config: Some(config.to_path_buf()), ..Folders::default() })
+}
+
+/// `base` joined with the `/`-separated `rel`, part by part (so it's a native path on Windows too).
+fn under(base: &Path, rel: &str) -> PathBuf {
+    rel.split('/').fold(base.to_path_buf(), |dir, part| dir.join(part))
+}
+
+pub fn detect_in_folders(folders: &Folders) -> Vec<Profile> {
     let mut out: Vec<Profile> = Vec::new();
     let mut seen: Vec<PathBuf> = Vec::new();
     for kind in KINDS {
         let start = out.len();
         for root in kind.roots {
-            let dir = match root {
-                Config(rel) => config.join(rel),
-                Home(rel) => home.join(rel),
+            let (base, rel) = match *root {
+                Config(rel) => (&folders.config, rel),
+                Home(rel) => (&folders.home, rel),
+                Local(rel) => (&folders.local, rel),
+                Roaming(rel) => (&folders.roaming, rel),
             };
+            let Some(base) = base else { continue };
+            let dir = under(base, rel);
             // `XDG_CONFIG_HOME` can be ~/.config, and Flatpak folders can be links: a folder
             // lists once.
             let real = std::fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone());
@@ -248,8 +304,9 @@ fn chromium_profiles(root: &Path) -> Vec<(String, PathBuf)> {
             dirs
         }
     };
-    // A folder name from the file must stay a plain child of the root.
-    dirs.retain(|d| !d.is_empty() && !d.contains('/') && d != "." && d != "..");
+    // A folder name from the file must stay a plain child of the root (on Windows, no `\` or
+    // drive prefix either).
+    dirs.retain(|d| !d.is_empty() && !d.chars().any(std::path::is_separator) && !(cfg!(windows) && d.contains(':')) && d != "." && d != "..");
     dirs.into_iter()
         .filter(|d| chromium_cookies(&root.join(d)).is_some())
         .map(|d| {
@@ -294,7 +351,7 @@ fn firefox_profiles(root: &Path) -> Vec<(String, PathBuf)> {
         .into_iter()
         .filter_map(|p| {
             let path = p.path?;
-            let dir = if p.absolute { PathBuf::from(&path) } else { root.join(&path) };
+            let dir = if p.absolute { PathBuf::from(&path) } else { under(root, &path) };
             dir.join("cookies.sqlite").is_file().then(|| (p.name.unwrap_or(path), dir))
         })
         .collect()
@@ -355,6 +412,36 @@ mod tests {
         assert_eq!(found[4].engine, Engine::Firefox);
         assert_eq!(found[4].dir, ff.join("abcd.default-release"));
         assert!(found[4].keyring.is_empty());
+        std::fs::remove_dir_all(&home).expect("cleanup");
+    }
+
+    #[test]
+    fn finds_profiles_under_windows_app_data_folders() {
+        let home = fake_home();
+        let (local, roaming) = (home.join("AppData").join("Local"), home.join("AppData").join("Roaming"));
+        let chrome = local.join("Google").join("Chrome").join("User Data");
+        touch(&chrome.join("Default").join("Network").join("Cookies"));
+        touch(&chrome.join("Profile 1").join("Network").join("Cookies"));
+        std::fs::write(
+            chrome.join("Local State"),
+            r#"{"os_crypt":{"encrypted_key":"x"},"profile":{"info_cache":{"Default":{"name":"Person 1"},"Profile 1":{"name":"Work"}}}}"#,
+        )
+        .expect("write");
+        touch(&local.join("Microsoft").join("Edge").join("User Data").join("Default").join("Network").join("Cookies"));
+        touch(&roaming.join("Opera Software").join("Opera Stable").join("Network").join("Cookies"));
+        let firefox = roaming.join("Mozilla").join("Firefox");
+        touch(&firefox.join("Profiles").join("abcd.default-release").join("cookies.sqlite"));
+        std::fs::write(firefox.join("profiles.ini"), "[Profile0]\r\nName=default-release\r\nIsRelative=1\r\nPath=Profiles/abcd.default-release\r\n")
+            .expect("write");
+        let folders = Folders { local: Some(local.clone()), roaming: Some(roaming.clone()), ..Folders::default() };
+        let found = detect_in_folders(&folders);
+        let labels: Vec<String> = found.iter().map(Profile::label).collect();
+        assert_eq!(labels, ["Google Chrome \u{2014} Person 1", "Google Chrome \u{2014} Work", "Microsoft Edge", "Opera", "Firefox"]);
+        assert_eq!(found[1].dir, chrome.join("Profile 1"));
+        assert_eq!(found[3].dir, roaming.join("Opera Software").join("Opera Stable"));
+        assert_eq!(found[4].dir, firefox.join("Profiles").join("abcd.default-release"));
+        // The Unix roots aren't looked at without a home folder, and vice versa.
+        assert!(detect_in(&home, &home.join(".config")).is_empty());
         std::fs::remove_dir_all(&home).expect("cleanup");
     }
 

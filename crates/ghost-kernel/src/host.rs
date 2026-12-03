@@ -66,9 +66,12 @@ pub struct VaultError {
 
 impl fmt::Display for VaultError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "The saved {} couldn't be read from the keyring ({}). Sign in again.", self.what, self.detail)
+        write!(f, "The saved {} couldn't be read from {} ({}). Sign in again.", self.what, VAULT_STORE, self.detail)
     }
 }
+
+/// The OS credential store as messages name it.
+pub const VAULT_STORE: &str = if cfg!(windows) { "Windows Credential Manager" } else { "the keyring" };
 
 impl std::error::Error for VaultError {}
 

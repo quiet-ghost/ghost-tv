@@ -1,16 +1,26 @@
-//! The OS calls ghost-tv makes that the standard library has no safe API for, each behind a safe
-//! function. With `mpv-surface`, this is the only crate allowed `unsafe` code
+//! ghost-tv's platform seam: what differs between Linux and Windows, in one place.
+//!
+//! - Child processes: [`spawn_helper`], [`terminate`], [`end_with_parent`].
+//! - Per-user folders: [`dirs`]. Files only this user may read: [`create_private_file`].
+//! - The tools ghost-tv runs (yt-dlp, Streamlink, QuickJS): [`tools`].
+//! - The default browser: [`open_url`].
+//!
+//! With `mpv-surface`, this is the only crate allowed `unsafe` code
 //! (`scripts/unsafe-allowlist.txt`, checked by `scripts/arch-check.ts`); the app forbids it.
 //!
-//! Platform seam: the functions below are the whole API. `unix.rs` implements them for Unix and
-//! `windows.rs` for Windows, so callers never change. The Windows backend is a stopgap until its
-//! port (Job Objects): `terminate` kills the child and logs that, and `end_with_parent`
-//! does nothing.
+//! The functions here are the whole API. `unix.rs` implements the OS calls for Unix and
+//! `windows.rs` for Windows, so callers never change; `dirs` and `tools` are plain logic over the
+//! environment, tested for both layouts on either system.
 
 // Allowlisted in scripts/unsafe-allowlist.txt; every block says why it holds.
 #![allow(unsafe_code)]
 
+pub mod dirs;
+pub mod tools;
+
+use std::fs::File;
 use std::io;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 
 #[cfg(unix)]
@@ -28,13 +38,27 @@ compile_error!(
     "ghost-sys has no backend for this platform yet: add one beside src/unix.rs with the same functions."
 );
 
-/// Asks `child` to exit cleanly, without waiting for it: SIGTERM on Unix, where
-/// [`Child::kill`] sends SIGKILL. On Windows, for now, it kills the child
-/// ([`Child::kill`]) and logs that it did. The process can clean up first (a browser closes its profile,
-/// Streamlink its headless browser).
+/// Starts a helper process (yt-dlp, Streamlink, the YouTube worker): one with no window of its
+/// own that must never outlive ghost-tv.
 ///
-/// Does nothing if the child has already exited. Errors only if the signal (on Windows, the kill)
-/// couldn't be sent.
+/// On Windows it gets no console window, and a Job Object ends it, and whatever it started, when
+/// ghost-tv ends, a crash included. A child that couldn't be put in a job still starts, and that
+/// is logged. On Unix this is [`Command::spawn`]: ask for [`end_with_parent`] first where the
+/// child must not outlive a crash.
+pub fn spawn_helper(command: &mut Command) -> io::Result<Child> {
+    platform::spawn_helper(command)
+}
+
+/// Asks `child` to exit, without waiting for it. Follow up with [`Child::kill`] after a deadline.
+///
+/// Unix: SIGTERM, where [`Child::kill`] sends SIGKILL, so the process can clean up first (a
+/// browser closes its profile, Streamlink its headless browser).
+///
+/// Windows has no SIGTERM. A [`spawn_helper`] child has no window to ask either, so its job is
+/// ended: the child and everything it started stop at once. Any other child is asked to close
+/// its windows, as its close button would, and is killed only if it has none.
+///
+/// Does nothing if the child has already exited. Errors only if the request couldn't be made.
 pub fn terminate(child: &mut Child) -> io::Result<()> {
     // Not yet reaped (and `&mut` keeps anyone else from reaping it): its pid is still this
     // child's, never a reused one.
@@ -48,13 +72,176 @@ pub fn terminate(child: &mut Child) -> io::Result<()> {
 /// including when this process dies by SIGKILL or a crash. SIGKILL because the child can't catch
 /// it: Streamlink catches SIGTERM and could hang shutting down with nobody left to follow up.
 /// A clean exit still goes through [`terminate`] first. Linux only (`PR_SET_PDEATHSIG`); a no-op
-/// on other Unix systems, and on Windows until it gets a Job Object, where such a child can
-/// outlive a crash.
+/// on other Unix systems. On Windows it does nothing either: start the child with
+/// [`spawn_helper`], whose job ends it with this process.
 ///
 /// The signal follows the spawning *thread*: spawn from a thread that lives as long as the child
 /// should (the UI thread).
 pub fn end_with_parent(command: &mut Command) {
     platform::end_with_parent(command);
+}
+
+/// Opens a web or mail link in the person's default browser or mail app (`xdg-open`;
+/// `ShellExecute` on Windows). Only `http://`, `https://` and `mailto:` links without control
+/// characters are opened; anything else is refused with [`io::ErrorKind::InvalidInput`], because
+/// both openers would also open a file or run a program the string names, and some links come
+/// from outside the app (Twitch's sign-in page, the update feed). `Ok` means the request was
+/// handed over, not that a page opened.
+pub fn open_url(url: &str) -> io::Result<()> {
+    check_link(url)?;
+    platform::open_url(url)
+}
+
+fn check_link(url: &str) -> io::Result<()> {
+    let web_or_mail = ["https://", "http://", "mailto:"].iter().any(|scheme| url.starts_with(scheme));
+    if web_or_mail && !url.chars().any(char::is_control) {
+        Ok(())
+    } else {
+        Err(io::Error::new(io::ErrorKind::InvalidInput, "only http, https and mailto links are opened"))
+    }
+}
+
+/// Deletes the files an earlier ghost-tv run left in `dir` (a crash skips their cleanup):
+/// names `<prefix><pid>-<n><suffix>`, as the secret files in [`dirs::run`] are named, whose
+/// process no longer runs. Files of this process and of any running process (another ghost-tv,
+/// such as a development build beside the installed one) are kept, as is anything named
+/// otherwise. Returns the files that couldn't be deleted, and why; a missing `dir` has none.
+pub fn remove_leftovers(dir: &Path, prefix: &str, suffix: &str) -> Vec<(PathBuf, io::Error)> {
+    remove_leftovers_with(dir, prefix, suffix, platform::running)
+}
+
+fn remove_leftovers_with(dir: &Path, prefix: &str, suffix: &str, running: impl Fn(u32) -> bool) -> Vec<(PathBuf, io::Error)> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Vec::new(),
+        Err(e) => return vec![(dir.to_path_buf(), e)],
+    };
+    let mut failed = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(pid) = name.to_str().and_then(|name| leftover_pid(name, prefix, suffix)) else { continue };
+        if pid == std::process::id() || running(pid) {
+            continue;
+        }
+        match std::fs::remove_file(entry.path()) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => failed.push((entry.path(), e)),
+            _ => {}
+        }
+    }
+    failed
+}
+
+/// The pid in `<prefix><pid>-<n><suffix>`; `None` for any other name.
+fn leftover_pid(name: &str, prefix: &str, suffix: &str) -> Option<u32> {
+    let (pid, n) = name.strip_prefix(prefix)?.strip_suffix(suffix)?.split_once('-')?;
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    if !digits(pid) || !digits(n) {
+        return None;
+    }
+    pid.parse().ok().filter(|&pid| pid != 0)
+}
+
+/// Creates the file at `path` for writing, readable by this user only; fails if it exists.
+/// For secrets handed to a child process (cookies, an account header). Put it in [`dirs::run`].
+///
+/// Unix: mode 0600. Windows has no modes: the file is private because [`dirs::run`] is under the
+/// user's profile, and its missing parent folders are created.
+pub fn create_private_file(path: &Path) -> io::Result<File> {
+    platform::create_private_file(path)
+}
+
+/// Creates the folder at `path` for this user only (Unix: mode 0700); fails if it exists.
+/// See [`create_private_file`].
+pub fn create_private_dir(path: &Path) -> io::Result<()> {
+    platform::create_private_dir(path)
+}
+
+#[cfg(test)]
+mod private_tests {
+    use super::*;
+
+    #[test]
+    fn a_private_file_is_new_and_a_private_folder_holds_it() {
+        let dir = std::env::temp_dir().join(format!("ghost-sys-private-{}", std::process::id()));
+        create_private_dir(&dir).expect("create the folder");
+        assert_eq!(create_private_dir(&dir).expect_err("it exists").kind(), io::ErrorKind::AlreadyExists);
+        let path = dir.join("secret.txt");
+        drop(create_private_file(&path).expect("create the file"));
+        assert_eq!(create_private_file(&path).expect_err("it exists").kind(), io::ErrorKind::AlreadyExists);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = |p: &Path| std::fs::metadata(p).expect("metadata").permissions().mode() & 0o777;
+            assert_eq!((mode(&dir), mode(&path)), (0o700, 0o600));
+        }
+        std::fs::remove_dir_all(&dir).expect("clean up");
+    }
+
+    #[test]
+    fn only_web_and_mail_links_are_opened() {
+        for accepted in ["https://www.twitch.tv/activate?public=true", "http://example.com/", "mailto:someone@example.com"] {
+            check_link(accepted).expect(accepted);
+        }
+        let refused = [
+            "file:///etc/passwd",
+            "file:///C:/x.exe",
+            "/usr/bin/calc",
+            r"C:\Windows\System32\calc.exe",
+            "calc",
+            "javascript:alert(1)",
+            "",
+            "https://a.example/\nb",
+            "https://a.example/\0b",
+            "https://a.example/\tb",
+        ];
+        for url in refused {
+            // Refused before anything is started, so this opens nothing.
+            assert_eq!(open_url(url).expect_err(url).kind(), io::ErrorKind::InvalidInput, "{url:?}");
+        }
+    }
+
+    #[test]
+    fn leftover_names_carry_their_pid() {
+        let (prefix, suffix) = ("ghost-tv-cookies-", ".txt");
+        assert_eq!(leftover_pid("ghost-tv-cookies-123-4.txt", prefix, suffix), Some(123));
+        for other in ["ghost-tv-cookies-123.txt", "ghost-tv-cookies-x-4.txt", "ghost-tv-cookies-123-4.conf", "ghost-tv-cookies--4.txt", "ghost-tv-cookies-0-1.txt", "ghost-tv-streamlink-home", "cookies-1-2.txt"] {
+            assert_eq!(leftover_pid(other, prefix, suffix), None, "{other}");
+        }
+    }
+
+    #[test]
+    fn leftovers_of_ended_processes_are_removed_and_the_rest_kept() {
+        let dir = std::env::temp_dir().join(format!("ghost-sys-leftovers-{}", std::process::id()));
+        create_private_dir(&dir).expect("create the folder");
+        let own = format!("x-{}-0.conf", std::process::id());
+        let names = ["x-111-0.conf", "x-111-1.conf", "x-222-0.conf", &own, "x-111-0.txt", "x-home", "y-111-0.conf"];
+        for name in names {
+            drop(create_private_file(&dir.join(name)).expect("create a file"));
+        }
+        let failed = remove_leftovers_with(&dir, "x-", ".conf", |pid| pid == 222);
+        assert!(failed.is_empty(), "{failed:?}");
+        let mut left: Vec<String> = std::fs::read_dir(&dir).expect("list").map(|e| e.expect("entry").file_name().to_string_lossy().into_owned()).collect();
+        left.sort();
+        let mut kept = vec!["x-222-0.conf", own.as_str(), "x-111-0.txt", "x-home", "y-111-0.conf"];
+        kept.sort_unstable();
+        assert_eq!(left, kept, "only the ended process's files go");
+        std::fs::remove_dir_all(&dir).expect("clean up");
+        assert!(remove_leftovers(&dir, "x-", ".conf").is_empty(), "a missing folder has nothing to remove");
+    }
+
+    #[test]
+    fn this_process_runs_and_an_ended_one_does_not() {
+        assert!(platform::running(std::process::id()));
+        let mut command = if cfg!(windows) { Command::new("cmd") } else { Command::new("true") };
+        if cfg!(windows) {
+            command.args(["/C", "exit 0"]);
+        }
+        let mut child = command.spawn().expect("spawn");
+        let pid = child.id();
+        child.wait().expect("wait");
+        // Reaped, so the pid names no process until the system reuses it.
+        assert!(!platform::running(pid), "{pid}");
+    }
 }
 
 #[cfg(test)]
@@ -83,6 +270,45 @@ mod windows_tests {
         };
         assert!(!status.success(), "killed, not exited on its own: {status:?}");
         terminate(&mut child).expect("an exited child is left alone");
+    }
+
+    #[test]
+    fn terminate_ends_a_helper_and_what_it_started() {
+        // `cmd` starts `ping`: both are in the helper's job.
+        let mut command = Command::new("cmd");
+        command.args(["/C", "ping -n 30 127.0.0.1"]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+        let mut child = spawn_helper(&mut command).expect("spawn cmd");
+        // A second handle on the job, so it can be looked at after `terminate` closes its own.
+        let job = platform::job_of(child.id()).expect("the helper is in a job");
+        let wait_for = |what: &str, ok: &dyn Fn(u32) -> bool| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            loop {
+                let now = platform::active_processes(&job).expect("query the job");
+                if ok(now) {
+                    return;
+                }
+                assert!(std::time::Instant::now() < deadline, "after 10 s the job has {now} processes, expected {what}");
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        };
+        // `cmd` and `ping` (and the console host, if Windows puts it in the job too).
+        wait_for("cmd and ping", &|n| n >= 2);
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        assert!(child.try_wait().expect("try_wait").is_none(), "the helper runs until it is stopped");
+        terminate(&mut child).expect("the helper's job is ended");
+        let status = child.wait().expect("wait");
+        assert!(!status.success(), "ended, not exited on its own: {status:?}");
+        wait_for("none: ping ended with cmd", &|n| n == 0);
+        terminate(&mut child).expect("an exited helper is left alone");
+    }
+
+    #[test]
+    fn a_helper_runs_to_its_end_and_its_output_is_read() {
+        let mut command = Command::new("cmd");
+        command.args(["/C", "echo hello"]).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        let output = spawn_helper(&mut command).and_then(Child::wait_with_output).expect("run cmd");
+        assert!(output.status.success());
+        assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "hello");
     }
 
     #[test]
