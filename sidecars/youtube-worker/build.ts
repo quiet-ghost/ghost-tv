@@ -8,9 +8,11 @@ import { build, type Plugin } from "esbuild";
  * chunk so both see the same module. @sentry/node stays a package import: it's loaded only when
  * reports are on, and its instrumentation must hook the modules Node loads, not a bundle.
  *
- * Source maps go beside the files, without sources (Node needs only the positions). Node runs
- * the worker with --enable-source-maps (apps/desktop/src/telemetry/mod.rs), so stack traces, and with them
- * youtube-failure-diagnostic.ts, name sidecars/youtube-worker/src/*.ts and the packages' dist files.
+ * Source maps go beside the files, without sources (Node needs only the positions): development
+ * builds run the worker with --enable-source-maps (apps/desktop/src/telemetry/mod.rs), and
+ * youtube-failure-diagnostic.ts reads them otherwise, so both name sidecars/youtube-worker/src/*.ts
+ * and the packages' dist files. For releases, scripts/appimage/build.sh gives the files debug IDs
+ * and the release workflow uploads the maps to Sentry, with the sources (docs/releasing.md).
  */
 
 /**

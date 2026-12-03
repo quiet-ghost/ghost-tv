@@ -75,10 +75,16 @@ step "YouTube worker: starts with reports off and on; the Sentry CLI packages ar
 leaked=$(find "$lib/youtube-worker/node_modules" -type d \( -path '*/node_modules/sentry' -o -path '*/node_modules/@sentry/bundler-plugins' \))
 [ -z "$leaked" ] || fail "these must not ship: $leaked"
 worker=$lib/youtube-worker/dist
+# Sentry finds each file's uploaded source map by this ID (build.sh injects it).
+for js in "$worker"/*.js; do
+  id=$(sed -n 's|^//# debugId=||p' "$js")
+  [ -n "$id" ] && grep -q "\"debugId\":\"$id\"" "$js.map" \
+    || fail "$(basename "$js") has no debug ID matching its source map, so Sentry can't map the worker's reports. build.sh runs \`sentry-cli sourcemaps inject\`; check its output."
+done
 reply=$(echo '{}' | GHOST_TV_SENTRY=off "$lib/node/bin/node" "$worker/main.js" 2>&1) || fail "the worker failed with reports off: $reply"
 echo "off: $reply"
 reply=$(echo '{}' | GHOST_TV_SENTRY=on SENTRY_DSN_WORKER=https://public@o0.ingest.sentry.io/0 GHOST_TV_SENTRY_RELEASE=smoke \
-  GHOST_TV_SENTRY_ENVIRONMENT=release "$lib/node/bin/node" --enable-source-maps --import "$worker/instrument.js" "$worker/main.js" 2>&1) \
+  GHOST_TV_SENTRY_ENVIRONMENT=release "$lib/node/bin/node" --import "$worker/instrument.js" "$worker/main.js" 2>&1) \
   || fail "the worker failed with reports on: $reply"
 case "$reply" in *'"ok":false'*) echo "on: $reply" ;; *) fail "the worker with reports on answered: $reply" ;; esac
 

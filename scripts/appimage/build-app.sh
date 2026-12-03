@@ -2,7 +2,8 @@
 # Builds the viewer's release binary in the manylinux_2_28 container (glibc 2.28, like the runtime).
 #
 # Usage (in the container): scripts/appimage/build-app.sh <runtime-dir> <out-dir>
-# Writes ghost-tv (stripped), ghost-tv.debug and fallback/va. Builds in GHOST_TV_SENTRY_DSN_APP,
+# Writes ghost-tv (stripped), ghost-tv.debug and fallback/va, and with SENTRY_CLI (a sentry-cli
+# binary) ghost-tv.src.zip, the sources ghost-tv.debug names. Builds in GHOST_TV_SENTRY_DSN_APP,
 # GHOST_TV_SENTRY_DSN_WORKER, GHOST_TV_UPDATE_PUBKEY, GHOST_TV_UPDATE_PUBKEY_SPARE and
 # GHOST_TV_CHANNEL when set. HOST_UID/HOST_GID own the outputs (the container runs as root).
 set -euo pipefail
@@ -46,6 +47,12 @@ objcopy --only-keep-debug --compress-debug-sections=zlib "$bin" "$out/ghost-tv.d
 objcopy --strip-all --add-gnu-debuglink="$out/ghost-tv.debug" "$bin" "$out/ghost-tv"
 chmod 0755 "$out/ghost-tv"
 chmod 0644 "$out/ghost-tv.debug"
+# Sentry shows these lines beside a crash's frames. Bundled here, where the paths the debug info
+# names exist; std's are left out (no rust-src).
+rm -f "$out/ghost-tv.src.zip"
+if [ -n "${SENTRY_CLI:-}" ]; then
+  "$SENTRY_CLI" debug-files bundle-sources "$out/ghost-tv.debug"
+fi
 
 # The fallback libva is the one FFmpeg and libmpv are built against. AppRun uses it only where the
 # system has none: an older libva can't load newer VA-API drivers.

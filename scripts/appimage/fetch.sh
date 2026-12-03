@@ -1,18 +1,22 @@
 #!/usr/bin/env bash
-# Downloads every file in pins.txt into <dir> and checks its SHA-256, skipping ones already there.
+# Downloads the files in pins.txt into <dir> and checks their SHA-256, skipping ones already there.
 #
-# Usage: scripts/appimage/fetch.sh [--print-sha] <dir>
+# Usage: scripts/appimage/fetch.sh [--print-sha] <dir> [name...]
 #   --print-sha  for a pin whose sha256 is `-`: print the digest to paste
+#   name...      only these pins (default: all)
 set -euo pipefail
 
 print=0
 if [ "${1:-}" = "--print-sha" ]; then print=1; shift; fi
-dir=${1:?usage: fetch.sh [--print-sha] <dir>}
+dir=${1:?usage: fetch.sh [--print-sha] <dir> [name...]}
+shift
+only=" $* "
 pins="$(dirname "${BASH_SOURCE[0]}")/pins.txt"
 mkdir -p "$dir"
 
 while read -r name version sha url; do
   case "$name" in ''|'#'*) continue ;; esac
+  if [ "$only" != "  " ] && [[ "$only" != *" $name "* ]]; then continue; fi
   file="$dir/$name-$version.$(basename "$url")"
   if [ "$sha" != "-" ] && [ -f "$file" ] && echo "$sha  $file" | sha256sum -c --quiet - 2>/dev/null; then
     continue
