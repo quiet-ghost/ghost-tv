@@ -588,6 +588,9 @@ fn pending_work_arrives_and_wakes() {
         std::thread::yield_now();
     }
     let error = VaultError { what: "Twitch sign-in", detail: "NoEntry".into() };
+    #[cfg(windows)]
+    assert_eq!(error.to_string(), "The saved Twitch sign-in couldn't be read from Windows Credential Manager (NoEntry). Sign in again.");
+    #[cfg(not(windows))]
     assert_eq!(error.to_string(), "The saved Twitch sign-in couldn't be read from the keyring (NoEntry). Sign in again.");
 }
 

@@ -28,12 +28,12 @@ required checks in branch protection yet. They become required before the Window
 | ghost-player | yes | 6 pass | — (piped streams: below) | DEV-858 |
 | ghost-module-youtube | yes | pass | — (the worker's own `.exe`: DEV-834) | DEV-834 |
 | ghost-module-twitch | yes | pass | — | — |
-| ghost-tv (apps/desktop) | yes | pass | sessions are kept by Rune's credential store; the Windows Credential Manager side is not checked yet | DEV-831 |
+| ghost-tv (apps/desktop) | yes | pass, with a Credential Manager round trip (below) | — | DEV-831 |
 
 Since 2026-12-03 the whole workspace builds and passes clippy for `x86_64-pc-windows-msvc`, and CI
 requires it, with the viewer build (`--no-default-features`). What is left is behaviour, not
-compile errors: browser cookie import (DEV-830), the credential store (DEV-831), the worker's
-`.exe` (DEV-834) and the installer (DEV-836). None of this has run on a real Windows desktop yet:
+compile errors: browser cookie import (DEV-830), the worker's `.exe` (DEV-834) and the installer
+(DEV-836). None of this has run on a real Windows desktop yet:
 CI builds, lints and runs the unit tests, and has no window, browser, yt-dlp or Streamlink.
 
 ## Processes, folders and the shell (DEV-832, DEV-833)
@@ -108,6 +108,52 @@ and points Streamlink at an empty config folder, since a command line there is r
 last, so ghost-tv's wins, and writes no token file; a standard user can't read another user's
 process arguments. Changing `APPDATA` instead would also hide a Python user install from
 Streamlink. Streamlink's log lines are shown with the token masked.
+
+## Sessions in Credential Manager (DEV-831)
+
+The viewer keeps three secrets, in `apps/desktop/src/shell/vault.rs` (the one place their names
+are defined). On Linux each is one Secret Service item, under the same service names as before.
+On Windows each is a generic credential (Rune's `credentials::Credentials::system`:
+`CredWriteW`/`CredReadW`/`CredDeleteW`, `CRED_TYPE_GENERIC`, `CRED_PERSIST_LOCAL_MACHINE`: kept
+for this user on this PC, never roamed), shown in Credential Manager › Windows Credentials ›
+Generic Credentials:
+
+| Secret | Target name | Size |
+| --- | --- | --- |
+| YouTube session (the youtube.com cookie header) | `ghost-tv.youtube-session` | usually 2–4 KB; the worker caps it at 64 KiB |
+| Twitch tokens (JSON: access and refresh token) | `ghost-tv.twitch-session` | about 100 bytes |
+| Twitch web session (JSON: token and login) | `ghost-tv.twitch-web-session` | about 100 bytes |
+
+Debug and release builds, and every release channel, share these entries, as they do on Linux.
+
+A generic credential holds at most 2,560 bytes (`CRED_MAX_CREDENTIAL_BLOB_SIZE`), so a larger
+secret is split (`shell/vault/split.rs`): its parts are `<target>.part-a1` … `.part-aN` (or
+`-b…`), and the target itself holds `ghost-tv-split v1 <a|b> <N> <bytes> <sha-256>`, with `N` at
+most 32 and `bytes` at most `N` × 2,560 (anything else is a damaged head). A save writes the half
+the target doesn't name, then the target, which Windows replaces whole; then it deletes the other
+half's parts. A save that stops part-way leaves the old session readable. Parts that don't match
+their digest (two ghost-tv processes saving at once) read as damaged: the person signs in again.
+Sign-out deletes the target first, then both halves' parts. Up to 32 parts (80 KiB); a larger
+session isn't saved.
+
+Any entry starting `ghost-tv-split ` is a head, whatever its version, and no secret may start
+that way. A head of a version this build doesn't know (saved by a newer ghost-tv, then
+downgraded) reads as an error saying so: the person is signed out with that notice, and the
+entry is left as it is (only a new sign-in replaces it).
+
+A save or sign-out that fails reports to Sentry (never the secret), and the first failure of its
+kind for each session in a run shows a toast; a later successful save of that session lets it
+toast again, so a store that stays down doesn't toast on every renewed session. A failed save
+names the session, says playback still works and the session lasts until ghost-tv closes, and
+that sign-in is asked again next launch. A sign-out whose target couldn't be deleted says the
+next launch signs in with it again, and which entry to delete; one that deleted the target but
+not every part says the person is signed out, and names the `.part-*` entries left.
+
+CI's Windows job runs an ignored test (`credential_manager_keeps_a_split_secret_and_deletes_every_part`,
+with `--ignored`) that writes a split secret under a throwaway `ghost-tv.test-<pid>-<time>` target
+in the runner's Credential Manager, reads it back, shrinks it, deletes it and checks no part is
+left; a plain `cargo test` never touches Credential Manager. Not checked on a real desktop yet: a session saved and restored across launches, and how
+the entries look in Credential Manager.
 
 ## The player on Windows (DEV-829)
 

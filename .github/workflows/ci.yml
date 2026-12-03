@@ -144,6 +144,12 @@ jobs:
       - name: Portable crates tests (required)
         if: ${{ !cancelled() }}
         run: cargo test $PORTABLE --locked --no-fail-fast
+      # The sessions' store against the runner's own Credential Manager: a throwaway entry, split
+      # into parts, written, read back and deleted. Ignored in a plain `cargo test`, so a local run
+      # never writes to a developer's Credential Manager.
+      - name: Credential Manager round trip (required)
+        if: ${{ !cancelled() }}
+        run: cargo test -p ghost-tv --locked credential_manager_keeps_a_split_secret_and_deletes_every_part -- --ignored
       # The embedded player (DEV-829). The runner has no GPU, so frames take the readback path:
       # libmpv-2.dll (mpv's own LGPL build, scripts/fetch-libmpv-windows.ts) and Mesa's software
       # GL (llvmpipe, MIT; opengl32.dll beside the executable wins over the system one) play a

@@ -1515,8 +1515,10 @@ dependencies = [
  "sentry",
  "serde",
  "serde_json",
+ "sha2",
  "twitch-core",
  "ureq",
+ "zeroize",
 ]
 
 [[package]]
