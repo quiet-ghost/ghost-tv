@@ -123,7 +123,7 @@ fn headless(args: &Args) -> ExitCode {
     }
     if frames > 0 && !matches!(phase, Phase::Failed(_)) {
         match Glance::check_moving(&glances) {
-            Ok(n) => eprintln!("play: {n} different pictures read back"),
+            Ok(n) => eprintln!("play: the picture read back changed {n} times"),
             Err(e) => {
                 eprintln!("play: FAILED: the picture is wrong: {e}");
                 return ExitCode::FAILURE;

@@ -1,7 +1,6 @@
 //! A desktop-GL context nobody sees for libmpv's render API (surfaceless EGL; on Windows a hidden
 //! WGL one, `crate::win::wgl`), and the few GL calls the render thread makes itself (an FBO to
-//! render into and a readback; `crate::readback` adds a conversion pass and a pixel buffer, in a
-//! second context sharing objects with the first).
+//! render into and a readback; `crate::readback` adds a pixel buffer and a fence).
 
 #[cfg(not(windows))]
 use crate::ffi::*;
@@ -17,7 +16,7 @@ pub(crate) use crate::win::wgl::proc_address;
 #[cfg(not(windows))]
 pub use Egl as Context;
 #[cfg(windows)]
-pub use crate::win::wgl::{Context, SharedContext};
+pub use crate::win::wgl::Context;
 
 pub const GL_FRAMEBUFFER: u32 = 0x8D40;
 pub const GL_COLOR_BUFFER_BIT: u32 = 0x4000;
@@ -32,23 +31,13 @@ pub const GL_PACK_ALIGNMENT: u32 = 0x0D05;
 pub const GL_TEXTURE_MIN_FILTER: u32 = 0x2801;
 pub const GL_TEXTURE_MAG_FILTER: u32 = 0x2800;
 pub const GL_LINEAR: i32 = 0x2601;
-pub const GL_NEAREST: i32 = 0x2600;
 pub const GL_READ_FRAMEBUFFER: u32 = 0x8CA8;
-pub const GL_R8: i32 = 0x8229;
-pub const GL_RED: u32 = 0x1903;
-pub const GL_TRIANGLES: u32 = 0x0004;
-pub const GL_VERTEX_SHADER: u32 = 0x8B31;
-pub const GL_FRAGMENT_SHADER: u32 = 0x8B30;
-pub const GL_COMPILE_STATUS: u32 = 0x8B81;
-pub const GL_LINK_STATUS: u32 = 0x8B82;
 pub const GL_PIXEL_PACK_BUFFER: u32 = 0x88EB;
 pub const GL_STREAM_READ: u32 = 0x88E1;
 pub const GL_MAP_READ_BIT: u32 = 0x0001;
 pub const GL_SYNC_GPU_COMMANDS_COMPLETE: u32 = 0x9117;
 pub const GL_ALREADY_SIGNALED: u32 = 0x911A;
 pub const GL_CONDITION_SATISFIED: u32 = 0x911C;
-pub const GL_TIMEOUT_IGNORED: u64 = u64::MAX;
-pub const GL_DITHER: u32 = 0x0BD0;
 
 macro_rules! gl_fns {
     ($table:ident { $($name:ident : fn($($arg:ty),*) $(-> $ret:ty)?;)* }) => {
@@ -93,27 +82,9 @@ gl_fns! { Gl {
     glClear: fn(u32);
 } }
 
-// What `crate::readback` needs past the table above: a shader pass, a pixel buffer and a fence
-// (GL 3.3). Loaded apart, so a context without them still plays through the plain readback.
-gl_fns! { GlPack {
-    glCreateShader: fn(u32) -> u32;
-    glShaderSource: fn(u32, i32, *const *const c_char, *const i32);
-    glCompileShader: fn(u32);
-    glGetShaderiv: fn(u32, u32, *mut i32);
-    glGetShaderInfoLog: fn(u32, i32, *mut i32, *mut c_char);
-    glDeleteShader: fn(u32);
-    glCreateProgram: fn() -> u32;
-    glAttachShader: fn(u32, u32);
-    glLinkProgram: fn(u32);
-    glGetProgramiv: fn(u32, u32, *mut i32);
-    glGetProgramInfoLog: fn(u32, i32, *mut i32, *mut c_char);
-    glDeleteProgram: fn(u32);
-    glUseProgram: fn(u32);
-    glGenVertexArrays: fn(i32, *mut u32);
-    glBindVertexArray: fn(u32);
-    glDeleteVertexArrays: fn(i32, *const u32);
-    glDisable: fn(u32);
-    glDrawArrays: fn(u32, i32, i32);
+// What `crate::readback` needs past the table above: a pixel buffer and a fence (GL 3.2). Loaded
+// apart, so a context without them still plays through the plain readback.
+gl_fns! { GlBuffer {
     glGenBuffers: fn(i32, *mut u32);
     glBindBuffer: fn(u32, u32);
     glBufferData: fn(u32, isize, *const c_void, u32);
@@ -122,7 +93,6 @@ gl_fns! { GlPack {
     glDeleteBuffers: fn(i32, *const u32);
     glFenceSync: fn(u32, u32) -> *const c_void;
     glClientWaitSync: fn(*const c_void, u32, u64) -> u32;
-    glWaitSync: fn(*const c_void, u32, u64);
     glDeleteSync: fn(*const c_void);
 } }
 
@@ -255,7 +225,6 @@ impl GlInterop {
 #[cfg(not(windows))]
 pub struct Egl {
     display: EGLDisplay,
-    config: EGLConfig,
     context: EGLContext,
 }
 
@@ -282,7 +251,13 @@ impl Egl {
             if eglChooseConfig(display, attribs.as_ptr(), &mut config, 1, &mut count) == 0 || count < 1 {
                 return Err(format!("EGL has no desktop-GL config (error {:#x})", eglGetError()));
             }
-            let context = eglCreateContext(display, config, ptr::null_mut(), CONTEXT_ATTRIBS.as_ptr());
+            let ctx_attribs = [
+                EGL_CONTEXT_MAJOR_VERSION, 3,
+                EGL_CONTEXT_MINOR_VERSION, 3,
+                EGL_CONTEXT_OPENGL_PROFILE_MASK, EGL_CONTEXT_OPENGL_CORE_PROFILE_BIT,
+                EGL_NONE,
+            ];
+            let context = eglCreateContext(display, config, ptr::null_mut(), ctx_attribs.as_ptr());
             if context.is_null() {
                 return Err(format!("eglCreateContext failed (error {:#x})", eglGetError()));
             }
@@ -290,20 +265,8 @@ impl Egl {
                 eglDestroyContext(display, context);
                 return Err(format!("eglMakeCurrent (surfaceless) failed (error {:#x})", eglGetError()));
             }
-            Ok(Self { display, config, context })
+            Ok(Self { display, context })
         }
-    }
-
-    /// A second context sharing this one's objects (textures, buffers, programs, fences; not
-    /// framebuffers or vertex arrays), not current. It must be dropped before this one.
-    pub fn share(&self) -> Result<SharedContext, String> {
-        // SAFETY: this live display, config and context; an EGL_NONE-terminated attribute list.
-        let side = unsafe { eglCreateContext(self.display, self.config, self.context, CONTEXT_ATTRIBS.as_ptr()) };
-        if side.is_null() {
-            // SAFETY: a plain query.
-            return Err(format!("eglCreateContext with a share context failed (error {:#x})", unsafe { eglGetError() }));
-        }
-        Ok(SharedContext { display: self.display, main: self.context, side })
     }
 
     /// The render node of the GPU this context runs on (`/dev/dri/renderD128`), when EGL says
@@ -320,55 +283,6 @@ impl Egl {
             (ext.eglQueryDeviceStringEXT)(device as *mut c_void, EGL_DRM_RENDER_NODE_FILE_EXT)
         };
         (!node.is_null()).then(|| from_cstr(node))
-    }
-}
-
-/// Desktop GL 3.3 core, for both contexts.
-#[cfg(not(windows))]
-const CONTEXT_ATTRIBS: [EGLint; 7] = [
-    EGL_CONTEXT_MAJOR_VERSION, 3,
-    EGL_CONTEXT_MINOR_VERSION, 3,
-    EGL_CONTEXT_OPENGL_PROFILE_MASK, EGL_CONTEXT_OPENGL_CORE_PROFILE_BIT,
-    EGL_NONE,
-];
-
-/// A context sharing objects with the render thread's ([`Egl::share`]), for GL work of ours that
-/// mpv's context shouldn't see. [`Self::enter`] makes it current and [`Self::leave`] makes the
-/// render thread's current again; GL entry points are the same in both (EGL resolves them once
-/// for every context).
-#[cfg(not(windows))]
-pub struct SharedContext {
-    display: EGLDisplay,
-    main: EGLContext,
-    side: EGLContext,
-}
-
-#[cfg(not(windows))]
-impl SharedContext {
-    pub fn enter(&self) -> Result<(), String> {
-        self.make_current(self.side, "the readback's")
-    }
-
-    pub fn leave(&self) -> Result<(), String> {
-        self.make_current(self.main, "mpv's")
-    }
-
-    fn make_current(&self, context: EGLContext, which: &str) -> Result<(), String> {
-        // SAFETY: a live display and one of its live contexts, surfaceless as both were made.
-        if unsafe { eglMakeCurrent(self.display, ptr::null_mut(), ptr::null_mut(), context) } == 0 {
-            // SAFETY: a plain query.
-            return Err(format!("eglMakeCurrent couldn't switch to {which} GL context (error {:#x})", unsafe { eglGetError() }));
-        }
-        Ok(())
-    }
-}
-
-#[cfg(not(windows))]
-impl Drop for SharedContext {
-    fn drop(&mut self) {
-        // SAFETY: the context `Egl::share` made, destroyed once while its display lives; EGL
-        // defers it if it's still current.
-        unsafe { eglDestroyContext(self.display, self.side) };
     }
 }
 
@@ -434,20 +348,14 @@ pub struct Target {
 
 impl Target {
     pub fn new(gl: &Gl, size: [u32; 2]) -> Result<Self, String> {
-        Self::with_format(gl, size, GL_RGBA8, GL_RGBA, GL_LINEAR)
-    }
-
-    /// A target of another format (`internal`, with `format` naming its channels), sampled with
-    /// `filter`.
-    pub fn with_format(gl: &Gl, size: [u32; 2], internal: i32, format: u32, filter: i32) -> Result<Self, String> {
         let (mut fbo, mut tex) = (0, 0);
         // SAFETY: GL calls on the current context with out-pointers to locals.
         unsafe {
             (gl.glGenTextures)(1, &mut tex);
             (gl.glBindTexture)(GL_TEXTURE_2D, tex);
-            (gl.glTexImage2D)(GL_TEXTURE_2D, 0, internal, size[0] as i32, size[1] as i32, 0, format, GL_UNSIGNED_BYTE, ptr::null());
-            (gl.glTexParameteri)(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filter);
-            (gl.glTexParameteri)(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filter);
+            (gl.glTexImage2D)(GL_TEXTURE_2D, 0, GL_RGBA8, size[0] as i32, size[1] as i32, 0, GL_RGBA, GL_UNSIGNED_BYTE, ptr::null());
+            (gl.glTexParameteri)(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+            (gl.glTexParameteri)(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
             (gl.glGenFramebuffers)(1, &mut fbo);
             (gl.glBindFramebuffer)(GL_FRAMEBUFFER, fbo);
             (gl.glFramebufferTexture2D)(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);

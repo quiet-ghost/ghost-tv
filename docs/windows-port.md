@@ -47,13 +47,13 @@ or `… copying frames through the CPU instead: <why>`):
   (`NativeSurface::push_shared`, with a shared release fence). The D3D11 device is made on the
   adapter Rune draws with (`adapter_luid`). The path starts once Rune has drawn a window with
   D3D12.
-- **Readback:** the same code as on Linux (`crates/mpv-surface/src/readback.rs`): a shader pass
-  packs the frame as NV12, `glReadPixels` copies it into a pixel buffer, and the bytes are
-  pushed once the GPU is done. If the WGL context can't do that (it needs GL 3.3) or the pass
-  fails its self-test, `glReadPixels` reads BGRA and waits, as before. Used when the extension
-  is missing, when GL and Rune are on different GPUs, when any step of the GPU path fails, or
-  when `MPV_SURFACE_READBACK` is set to anything but `0`. Frames read back are rendered at the
-  video's size inside the player, never larger.
+- **Readback:** the same code as on Linux (`crates/mpv-surface/src/readback.rs`):
+  `glReadPixels` copies the frame as BGRA into a pixel buffer, and the bytes are pushed once the
+  GPU is done. If the WGL context lacks pixel buffers or fences (GL 3.2), or a copy fails,
+  `glReadPixels` waits instead. Used when the extension is missing, when GL and Rune are on
+  different GPUs, when any step of the GPU path fails, or when `MPV_SURFACE_READBACK` is set to
+  anything but `0`. Frames read back are rendered at the video's size inside the player, never
+  larger.
 
 libmpv is `libmpv-2.dll`, loaded at run time from beside the executable, from
 `MPV_SURFACE_LIBMPV`, or from the path an embedder passes to `load_libmpv`. `PATH` is never

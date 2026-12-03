@@ -69,7 +69,7 @@ fn run(file: &str, want: u64, limit: Duration, hwdec: &str, size: [u32; 2]) -> R
     let pictures = if zero_copy {
         "pictures not checked on the GPU-only path".to_owned()
     } else {
-        format!("{} different pictures", Glance::check_moving(&glances).map_err(|e| format!("the picture is wrong: {e}"))?)
+        format!("the picture changed {} times", Glance::check_moving(&glances).map_err(|e| format!("the picture is wrong: {e}"))?)
     };
     Ok(format!(
         "{frames} frames in {:.1}s, video {:?}, hwdec '{}', {}, {pictures}",

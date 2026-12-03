@@ -169,7 +169,14 @@ jobs:
         if: ${{ !cancelled() }}
         env:
           GALLIUM_DRIVER: llvmpipe
-        run: target/debug/examples/play.exe 'av://lavfi:testsrc2=size=640x360:rate=30' --headless --secs 6
+        # Three tries: on a cold shader cache llvmpipe sometimes leaves mpv rendering black for a
+        # whole run, whatever the player does ("Black playback on llvmpipe", docs/development.md).
+        run: |
+          for try in 1 2 3; do
+            target/debug/examples/play.exe 'av://lavfi:testsrc2=size=640x360:rate=30' --headless --secs 6 && exit 0
+            echo "::warning::try $try of 3 failed"
+          done
+          exit 1
       # A live stream reaches mpv through a pipe (Twitch's Streamlink relay): `fdclose://` with a
       # descriptor of libmpv's C runtime wrapping the pipe's handle. The clip is raw Y4M, written
       # here because the runner has no ffmpeg.
@@ -189,7 +196,12 @@ jobs:
               fs.writeSync(out, "FRAME\n");
               fs.writeSync(out, frame);
             }' "$RUNNER_TEMP/clip.y4m"
-          target/debug/examples/play.exe "$RUNNER_TEMP/clip.y4m" --pipe --headless --secs 6
+          # Three tries, as above.
+          for try in 1 2 3; do
+            target/debug/examples/play.exe "$RUNNER_TEMP/clip.y4m" --pipe --headless --secs 6 && exit 0
+            echo "::warning::try $try of 3 failed"
+          done
+          exit 1
       # Every error in the workspace at once (--keep-going), then each Linux-only crate on its own.
       - name: Whole workspace build (expected to fail until DEV-806)
         id: workspace
