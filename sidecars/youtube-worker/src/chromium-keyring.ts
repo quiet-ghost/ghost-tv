@@ -35,12 +35,12 @@ function secretTool(command: string, args: string[]): Effect.Effect<KeyringAnswe
   });
 }
 
-/** The keyring through `command` (`secret-tool`, or a stand-in in tests). */
-function keyringWith(command: string) {
+/** The keyring through `command` (`secret-tool`, or a stand-in in tests), `prefix` before its arguments. */
+function keyringWith(command: string, prefix: readonly string[]) {
   return Keyring.of({
     lookup: Effect.fn("Keyring.lookup")(function* (application: string) {
-      const v2 = yield* secretTool(command, ["lookup", "xdg:schema", "chrome_libsecret_os_crypt_password_v2", "application", application]);
-      return v2.kind === "absent" ? yield* secretTool(command, ["lookup", "application", application]) : v2;
+      const v2 = yield* secretTool(command, [...prefix, "lookup", "xdg:schema", "chrome_libsecret_os_crypt_password_v2", "application", application]);
+      return v2.kind === "absent" ? yield* secretTool(command, [...prefix, "lookup", "application", application]) : v2;
     }),
   });
 }
@@ -53,11 +53,14 @@ export class Keyring extends Context.Service<Keyring, {
    */
   readonly lookup: (application: string) => Effect.Effect<KeyringAnswer>;
 }>()("ghost-tv/worker/Keyring") {
-  static readonly layer = Layer.sync(Keyring, () => keyringWith("secret-tool"));
+  static readonly layer = Layer.sync(Keyring, () => keyringWith("secret-tool", []));
 
-  /** Lookups through another `secret-tool`-compatible command. */
-  static layerWith(command: string): Layer.Layer<Keyring> {
-    return Layer.sync(Keyring, () => keyringWith(command));
+  /**
+   * Lookups through another `secret-tool`-compatible command, `prefix` before its arguments (tests
+   * run a Node script as `node <script> lookup …`, which works on every platform).
+   */
+  static layerWith(command: string, prefix: readonly string[] = []): Layer.Layer<Keyring> {
+    return Layer.sync(Keyring, () => keyringWith(command, prefix));
   }
 }
 

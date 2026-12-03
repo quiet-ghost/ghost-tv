@@ -1,3 +1,5 @@
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, expect, it } from "@effect/vitest";
 import type * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
@@ -59,7 +61,7 @@ describe("the JSON-lines loop", () => {
       .pipe(Effect.provide(requests)));
     const next = Effect.map(Queue.take(output), (line) => JSON.parse(line));
 
-    yield* Queue.offer(input, JSON.stringify({ id: "1", method: "browser_import", engine: "chromium", profile_dir: "/home/u/.config/chromium/Default", keyring: ["chromium"], site: "youtube" }));
+    yield* Queue.offer(input, JSON.stringify({ id: "1", method: "browser_import", engine: "chromium", profile_dir: join(tmpdir(), "u", "chromium", "Default"), keyring: ["chromium"], site: "youtube" }));
     expect(yield* next).toEqual({ id: "1", ok: true, result: { kind: "keyring_prompt" } });
     yield* Queue.offer(input, JSON.stringify({ id: "2", method: "section", section: "home" }));
     expect(yield* next).toMatchObject({ id: "2", ok: true, result: { kind: "video_page" } });
@@ -82,7 +84,7 @@ describe("the JSON-lines loop", () => {
       Effect.as(Effect.sleep("5 seconds"), { id: request.id, ok: true, result: { kind: "browser_session", cookie: null } }) }));
     const written: string[] = [];
     const loop = yield* Effect.forkChild(WorkerLoop.run(
-      Stream.make(JSON.stringify({ id: "1", method: "browser_import", engine: "firefox", profile_dir: "/home/u/.mozilla/firefox/x", keyring: [], site: "twitch" })),
+      Stream.make(JSON.stringify({ id: "1", method: "browser_import", engine: "firefox", profile_dir: join(tmpdir(), "u", "firefox", "x"), keyring: [], site: "twitch" })),
       (line) => Effect.sync(() => { written.push(line); }),
     ).pipe(Effect.provide(requests)));
     yield* TestClock.adjust("5 seconds");

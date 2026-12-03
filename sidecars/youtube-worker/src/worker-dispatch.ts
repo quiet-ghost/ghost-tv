@@ -2,7 +2,7 @@ import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Result from "effect/Result";
-import { BrowserSessions, importFailureMessage } from "./browser-session.js";
+import { BrowserSessions, cookieKeyProblem, importFailureMessage } from "./browser-session.js";
 import { BrowserUnreadable, ProviderUnavailable, type WorkerFailure } from "./worker-errors.js";
 import type { InterimResult, WorkerRequest, WorkerResponse } from "./worker-protocol.js";
 import { CatalogReply, YouTubeCatalog } from "./youtube-catalog.js";
@@ -24,8 +24,17 @@ export class WorkerRequests extends Context.Service<WorkerRequests, {
 
     const handle = Effect.fnUntraced(function* (request: DispatchedRequest, interim: (result: InterimResult) => Effect.Effect<void>) {
       if (request.method === "browser_session") {
-        const cookie = yield* browsers.signInSession(request.profile_dir, request.site).pipe(
-          Effect.catchTag("CookieDatabaseUnreadable", () => Effect.fail(signInUnreadable())),
+        const cookie = yield* browsers.signInSession(request.profile_dir, request.site, request.cookie_key).pipe(
+          Effect.catchTags({
+            AppBoundEncryption: () => Effect.fail(new ProviderUnavailable({ message: SIGN_IN_APP_BOUND })),
+            CookieKeyUnavailable: ({ reason }) => Effect.fail(new ProviderUnavailable({
+              message: `The sign-in browser's cookie key couldn't be read (${cookieKeyProblem(reason)}). Close the sign-in window and try again.`,
+            })),
+            CookiesUndecryptable: () => Effect.fail(signInUnreadable()),
+            CookieDatabaseUnreadable: () => Effect.fail(signInUnreadable()),
+            CookieDatabaseLocked: () => Effect.fail(signInUnreadable()),
+            CookieDatabaseDenied: () => Effect.fail(signInUnreadable()),
+          }),
           Effect.catchDefect(() => Effect.fail(signInUnreadable())),
           Effect.result,
         );
@@ -33,13 +42,18 @@ export class WorkerRequests extends Context.Service<WorkerRequests, {
       }
       if (request.method === "browser_import") {
         const cookie = yield* browsers.importSession({ engine: request.engine, profileDir: request.profile_dir,
-          keyring: request.keyring, site: request.site }, interim({ kind: "keyring_prompt" })).pipe(
+          keyring: request.keyring, site: request.site, cookieKey: request.cookie_key }, interim({ kind: "keyring_prompt" })).pipe(
           Effect.catchTags({
             NoCookieDatabase: (failure) => Effect.fail(new BrowserUnreadable({ message: importFailureMessage(failure) })),
             KeyringUnavailable: (failure) => Effect.fail(new BrowserUnreadable({ message: importFailureMessage(failure) })),
             KeyringTimedOut: (failure) => Effect.fail(new BrowserUnreadable({ message: importFailureMessage(failure) })),
             NoSecretTool: (failure) => Effect.fail(new BrowserUnreadable({ message: importFailureMessage(failure) })),
             UnsupportedEncryption: (failure) => Effect.fail(new BrowserUnreadable({ message: importFailureMessage(failure) })),
+            AppBoundEncryption: (failure) => Effect.fail(new BrowserUnreadable({ message: importFailureMessage(failure) })),
+            CookieKeyUnavailable: (failure) => Effect.fail(new BrowserUnreadable({ message: importFailureMessage(failure) })),
+            CookiesUndecryptable: (failure) => Effect.fail(new BrowserUnreadable({ message: importFailureMessage(failure) })),
+            CookieDatabaseLocked: (failure) => Effect.fail(new BrowserUnreadable({ message: importFailureMessage(failure) })),
+            CookieDatabaseDenied: (failure) => Effect.fail(new BrowserUnreadable({ message: importFailureMessage(failure) })),
             // SQLite and file errors can name paths and rows: only a fixed message leaves.
             CookieDatabaseUnreadable: () => Effect.fail(databaseUnreadable()),
           }),
@@ -58,6 +72,10 @@ export class WorkerRequests extends Context.Service<WorkerRequests, {
 function reply(id: string, cookie: Result.Result<string | null, WorkerFailure>): WorkerResponse {
   return CatalogReply.toResponse(id, { outcome: Result.map(cookie, (session) => ({ kind: "browser_session", cookie: session })) });
 }
+
+/** The sign-in window's browser uses app-bound encryption, so its sign-in can't be seen. */
+export const SIGN_IN_APP_BOUND = "The sign-in browser protects its cookies from other apps (app-bound encryption), so ghost-tv can't see that you signed in. "
+  + "Close the sign-in window, set GHOST_TV_BROWSER to another Chromium-based browser (Edge, Brave, Vivaldi or Chromium) and sign in again.";
 
 function signInUnreadable(): ProviderUnavailable {
   return new ProviderUnavailable({

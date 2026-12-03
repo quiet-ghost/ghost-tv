@@ -23,8 +23,8 @@ required checks in branch protection yet. They become required before the Window
 | ghost-update | yes | unit and loopback tests (the folder swap's logic; real-machine checks in docs/releasing.md) | — | DEV-837 |
 | ghost-sys | yes | pass (Job Objects, stopping a helper, folders, tool lookup) | — (below) | DEV-832 |
 | mpv-surface | yes | unit tests pass (with the pipe's C runtime descriptors); a test pattern and a piped clip play headless (below) | the GPU-only path needs a GPU, so CI runs only the readback path | DEV-829 (libmpv DLL: DEV-840) |
-| browser-signin | yes (check) | not run | its own code: Linux keyring (v10/v11 cookies), `HOME`/`XDG_CONFIG_HOME` profile discovery, the sign-in profile in `XDG_RUNTIME_DIR` (the temp folder on Windows) | DEV-830 |
-| twitch-core | yes (check) | not run | needs browser-signin's Windows cookie import | DEV-830 |
+| browser-signin | yes | unit tests, and a DPAPI round trip (`CryptProtectData`, then the import's `CryptUnprotectData`) | — (cookie import on Windows: below; not yet tried against a real browser profile). The sign-in profile is in the temp folder (`XDG_RUNTIME_DIR` on Linux) | DEV-830 |
+| twitch-core | yes | unit tests | — | DEV-830 |
 | ghost-player | yes | 6 pass | — (piped streams: below) | DEV-858 |
 | ghost-module-youtube | yes | pass | — (the worker's own `.exe`: DEV-834) | DEV-834 |
 | ghost-module-twitch | yes | pass | — | — |
@@ -32,8 +32,8 @@ required checks in branch protection yet. They become required before the Window
 
 Since 2026-12-03 the whole workspace builds and passes clippy for `x86_64-pc-windows-msvc`, and CI
 requires it, with the viewer build (`--no-default-features`). What is left is behaviour, not
-compile errors: browser cookie import (DEV-830), the worker's `.exe` (DEV-834) and the installer
-(DEV-836). None of this has run on a real Windows desktop yet:
+compile errors: the worker's `.exe` (DEV-834) and the installer (DEV-836). None of this has run on
+a real Windows desktop yet:
 CI builds, lints and runs the unit tests, and has no window, browser, yt-dlp or Streamlink.
 
 ## Processes, folders and the shell (DEV-832, DEV-833)
@@ -215,13 +215,47 @@ cargo run -p mpv-surface --example play -- <file> --pipe --libmpv target/libmpv-
 
 CI pipes a generated Y4M clip through it headless.
 
+## Browser sign-in import on Windows (DEV-830)
+
+"Import from <browser>" reads the same cookies as on Linux (youtube.com's session, twitch.tv's
+`auth-token`) from a profile of the person's own, once, when they pick it.
+
+- **Profiles:** Chromium-family browsers under `%LOCALAPPDATA%` (`Google/Chrome/User Data`,
+  `Microsoft/Edge/User Data`, `BraveSoftware/Brave-Browser/User Data`, `Vivaldi/User Data`,
+  `Chromium/User Data`, and the beta/dev channels the Linux side lists), Opera under
+  `%APPDATA%/Opera Software`, Firefox and its forks under `%APPDATA%` (`Mozilla/Firefox/profiles.ini`,
+  profiles in `Profiles/`). Helium's folder (`imput/Helium`) is assumed, not checked.
+- **Chromium's key:** `Local State`'s `os_crypt.encrypted_key`, unwrapped by the app with DPAPI for
+  the signed-in user (`browser_signin::cookie_key_field`, no UI, no elevation). The app sends the
+  key to the worker in the request (`cookie_key`, private pipe only); the worker decrypts `v10`
+  values with AES-256-GCM. On Linux there is no `cookie_key` and the keyring path is unchanged.
+- **App-bound encryption (`v20`, Chrome 127+):** never read. If any of the site's cookies is `v20`
+  the import fails with "This browser protects its cookies from other apps (app-bound
+  encryption), so ghost-tv can't read them and nothing was imported. Sign in in a new window
+  instead." Edge, Brave and the others are read as long as they write `v10`.
+- **Locked database:** Chromium on Windows holds its cookie database locked while it runs (the copy
+  fails with `EBUSY`), so an import from an open browser fails with a message asking to close it
+  first. The sign-in window is read again once it closes. Access errors (`EPERM`, `EACCES`) are
+  reported as such, not as a running browser.
+- **Wrong key:** a `v10` value that fails its GCM check fails the import ("couldn't be decrypted
+  with this profile's key"), rather than reading as signed out. A key DPAPI won't unwrap (another
+  account's profile) gets its own message.
+- **Sign-in window:** the browser is found through `GHOST_TV_BROWSER`, the registry's App Paths and
+  the usual install folders, preferring Helium, Chromium, Brave, Vivaldi and Edge over Chrome
+  (Chrome's app-bound cookies can't be read).
+
+Not yet tried on a real Windows profile: everything above is covered by unit tests on synthetic
+databases and a DPAPI round trip in CI. To check on a Windows PC: import from Edge with Edge
+closed (works), with Edge open (the "close the browser" message), from Chrome 127+ (the app-bound
+message), from Firefox (works), and sign in with the window (Edge is picked when Chrome is also
+installed).
+
 ## Scripts and sidecars
 
 | Part | On Windows | Blocker | Issue |
 | --- | --- | --- | --- |
 | YouTube worker: typecheck, lint, build | pass | — | — |
-| YouTube worker tests, without the Linux keyring's | pass (18 files, 100 tests) | — | — |
-| YouTube worker: `chromium-keyring.test.ts`, `browser-session.test.ts` | 3 of 20 fail | Tests fake `secret-tool` with a shell script. The worker protocol's `AbsolutePath` requires a leading `/`, so a `C:\…` profile folder is refused as an invalid request | DEV-830 |
+| YouTube worker tests | required (all files; the `secret-tool` stand-in is a Node script, and profile folders may be `C:\…` or UNC) | — | DEV-830 |
 | Guardrails (`npm run guardrails`) | pass | — | — |
 | Stream sidecars: lint, format, typecheck, contract | pass | — | — |
 | Stream sidecars: `bun test` | 562 pass, 10 fail | Host service tests assume POSIX file modes (0600) and paths, and SQLite files are still locked (`EBUSY`) at cleanup | DEV-845 |
