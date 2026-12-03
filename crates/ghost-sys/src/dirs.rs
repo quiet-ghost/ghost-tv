@@ -145,6 +145,7 @@ mod tests {
         KINDS.map(|kind| env.dir(layout, kind))
     }
 
+    #[cfg(unix)]
     fn paths<const N: usize>(paths: [&str; N]) -> [PathBuf; N] {
         paths.map(PathBuf::from)
     }
