@@ -11,6 +11,7 @@ browser-signin = { path = "../../crates/browser-signin" }
 ghost-images = { path = "../../crates/ghost-images" }
 ghost-kernel = { path = "../../crates/ghost-kernel" }
 ghost-player = { path = "../../crates/ghost-player" }
+ghost-sys = { path = "../../crates/ghost-sys" }
 ghost-ui = { path = "../../crates/ghost-ui" }
 media-core = { path = "../../crates/media-core" }
 media-ui = { path = "../../crates/media-ui" }

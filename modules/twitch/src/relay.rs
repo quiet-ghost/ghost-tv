@@ -5,6 +5,7 @@
 //! qualities, waiting for the channel to go live), which the watch page shows.
 
 use ghost_player::{Opened, Pipe, PlayError, Source};
+use ghost_sys::tools::Tool;
 use media_core::{Platform, Video};
 use rune::Waker;
 use std::io::{BufRead, BufReader};
@@ -42,12 +43,15 @@ const FLAGS: &[&str] = &[
     "1",
 ];
 
-/// Streamlink: `GHOST_TV_STREAMLINK`, then PATH (the system package).
+/// Streamlink: `GHOST_TV_STREAMLINK`, then the managed and shipped copies, then PATH
+/// (`ghost_sys::tools`).
 pub fn streamlink() -> Option<PathBuf> {
-    std::env::var_os("GHOST_TV_STREAMLINK").map(PathBuf::from).or_else(|| {
-        let path = std::env::var_os("PATH")?;
-        std::env::split_paths(&path).map(|d| d.join("streamlink")).find(|p| p.is_file())
-    })
+    Tool::Streamlink.find()
+}
+
+/// What to say when [`streamlink`] finds none.
+pub fn missing() -> String {
+    format!("Streamlink isn't installed, so Twitch streams can't play. {}", Tool::Streamlink.how_to_get())
 }
 
 /// Streamlink's arguments for `login`'s live stream. `cap` limits the height (`best` among the
@@ -136,7 +140,7 @@ pub fn heights(names: &[String]) -> Vec<u32> {
     hs
 }
 
-/// This run's Streamlink config: an owner-only file in `$XDG_RUNTIME_DIR`, deleted once Streamlink
+/// This run's Streamlink config: an owner-only file in `ghost_sys::dirs::run`, deleted once Streamlink
 /// has read it (its first log line) or when the run ends. Passing `--config` keeps the person's
 /// general Streamlink config (player options) out of this app's runs; their Twitch plugin config
 /// (`config.twitch`) still applies, which is where Streamlink users keep their account header.
@@ -148,12 +152,10 @@ struct RunConfig {
 impl RunConfig {
     fn write(lines: &[String]) -> std::io::Result<Self> {
         use std::io::Write;
-        use std::os::unix::fs::OpenOptionsExt;
         use std::sync::atomic::{AtomicU64, Ordering};
         static NEXT: AtomicU64 = AtomicU64::new(0);
-        let dir = std::env::var_os("XDG_RUNTIME_DIR").map_or_else(std::env::temp_dir, PathBuf::from);
-        let path = dir.join(format!("ghost-tv-streamlink-{}-{}.conf", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
-        let mut file = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path)?;
+        let path = ghost_sys::dirs::run().join(format!("ghost-tv-streamlink-{}-{}.conf", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+        let mut file = ghost_sys::create_private_file(&path)?;
         let config = Self { path };
         file.write_all(b"# ghost-tv: this run's options\n")?;
         for line in lines {
@@ -166,9 +168,8 @@ impl RunConfig {
 
 /// An empty, owner-only folder for Streamlink's `XDG_CONFIG_HOME`, so it loads no plugin config.
 fn empty_config_home() -> std::io::Result<PathBuf> {
-    use std::os::unix::fs::DirBuilderExt;
-    let dir = std::env::var_os("XDG_RUNTIME_DIR").map_or_else(std::env::temp_dir, PathBuf::from).join("ghost-tv-streamlink-home");
-    match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
+    let dir = ghost_sys::dirs::run().join("ghost-tv-streamlink-home");
+    match ghost_sys::create_private_dir(&dir) {
         Ok(()) => Ok(dir),
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && dir.is_dir() => Ok(dir),
         Err(e) => Err(e),
@@ -203,23 +204,24 @@ impl Relay {
         let (reader, writer) = std::io::pipe().map_err(|e| format!("Couldn't open a pipe for the stream ({e})."))?;
         let mut cmd = Command::new(streamlink);
         // If ghost-tv dies without dropping the relay (a crash, SIGKILL), the kernel kills
-        // Streamlink too (SIGKILL: it catches SIGTERM and has been seen hanging in its shutdown).
+        // Streamlink too (SIGKILL: it catches SIGTERM and has been seen hanging in its shutdown;
+        // on Windows `spawn_helper`'s job does it).
         // One waiting for an offline channel never writes, so it never gets EPIPE and would
         // otherwise run forever.
         ghost_sys::end_with_parent(&mut cmd);
         // With ghost-tv's own Twitch session, the person's `config.twitch` must not add a second
         // Authorization header (Streamlink would send both). Streamlink finds plugin configs under
         // `$XDG_CONFIG_HOME/streamlink/`, so this run looks in an empty folder instead.
-        if config_lines.iter().any(|l| l.starts_with("twitch-api-header=")) {
+        // shortcut: not on Windows, where Streamlink reads `%APPDATA%\streamlink\` and pointing
+        // APPDATA elsewhere would also hide a Python user install from it. Someone with their own
+        // header in `config.twitch` there sends two; do it once Streamlink can be told to skip
+        // plugin configs.
+        if cfg!(unix) && config_lines.iter().any(|l| l.starts_with("twitch-api-header=")) {
             let empty = empty_config_home().map_err(|e| format!("Couldn't prepare Streamlink's options ({e})."))?;
             cmd.env("XDG_CONFIG_HOME", empty);
         }
-        let mut child = cmd
-            .args(args(login, cap, &config.path, browser.as_deref()))
-            .stdin(Stdio::null())
-            .stdout(writer)
-            .stderr(Stdio::piped())
-            .spawn()
+        cmd.args(args(login, cap, &config.path, browser.as_deref())).stdin(Stdio::null()).stdout(writer).stderr(Stdio::piped());
+        let mut child = ghost_sys::spawn_helper(&mut cmd)
             .map_err(|e| format!("Couldn't run Streamlink ({}): {e}", streamlink.display()))?;
         let stderr = child.stderr.take();
         let (tx, events) = mpsc::channel();

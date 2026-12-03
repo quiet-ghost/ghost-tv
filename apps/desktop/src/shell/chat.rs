@@ -8,8 +8,7 @@ use std::process::{Command, Stdio};
 
 /// Chatterino, when it's on the PATH.
 pub fn chatterino() -> Option<PathBuf> {
-    let path = std::env::var_os("PATH")?;
-    std::env::split_paths(&path).map(|d| d.join("chatterino")).find(|p| p.is_file())
+    ghost_sys::tools::on_path("chatterino")
 }
 
 /// Opens `login`'s chat: in Chatterino, else Twitch's popout chat in the browser. A Chatterino

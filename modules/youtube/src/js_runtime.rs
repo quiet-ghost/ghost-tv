@@ -5,17 +5,16 @@
 //!
 //! The choice, first found wins:
 //! 1. `deno` on PATH: the fastest on the fallback (about 2–3.5 s against 5.5–6.7 s).
-//! 2. QuickJS-NG (`qjs`): `GHOST_TV_QJS` (development), then the copy the package ships (the
-//!    Windows install's `tools\qjs.exe` next to the exe; the AppImage's
-//!    `usr/lib/ghost-tv/tools/qjs`), then `qjs` on PATH.
+//! 2. QuickJS-NG (`qjs`): `GHOST_TV_QJS` (development), then the managed copy, then the one the
+//!    package ships (the Windows install's `tools\qjs.exe` next to the exe; the AppImage's
+//!    `usr/lib/ghost-tv/tools/qjs`), then `qjs` on PATH (`ghost_sys::tools`).
 //! 3. None: the fast path still works; videos that need the fallback fail to resolve.
 
-use std::env::consts::EXE_SUFFIX;
-use std::ffi::OsString;
+use ghost_sys::tools::{Probe, Tool};
 use std::path::{Path, PathBuf};
 
 /// Overrides where QuickJS-NG's `qjs` is (development; `scripts/dev` sets it).
-pub const QJS_ENV: &str = "GHOST_TV_QJS";
+pub const QJS_ENV: &str = Tool::Qjs.env();
 
 /// The runtime passed to yt-dlp, or why there's none.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -26,38 +25,27 @@ pub enum JsRuntime {
     Missing { ignored_override: Option<PathBuf> },
 }
 
-/// What [`JsRuntime::choose`] looks at, so tests can supply it.
-struct Probe {
-    /// `PATH`'s directories.
-    path: Option<OsString>,
-    /// `GHOST_TV_QJS`.
-    qjs_override: Option<PathBuf>,
-    /// The directory the running executable is in.
-    exe_dir: Option<PathBuf>,
-}
-
 impl JsRuntime {
     /// Looks at this process's PATH, `GHOST_TV_QJS` and install location.
     pub fn find() -> JsRuntime {
-        let exe_dir = std::env::current_exe().ok().and_then(|exe| exe.parent().map(Path::to_path_buf));
-        let probe = Probe { path: std::env::var_os("PATH"), qjs_override: std::env::var_os(QJS_ENV).map(PathBuf::from), exe_dir };
-        Self::choose(&probe, Path::is_file)
+        Self::choose(&Probe::of_process(Tool::Qjs), Path::is_file)
     }
 
+    /// `probe` is QuickJS-NG's. Unlike the other tools, an override that names no file is
+    /// passed over (and reported), so a stale variable doesn't cost the runtime.
     fn choose(probe: &Probe, is_file: impl Fn(&Path) -> bool) -> JsRuntime {
-        let on_path = |name: &str| -> Option<PathBuf> {
-            let file = format!("{name}{EXE_SUFFIX}");
-            std::env::split_paths(probe.path.as_ref()?).map(|dir| dir.join(&file)).find(|p| is_file(p))
-        };
-        if let Some(deno) = on_path("deno") {
+        if let Some(deno) = probe.on_path("deno", &is_file) {
             return JsRuntime::Deno(deno);
         }
-        let qjs = format!("qjs{EXE_SUFFIX}");
-        let bundled = probe.exe_dir.iter().flat_map(|dir| [dir.join("tools").join(&qjs), dir.join("../lib/ghost-tv/tools").join(&qjs)]);
-        let found = probe.qjs_override.iter().cloned().chain(bundled).find(|p| is_file(p)).or_else(|| on_path("qjs"));
+        let found = probe
+            .overridden
+            .clone()
+            .filter(|p| is_file(p))
+            .or_else(|| probe.installed(Tool::Qjs, &is_file))
+            .or_else(|| probe.on_path(Tool::Qjs.name(), &is_file));
         match found {
             Some(qjs) => JsRuntime::QuickJs(qjs),
-            None => JsRuntime::Missing { ignored_override: probe.qjs_override.clone() },
+            None => JsRuntime::Missing { ignored_override: probe.overridden.clone() },
         }
     }
 
@@ -92,6 +80,7 @@ impl JsRuntime {
 mod tests {
     use super::*;
     use std::collections::HashSet;
+    use std::env::consts::EXE_SUFFIX;
 
     /// `p` with the platform's executable suffix (`.exe` on Windows).
     fn exe(p: &str) -> PathBuf {
@@ -100,9 +89,11 @@ mod tests {
 
     fn probe(qjs_override: Option<&str>) -> Probe {
         Probe {
-            path: Some(std::env::join_paths(["/usr/bin", "/opt/deno"]).unwrap()),
-            qjs_override: qjs_override.map(PathBuf::from),
+            overridden: qjs_override.map(PathBuf::from),
+            managed: Some(PathBuf::from("/data/tools")),
             exe_dir: Some(PathBuf::from("/app/bin")),
+            path: Some(std::env::join_paths(["/usr/bin", "/opt/deno"]).unwrap()),
+            suffix: EXE_SUFFIX,
         }
     }
 
@@ -130,6 +121,8 @@ mod tests {
 
     #[test]
     fn without_deno_or_override_the_bundled_qjs_then_path() {
+        let managed = choose(&probe(None), &[exe("/data/tools/qjs"), exe("/app/bin/tools/qjs")]);
+        assert_eq!(managed, JsRuntime::QuickJs(exe("/data/tools/qjs")), "an updated copy wins over the shipped one");
         let windows_install = choose(&probe(None), &[exe("/app/bin/tools/qjs"), exe("/usr/bin/qjs")]);
         assert_eq!(windows_install, JsRuntime::QuickJs(exe("/app/bin/tools/qjs")));
         let appimage = choose(&probe(None), &[exe("/app/bin/../lib/ghost-tv/tools/qjs"), exe("/usr/bin/qjs")]);

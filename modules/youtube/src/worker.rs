@@ -59,11 +59,9 @@ impl Worker {
         if !script.exists() {
             return Err(missing(&script));
         }
-        let mut child = (reports.node)(&script)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
-            .spawn()
+        let mut node = (reports.node)(&script);
+        node.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit());
+        let mut child = ghost_sys::spawn_helper(&mut node)
             .map_err(|e| format!("Couldn't start Node.js for the YouTube worker ({e}). Install Node 22.18 or newer."))?;
         let stdin = child.stdin.take().ok_or("the worker has no stdin")?;
         let stdout = child.stdout.take().ok_or("the worker has no stdout")?;
