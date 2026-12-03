@@ -153,7 +153,13 @@ jobs:
           if ldd target/debug/examples/headless | grep -E 'libmpv|libav' | grep -v "$RUNTIME"; then
             echo "::error::the example loaded libmpv or FFmpeg from outside the package"; exit 1
           fi
-          target/debug/examples/headless "$RUNNER_TEMP/clip.mkv" --frames 30 --hwdec auto-safe
+          # Three tries: on a cold shader cache llvmpipe sometimes leaves mpv rendering black for a
+          # whole run, whatever the player does ("Black playback on llvmpipe", docs/development.md).
+          for try in 1 2 3; do
+            target/debug/examples/headless "$RUNNER_TEMP/clip.mkv" --frames 30 --hwdec auto-safe && exit 0
+            echo "::warning::try $try of 3 failed"
+          done
+          exit 1
       - name: Summary
         if: ${{ !cancelled() }}
         run: python3 -I scripts/runtime/smoke/summary.py .runtime/out/*.manifest.json >> "$GITHUB_STEP_SUMMARY"

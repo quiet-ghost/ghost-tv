@@ -1,6 +1,6 @@
 //! A desktop-GL context nobody sees for libmpv's render API (surfaceless EGL; on Windows a hidden
 //! WGL one, `crate::win::wgl`), and the few GL calls the render thread makes itself (an FBO to
-//! render into and a readback).
+//! render into and a readback; `crate::readback` adds a pixel buffer and a fence).
 
 #[cfg(not(windows))]
 use crate::ffi::*;
@@ -31,6 +31,13 @@ pub const GL_PACK_ALIGNMENT: u32 = 0x0D05;
 pub const GL_TEXTURE_MIN_FILTER: u32 = 0x2801;
 pub const GL_TEXTURE_MAG_FILTER: u32 = 0x2800;
 pub const GL_LINEAR: i32 = 0x2601;
+pub const GL_READ_FRAMEBUFFER: u32 = 0x8CA8;
+pub const GL_PIXEL_PACK_BUFFER: u32 = 0x88EB;
+pub const GL_STREAM_READ: u32 = 0x88E1;
+pub const GL_MAP_READ_BIT: u32 = 0x0001;
+pub const GL_SYNC_GPU_COMMANDS_COMPLETE: u32 = 0x9117;
+pub const GL_ALREADY_SIGNALED: u32 = 0x911A;
+pub const GL_CONDITION_SATISFIED: u32 = 0x911C;
 
 macro_rules! gl_fns {
     ($table:ident { $($name:ident : fn($($arg:ty),*) $(-> $ret:ty)?;)* }) => {
@@ -73,6 +80,20 @@ gl_fns! { Gl {
     glViewport: fn(i32, i32, i32, i32);
     glClearColor: fn(f32, f32, f32, f32);
     glClear: fn(u32);
+} }
+
+// What `crate::readback` needs past the table above: a pixel buffer and a fence (GL 3.2). Loaded
+// apart, so a context without them still plays through the plain readback.
+gl_fns! { GlBuffer {
+    glGenBuffers: fn(i32, *mut u32);
+    glBindBuffer: fn(u32, u32);
+    glBufferData: fn(u32, isize, *const c_void, u32);
+    glMapBufferRange: fn(u32, isize, isize, u32) -> *mut c_void;
+    glUnmapBuffer: fn(u32) -> u8;
+    glDeleteBuffers: fn(i32, *const u32);
+    glFenceSync: fn(u32, u32) -> *const c_void;
+    glClientWaitSync: fn(*const c_void, u32, u64) -> u32;
+    glDeleteSync: fn(*const c_void);
 } }
 
 impl Gl {
