@@ -1,11 +1,12 @@
-//! The YouTube.js worker process: one Node child speaking JSON lines on stdin/stdout. Replies
-//! come back on a reader thread and wake the window; the UI thread only writes small requests.
+//! The YouTube.js worker process: one child (Node and the bundle, or the compiled worker on
+//! Windows) speaking JSON lines on stdin/stdout. Replies come back on a reader thread and wake the
+//! window; the UI thread only writes small requests.
 
 use crate::Reports;
 use crate::protocol::{Envelope, Request, SessionUpdate, WorkerError, WorkerResult};
 use rune::Waker;
 use std::io::{BufRead, BufReader, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
@@ -25,44 +26,98 @@ pub struct Worker {
     closing: Arc<AtomicBool>,
 }
 
-/// `GHOST_TV_WORKER` (the AppImage's `AppRun` sets it), else a debug build's source tree
-/// (`sidecars/youtube-worker/dist/main.js`, built with `npm run build`), else where the package
-/// puts it. A release build never names the build machine's source tree.
-fn script() -> PathBuf {
-    #[cfg(debug_assertions)]
-    let default = PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../../sidecars/youtube-worker/dist/main.js"));
-    #[cfg(not(debug_assertions))]
-    let default = bundled(&std::env::current_exe().unwrap_or_default());
-    std::env::var_os("GHOST_TV_WORKER").map_or(default, PathBuf::from)
+/// The compiled worker's file name (`npm run build:exe`), beside `ghost-tv.exe` in a Windows install.
+pub const COMPILED_NAME: &str = "ghost-tv-youtube-worker.exe";
+
+/// What runs the YouTube worker.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WorkerProgram {
+    /// The bundle's `main.js` (`npm run build`), run with Node.
+    Script(PathBuf),
+    /// The worker compiled with Bun's runtime (`npm run build:exe`), run as it is.
+    Compiled(PathBuf),
 }
 
-/// The worker in the AppImage's layout: `usr/lib/ghost-tv/youtube-worker/` beside `usr/bin/`.
-/// shortcut: Linux's layout only; the Windows package sets `GHOST_TV_WORKER` or adds its own.
+impl WorkerProgram {
+    pub fn path(&self) -> &Path {
+        match self {
+            Self::Script(path) | Self::Compiled(path) => path,
+        }
+    }
+
+    /// What `GHOST_TV_WORKER` names: a `.js` or `.mjs` file is a script, anything else compiled.
+    fn named(path: PathBuf) -> Self {
+        let script = path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("js") || ext.eq_ignore_ascii_case("mjs"));
+        if script { Self::Script(path) } else { Self::Compiled(path) }
+    }
+}
+
+/// Where the worker may be, in order; the first that exists runs, and a missing worker is
+/// reported as the first. `GHOST_TV_WORKER` (the AppImage's `AppRun` sets it), else a debug
+/// build's source tree (`sidecars/youtube-worker/dist/main.js`, built with `npm run build`), else
+/// where the package puts it. A release build never names the build machine's source tree.
+fn candidates() -> Vec<WorkerProgram> {
+    if let Some(path) = std::env::var_os("GHOST_TV_WORKER") {
+        return vec![WorkerProgram::named(PathBuf::from(path))];
+    }
+    #[cfg(debug_assertions)]
+    let found = vec![WorkerProgram::Script(PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../../sidecars/youtube-worker/dist/main.js")))];
+    #[cfg(not(debug_assertions))]
+    let found = installed(&std::env::current_exe().unwrap_or_default(), cfg!(windows));
+    found
+}
+
+/// A release build's worker: on Windows the compiled one beside the app, then the AppImage's
+/// layout, `usr/lib/ghost-tv/youtube-worker/dist/main.js` beside `usr/bin/`.
 #[cfg(any(test, not(debug_assertions)))]
-fn bundled(exe: &std::path::Path) -> PathBuf {
-    let root = exe.parent().and_then(std::path::Path::parent).unwrap_or(std::path::Path::new(""));
-    root.join("lib").join("ghost-tv").join("youtube-worker").join("dist").join("main.js")
+fn installed(exe: &Path, windows: bool) -> Vec<WorkerProgram> {
+    let root = exe.parent().and_then(Path::parent).unwrap_or(Path::new(""));
+    let bundle = root.join("lib").join("ghost-tv").join("youtube-worker").join("dist").join("main.js");
+    let compiled = windows.then(|| WorkerProgram::Compiled(exe.with_file_name(COMPILED_NAME)));
+    compiled.into_iter().chain([WorkerProgram::Script(bundle)]).collect()
 }
 
 /// What to do about a missing worker: build it (development), or reinstall (a package).
-fn missing(script: &std::path::Path) -> String {
+fn missing(program: &WorkerProgram) -> String {
+    let path = program.path().display();
     if cfg!(debug_assertions) {
-        format!("The YouTube worker isn't built ({} is missing). Run `npm ci && npm run build` in the project folder.", script.display())
+        let build = match program {
+            WorkerProgram::Script(_) => "npm ci && npm run build",
+            WorkerProgram::Compiled(_) => "npm ci && npm run build:exe",
+        };
+        format!("The YouTube worker isn't built ({path} is missing). Run `{build}` in the project folder.")
     } else {
-        format!("The YouTube worker is missing from this install ({}), so YouTube can't load. Reinstall ghost-tv.", script.display())
+        format!("The YouTube worker is missing from this install ({path}), so YouTube can't load; the rest of the app still works. Reinstall ghost-tv.")
+    }
+}
+
+/// Why the worker didn't start, and what to do.
+fn unstarted(program: &WorkerProgram, error: &std::io::Error) -> String {
+    match program {
+        WorkerProgram::Script(_) => format!("Couldn't start Node.js for the YouTube worker ({error}). Install Node 22.18 or newer."),
+        WorkerProgram::Compiled(path) => format!(
+            "Couldn't start the YouTube worker ({}: {error}), so YouTube can't load; the rest of the app still works. Reinstall ghost-tv.",
+            path.display()
+        ),
     }
 }
 
 impl Worker {
     pub fn spawn(waker: Waker, reports: Reports) -> Result<Self, String> {
-        let script = script();
-        if !script.exists() {
-            return Err(missing(&script));
+        let candidates = candidates();
+        let Some(program) = candidates.iter().find(|program| program.path().exists()) else {
+            return Err(candidates.first().map_or_else(|| "The YouTube worker couldn't be located. Reinstall ghost-tv.".to_owned(), missing));
+        };
+        let mut command = (reports.command)(program);
+        if let WorkerProgram::Compiled(path) = program
+            && let Some(folder) = path.parent()
+        {
+            // Its stack frames name sources relatively (src/…ts): Sentry's context lines must not
+            // find a file of that name wherever the app was started.
+            command.current_dir(folder);
         }
-        let mut node = (reports.node)(&script);
-        node.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit());
-        let mut child = ghost_sys::spawn_helper(&mut node)
-            .map_err(|e| format!("Couldn't start Node.js for the YouTube worker ({e}). Install Node 22.18 or newer."))?;
+        command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit());
+        let mut child = ghost_sys::spawn_helper(&mut command).map_err(|e| unstarted(program, &e))?;
         let stdin = child.stdin.take().ok_or("the worker has no stdin")?;
         let stdout = child.stdout.take().ok_or("the worker has no stdout")?;
         let (tx, replies) = mpsc::channel();
@@ -143,13 +198,43 @@ impl Drop for Worker {
 
 #[cfg(test)]
 mod tests {
+    use super::{COMPILED_NAME, WorkerProgram};
     use std::path::{Path, PathBuf};
 
     #[test]
     fn a_release_build_looks_for_the_worker_where_the_appimage_puts_it() {
         assert_eq!(
-            super::bundled(Path::new("/tmp/.mount_ghost/usr/bin/ghost-tv")),
-            PathBuf::from("/tmp/.mount_ghost/usr/lib/ghost-tv/youtube-worker/dist/main.js")
+            super::installed(Path::new("/tmp/.mount_ghost/usr/bin/ghost-tv"), false),
+            [WorkerProgram::Script(PathBuf::from("/tmp/.mount_ghost/usr/lib/ghost-tv/youtube-worker/dist/main.js"))]
         );
+    }
+
+    #[test]
+    fn a_windows_release_runs_the_compiled_worker_beside_the_app_first() {
+        let app = Path::new("install").join("ghost-tv.exe");
+        let found = super::installed(&app, true);
+        assert_eq!(found.first(), Some(&WorkerProgram::Compiled(Path::new("install").join(COMPILED_NAME))));
+        assert!(matches!(found.get(1), Some(WorkerProgram::Script(_))), "then Node and the bundle, as before: {found:?}");
+    }
+
+    #[test]
+    fn the_override_names_a_script_or_a_compiled_worker() {
+        for script in ["/w/dist/main.js", "/w/dist/main.MJS"] {
+            assert_eq!(WorkerProgram::named(PathBuf::from(script)), WorkerProgram::Script(PathBuf::from(script)));
+        }
+        for compiled in ["C:/w/ghost-tv-youtube-worker.exe", "/w/build/ghost-tv-youtube-worker"] {
+            assert_eq!(WorkerProgram::named(PathBuf::from(compiled)), WorkerProgram::Compiled(PathBuf::from(compiled)));
+        }
+    }
+
+    #[test]
+    fn a_missing_or_unstartable_worker_says_what_to_do() {
+        let compiled = WorkerProgram::Compiled(PathBuf::from("install/ghost-tv-youtube-worker.exe"));
+        let missing = super::missing(&compiled);
+        assert!(missing.contains("ghost-tv-youtube-worker.exe"), "{missing}");
+        assert!(missing.contains(if cfg!(debug_assertions) { "npm run build:exe" } else { "Reinstall" }), "{missing}");
+        let unstarted = super::unstarted(&compiled, &std::io::Error::from(std::io::ErrorKind::PermissionDenied));
+        assert!(unstarted.contains("Reinstall ghost-tv") && unstarted.contains("the rest of the app still works"), "{unstarted}");
+        assert!(!unstarted.contains("Node"), "the compiled worker needs no Node: {unstarted}");
     }
 }

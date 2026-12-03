@@ -25,6 +25,21 @@ describe("credential-safe YouTube failure diagnostics", () => {
     expect(describeYouTubeFailure(error)).toBe("network/youtube-fetch:10");
   });
 
+  // Bun's own frames in the compiled worker (build-exe.ts) name the sources relative to the package.
+  it("identifies adapter locations in the compiled worker's frames", () => {
+    const error = new TypeError("fetch failed");
+    error.stack = "TypeError: fetch failed\n"
+      + "    at <anonymous> (src/youtube-fetch.ts:27:12)";
+    expect(describeYouTubeFailure(error)).toBe("network/youtube-fetch:27");
+  });
+
+  it("counts Bun's connection failures as network failures", () => {
+    const error = new TypeError("ECONNREFUSED: Unable to connect. Is the computer able to access the url?");
+    error.stack = "TypeError: ECONNREFUSED: Unable to connect. Is the computer able to access the url?\n"
+      + "    at request (../../node_modules/youtubei.js/dist/src/utils/HTTPClient.js:90:32)";
+    expect(describeYouTubeFailure(error)).toBe("network/HTTPClient:90");
+  });
+
   it.each(["synthetic-private-token", { message: "synthetic-private-token" }, null])(
     "does not inspect or stringify a non-Error thrown value",
     (error) => expect(describeYouTubeFailure(error)).toBe("unknown"),

@@ -11,6 +11,7 @@ mod scrub;
 use scrub::Scrub;
 use sentry::protocol::{Event, Level};
 use std::collections::BTreeMap;
+use ghost_module_youtube::worker::WorkerProgram;
 use std::path::Path;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -253,33 +254,51 @@ pub fn transaction(name: &str, op: &str) -> sentry::Transaction {
     sentry::start_transaction(sentry::TransactionContext::new(name, op))
 }
 
-/// `node` for the YouTube worker at `script`, with reporting on or off as decided here: on, it
-/// preloads `instrument.js` beside the script (Sentry's ESM setup) and gets its DSN (see [`Dsn`]),
-/// release and environment; off, the DSN is removed from its environment.
+/// The command for the YouTube worker, with reporting on or off as decided here: on, it gets its
+/// DSN (see [`Dsn`]), release and environment, and `GHOST_TV_SENTRY=on`; off, the DSN is removed
+/// from its environment and `GHOST_TV_SENTRY=off`.
 ///
-/// The worker is a bundle. In development builds Node maps its stack traces to the sources
+/// A script is the bundle, run with `node`; reports on, Node preloads `instrument.js` beside it
+/// (Sentry's ESM setup). In development builds Node maps its stack traces to the sources
 /// (`--enable-source-maps`, about 55 ms and 40 MiB more at start). Release builds leave reports
 /// at bundle positions, which Sentry maps with the source maps the release uploads: Node's mapping
 /// would hide the bundle's debug IDs from it (docs/releasing.md, "Sentry"). The worker's failure
 /// diagnostics read the source map themselves when Node doesn't.
-pub fn worker_command(script: &Path) -> Command {
-    let mut cmd = Command::new("node");
+///
+/// The compiled worker (Windows) has Sentry built in and loads it itself on `GHOST_TV_SENTRY=on`;
+/// its runtime maps its stack traces to the sources from the map built into it.
+pub fn worker_command(program: &WorkerProgram) -> Command {
+    worker_command_with(program, WORKER_DSN.get().filter(|_| consented()), dev())
+}
+
+/// [`worker_command`] with the worker's DSN, if reports are on, and whether this is a dev build.
+fn worker_command_with(program: &WorkerProgram, dsn: Option<String>, dev: bool) -> Command {
+    let (mut cmd, instrument) = match program {
+        WorkerProgram::Script(script) => {
+            let mut node = Command::new("node");
+            if dev {
+                node.arg("--enable-source-maps");
+            }
+            (node, Some(script.with_file_name("instrument.js")))
+        }
+        WorkerProgram::Compiled(exe) => (Command::new(exe), None),
+    };
     cmd.env_remove("SENTRY_DSN");
-    let instrument = script.with_file_name("instrument.js");
-    let dsn = WORKER_DSN.get().filter(|_| consented() && instrument.exists());
-    if dev() {
-        cmd.arg("--enable-source-maps");
-    }
+    let dsn = dsn.filter(|_| instrument.as_deref().is_none_or(Path::exists));
     if let Some(dsn) = dsn {
-        cmd.arg("--import").arg(file_url::import_specifier(&instrument))
-            .env(WORKER_DSN.var, dsn)
+        if let Some(instrument) = &instrument {
+            cmd.arg("--import").arg(file_url::import_specifier(instrument));
+        }
+        cmd.env(WORKER_DSN.var, dsn)
             .env("GHOST_TV_SENTRY", "on")
             .env("GHOST_TV_SENTRY_RELEASE", release())
             .env("GHOST_TV_SENTRY_ENVIRONMENT", environment());
     } else {
         cmd.env_remove(WORKER_DSN.var).env("GHOST_TV_SENTRY", "off");
     }
-    cmd.arg(script);
+    if let WorkerProgram::Script(script) = program {
+        cmd.arg(script);
+    }
     cmd
 }
 
@@ -294,7 +313,7 @@ pub const REPORTS: ghost_module_youtube::Reports = ghost_module_youtube::Reports
             trace.finish();
         })
     },
-    node: worker_command,
+    command: worker_command,
 };
 
 #[cfg(test)]
@@ -302,6 +321,47 @@ mod tests {
     use super::*;
 
     const MINUTE: Duration = Duration::from_secs(60);
+
+    fn args(cmd: &Command) -> Vec<String> {
+        cmd.get_args().map(|arg| arg.to_string_lossy().into_owned()).collect()
+    }
+
+    fn env<'a>(cmd: &'a Command, name: &str) -> Option<Option<&'a std::ffi::OsStr>> {
+        cmd.get_envs().find(|(key, _)| *key == name).map(|(_, value)| value)
+    }
+
+    #[test]
+    fn the_compiled_worker_runs_as_it_is_and_turns_reports_on_itself() {
+        let exe = WorkerProgram::Compiled(std::path::PathBuf::from("install").join("ghost-tv-youtube-worker.exe"));
+        let on = worker_command_with(&exe, Some(RUNTIME.into()), false);
+        assert_eq!(on.get_program(), exe.path().as_os_str());
+        assert!(args(&on).is_empty(), "no Node flags or script: {:?}", args(&on));
+        assert_eq!(env(&on, "GHOST_TV_SENTRY"), Some(Some("on".as_ref())));
+        assert_eq!(env(&on, WORKER_DSN.var), Some(Some(RUNTIME.as_ref())));
+
+        let off = worker_command_with(&exe, None, true);
+        assert!(args(&off).is_empty(), "{:?}", args(&off));
+        assert_eq!(env(&off, "GHOST_TV_SENTRY"), Some(Some("off".as_ref())));
+        assert_eq!(env(&off, WORKER_DSN.var), Some(None), "the DSN is removed");
+    }
+
+    #[test]
+    fn the_bundle_runs_with_node_and_preloads_sentry_only_when_it_is_there() {
+        let dir = std::env::temp_dir().join(format!("ghost-tv-worker-command-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp folder");
+        let script = WorkerProgram::Script(dir.join("main.js"));
+        let without = worker_command_with(&script, Some(RUNTIME.into()), false);
+        assert_eq!(without.get_program(), "node");
+        assert_eq!(args(&without), [dir.join("main.js").to_string_lossy()]);
+        assert_eq!(env(&without, "GHOST_TV_SENTRY"), Some(Some("off".as_ref())), "no instrument.js, no reports");
+
+        std::fs::write(dir.join("instrument.js"), "").expect("instrument.js");
+        let with = worker_command_with(&script, Some(RUNTIME.into()), true);
+        let instrument = file_url::import_specifier(&dir.join("instrument.js")).to_string_lossy().into_owned();
+        assert_eq!(args(&with), ["--enable-source-maps".into(), "--import".into(), instrument, dir.join("main.js").to_string_lossy().into_owned()]);
+        assert_eq!(env(&with, "GHOST_TV_SENTRY"), Some(Some("on".as_ref())));
+        std::fs::remove_dir_all(&dir).ok();
+    }
 
     const RUNTIME: &str = "https://runtime@sentry.invalid/1";
     const BUILT_IN: &str = "https://built-in@sentry.invalid/2";

@@ -283,6 +283,12 @@ is mounted (`/tmp/.mount_…`). That's why a release build runs the worker witho
 leave the sources out (the worker needs only positions); the uploaded ones have them, so Sentry
 shows the code around each frame. Our sources are public anyway, and the packages' are on npm.
 
+The Windows worker is compiled (`npm run build:exe`) and none of this applies to it: Bun maps its
+stack traces itself, from the source map built into the executable, so its reports already name
+`src/*.ts` and the packages' dist files, with lines and columns, and need no upload. They have no
+code around the frames: the executable carries no sources, and it runs in its own folder so
+Sentry's context lines never read a file of the same relative name elsewhere.
+
 The `sentry` job does it after the release is published: `releases new` (both projects),
 `releases set-commits --auto` (needs the repository in Sentry's GitHub integration; without it,
 a warning and no commits), `debug-files upload`, `sourcemaps upload`, `releases finalize`. It needs
@@ -369,7 +375,7 @@ A shipped build is the viewer (`--no-default-features`) built in release mode wi
 | `GHOST_TV_KEYRING=memory`, `GHOST_TV_THEME`, `GHOST_TV_APPEARANCE`, `GHOST_TV_ACCENT` | ignored: the OS keyring and the saved theme | `in_memory` test (ghost-kernel) |
 | Twitch client id | the built-in one; `TWITCH_CLIENT_ID` still overrides it | `client_id_from` test (twitch-core) |
 | Streamer tools | not compiled in: no Stream mode, tray, Settings row or service; `settings.json` keeps `streamer_tools` | `a_viewer_build_has_no_streamer_tools` (CI's viewer job); `release-mode.sh` (no `stream-legacy` in the binary) |
-| YouTube worker | `GHOST_TV_WORKER` (`AppRun` sets it), else `usr/lib/ghost-tv/youtube-worker/`; never the source tree | `bundled` test; `release-mode.sh` |
+| YouTube worker | `GHOST_TV_WORKER` (`AppRun` sets it), else on Windows `ghost-tv-youtube-worker.exe` beside `ghost-tv.exe`, else `usr/lib/ghost-tv/youtube-worker/`; never the source tree | `installed` tests (`worker.rs`); `release-mode.sh` |
 | Files | `ghost-tv/` under `$XDG_CONFIG_HOME`, `$XDG_STATE_HOME` and `$XDG_CACHE_HOME`, owner-only temporary files in `$XDG_RUNTIME_DIR`, an update's `<AppImage>.previous` | `release-mode.sh` (a start in an empty home) |
 | Logs | errors and warnings only; `GHOST_TV_MPV_LOG` and `GHOST_TV_STREAMLINK_LOG` add the tools' logs when set | review |
 
@@ -434,7 +440,11 @@ The workflow has a skipped placeholder job, `windows`. When the Windows app buil
   `windows-latest` from runtime.yml's `runtime-windows-x64` package (link with `-L native=<package>/lib`; ship `bin/libmpv-2.dll`,
   `av*.dll`, `sw*.dll`; `docs/runtime-builds.md`), with the same `GHOST_TV_*` settings, and the
   tools' Windows builds: yt-dlp's `yt-dlp_win.zip`, Streamlink's portable zip without `ffmpeg\`,
-  `qjs.exe`, and the worker (a compiled sidecar once P8 is done, else Node for Windows);
+  `qjs.exe`, and the compiled worker: `npm ci && npm run build:exe` with the Bun that
+  `sidecars/package.json` pins on `PATH` makes `sidecars/youtube-worker/build/ghost-tv-youtube-worker.exe`
+  (about 117 MiB; no Node needed), which goes beside `ghost-tv.exe`. CI's Windows job already
+  builds it and runs `node sidecars/youtube-worker/exe-smoke.ts <exe>` on it. The notices need
+  Bun's runtime licence, which is built into the executable;
 - sign it as DEV-835/DEV-850 decide (unsigned for 0.1.0);
 - upload the installer, the zip and the PDBs (DEV-838) as a `windows` artifact;
 - in `publish`: download it, add `--target windows-x86_64=<zip>` to `feed.ts`, attach the

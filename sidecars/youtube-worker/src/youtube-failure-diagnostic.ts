@@ -12,7 +12,8 @@ export function describeYouTubeFailure(cause: unknown): string {
     : /Cookie not in this host|public suffix/.test(message) ? "cookie_domain"
     : /cookie/i.test(message) ? "cookie_update"
     : error.name === "TimeoutError" || error.name === "AbortError" ? "timeout"
-    : /fetch failed|network/i.test(message) ? "network"
+    // Node's fetch says "fetch failed"; Bun's (the compiled worker) "Unable to connect" and the like.
+    : /fetch failed|network|unable to connect|connection was closed/i.test(message) ? "network"
     : /No memo found in feed/.test(message) ? "missing_feed_memo"
     : /continuation|api_url/i.test(message) ? "continuation"
     : error instanceof TypeError ? "type_error"
@@ -24,7 +25,8 @@ export function describeYouTubeFailure(cause: unknown): string {
     if (cookie) return `${category}/tough-cookie:${Number(cookie[1])}`;
     const sdk = /[/\\]node_modules[/\\]youtubei\.js[/\\]dist[/\\]src[/\\](?:[A-Za-z0-9_-]+[/\\])*([A-Za-z0-9_-]+)\.js:([0-9]{1,7}):[0-9]+/.exec(frame);
     if (sdk) return `${category}/${sdkSources.has(sdk[1] ?? "") ? sdk[1] : "youtubei"}:${Number(sdk[2])}`;
-    const adapter = /[/\\](?:youtube-)?worker[/\\](?:src|dist)[/\\](youtube-catalog|youtube-session-cookies|youtube-session|youtube-search-suggestions|youtube-fetch|youtube-live|youtube-thumbnails|feed-pagination)\.(?:js|ts):([0-9]{1,7}):[0-9]+/.exec(frame);
+    // The compiled worker's frames name its sources relative to the package: `(src/…ts:L:C)`.
+    const adapter = /(?:[/\\](?:youtube-)?worker[/\\]|\()(?:src|dist)[/\\](youtube-catalog|youtube-session-cookies|youtube-session|youtube-search-suggestions|youtube-fetch|youtube-live|youtube-thumbnails|feed-pagination)\.(?:js|ts):([0-9]{1,7}):[0-9]+/.exec(frame);
     if (adapter) return `${category}/${adapter[1]}:${Number(adapter[2])}`;
   }
   return category;
