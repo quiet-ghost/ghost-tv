@@ -4,7 +4,7 @@
 //! shared fence so the texture can be written again. Any failure here makes the caller fall back to
 //! reading frames back through the CPU.
 
-use crate::gl::{GL_COLOR_ATTACHMENT0, GL_FRAMEBUFFER, GL_FRAMEBUFFER_COMPLETE, GL_TEXTURE_2D, Gl, gl_fns};
+use crate::gl::{GL_COLOR_ATTACHMENT0, GL_COLOR_BUFFER_BIT, GL_FRAMEBUFFER, GL_FRAMEBUFFER_COMPLETE, GL_TEXTURE_2D, Gl, gl_fns};
 use crate::win::wgl::{self, Context, Interop, Shared};
 use crate::win_plan::{DX_INTEROP, GpuStart, free_slot, gpu_start, has_extension, shared_name};
 use rune::NativeSurface;
@@ -417,7 +417,7 @@ pub fn probe() -> Result<String, String> {
         (gl.glBindFramebuffer)(GL_FRAMEBUFFER, target.fbo);
         (gl.glViewport)(0, 0, size[0] as i32, size[1] as i32);
         (gl.glClearColor)(1.0, 0.5, 0.0, 1.0);
-        (gl.glClear)(0x4000);
+        (gl.glClear)(GL_COLOR_BUFFER_BIT);
         (gl.glBindFramebuffer)(GL_FRAMEBUFFER, 0);
         (gl.glFlush)();
         (gl.glGetError)()
