@@ -71,7 +71,8 @@ names. In a tools folder a tool is `<name>.exe` or `<name>\<name>.exe`; Streamli
 
 Without those variables the folders are under `%USERPROFILE%\AppData`, then the temp folder. The
 install is elsewhere (`%LOCALAPPDATA%\Programs\ghost-tv`), so an update's folder swap never
-touches them. The app writes no log file; crash reports go to Sentry.
+touches them. The app writes no log file of its own (crash reports go to Sentry); the updater keeps
+`apply.log` beside the install.
 
 **Secret files.** The cookie file yt-dlp reads and Streamlink's run config are mode 0600 on Linux.
 Windows has no modes, so they go in `%LOCALAPPDATA%\ghost-tv\run`: the profile's access list,

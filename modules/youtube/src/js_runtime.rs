@@ -107,7 +107,9 @@ mod tests {
     fn deno_on_path_wins_over_every_qjs() {
         let r = choose(&probe(Some("/dev/qjs")), &[exe("/opt/deno/deno"), exe("/usr/bin/qjs"), PathBuf::from("/dev/qjs"), exe("/app/bin/tools/qjs")]);
         assert_eq!(r, JsRuntime::Deno(exe("/opt/deno/deno")));
-        assert_eq!(r.ytdlp_args(), ["--js-runtimes".to_owned(), format!("deno:{}", exe("/opt/deno/deno").display())]);
+        // As the lookup joins it: the directory from PATH, then the file.
+        let joined = Path::new("/opt/deno").join(exe("deno"));
+        assert_eq!(r.ytdlp_args(), ["--js-runtimes".to_owned(), format!("deno:{}", joined.display())]);
         assert!(r.describe().contains("Deno"));
     }
 

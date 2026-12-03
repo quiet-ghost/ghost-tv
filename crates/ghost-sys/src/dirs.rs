@@ -149,6 +149,8 @@ mod tests {
         paths.map(PathBuf::from)
     }
 
+    // The XDG layout is only followed on Unix, where `/c` is an absolute path.
+    #[cfg(unix)]
     #[test]
     fn xdg_folders_come_from_their_variables() {
         let vars = [
@@ -162,6 +164,7 @@ mod tests {
         assert_eq!(dirs(Layout::Xdg, &vars), paths(["/c/ghost-tv", "/s/ghost-tv", "/d/ghost-tv", "/k/ghost-tv", "/run/user/1000"]));
     }
 
+    #[cfg(unix)]
     #[test]
     fn xdg_folders_fall_back_to_home_then_to_the_temp_folder() {
         assert_eq!(

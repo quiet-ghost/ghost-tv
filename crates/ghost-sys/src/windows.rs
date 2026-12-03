@@ -138,8 +138,9 @@ unsafe extern "system" fn close_window(window: HWND, closing: LPARAM) -> BOOL {
     unsafe {
         let closing = &mut *(closing as *mut Closing);
         let mut owner = 0;
-        GetWindowThreadProcessId(window, &raw mut owner);
-        if owner == closing.pid && IsWindowVisible(window) != 0 && PostMessageW(window, WM_CLOSE, 0, 0) != 0 {
+        // Zero is a failed lookup, which leaves `owner` unset: never a match.
+        let found = GetWindowThreadProcessId(window, &raw mut owner) != 0;
+        if found && owner == closing.pid && IsWindowVisible(window) != 0 && PostMessageW(window, WM_CLOSE, 0, 0) != 0 {
             closing.asked = true;
         }
     }
@@ -206,8 +207,14 @@ mod tests {
     }
 
     #[test]
-    fn a_process_with_no_window_has_none_to_ask() {
-        assert!(!ask_windows_to_close(0), "pid 0 is the idle process: it owns no window");
+    fn a_child_with_no_window_has_none_to_ask() {
+        let mut command = Command::new("cmd");
+        command.args(["/C", "ping -n 30 127.0.0.1"]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+        let mut child = spawn_helper(&mut command).expect("spawn cmd");
+        assert!(!ask_windows_to_close(child.id()), "a helper is started without a window");
+        terminate(&mut child).expect("end the helper");
+        child.wait().expect("wait");
+        assert!(helpers().iter().all(|h| h.pid != child.id()), "a stopped helper's job is closed");
     }
 
     #[test]
