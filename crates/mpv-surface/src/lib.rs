@@ -10,7 +10,11 @@
 //!   Rune imports. Windows: into a D3D11 texture GL renders to through `WGL_NV_DX_interop2`,
 //!   copied into a texture Rune's D3D12 device opens by name. No pixel crosses the CPU.
 //! - Readback: into a GL framebuffer, read back as BGRA and pushed as bytes. Used when the GPU-only
-//!   path can't start or fails, or when `MPV_SURFACE_READBACK` is set.
+//!   path can't start, fails its start-up self-test or later, on a GPU where Rune shows shared
+//!   frames wrongly (Intel's Vulkan driver), or when `MPV_SURFACE_READBACK` asks for it.
+//!
+//! `MPV_SURFACE_READBACK=1` (any value but `0`) always reads back; `MPV_SURFACE_READBACK=0` tries
+//! the GPU-only path even on a GPU where it's off by default.
 //!
 //! On Windows libmpv is `libmpv-2.dll`, loaded at run time from beside the executable (or where
 //! [`load_libmpv`] or `MPV_SURFACE_LIBMPV` say); on Linux it's linked.
@@ -38,9 +42,9 @@ use ffi::*;
 use gl::{Context, Gl, Target, cstr, from_cstr};
 use zero_copy::ZeroCopy;
 
-/// Checks the GPU-only frame path on this machine without mpv, and says what it found. Linux: GL
-/// clears a Vulkan image, Vulkan blits it into a linear dmabuf, and the dmabuf's pixel is checked.
-/// Windows: GL clears a D3D11 texture through `WGL_NV_DX_interop2` and D3D11 reads its pixel.
+/// Checks the GPU-only frame path on this machine without mpv, and says what it found. Linux: the
+/// player's start-up self-test, and whether this GPU reads frames back anyway. Windows: GL clears a
+/// D3D11 texture through `WGL_NV_DX_interop2` and D3D11 reads its pixel.
 pub use zero_copy::probe as probe_zero_copy;
 /// Loads libmpv from `path` (the DLL, or a folder holding `libmpv-2.dll`) unless one is loaded
 /// already. Optional: [`Player::new`] loads it from `MPV_SURFACE_LIBMPV` or beside the executable.
@@ -88,6 +92,8 @@ pub struct Status {
     pub time: f64,
     pub duration: Option<f64>,
     pub video_size: Option<[u32; 2]>,
+    /// The video's size as shown, after its aspect ratio and rotation (`dwidth`, `dheight`).
+    pub display_size: Option<[u32; 2]>,
     pub hwdec: String,
     pub dropped_frames: i64,
     pub decoder_dropped_frames: i64,
@@ -100,6 +106,7 @@ impl Default for Status {
             time: 0.0,
             duration: None,
             video_size: None,
+            display_size: None,
             hwdec: String::new(),
             dropped_frames: 0,
             decoder_dropped_frames: 0,
@@ -132,7 +139,10 @@ unsafe impl Sync for Handle {}
 #[derive(Default)]
 struct Ctl {
     update: bool,
+    /// The element's size in device pixels (`Player::set_size`).
     size: [u32; 2],
+    /// The video's display size (mpv's `dwidth`, `dheight`), once known.
+    video: [u32; 2],
     /// Push at most this many frames a second (`Player::set_max_fps`); `None`: every frame.
     max_fps: Option<u32>,
     quit: bool,
@@ -361,6 +371,8 @@ const OBSERVED: &[(&str, c_int)] = &[
     ("frame-drop-count", MPV_FORMAT_INT64),
     ("decoder-frame-drop-count", MPV_FORMAT_INT64),
     ("eof-reached", MPV_FORMAT_FLAG),
+    ("dwidth", MPV_FORMAT_INT64),
+    ("dheight", MPV_FORMAT_INT64),
 ];
 
 fn event_loop(shared: &Shared) {
@@ -390,7 +402,13 @@ fn event_loop(shared: &Shared) {
                 MPV_EVENT_PROPERTY_CHANGE => {
                     // SAFETY: PROPERTY_CHANGE carries an mpv_event_property.
                     let p = unsafe { &*(ev.data as *const mpv_event_property) };
+                    let shown = st.display_size;
                     visible = apply_property(&mut st, p);
+                    if st.display_size != shown {
+                        let mut ctl = lock(&shared.ctl);
+                        ctl.video = st.display_size.unwrap_or([0, 0]);
+                        shared.wake.notify_one();
+                    }
                 }
                 _ => visible = false,
             }
@@ -399,6 +417,20 @@ fn event_loop(shared: &Shared) {
             (shared.notify)();
         }
     }
+}
+
+/// The size to render a frame that's read back at: the video fitted into the element, and no
+/// bigger than the video itself. Rune scales and places it (`SurfaceFit::Fit`), so this reads back
+/// neither the letterbox bars nor an upscale; the GPU-only path renders the whole element, as its
+/// cost doesn't grow with size. Until the video's size is known, the element's.
+fn readback_size(element: [u32; 2], video: [u32; 2]) -> [u32; 2] {
+    if element.contains(&0) || video.contains(&0) {
+        return element;
+    }
+    let [ew, eh] = element.map(f64::from);
+    let [vw, vh] = video.map(f64::from);
+    let scale = (ew / vw).min(eh / vh).min(1.0);
+    [((vw * scale).round() as u32).clamp(1, element[0]), ((vh * scale).round() as u32).clamp(1, element[1])]
 }
 
 /// Folds one property change into the status; false when the UI needn't redraw for it.
@@ -442,6 +474,13 @@ fn apply_property(st: &mut Status, p: &mpv_event_property) -> bool {
             if name == "width" { size[0] = v } else { size[1] = v }
             st.video_size = (size != [0, 0]).then_some(size);
         }
+        "dwidth" | "dheight" => {
+            let v = i.unwrap_or(0).max(0) as u32;
+            let mut size = st.display_size.unwrap_or([0, 0]);
+            if name == "dwidth" { size[0] = v } else { size[1] = v }
+            st.display_size = (size != [0, 0]).then_some(size);
+            return false;
+        }
         "frame-drop-count" => st.dropped_frames = i.unwrap_or(0),
         "decoder-frame-drop-count" => st.decoder_dropped_frames = i.unwrap_or(0),
         "eof-reached" => {
@@ -478,12 +517,19 @@ fn render_thread(shared: &Arc<Shared>, ready: mpsc::Sender<Result<(), String>>) 
     };
     let mut init = mpv_opengl_init_params { get_proc_address: Some(gl::get_proc_address), get_proc_address_ctx: ptr::null_mut() };
     let mut advanced: c_int = 1;
-    let mut params = [
+    let mut params = vec![
         mpv_render_param { kind: MPV_RENDER_PARAM_API_TYPE, data: MPV_RENDER_API_TYPE_OPENGL.as_ptr() as *mut c_void },
         mpv_render_param { kind: MPV_RENDER_PARAM_OPENGL_INIT_PARAMS, data: (&raw mut init).cast() },
         mpv_render_param { kind: MPV_RENDER_PARAM_ADVANCED_CONTROL, data: (&raw mut advanced).cast() },
-        mpv_render_param { kind: MPV_RENDER_PARAM_INVALID, data: ptr::null_mut() },
     ];
+    // mpv keeps the pointer: it lives until the render context is freed below.
+    #[cfg(not(windows))]
+    let mut va = gl::VaDisplay::open(&context);
+    #[cfg(not(windows))]
+    if let Some(va) = va.as_mut() {
+        params.push(mpv_render_param { kind: MPV_RENDER_PARAM_DRM_DISPLAY_V2, data: (&raw mut *va.params).cast() });
+    }
+    params.push(mpv_render_param { kind: MPV_RENDER_PARAM_INVALID, data: ptr::null_mut() });
     let mut rctx: *mut mpv_render_context = ptr::null_mut();
     // SAFETY: the GL context is current on this thread; params end with INVALID.
     let rc = unsafe { mpv_render_context_create(&mut rctx, shared.mpv.0, params.as_mut_ptr()) };
@@ -497,7 +543,7 @@ fn render_thread(shared: &Arc<Shared>, ready: mpsc::Sender<Result<(), String>>) 
 
     // Not tried now: Rune's GPU (which says whether it imports dmabufs) may not exist yet when
     // the player starts.
-    let mut gpu = if std::env::var_os("MPV_SURFACE_READBACK").is_some() { GpuPath::Off } else { GpuPath::Untried };
+    let mut gpu = if readback_choice() == Readback::Always { GpuPath::Off } else { GpuPath::Untried };
     #[cfg(windows)]
     if gpu == GpuPath::Off {
         eprintln!("mpv-surface: copying frames through the CPU (MPV_SURFACE_READBACK is set)");
@@ -512,19 +558,20 @@ fn render_thread(shared: &Arc<Shared>, ready: mpsc::Sender<Result<(), String>>) 
             Some(z) => z.size(),
             None => target.as_ref().map_or([0, 0], |t| t.size),
         };
-        let (update, size, max_fps) = {
+        let wanted = |element: [u32; 2], video: [u32; 2], zero: &Option<ZeroCopy>| if zero.is_some() { element } else { readback_size(element, video) };
+        let (update, element, video, max_fps) = {
             let mut ctl = lock(&shared.ctl);
-            while !ctl.update && !ctl.quit && ctl.size == current(&zero, &target) {
+            while !ctl.update && !ctl.quit && wanted(ctl.size, ctl.video, &zero) == current(&zero, &target) {
                 ctl = shared.wake.wait(ctl).unwrap_or_else(|e| e.into_inner());
             }
             if ctl.quit {
                 break;
             }
-            (std::mem::take(&mut ctl.update), ctl.size, ctl.max_fps)
+            (std::mem::take(&mut ctl.update), ctl.size, ctl.video, ctl.max_fps)
         };
         // Checked each frame until Rune's GPU answers (a lock and a read); switching paths
         // counts as a resize below.
-        if gpu == GpuPath::Untried && !size.contains(&0) {
+        if gpu == GpuPath::Untried && !element.contains(&0) {
             match zero_copy::start(&gl, &shared.surface) {
                 Ok(Some(z)) => {
                     if let Some(t) = target.take() {
@@ -537,9 +584,11 @@ fn render_thread(shared: &Arc<Shared>, ready: mpsc::Sender<Result<(), String>>) 
                 Err(()) => gpu = GpuPath::Tried,
             }
         }
+        let mut size = wanted(element, video, &zero);
         let resized = current(&zero, &target) != size;
         if resized && let Some(z) = zero.as_mut() && let Err(e) = z.resize(&gl, size) {
             fall_back(&mut zero, &gl, &e);
+            size = wanted(element, video, &zero);
         }
         if resized && zero.is_none() {
             if let Some(t) = target.take() {
@@ -643,6 +692,8 @@ fn render_thread(shared: &Arc<Shared>, ready: mpsc::Sender<Result<(), String>>) 
         }
         mpv_render_context_free(rctx);
     }
+    #[cfg(not(windows))]
+    drop(va);
     drop(context);
 }
 
@@ -677,6 +728,29 @@ fn paced_frame_shows(fps: u32, last: Option<i64>, shows_at: Option<i64>) -> bool
 }
 
 const GL_FRAMEBUFFER_READ: u32 = 0x8CA8;
+
+/// What `MPV_SURFACE_READBACK` asks for.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Readback {
+    /// Unset: the GPU-only path where it works, readback elsewhere.
+    Auto,
+    /// Any value but `0`.
+    Always,
+    /// `0`: the GPU-only path even where it's off by default (it still falls back if it fails).
+    Never,
+}
+
+pub(crate) fn readback_choice() -> Readback {
+    parse_readback(std::env::var_os("MPV_SURFACE_READBACK").as_deref())
+}
+
+fn parse_readback(value: Option<&std::ffi::OsStr>) -> Readback {
+    match value {
+        None => Readback::Auto,
+        Some(v) if v == "0" => Readback::Never,
+        Some(_) => Readback::Always,
+    }
+}
 
 #[derive(PartialEq)]
 enum GpuPath {
@@ -761,6 +835,27 @@ mod tests {
         assert_eq!(super::in_micros(8_218_016_667, now_us), 8_218_016_667, "microseconds, as render.h says");
         assert_eq!(super::in_micros(8_218_016_667_000, now_us), 8_218_016_667, "nanoseconds, as mpv 0.41 gives");
         assert_eq!(super::in_micros(2_016_667_000, 2_000_000), 2_016_667, "nanoseconds soon after mpv starts");
+    }
+
+    #[test]
+    fn frames_read_back_fit_the_video_and_never_upscale_it() {
+        use super::readback_size;
+        assert_eq!(readback_size([2880, 1800], [1920, 1080]), [1920, 1080], "a 1080p video in a big box: its own size");
+        assert_eq!(readback_size([1280, 1000], [1920, 1080]), [1280, 720], "a small box: the video fitted, without the bars");
+        assert_eq!(readback_size([1000, 1000], [1080, 1920]), [563, 1000], "portrait");
+        assert_eq!(readback_size([1280, 720], [0, 0]), [1280, 720], "video size unknown: the box");
+        assert_eq!(readback_size([0, 0], [1920, 1080]), [0, 0], "no box: nothing");
+    }
+
+    #[test]
+    fn readback_is_asked_for_by_any_value_but_zero() {
+        use super::{Readback, parse_readback};
+        use std::ffi::OsStr;
+        assert_eq!(parse_readback(None), Readback::Auto);
+        assert_eq!(parse_readback(Some(OsStr::new("0"))), Readback::Never);
+        for v in ["1", "yes", ""] {
+            assert_eq!(parse_readback(Some(OsStr::new(v))), Readback::Always, "{v:?}");
+        }
     }
 
     #[test]

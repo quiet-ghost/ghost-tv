@@ -2,22 +2,50 @@
 //! image GL imports, Vulkan blits it into one of a few linear dmabufs, and Rune copies that GPU
 //! to GPU. Any failure here makes the caller fall back to reading frames back through the CPU.
 
-use crate::gl::{self, Egl, Gl, GlInterop, SharedTarget};
-use crate::vk_bridge::{self, Bridge, LinearImage, Semaphores, SharedImage};
+use crate::gl::{Egl, Gl, GlInterop, SharedTarget};
+use crate::vk_bridge::{Bridge, LinearImage, Semaphores, SharedImage};
+use ash::vk;
 use rune::NativeSurface;
 use rune::native_surface::linux::{DRM_FORMAT_ARGB8888, DRM_FORMAT_MOD_LINEAR, Dmabuf, DmabufBuffer, DmabufPlane};
-use std::ptr;
+use std::os::fd::OwnedFd;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-/// The GPU-only path on Rune's GPU. `Ok(None)` while Rune has no GPU that imports dmabufs yet
-/// (no window drawn, or a driver without the extensions): frames are read back meanwhile.
+/// The GPU-only path on Rune's GPU, once it has passed [`ZeroCopy::self_test`]. `Ok(None)` while
+/// Rune has no GPU that imports dmabufs yet (no window drawn, or a driver without the
+/// extensions): frames are read back meanwhile. `Err` says why on stderr; frames are then read
+/// back for good.
 pub fn start(gl: &Gl, _surface: &NativeSurface) -> Result<Option<ZeroCopy>, ()> {
     let Some(target) = rune::native_surface::linux::import_target() else { return Ok(None) };
-    ZeroCopy::new(gl, target.render_node.as_deref())
-        .map(Some)
-        .map_err(|e| eprintln!("mpv-surface: the GPU-only frame path is unavailable, copying frames through the CPU instead: {e}"))
+    let mut zero = ZeroCopy::new(gl, target.render_node.as_deref())
+        .map_err(|e| eprintln!("mpv-surface: the GPU-only frame path is unavailable, copying frames through the CPU instead: {e}"))?;
+    let forced = crate::readback_choice() == crate::Readback::Never;
+    if let Some(why) = readback_reason(zero.bridge.driver()).filter(|_| !forced) {
+        eprintln!("mpv-surface: copying frames through the CPU on this GPU: {why} (MPV_SURFACE_READBACK=0 tries the GPU-only path anyway)");
+        zero.destroy(gl);
+        return Err(());
+    }
+    let t0 = Instant::now();
+    match zero.self_test(gl) {
+        Ok(()) => {
+            eprintln!("mpv-surface: frames stay on the GPU (self-test passed in {:.0?})", t0.elapsed());
+            Ok(Some(zero))
+        }
+        Err(e) => {
+            eprintln!("mpv-surface: the GPU-only frame path failed its self-test, copying frames through the CPU instead: {e}");
+            zero.destroy(gl);
+            Err(())
+        }
+    }
+}
+
+/// Why frames from a GPU on `driver` are read back rather than shared, when they are.
+fn readback_reason(driver: vk::DriverId) -> Option<&'static str> {
+    // Rune copies each shared frame into a texture of its own and draws that; on Intel's driver
+    // the draw sometimes sees the texture blank, and the video flickers. The frames themselves are
+    // right (the self-test checks them), so the fault is past them, in Rune's copy.
+    (driver == vk::DriverId::INTEL_OPEN_SOURCE_MESA).then_some("Rune's copy of a shared frame sometimes draws blank on Intel's Vulkan driver, which makes the video flicker")
 }
 
 /// Shows a frame [`ZeroCopy::present`] returned.
@@ -51,6 +79,8 @@ struct Frames {
 struct Slot {
     image: LinearImage,
     buffer: Arc<DmabufBuffer>,
+    /// A second handle on the dmabuf, for [`ZeroCopy::self_test`] to import it as Rune does.
+    export: OwnedFd,
     /// Pushed to Rune and not yet read or replaced.
     busy: Arc<AtomicBool>,
 }
@@ -110,9 +140,16 @@ impl ZeroCopy {
         let mut frames = Frames { shared, target, slots: Vec::with_capacity(SLOTS) };
         for _ in 0..SLOTS {
             let made = self.bridge.linear_image(&frames.shared).and_then(|(image, fd)| {
+                let export = match fd.try_clone() {
+                    Ok(e) => e,
+                    Err(e) => {
+                        self.bridge.free_linear(image);
+                        return Err(format!("couldn't duplicate the dmabuf's descriptor ({e})"));
+                    }
+                };
                 let plane = DmabufPlane { fd, offset: image.offset, stride: image.pitch, modifier: DRM_FORMAT_MOD_LINEAR };
                 match DmabufBuffer::new(plane, size, DRM_FORMAT_ARGB8888) {
-                    Ok(buffer) => Ok(Slot { image, buffer: Arc::new(buffer), busy: Arc::default() }),
+                    Ok(buffer) => Ok(Slot { image, buffer: Arc::new(buffer), export, busy: Arc::default() }),
                     Err(e) => {
                         self.bridge.free_linear(image);
                         Err(e)
@@ -138,16 +175,8 @@ impl ZeroCopy {
         if let Some(why) = self.failed.lock().unwrap_or_else(|e| e.into_inner()).take() {
             return Err(why);
         }
-        let Some(frames) = self.frames.as_ref() else { return Ok(None) };
-        let Some(slot) = frames.slots.iter().find(|s| !s.busy.load(Ordering::Acquire)) else { return Ok(None) };
-        self.interop.signal(gl, self.rendered, &frames.target);
-        let blitted = self.bridge.blit(&slot.image, &self.sems);
-        // Always taken back, so the semaphore is unsignalled for the next frame. The blit is
-        // already done (`blit` waited for it), so this costs GL nothing.
-        self.interop.wait(self.blitted, &frames.target);
-        blitted?;
-        slot.busy.store(true, Ordering::Release);
-        let release = Release { busy: slot.busy.clone() };
+        let Some((index, release)) = self.blit(gl)? else { return Ok(None) };
+        let Some(slot) = self.frames.as_ref().and_then(|f| f.slots.get(index)) else { return Ok(None) };
         let failed = self.failed.clone();
         Ok(Some(Dmabuf::new(slot.buffer.clone()).on_read(move |read| {
             if let Err(why) = read {
@@ -155,6 +184,20 @@ impl ZeroCopy {
             }
             drop(release);
         })))
+    }
+
+    /// Blits the frame mpv just rendered into a free slot: its index, and what frees it again.
+    fn blit(&self, gl: &Gl) -> Result<Option<(usize, Release)>, String> {
+        let Some(frames) = self.frames.as_ref() else { return Ok(None) };
+        let Some((index, slot)) = frames.slots.iter().enumerate().find(|(_, s)| !s.busy.load(Ordering::Acquire)) else { return Ok(None) };
+        self.interop.signal(gl, self.rendered, &frames.target);
+        let blitted = self.bridge.blit(&slot.image, &self.sems);
+        // Always taken back, so the semaphore is unsignalled for the next frame. The blit is
+        // already done (`blit` waited for it), so this costs GL nothing.
+        self.interop.wait(self.blitted, &frames.target);
+        blitted?;
+        slot.busy.store(true, Ordering::Release);
+        Ok(Some((index, Release { busy: slot.busy.clone() })))
     }
 
     fn free_frames(&mut self, gl: &Gl) {
@@ -178,60 +221,66 @@ impl ZeroCopy {
     }
 }
 
-/// Checks the zero-copy path on this machine without mpv: GL clears a Vulkan image, Vulkan
-/// blits it into a linear dmabuf, and the dmabuf is mapped to check the pixel. Returns what it
-/// found.
+impl ZeroCopy {
+    /// Sends a few frames of known colours through every slot and reads each back from the dmabuf,
+    /// imported again the way Rune imports it. Catches a driver that shares memory between GL and
+    /// Vulkan, or exports dmabufs, wrongly; costs a few milliseconds, once. (Reading on a second
+    /// device, as Rune does, would cost a device's start-up, enough to drop the first frames.)
+    pub fn self_test(&mut self, gl: &Gl) -> Result<(), String> {
+        // Odd sizes catch a row pitch either side gets wrong.
+        let size = [130, 66];
+        let checked = self.resize(gl, size).and_then(|()| self.check_frames(gl, size));
+        self.resize(gl, [0, 0]).and(checked)
+    }
+
+    fn check_frames(&self, gl: &Gl, size: [u32; 2]) -> Result<(), String> {
+        let (Some(frames), Some(fbo)) = (self.frames.as_ref(), self.fbo()) else { return Err("the test frames weren't allocated".into()) };
+        // Every slot once, then the first again, as playback reuses them.
+        for n in 1..=frames.slots.len() as u8 + 1 {
+            let want = [n, 0x80 ^ n, 0xff - n, 0xff];
+            gl.clear(fbo, size, [want[2], want[1], want[0], want[3]]);
+            let Some((index, release)) = self.blit(gl)? else { return Err("no slot was free".into()) };
+            let slot = &frames.slots[index];
+            let fd = slot.export.try_clone().map_err(|e| format!("couldn't duplicate a dmabuf's descriptor ({e})"))?;
+            let bytes = self.bridge.read_dmabuf(fd, slot.image.offset, slot.image.pitch, size)?;
+            if let Some((i, px)) = bytes.as_chunks::<4>().0.iter().enumerate().find(|(_, p)| **p != want) {
+                let w = size[0] as usize;
+                return Err(format!("frame {n} read back BGRA {px:?} at ({}, {}) from slot {index}, expected {want:?}", i % w, i / w));
+            }
+            drop(release);
+        }
+        Ok(())
+    }
+}
+
+/// Checks the GPU-only path on this machine without mpv or a window ([`ZeroCopy::self_test`]),
+/// on the first GPU that can, and says what it found.
 pub fn probe() -> Result<String, String> {
-    use std::os::fd::AsRawFd;
     let _egl = Egl::surfaceless()?;
     let gl = Gl::load()?;
-    let interop = GlInterop::load()?;
-    let vk = vk_bridge::Bridge::new(None)?;
-    let size = [640u32, 360u32];
-    let (shared, shared_fd) = vk.shared_image(size)?;
-    let target = interop.import_image(&gl, shared_fd, shared.bytes, size)?;
-    let (linear, dmabuf) = vk.linear_image(&shared)?;
-    let (sems, rendered_fd, blitted_fd) = vk.semaphores()?;
-    let rendered = interop.import_semaphore(rendered_fd);
-    let blitted = interop.import_semaphore(blitted_fd);
-    let mut report = format!("linear {}x{} pitch {} offset {}", size[0], size[1], linear.pitch, linear.offset);
+    let mut zero = ZeroCopy::new(&gl, None)?;
+    let driver = zero.bridge.driver();
     let t0 = Instant::now();
-    for round in 0..3 {
-        // SAFETY: GL on the current context; names made above.
-        unsafe {
-            if round > 0 {
-                interop.wait(blitted, &target);
-            }
-            (gl.glBindFramebuffer)(gl::GL_FRAMEBUFFER, target.fbo);
-            (gl.glViewport)(0, 0, size[0] as i32, size[1] as i32);
-            (gl.glClearColor)(1.0, 0.5, 0.0, 1.0);
-            (gl.glClear)(0x4000);
-        }
-        interop.signal(&gl, rendered, &target);
-        vk.blit(&linear, &sems)?;
-    }
-    interop.wait(blitted, &target);
-    // SAFETY: GL on the current context.
-    let error = unsafe { (gl.glGetError)() };
-    report += &format!("; 3 frames in {:?}; GL error {error:#x}", t0.elapsed());
-    let len = linear.offset as usize + linear.pitch as usize * size[1] as usize;
-    // SAFETY: a read-only map of the whole dmabuf, unmapped below.
-    unsafe {
-        let p = libc::mmap(ptr::null_mut(), len, libc::PROT_READ, libc::MAP_SHARED, dmabuf.as_raw_fd(), 0);
-        if p == libc::MAP_FAILED {
-            report += &format!("; mmap failed ({})", std::io::Error::last_os_error());
-        } else {
-            let px = std::slice::from_raw_parts((p as *const u8).add(linear.offset as usize + linear.pitch as usize * 10 + 40), 4);
-            report += &format!("; pixel BGRA={px:?} (want [0, 128, 255, 255])");
-            libc::munmap(p, len);
+    let tested = zero.self_test(&gl);
+    let took = t0.elapsed();
+    zero.destroy(&gl);
+    tested?;
+    Ok(match readback_reason(driver) {
+        None => format!("self-test passed in {took:.0?} (driver {driver:?}); frames stay on the GPU"),
+        Some(why) => format!("self-test passed in {took:.0?} (driver {driver:?}), but frames are read back: {why}"),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::readback_reason;
+    use ash::vk::DriverId;
+
+    #[test]
+    fn intel_reads_frames_back_and_others_share_them() {
+        assert!(readback_reason(DriverId::INTEL_OPEN_SOURCE_MESA).is_some());
+        for driver in [DriverId::NVIDIA_PROPRIETARY, DriverId::MESA_RADV, DriverId::AMD_PROPRIETARY, DriverId::MESA_NVK] {
+            assert!(readback_reason(driver).is_none(), "{driver:?}");
         }
     }
-    vk.idle();
-    interop.delete_semaphore(rendered);
-    interop.delete_semaphore(blitted);
-    interop.release(&gl, target);
-    vk.free_linear(linear);
-    vk.free_shared(shared);
-    vk.free_semaphores(sems);
-    Ok(report)
 }

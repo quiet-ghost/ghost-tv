@@ -30,9 +30,12 @@ What works today, in detail.
 - Watch page with **embedded playback**: libmpv renders on its own GL context at the player's
   on-screen size and Rune draws the frames. Frames stay on the GPU: mpv renders into Vulkan memory
   shared with OpenGL, Vulkan copies it into a dmabuf, and Rune copies that into its own texture
-  (`crates/mpv-surface/src/vk_bridge.rs`). Where that isn't available, frames are read back through
-  the CPU instead (`MPV_SURFACE_READBACK=1` forces this). Hardware decode (NVDEC/VA-API) and A/V
-  sync are mpv's. Play/pause, seek bar, mute, full screen, keyboard shortcuts. If the embedded
+  (`crates/mpv-surface/src/vk_bridge.rs`). A self-test sends a few frames through it first. Where
+  that isn't available, fails, or is known to show wrongly, frames are read back through the CPU
+  instead, at the video's own size inside the player rather than the player's: on Intel's Vulkan
+  driver Rune's copy sometimes draws blank and the video flickers, so Intel GPUs read back.
+  `MPV_SURFACE_READBACK=1` forces readback; `MPV_SURFACE_READBACK=0` tries the GPU-only path even
+  on Intel. Hardware decode (NVDEC/VA-API, zero-copy into GL on both) and A/V sync are mpv's. Play/pause, seek bar, mute, full screen, keyboard shortcuts. If the embedded
   renderer can't start, videos open in mpv's own window instead.
 - Stream resolution is the app's own (`apps/desktop/src/resolve.rs`), not mpv's yt-dlp hook: yt-dlp's
   `visionos` client answers in ~1.4 s with URLs usable at once, where its default TV clients add a
@@ -154,6 +157,18 @@ Measured on a desktop GPU under Wayland, release build, whole process CPU in ste
 | Local 4K60 file rendered at 3840×2160 (`examples/spike`) | ~7% of one core, 0.3 ms hand-off | ~49%, 2.4 ms readback |
 | Local 4K60 file rendered at 1920×1080 (`examples/spike`) | ~7%, 0.3 ms | ~19%, 0.7 ms |
 | Real YouTube 1080p60 in the app at 1914×1077 | ~8% | ~18% |
+
+On an Intel laptop (Core Ultra 7 258V, Arc 140V, Mesa 26.2, Wayland at 2880×1800), local 1080p60
+file in `examples/spike`, release build (debug within a few points), whole process CPU:
+
+| Player size | Readback (default on Intel) | GPU only (`MPV_SURFACE_READBACK=0`, flickers) |
+| --- | --- | --- |
+| 2880×1620 | ~43% | ~20% |
+| 1920×1080 | ~38% | ~28% |
+
+Readback there renders at the video's 1920×1080, not the player's 2880×1620, and mpv decodes with
+`vaapi` (frames stay on the GPU until the readback), where it used to copy them through the CPU
+(`vaapi-copy`, ~89% at 2880×1620).
 
 On the GPU path the cost no longer grows with the player's size. What's left is mostly Rune's own
 frame work and mpv's network, demux and audio; decode, scaling and drawing are on the GPU.
