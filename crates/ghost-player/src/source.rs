@@ -4,11 +4,7 @@ use crate::Stream;
 use media_core::Video;
 
 /// The read end of a relay's pipe, owned (closed on drop unless handed to mpv).
-#[cfg(unix)]
-pub type Pipe = std::os::fd::OwnedFd;
-/// The read end of a relay's pipe, owned (mpv reads it as a handle on Windows).
-#[cfg(windows)]
-pub type Pipe = std::os::windows::io::OwnedHandle;
+pub use mpv_surface::Pipe;
 
 /// Opens what a card plays, for the player. YouTube's yt-dlp resolver hands back URLs; Twitch's
 /// Streamlink relays the stream into a pipe it keeps filling (`Relay`: the running relay, which

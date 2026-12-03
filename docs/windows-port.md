@@ -22,17 +22,19 @@ required checks in branch protection yet. They become required before the Window
 | ghost-module-stream-legacy | yes | 352 pass, 1 ignored | — (its host service ships for Windows in 0.2.0) | DEV-845 |
 | ghost-update | yes | unit and loopback tests (the folder swap's logic; real-machine checks in docs/releasing.md) | — | DEV-837 |
 | ghost-sys | yes | 2 pass | a stopgap backend: `terminate` kills the child (no clean stop) and logs it, `end_with_parent` does nothing (Job Objects) | DEV-832 |
-| mpv-surface | yes | unit tests pass; a test pattern plays headless (below) | the GPU-only path needs a GPU, so CI runs only the readback path | DEV-829 (libmpv DLL: DEV-840) |
+| mpv-surface | yes | unit tests pass (with the pipe's C runtime descriptors); a test pattern and a piped clip play headless (below) | the GPU-only path needs a GPU, so CI runs only the readback path | DEV-829 (libmpv DLL: DEV-840) |
 | browser-signin | yes (check) | not run | its own code: Linux keyring (v10/v11 cookies), `HOME`/`XDG_CONFIG_HOME` profile discovery | DEV-830, DEV-832 |
 | twitch-core | yes (check) | not run | needs browser-signin's Windows cookie import | DEV-830 |
-| ghost-player | **no** | — | `engine.rs` uses `std::os::fd` (the `Pipe` seam already has a Windows type) | DEV-829 |
-| ghost-module-youtube | **no** | — | needs ghost-player. Its own code: the cookie file uses `OpenOptionsExt::mode` and `XDG_RUNTIME_DIR` | DEV-829, DEV-833 |
-| ghost-module-twitch | **no** | — | needs ghost-sys and ghost-player. Its own code: `xdg-open`, Unix file modes and `std::os::fd` in the relay | DEV-829, DEV-832, DEV-833 |
-| ghost-tv (apps/desktop) | **no** | — | needs all of the above. Its own code: XDG paths, the vault in the Secret Service | DEV-831, DEV-833 |
+| ghost-player | yes | 6 pass | — (piped streams: below) | DEV-858 |
+| ghost-module-youtube | **no** | — | the cookie file's `OpenOptionsExt::mode` (`resolve.rs`; its test reads `PermissionsExt::mode`). Not compile errors: `XDG_RUNTIME_DIR` | DEV-833 |
+| ghost-module-twitch | **no** | — | Streamlink's run config and config folder use `OpenOptionsExt::mode` and `DirBuilderExt::mode` (`relay.rs`). Not compile errors: `xdg-open`, `XDG_*` folders, ghost-sys's stopgap | DEV-832, DEV-833 |
+| ghost-tv (apps/desktop) | **no** | — | only the two modules: with their mode calls left out, the app checks and passes clippy on Windows. Not compile errors: XDG paths, the vault in the Secret Service | DEV-831, DEV-833 |
 
-Since DEV-829, ghost-player is the only crate that fails to compile itself. The modules and the app
-stop at it, so the compiler has not checked their own code on Windows yet. The "its own code"
-entries come from reading the source, and more errors may show once ghost-player builds.
+Recorded 2026-12-02 with a local `cargo check --target x86_64-pc-windows-msvc` (and clippy): the
+Unix file-mode calls above (one in the YouTube module and its test, two in the Twitch relay) are
+the only compile errors left in the workspace. The modules write secrets to those files, so the
+Windows side needs its own answer for who may read them, not just a `cfg` (DEV-833). The "not compile errors" entries come
+from reading the source: they build, but do the Linux thing.
 
 ## The player on Windows (DEV-829)
 
@@ -67,6 +69,31 @@ cargo run -p mpv-surface --example play -- <file.mp4> --libmpv target/libmpv-win
 ```
 
 `play` prints the frame path once a second: `gpu-only` or `readback`.
+
+### Piped streams
+
+Twitch plays through Streamlink, which writes the stream into a pipe that mpv reads
+(`Player::load_pipe`). mpv opens a pipe as `fdclose://<n>`, where `<n>` is a C runtime file
+descriptor it reads with `_read` and closes with `_close` (`stream/stream_file.c`). On Windows that
+descriptor must come from the C runtime libmpv-2.dll uses, the Universal CRT (`ucrtbase.dll`, which
+mpv's build imports as `api-ms-win-crt-*`). Rust links the same DLL by default, so mpv-surface
+wraps the pipe's handle with `_open_osfhandle` (`win/crt.rs`) and the descriptor is valid in
+libmpv's table. A static CRT (`+crt-static`) would keep a table of its own, so mpv-surface refuses
+to build with one. No named pipe or loopback socket is involved: Streamlink writes into an
+anonymous pipe as on Linux.
+
+One difference: on Linux mpv waits on the pipe with `poll` and can cancel the wait, while on
+Windows its `_read` blocks until data arrives or the writer closes. Stopping a piped stream
+therefore finishes when the relay exits (dropping a `Relay` ends Streamlink), not before. The UI
+doesn't wait on it: mpv's own thread does.
+
+To check it on a Windows machine with any local file:
+
+```sh
+cargo run -p mpv-surface --example play -- <file> --pipe --libmpv target/libmpv-windows --secs 10
+```
+
+CI pipes a generated Y4M clip through it headless.
 
 ## Scripts and sidecars
 

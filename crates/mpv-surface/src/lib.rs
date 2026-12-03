@@ -54,6 +54,13 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, mpsc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+/// The read end of a pipe for [`Player::load_pipe`]: a file descriptor, on Windows a handle.
+#[cfg(not(windows))]
+pub type Pipe = std::os::fd::OwnedFd;
+/// The read end of a pipe for [`Player::load_pipe`]: a file descriptor, on Windows a handle.
+#[cfg(windows)]
+pub type Pipe = std::os::windows::io::OwnedHandle;
+
 /// Called from player threads whenever [`Status`] changes in a way the UI shows.
 pub type Notify = Arc<dyn Fn() + Send + Sync>;
 
@@ -243,6 +250,21 @@ impl Player {
     pub fn load(&self, url: &str) -> Result<(), String> {
         lock(&self.shared.status).phase = Phase::Loading;
         self.command(&["loadfile", url, "replace"])
+    }
+
+    /// Plays a stream from the read end of a pipe (`fdclose://`), with per-file `options`
+    /// (`name=value,…`). mpv owns the pipe once it accepts the file and closes it when the file
+    /// ends or another one loads; if it refuses, the pipe is closed here. On Windows mpv reads a
+    /// descriptor of its C runtime wrapping the handle.
+    pub fn load_pipe(&self, pipe: Pipe, options: &str) -> Result<(), String> {
+        #[cfg(not(windows))]
+        use std::os::fd::{AsRawFd, IntoRawFd};
+        #[cfg(windows)]
+        let pipe = win::crt::CrtFd::new(pipe)?;
+        // `loadfile <url> <flags> <index> <options>` (mpv 0.38+): -1 is no index.
+        self.command(&["loadfile", &format!("fdclose://{}", pipe.as_raw_fd()), "replace", "-1", options])?;
+        let _mpv_closes_it = pipe.into_raw_fd();
+        Ok(())
     }
 
     pub fn command(&self, args: &[&str]) -> Result<(), String> {

@@ -3,10 +3,9 @@
 //! videos open in mpv's own window instead. Either way mpv gets what a [`crate::Source`] opened: a
 //! resolved [`Stream`] or a relayed pipe; mpv's own yt-dlp hook is off.
 
-use crate::Stream;
+use crate::{Pipe, Stream};
 use mpv_surface::{Options, Player};
 use rune::{NativeSurface, Waker};
-use std::os::fd::{AsRawFd, IntoRawFd, OwnedFd};
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
 
@@ -14,7 +13,7 @@ use std::sync::mpsc;
 enum Queued {
     Stream(Stream, Option<f64>),
     /// A live stream relayed into a pipe (Twitch through Streamlink).
-    Pipe(OwnedFd),
+    Pipe(Pipe),
 }
 
 /// Per-file options for a relayed live stream: keep what's been received (the demuxer's back
@@ -81,36 +80,31 @@ impl Playback {
         self.set_volume(self.volume, self.muted);
         match queued {
             Some(Queued::Stream(stream, start)) => self.play(&stream, start),
-            Some(Queued::Pipe(fd)) => self.play_pipe(fd),
+            Some(Queued::Pipe(pipe)) => self.play_pipe(pipe),
             None => {}
         }
         true
     }
 
     /// Plays a live stream from the read end of a pipe (a relay's, as Twitch's Streamlink). The player owns the
-    /// descriptor from here and closes it when the file ends or another one loads.
-    pub fn play_pipe(&mut self, fd: OwnedFd) {
+    /// pipe from here and closes it when the file ends or another one loads.
+    pub fn play_pipe(&mut self, pipe: Pipe) {
         match &mut self.engine {
-            Engine::Starting { queued, .. } => *queued = Some(Queued::Pipe(fd)),
+            Engine::Starting { queued, .. } => *queued = Some(Queued::Pipe(pipe)),
             Engine::Embedded(player) => {
                 player.set_property("demuxer-lavf-o", "").ok();
                 player.command(&["change-list", "http-header-fields", "clr", ""]).ok();
                 player.set_property("pause", "no").ok();
-                // `fdclose://`: mpv closes it when done (in-process, the fd is ours to hand over).
-                // It stays owned here until mpv accepts it, so a refused command closes it on drop.
-                match player.command(&["loadfile", &format!("fdclose://{}", fd.as_raw_fd()), "replace", "-1", PIPE_OPTIONS]) {
-                    Ok(()) => {
-                        let _mpv_closes_it = fd.into_raw_fd();
-                    }
-                    Err(e) => eprintln!("ghost-tv: {e}"),
+                if let Err(e) = player.load_pipe(pipe, PIPE_OPTIONS) {
+                    eprintln!("ghost-tv: {e}");
                 }
             }
-            Engine::External { .. } => self.open_external_pipe(fd),
+            Engine::External { .. } => self.open_external_pipe(pipe),
         }
     }
 
     /// mpv's own window reading the stream on its stdin.
-    fn open_external_pipe(&self, fd: OwnedFd) {
+    fn open_external_pipe(&self, pipe: Pipe) {
         let mut cmd = Command::new("mpv");
         for (k, v) in &self.options.options {
             cmd.arg(format!("--{k}={v}"));
@@ -119,7 +113,7 @@ impl Playback {
             cmd.arg(format!("--{option}"));
         }
         cmd.arg(format!("--volume={:.0}", self.volume)).arg(format!("--mute={}", if self.muted { "yes" } else { "no" }));
-        let spawned = cmd.arg("--force-window=immediate").arg("--").arg("-").stdin(fd).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
+        let spawned = cmd.arg("--force-window=immediate").arg("--").arg("-").stdin(pipe).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
         if let Err(e) = spawned {
             eprintln!("ghost-tv: couldn't open mpv ({e}). Install mpv to play streams.");
         }
