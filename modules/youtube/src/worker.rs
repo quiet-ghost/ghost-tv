@@ -113,15 +113,28 @@ impl Worker {
     /// Queues a request. Returns its id, which its reply carries: the worker answers in order,
     /// except a browser import (it can wait on the keyring's prompt), answered when it's done.
     pub fn send(&mut self, request: Request<'_>) -> Result<u64, String> {
+        let id = self.reserve();
+        self.send_as(id, request)?;
+        Ok(id)
+    }
+
+    /// An id for a request sent later with [`Worker::send_as`] (a browser import waiting on its
+    /// cookie key). Replies are matched by id, and an import's comes whenever it's done anyway.
+    pub fn reserve(&mut self) -> u64 {
         let id = self.next_id;
         self.next_id += 1;
-        let mut line = request.to_json(id).to_string();
-        line.push('\n');
+        id
+    }
+
+    /// Sends `request` as `id`, from [`Worker::reserve`].
+    pub fn send_as(&mut self, id: u64, request: Request<'_>) -> Result<(), String> {
+        // Cleared when dropped: the line can carry a session cookie or a cookie key. Errors name
+        // the method, never the line.
+        let line = request.to_line(id)?;
         self.stdin
-            .write_all(line.as_bytes())
+            .write_all(&line)
             .and_then(|()| self.stdin.flush())
-            .map_err(|e| format!("Couldn't send {} to the YouTube worker: {e}", request.method()))?;
-        Ok(id)
+            .map_err(|e| format!("Couldn't send {} to the YouTube worker: {e}", request.method()))
     }
 
     pub fn drain(&self) -> Vec<Reply> {

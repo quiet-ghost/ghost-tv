@@ -146,8 +146,10 @@ impl App {
     /// running.
     pub fn read_session(&mut self, read: &ReadSession) -> bool {
         let request = match &read.from {
-            ReadFrom::Profile(profile) => self.send(Request::BrowserImport { profile, site: read.site }),
-            ReadFrom::Window { profile_dir } => self.send(Request::BrowserSession { profile_dir, site: read.site }),
+            ReadFrom::Profile(profile) => self.youtube.import(profile, read.site).map_err(|e| self.notice = Some(e)).ok(),
+            ReadFrom::Window { profile_dir, cookie_key } => {
+                self.send(Request::BrowserSession { profile_dir, site: read.site, cookie_key: cookie_key.as_ref() })
+            }
         };
         let Some(request) = request else { return false };
         self.reads.insert(request, read.ticket);

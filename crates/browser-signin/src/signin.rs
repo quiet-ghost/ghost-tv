@@ -6,7 +6,7 @@
 //!
 //! (Importing from a profile the person already uses is the other way in: [`crate::detect`].)
 
-use crate::Site;
+use crate::{CookieKeyField, CookieKeyLoad, Site};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -36,6 +36,20 @@ const BROWSERS: &[&str] = &[
     "microsoft-edge",
 ];
 
+/// How a sign-in window ends. On Windows the running browser keeps its cookie database locked,
+/// so the sign-in is read only once the person closes the window; elsewhere it's read while the
+/// window is open, and closed for them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Finish {
+    ClosesItself,
+    PersonCloses,
+}
+
+impl Finish {
+    /// This build's.
+    pub const HOST: Finish = if cfg!(windows) { Finish::PersonCloses } else { Finish::ClosesItself };
+}
+
 /// Who to ask for help when no browser is found.
 pub const NO_BROWSER: &str = "No Chromium-based browser was found for signing in (Helium, Chromium, Chrome, Brave, Vivaldi or Edge). \
 Install one or set GHOST_TV_BROWSER to its path.";
@@ -43,6 +57,8 @@ Install one or set GHOST_TV_BROWSER to its path.";
 pub struct SignIn {
     child: Child,
     profile: PathBuf,
+    /// Its profile's cookie key, read once its browser has written it (Windows only).
+    key: Option<CookieKeyLoad>,
     pub started: Instant,
 }
 
@@ -63,8 +79,9 @@ impl Check {
 pub enum Due {
     Wait,
     TimedOut,
-    /// Ask the worker about `profile` (the `--user-data-dir`); `last`: the window has closed.
-    Ask { profile: String, last: bool },
+    /// Ask the worker about `profile` (the `--user-data-dir`) with its `cookie_key` (Windows);
+    /// `last`: the window has closed.
+    Ask { profile: String, last: bool, cookie_key: Option<CookieKeyField> },
 }
 
 /// The Chromium-family browser to use (`GHOST_TV_BROWSER`, then PATH on Unix, the registry's App
@@ -203,9 +220,16 @@ fn private_dir() -> std::fs::DirBuilder {
     b
 }
 
-/// Absolute, as the worker requires of the profile folder it's asked about.
+/// ghost-tv's own short-lived folder when the environment names one (`$XDG_RUNTIME_DIR`,
+/// `%LOCALAPPDATA%\ghost-tv\run`), else the temp folder. Absolute, as the worker requires of the
+/// profile folder it's asked about.
 fn runtime_dir() -> PathBuf {
-    std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).filter(|p| p.is_absolute()).unwrap_or_else(std::env::temp_dir)
+    runtime_dir_in(&|name| std::env::var_os(name), std::env::temp_dir())
+}
+
+fn runtime_dir_in(var: &dyn Fn(&str) -> Option<std::ffi::OsString>, temp: PathBuf) -> PathBuf {
+    use ghost_sys::dirs::{Env, Kind, Layout};
+    Env { var, temp: &temp }.owned(Layout::HOST, Kind::Run).unwrap_or(temp)
 }
 
 impl SignIn {
@@ -239,7 +263,8 @@ impl SignIn {
                 std::fs::remove_dir_all(&profile).ok();
                 format!("Couldn't open {} for signing in: {e}", browser.display())
             })?;
-        Ok(Self { child, profile, started: Instant::now() })
+        let key = CookieKeyLoad::sign_in(&profile);
+        Ok(Self { child, profile, key, started: Instant::now() })
     }
 
     /// Whether the person closed the sign-in window.
@@ -247,14 +272,24 @@ impl SignIn {
         !matches!(self.child.try_wait(), Ok(None))
     }
 
-    /// Whether it's time to ask the worker again, or to give up.
+    /// Whether it's time to ask the worker again, or to give up. Where the app reads the key
+    /// (Windows), the open window isn't asked about until it's read: its cookies need it.
     pub fn due(&mut self, check: &Check) -> Due {
         if self.started.elapsed() > TIMEOUT {
             return Due::TimedOut;
         }
         match check {
             Check::Idle { next } if Instant::now() >= *next => {
-                Due::Ask { profile: self.profile.to_string_lossy().into_owned(), last: self.exited() }
+                let last = self.exited();
+                let cookie_key = match &mut self.key {
+                    None => None,
+                    Some(key) if last => Some(key.now()),
+                    Some(key) => match key.get() {
+                        Some(field) => Some(field),
+                        None => return Due::Wait,
+                    },
+                };
+                Due::Ask { profile: self.profile.to_string_lossy().into_owned(), last, cookie_key }
             }
             _ => Due::Wait,
         }
@@ -352,6 +387,27 @@ mod tests {
         m.app_paths = vec![("chrome.exe", chrome.clone())];
         m.files = vec![chrome.clone(), chromium.clone()];
         assert_eq!(find_windows_browser(&m), Some(chromium));
+    }
+
+    /// The sign-in profile stays where it always was on Linux: the runtime folder, else temp.
+    #[cfg(unix)]
+    #[test]
+    fn the_sign_in_profile_goes_to_the_runtime_folder_else_temp() {
+        let temp = PathBuf::from("/tmp");
+        let with = |value: &'static str| move |name: &str| (name == "XDG_RUNTIME_DIR").then(|| std::ffi::OsString::from(value));
+        assert_eq!(super::runtime_dir_in(&with("/run/user/1000"), temp.clone()), PathBuf::from("/run/user/1000"));
+        assert_eq!(super::runtime_dir_in(&with("relative"), temp.clone()), temp);
+        assert_eq!(super::runtime_dir_in(&with(""), temp.clone()), temp);
+        assert_eq!(super::runtime_dir_in(&|_| None, temp.clone()), temp);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_sign_in_profile_goes_under_ghost_tv_s_local_folder_on_windows() {
+        let temp = PathBuf::from(r"C:\Temp");
+        let local = |name: &str| (name == "LOCALAPPDATA").then(|| std::ffi::OsString::from(r"C:\Users\A\AppData\Local"));
+        assert_eq!(super::runtime_dir_in(&local, temp.clone()), PathBuf::from(r"C:\Users\A\AppData\Local\ghost-tv\run"));
+        assert_eq!(super::runtime_dir_in(&|_| None, temp.clone()), temp);
     }
 
     #[test]

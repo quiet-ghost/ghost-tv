@@ -1025,7 +1025,7 @@ impl App {
         let (from, wait) = (from.to_owned(), browser_signin::ImportWait::Reading);
         match mode {
             Mode::YouTube => {
-                let request = self.send(Request::BrowserImport { profile: &profile, site: mode.site() }).ok_or(NO_WORKER)?;
+                let request = self.youtube.import(&profile, mode.site()).map_err(|e| self.notice = Some(e)).ok().ok_or(NO_WORKER)?;
                 self.youtube.account = Account::Importing { request, from, wait };
             }
             // Twitch's perks are read as any other service's session would be: by ticket.
@@ -1248,10 +1248,10 @@ impl App {
                 Due::Wait => {}
                 Due::TimedOut => {
                     self.cancel_sign_in();
-                    self.youtube.account = Account::SignedOut { notice: Some("Signing in timed out. Try again.".into()) };
+                    self.youtube.account = Account::SignedOut { notice: Some(ghost_module_youtube::timed_out(browser_signin::Finish::HOST).into()) };
                     changed = true;
                 }
-                Due::Ask { profile, last } => match self.send(Request::BrowserSession { profile_dir: &profile, site: browser_signin::Site::YouTube }) {
+                Due::Ask { profile, last, cookie_key: key } => match self.send(Request::BrowserSession { profile_dir: &profile, site: browser_signin::Site::YouTube, cookie_key: key.as_ref() }) {
                     Some(request) => {
                         if let Account::SigningIn { check, .. } = &mut self.youtube.account {
                             *check = Check::Asking { request, last };
@@ -1347,8 +1347,8 @@ pub fn poll_catalog(s: &mut App, tx: &mut Tx) -> bool {
             Err(e) => s.youtube.account = Account::SignedOut { notice: Some(e) },
         }
     }
-    let replies = s.youtube.worker.as_ref().map(Worker::drain).unwrap_or_default();
-    for reply in replies {
+    let replies = [s.youtube.send_keyed(), s.youtube.worker.as_ref().map(Worker::drain).unwrap_or_default()];
+    for reply in replies.into_iter().flatten() {
         s.on_reply(reply);
         changed = true;
     }
