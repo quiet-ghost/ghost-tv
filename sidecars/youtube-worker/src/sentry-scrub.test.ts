@@ -1,9 +1,18 @@
+import { readFileSync } from "node:fs";
 import { describe, expect, it } from "@effect/vitest";
+import * as Schema from "effect/Schema";
 import { SentryScrub } from "./sentry-scrub.js";
 
 // Synthetic secrets only.
 const context = { home: "/home/tester", accounts: ["Test Person", "testlogin"] };
 const scrub = (text: string): string => SentryScrub.text(text, context);
+
+// Shared with the app's scrub.rs, which runs the same cases.
+const homeCases = Schema.decodeUnknownSync(Schema.Array(Schema.Struct({
+  home: Schema.NullOr(Schema.String),
+  input: Schema.String,
+  expected: Schema.String,
+})))(JSON.parse(readFileSync(new URL("./sentry-scrub-home-cases.json", import.meta.url), "utf8")));
 
 describe("crash report scrubbing", () => {
   it("removes credential header values", () => {
@@ -22,6 +31,13 @@ describe("crash report scrubbing", () => {
       .toBe('{"access_token":"[Filtered]","refresh_token": "[Filtered]","expires_in":14820}');
     expect(scrub("x-youtube-identity-token: faketok")).toBe("x-youtube-identity-token: [Filtered]");
     expect(scrub(".youtube.com\tTRUE\t/\tTRUE\t0\tSID\tfakevalue")).toBe(".youtube.com\tTRUE\t/\tTRUE\t0\tSID\t[Filtered]");
+  });
+
+  it("removes secrets in escaped JSON", () => {
+    expect(scrub(String.raw`body {\"access_token\":\"fakeaccess\",\"x\":1}`))
+      .toBe(String.raw`body {\"access_token\":\"[Filtered]\",\"x\":1}`);
+    expect(scrub(String.raw`{\"Cookie\": \"SID=fake; a=b\"}`)).toBe(String.raw`{\"Cookie\": \"[Filtered]\"}`);
+    expect(scrub(String.raw`{\"token\":\"\"}`)).toBe(String.raw`{\"token\":\"\"}`);
   });
 
   it("leaves code paths and plain words alone", () => {
@@ -73,5 +89,29 @@ describe("crash report scrubbing", () => {
       name: "GET https://x.test/a?token=[Filtered]",
       attributes: { "http.request.header.cookie": "[Filtered]", "url.full": "https://x.googlevideo.com/v?[Filtered]" },
     });
+  });
+
+  it.each(homeCases)("scrubs home folders: $input", ({ home, input, expected }) => {
+    expect(SentryScrub.text(input, { home: home ?? undefined, accounts: [] })).toBe(expected);
+  });
+
+  it("leaves no part of a Windows profile name anywhere in a report", () => {
+    const windows = { home: "C:\\Users\\Sample Viewer", accounts: [] };
+    const cookies = "C:\\Users\\Sample Viewer\\AppData\\Local\\Google\\Chrome\\User Data\\Default\\Network\\Cookies";
+    const event = {
+      exception: { values: [{ type: "Error", value: `SQLITE_CANTOPEN: unable to open database file ${cookies}` }] },
+      breadcrumbs: [{
+        category: "console",
+        message: `reading c:\\users\\sample viewer\\AppData\\Local\\Google\\Chrome\\User Data\\Local State`,
+        data: { arguments: [JSON.stringify({ path: cookies }), "C:/Users/Sample Viewer/AppData"] },
+      }],
+    };
+    const log = { level: "error", message: `EBUSY: resource busy or locked, copyfile '${cookies}'`, attributes: { file: "C:\\Users\\SAMPLE~1\\AppData\\Local\\Temp\\x.db" } };
+    const span = { name: "cookies", attributes: { "db.name": cookies } };
+    for (const report of [event, log, span]) {
+      const out = JSON.stringify(SentryScrub.report(report, windows));
+      expect(out).not.toMatch(/sample|viewer/iu);
+      expect(out).toContain("~");
+    }
   });
 });

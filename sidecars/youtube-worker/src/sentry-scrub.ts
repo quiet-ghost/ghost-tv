@@ -84,11 +84,14 @@ function streamUrls(text: string): string {
   return text.replace(/[A-Za-z]+:\/\/[^\s"'<>`]*/gu, streamUrl);
 }
 
-/** The key that ends text (a closing quote and spaces may follow it). */
+/** The key that ends text (a closing quote, maybe escaped as in JSON in a string, and spaces may follow it). */
 function keyBefore(text: string): string | null {
   let end = text.length;
   while (end > 0 && (text.charAt(end - 1) === " " || text.charAt(end - 1) === "\t")) end--;
-  if (end > 0 && (text.charAt(end - 1) === "\"" || text.charAt(end - 1) === "'")) end--;
+  if (end > 0 && (text.charAt(end - 1) === "\"" || text.charAt(end - 1) === "'")) {
+    end--;
+    if (text.charAt(end - 1) === "\\") end--;
+  }
   let start = end;
   while (start > 0 && KEY_CHAR.test(text.charAt(start - 1))) start--;
   return start < end ? text.slice(start, end) : null;
@@ -106,11 +109,13 @@ function pairs(text: string): string {
     if (kind === null) continue;
     let start = sep + 1;
     while (text.charAt(start) === " " || text.charAt(start) === "\t") start++;
+    const escaped = text.charAt(start) === "\\" && (text.charAt(start + 1) === "\"" || text.charAt(start + 1) === "'");
+    if (escaped) start++;
     const quote = text.charAt(start) === "\"" || text.charAt(start) === "'" ? text.charAt(start) : null;
     if (quote !== null) start++;
     let end: number;
     if (quote !== null) {
-      end = text.indexOf(quote, start);
+      end = text.indexOf(escaped ? `\\${quote}` : quote, start);
       if (end < 0) end = text.length;
     } else if (kind === "header") {
       end = findFrom(text, start, /[\r\n]/u);
@@ -174,21 +179,44 @@ function handles(text: string): string {
   return out + text.slice(copied);
 }
 
-function replacePath(text: string, path: string): string {
-  let out = "";
-  let rest = text;
-  for (let at = rest.indexOf(path); at >= 0; at = rest.indexOf(path)) {
-    const tail = rest.slice(at + path.length);
-    const next = tail.charAt(0);
-    out += rest.slice(0, at) + (next === "" || next === "/" || URL_END.test(next) ? "~" : path);
-    rest = tail;
-  }
-  return out + rest;
+/** Only ASCII letters fold, so every index still lines up with the original and with the app's rules. */
+function asciiLower(text: string): string {
+  return text.replace(/[A-Z]/gu, (c) => c.toLowerCase());
 }
 
+function replacePath(text: string, path: string, ignoreCase: boolean): string {
+  const haystack = ignoreCase ? asciiLower(text) : text;
+  const needle = ignoreCase ? asciiLower(path) : path;
+  let out = "";
+  let copied = 0;
+  for (let at = haystack.indexOf(needle); at >= 0; at = haystack.indexOf(needle, at + needle.length)) {
+    const next = text.charAt(at + needle.length);
+    out += text.slice(copied, at) + (next === "" || next === "/" || next === "\\" || URL_END.test(next) ? "~" : text.slice(at, at + needle.length));
+    copied = at + needle.length;
+  }
+  return out + text.slice(copied);
+}
+
+/**
+ * `C:\Users\<name>` and the like, in any case, with either slash, doubled or not (JSON in a
+ * message). The name runs to a character Windows forbids in a file name, so one with spaces goes
+ * whole, even if that takes some of the words after it.
+ */
+const WINDOWS_PROFILE = /(^|[^A-Za-z0-9])[A-Za-z]:[\\/]+[Uu][Ss][Ee][Rr][Ss][\\/]+[^\\/:*?"<>|\p{Cc}]+/gu;
+
 function home(text: string, folder: string | undefined): string {
-  const own = folder?.replace(/\/+$/u, "");
-  const out = own !== undefined && own.length > 1 ? replacePath(text, own) : text;
+  const own = folder?.replace(/[\\/]+$/u, "");
+  let out = text;
+  if (own !== undefined && /^(?:[A-Za-z]:|\\\\)/u.test(own)) {
+    // Windows paths aren't case-sensitive, and come with either slash.
+    if (own.length > 3) {
+      const back = own.replaceAll("/", "\\");
+      for (const path of [back.replaceAll("\\", "\\\\"), back, back.replaceAll("\\", "/")]) out = replacePath(out, path, true);
+    }
+  } else if (own !== undefined && own.length > 1) {
+    out = replacePath(out, own, false);
+  }
+  out = out.replace(WINDOWS_PROFILE, "$1~");
   return out.replace(/(^|[^A-Za-z0-9])\/(?:home|Users)\/[^/\s"'<>`]+/gu, "$1~");
 }
 

@@ -1,0 +1,132 @@
+[
+  {
+    "home": "C:\\Users\\sampleviewer",
+    "input": "open C:\\Users\\sampleviewer\\AppData\\Local\\Google\\Chrome\\User Data\\Default\\Network\\Cookies failed",
+    "expected": "open ~\\AppData\\Local\\Google\\Chrome\\User Data\\Default\\Network\\Cookies failed"
+  },
+  {
+    "home": "C:\\Users\\sampleviewer",
+    "input": "c:\\users\\SAMPLEVIEWER\\x",
+    "expected": "~\\x"
+  },
+  {
+    "home": "C:\\Users\\sampleviewer",
+    "input": "C:/Users/sampleviewer/y",
+    "expected": "~/y"
+  },
+  {
+    "home": "C:\\Users\\sampleviewer",
+    "input": "file:///C:/Users/sampleviewer/AppData/x.js:10:5",
+    "expected": "file:///~/AppData/x.js:10:5"
+  },
+  {
+    "home": "C:\\Users\\sampleviewer",
+    "input": "{\"path\":\"C:\\\\Users\\\\sampleviewer\\\\AppData\\\\Local\\\\Google\\\\Chrome\\\\User Data\\\\Local State\"}",
+    "expected": "{\"path\":\"~\\\\AppData\\\\Local\\\\Google\\\\Chrome\\\\User Data\\\\Local State\"}"
+  },
+  {
+    "home": "C:\\Users\\sampleviewer",
+    "input": "\\\\?\\C:\\Users\\sampleviewer\\AppData",
+    "expected": "\\\\?\\~\\AppData"
+  },
+  {
+    "home": "C:\\Users\\sampleviewer",
+    "input": "home is \"C:\\Users\\sampleviewer\"",
+    "expected": "home is \"~\""
+  },
+  {
+    "home": "C:\\Users\\sampleviewer",
+    "input": "C:\\Users\\sampleviewer.old\\x",
+    "expected": "~\\x"
+  },
+  {
+    "home": "C:\\Users\\sampleviewer",
+    "input": "C:\\Users\\otherviewer\\AppData",
+    "expected": "~\\AppData"
+  },
+  {
+    "home": "C:\\Users\\sampleviewer",
+    "input": "\"D:\\\\Users\\\\otherviewer\\\\x\"",
+    "expected": "\"~\\\\x\""
+  },
+  {
+    "home": null,
+    "input": "EPERM: operation not permitted, open 'C:\\Users\\sampleviewer\\AppData\\Local\\x.db'",
+    "expected": "EPERM: operation not permitted, open '~\\AppData\\Local\\x.db'"
+  },
+  {
+    "home": null,
+    "input": "c:/USERS//sampleviewer/x",
+    "expected": "~/x"
+  },
+  {
+    "home": null,
+    "input": "C:\\Users\\SAMPLE~1\\AppData\\Local\\Temp\\x.tmp",
+    "expected": "~\\AppData\\Local\\Temp\\x.tmp"
+  },
+  {
+    "home": null,
+    "input": "\\\\?\\C:\\Users\\sampleviewer\\x",
+    "expected": "\\\\?\\~\\x"
+  },
+  {
+    "home": null,
+    "input": "C:\\Users\\Sample Viewer\\AppData\\Local State",
+    "expected": "~\\AppData\\Local State"
+  },
+  {
+    "home": null,
+    "input": "missing C:\\Users\\Sample Viewer and more",
+    "expected": "missing ~"
+  },
+  {
+    "home": null,
+    "input": "open 'C:\\Users\\Sample Viewer': denied",
+    "expected": "open '~: denied"
+  },
+  {
+    "home": "\\\\fileserver\\homes\\sampleviewer",
+    "input": "\\\\FILESERVER\\homes\\sampleviewer\\docs",
+    "expected": "~\\docs"
+  },
+  {
+    "home": "C:\\Users\\sampleviewer",
+    "input": "C:\\Program Files\\ghost-tv\\ghost-tv.exe",
+    "expected": "C:\\Program Files\\ghost-tv\\ghost-tv.exe"
+  },
+  {
+    "home": "C:\\Users\\sampleviewer",
+    "input": "C:\\Windows\\System32\\kernel32.dll",
+    "expected": "C:\\Windows\\System32\\kernel32.dll"
+  },
+  {
+    "home": "C:\\Users\\sampleviewer",
+    "input": "C:\\ProgramData\\Users.txt",
+    "expected": "C:\\ProgramData\\Users.txt"
+  },
+  {
+    "home": "C:\\Users\\sampleviewer",
+    "input": "C:\\Users and C:\\Users\\",
+    "expected": "C:\\Users and C:\\Users\\"
+  },
+  {
+    "home": "C:\\Users\\sampleviewer",
+    "input": "https://www.youtube.com/watch?v=abc",
+    "expected": "https://www.youtube.com/watch?v=abc"
+  },
+  {
+    "home": "C:\\Users\\sampleviewer",
+    "input": "Users can sign in; 3 users online",
+    "expected": "Users can sign in; 3 users online"
+  },
+  {
+    "home": "/home/sampleviewer",
+    "input": "/home/sampleviewer/a and /home/sampleviewer\\b",
+    "expected": "~/a and ~\\b"
+  },
+  {
+    "home": null,
+    "input": "/home/sampleviewer/a",
+    "expected": "~/a"
+  }
+]

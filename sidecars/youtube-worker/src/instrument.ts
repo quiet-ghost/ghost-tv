@@ -18,7 +18,7 @@ const dsn = env["SENTRY_DSN_WORKER"]?.trim() ?? "";
 
 if (env["GHOST_TV_SENTRY"] === "on" && dsn !== "") {
   const environment = env["GHOST_TV_SENTRY_ENVIRONMENT"] === "dev" ? "dev" : "release";
-  const context = (): ScrubContext => ({ home: env["HOME"], accounts: Telemetry.accounts() });
+  const context = (): ScrubContext => ({ home: process.platform === "win32" ? env["USERPROFILE"] : env["HOME"], accounts: Telemetry.accounts() });
   const repeats = new Repeats();
   Sentry.init({
     dsn,
