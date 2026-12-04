@@ -1,7 +1,27 @@
+import * as Option from "effect/Option";
+import * as Schema from "effect/Schema";
 import { BundlePositions } from "./bundle-positions.js";
 
 const sdkSources = new Set(["Feed", "FilterableFeed", "HomeFeed", "NavigationEndpoint",
   "ContinuationCommand", "LockupView", "Text", "ThumbnailView", "ThumbnailBadgeView", "HTTPClient"]);
+
+/**
+ * Codes of a fetch that failed on the network: on the error itself (Bun's fetch, in the compiled
+ * worker) or on its cause (Node's, whose own message is only "fetch failed").
+ */
+const NETWORK_CODES: ReadonlySet<string> = new Set([
+  "ECONNREFUSED", "ECONNRESET", "ECONNABORTED", "ENOTFOUND", "EAI_AGAIN", "ETIMEDOUT", "EHOSTUNREACH", "ENETUNREACH",
+  "EPIPE", "UND_ERR_SOCKET", "UND_ERR_CONNECT_TIMEOUT", "UnexpectedRedirect", "FailedToOpenSocket", "ConnectionRefused",
+  "ConnectionClosed",
+]);
+const decodeCode = Schema.decodeUnknownOption(Schema.Struct({ code: Schema.String }));
+
+function networkCode(error: Error): boolean {
+  return [error, error.cause].some((value) => Option.match(decodeCode(value), {
+    onNone: () => false,
+    onSome: ({ code }) => NETWORK_CODES.has(code),
+  }));
+}
 
 /** Fixed failure categories and allowlisted source locations only; never raw messages, URLs or stacks. */
 export function describeYouTubeFailure(cause: unknown): string {
@@ -12,8 +32,8 @@ export function describeYouTubeFailure(cause: unknown): string {
     : /Cookie not in this host|public suffix/.test(message) ? "cookie_domain"
     : /cookie/i.test(message) ? "cookie_update"
     : error.name === "TimeoutError" || error.name === "AbortError" ? "timeout"
-    // Node's fetch says "fetch failed"; Bun's (the compiled worker) "Unable to connect" and the like.
-    : /fetch failed|network|unable to connect|connection was closed/i.test(message) ? "network"
+    // The text, for errors without a code: Node's fetch says "fetch failed", Bun's "Unable to connect" and the like.
+    : networkCode(error) || /fetch failed|network|unable to connect|connection was closed/i.test(message) ? "network"
     : /No memo found in feed/.test(message) ? "missing_feed_memo"
     : /continuation|api_url/i.test(message) ? "continuation"
     : error instanceof TypeError ? "type_error"

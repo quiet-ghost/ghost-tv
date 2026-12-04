@@ -8,10 +8,10 @@
 mod file_url;
 mod scrub;
 
+use ghost_module_youtube::worker::WorkerProgram;
 use scrub::Scrub;
 use sentry::protocol::{Event, Level};
 use std::collections::BTreeMap;
-use ghost_module_youtube::worker::WorkerProgram;
 use std::path::Path;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -20,6 +20,11 @@ use std::time::{Duration, Instant};
 
 const APP_DSN: Dsn = Dsn { var: "SENTRY_DSN_APP", built_in: option_env!("GHOST_TV_SENTRY_DSN_APP") };
 const WORKER_DSN: Dsn = Dsn { var: "SENTRY_DSN_WORKER", built_in: option_env!("GHOST_TV_SENTRY_DSN_WORKER") };
+
+/// Proxy variables, in every usual spelling. Bun's `fetch` follows them and Node's doesn't (it
+/// needs `NODE_USE_ENV_PROXY`), so the compiled worker goes without them: its signed-in requests
+/// take the same route as the Linux worker's, never a proxy that happens to be in the environment.
+const PROXY_VARS: [&str; 8] = ["HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy", "NO_PROXY", "no_proxy"];
 
 /// Where a Sentry project's DSN comes from: the environment variable `var` when it's set (for
 /// development: `scripts/dev` loads it from `.env`), else the DSN built in at compile time
@@ -266,7 +271,8 @@ pub fn transaction(name: &str, op: &str) -> sentry::Transaction {
 /// diagnostics read the source map themselves when Node doesn't.
 ///
 /// The compiled worker (Windows) has Sentry built in and loads it itself on `GHOST_TV_SENTRY=on`;
-/// its runtime maps its stack traces to the sources from the map built into it.
+/// its runtime maps its stack traces to the sources from the map built into it. It runs without
+/// the proxy variables ([`PROXY_VARS`]).
 pub fn worker_command(program: &WorkerProgram) -> Command {
     worker_command_with(program, WORKER_DSN.get().filter(|_| consented()), dev())
 }
@@ -281,7 +287,13 @@ fn worker_command_with(program: &WorkerProgram, dsn: Option<String>, dev: bool) 
             }
             (node, Some(script.with_file_name("instrument.js")))
         }
-        WorkerProgram::Compiled(exe) => (Command::new(exe), None),
+        WorkerProgram::Compiled(exe) => {
+            let mut compiled = Command::new(exe);
+            for var in PROXY_VARS {
+                compiled.env_remove(var);
+            }
+            (compiled, None)
+        }
     };
     cmd.env_remove("SENTRY_DSN");
     let dsn = dsn.filter(|_| instrument.as_deref().is_none_or(Path::exists));
@@ -343,6 +355,17 @@ mod tests {
         assert!(args(&off).is_empty(), "{:?}", args(&off));
         assert_eq!(env(&off, "GHOST_TV_SENTRY"), Some(Some("off".as_ref())));
         assert_eq!(env(&off, WORKER_DSN.var), Some(None), "the DSN is removed");
+    }
+
+    #[test]
+    fn only_the_compiled_worker_goes_without_the_proxy_variables() {
+        let exe = WorkerProgram::Compiled(std::path::PathBuf::from("install").join("ghost-tv-youtube-worker.exe"));
+        let compiled = worker_command_with(&exe, None, false);
+        for var in ["HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy", "NO_PROXY", "no_proxy"] {
+            assert_eq!(env(&compiled, var), Some(None), "{var} is removed");
+        }
+        let script = worker_command_with(&WorkerProgram::Script(std::path::PathBuf::from("main.js")), None, false);
+        assert_eq!(env(&script, "HTTPS_PROXY"), None, "Node's environment is left as it was");
     }
 
     #[test]

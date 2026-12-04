@@ -443,8 +443,9 @@ The workflow has a skipped placeholder job, `windows`. When the Windows app buil
   `qjs.exe`, and the compiled worker: `npm ci && npm run build:exe` with the Bun that
   `sidecars/package.json` pins on `PATH` makes `sidecars/youtube-worker/build/ghost-tv-youtube-worker.exe`
   (about 117 MiB; no Node needed), which goes beside `ghost-tv.exe`. CI's Windows job already
-  builds it and runs `node sidecars/youtube-worker/exe-smoke.ts <exe>` on it. The notices need
-  Bun's runtime licence, which is built into the executable;
+  builds it and runs `node sidecars/youtube-worker/exe-smoke.ts <exe>` on it. Ship Bun's
+  `LICENSE.md` from that version's tag (`bun-v<version>` in oven-sh/bun) beside it as
+  `bun/LICENSE.md`: `licenses/notices.md` names it, for the LGPL code Bun links;
 - sign it as DEV-835/DEV-850 decide (unsigned for 0.1.0);
 - upload the installer, the zip and the PDBs (DEV-838) as a `windows` artifact;
 - in `publish`: download it, add `--target windows-x86_64=<zip>` to `feed.ts`, attach the

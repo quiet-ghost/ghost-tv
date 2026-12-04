@@ -96,53 +96,9 @@ its own name and runs beside the installed app. Headless runs (`--snap`) don't t
 **The viewer build has no tray**: closing the window quits, as on Linux.
 
 **The worker** in a Windows release is the compiled one beside `ghost-tv.exe` (below). Run with
-Node instead (a development build, or `GHOST_TV_WORKER` naming a `.js` file), it is started with
+Node instead (a development build, or `GHOST_TV_WORKER` naming a file that isn't an `.exe`), it is started with
 `node --import file:///C:/…/instrument.js`: Node reads a bare `C:\…` there as a URL with the
 scheme `c:`.
-
-## The compiled YouTube worker (DEV-834)
-
-A Windows install needs neither Node nor Bun: `npm run build:exe` (`sidecars/youtube-worker/build-exe.ts`,
-with the Bun that `sidecars/package.json` pins on `PATH`) compiles the worker with
-`bun build --compile --target=bun-windows-x64-baseline` into
-`sidecars/youtube-worker/build/ghost-tv-youtube-worker.exe`, about 117 MiB, nearly all of it Bun's
-runtime. Baseline, because the default x64 build needs AVX2. Bun cross-compiles, so it builds on
-Linux too (`-- --target bun-linux-x64-baseline` makes a Linux one to try; Linux still ships Node
-and `dist/`).
-
-**Where the app looks.** A Windows release build runs `ghost-tv-youtube-worker.exe` from beside its
-own executable, directly (no `node`), through `ghost_sys::spawn_helper`, in the executable's folder.
-Without it, it falls back to Node and the AppImage's layout, and a worker missing from both is
-reported as the `.exe` (reinstall). `GHOST_TV_WORKER` still overrides: a `.js` or `.mjs` file runs
-with Node, anything else as a compiled worker. Development builds keep Node and `dist/main.js`.
-
-**Crash reports.** A compiled program has no `node --import`, so its entry (`src/standalone.ts`)
-imports `instrument.ts`, the one Sentry setup, before the worker when the app passes
-`GHOST_TV_SENTRY=on`, and doesn't load it otherwise (Bun's bundle evaluates it only then). The
-app passes the same DSN, release and environment as to Node. Bun maps stack traces from the source
-map built in, so reports and the failure diagnostics name `src/*.ts` (relative) and the packages'
-dist files; see docs/releasing.md, "Sentry".
-
-**What differs under Bun**, as found while porting:
-
-- `fetch` errors: Bun's say `ECONNREFUSED: Unable to connect…`, not `fetch failed`, and its stack
-  has no frame of ours; the failure diagnostic counts them as network failures.
-- Stack frames: `at f (src/youtube-fetch.ts:27:12)`, relative to the package, where Node names the
-  bundle's file URL; the diagnostic's source allowlist reads both.
-- `node:sqlite` (`DatabaseSync`, BLOBs as `Uint8Array`), `node:module`'s `SourceMap`, `readline`
-  on stdin, `child_process`, and `@sentry/node` with the worker's explicit integrations all work
-  as they are. Not checked: whether Sentry's spans for the HTTP calls inside a request, which hook
-  Node's diagnostics channels, appear under Bun.
-
-**Measured** on Linux x64 with the Linux build of the same exe (first reply to `{}`, median of 5):
-Node 104 ms and 95 MiB, compiled 109 ms and 81 MiB; with reports on, Node 323 ms and 116 MiB,
-compiled 120 ms and 86 MiB (one bundle, where Node loads `@sentry/node` file by file).
-
-**CI** (`windows-scripts`) builds it and runs `sidecars/youtube-worker/exe-smoke.ts`, with no
-network: `{}` is refused and the worker exits cleanly when stdin closes, with reports off (nothing
-posted) and on (its session reaches a stand-in Sentry on 127.0.0.1), and a crash compiled the same
-way is reported with the worker's integrations and frames naming its source. Not tried yet: a real
-YouTube request through it, a Windows desktop, and how Sentry shows its frames.
 
 **Streamlink's account header.** Streamlink loads its `--config` file, then the person's
 `config.twitch`, then its command line, and for a repeated header the last one wins. So with
@@ -154,6 +110,77 @@ and points Streamlink at an empty config folder, since a command line there is r
 last, so ghost-tv's wins, and writes no token file; a standard user can't read another user's
 process arguments. Changing `APPDATA` instead would also hide a Python user install from
 Streamlink. Streamlink's log lines are shown with the token masked.
+
+## The compiled YouTube worker (DEV-834)
+
+A Windows install needs neither Node nor Bun: `npm run build:exe` (`sidecars/youtube-worker/build-exe.ts`)
+compiles the worker with `bun build --compile --target=bun-windows-x64-baseline` into
+`sidecars/youtube-worker/build/ghost-tv-youtube-worker.exe`, about 117 MiB, nearly all of it Bun's
+runtime. Baseline, because the default x64 build needs AVX2. It refuses a `bun` other than the
+version `sidecars/package.json` pins (`packageManager`), the one source of that version. Bun
+cross-compiles, so it builds on Linux too (`-- --target bun-linux-x64-baseline` makes a Linux one
+to try; Linux still ships Node and `dist/`).
+
+**The runtime Bun downloads.** For another target, `bun build --compile` fetches
+`@oven/bun-<target>` from registry.npmjs.org over HTTPS and caches it under its install cache.
+Bun 1.4.5 checks no checksum or npm integrity on it (`download_to_path` in
+`src/standalone_graph/StandaloneModuleGraph.rs`), reuses whatever its cache holds under that name,
+and takes `BUN_COMPILE_TARGET_TARBALL_URL` as the address when it's set. What we could pin: the
+tarball's npm `dist.integrity` (for 1.4.5's `bun-windows-x64-baseline`,
+`sha512-/U3Dc74uGqE6EUqef7mPtg9KwJs7iJH4JHRMfIZIn18MrJh6Xz4gVvWDXRvzCL2j8wPlTnJVyrO4n7Qq4uM7TQ==`),
+fetched and checked by build-exe.ts, then handed to Bun with `--compile-executable-path`. Not done yet.
+
+**Where the app looks.** A Windows release build runs `ghost-tv-youtube-worker.exe` from beside its
+own executable, directly (no `node`), through `ghost_sys::spawn_helper`, in that folder. There is
+no fallback: if it's missing, or the app can't tell where it is itself, the error says so and to
+reinstall, and the rest of the app still works. `GHOST_TV_WORKER` overrides, made absolute
+(empty is unset): an `.exe` runs as a compiled worker; anything else, an extensionless file too,
+runs with Node, as every override did before. Development builds keep Node and `dist/main.js`.
+
+**Proxies.** The compiled worker starts without `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY` and
+`NO_PROXY` (either case): Bun's `fetch` follows them, Node's doesn't without `NODE_USE_ENV_PROXY`,
+and the worker's requests carry the signed-in session. So both platforms go direct for now, a
+deliberate choice; a setting could let a person choose a proxy later.
+
+**Crash reports.** A compiled program has no `node --import`, so its entry (`src/standalone.ts`)
+imports `instrument.ts`, the one Sentry setup, before the worker when the app passes
+`GHOST_TV_SENTRY=on`, and doesn't load it otherwise (Bun's bundle evaluates it only then). The
+app passes the same DSN, release and environment as to Node. Bun maps stack traces from the source
+map built in, so reports and the failure diagnostics name `src/*.ts` (relative) and the packages'
+dist files; see docs/releasing.md, "Sentry". Sentry takes a relative file for someone else's, so
+`sentry-runtime.ts` marks `src/…` frames in-app (and `node_modules` ones not), and tags reports
+`runtime: bun`, since Sentry's runtime context says Node under Bun too.
+
+**What differs under Bun**, as found while porting:
+
+- `fetch` errors carry their own `code` (`ECONNREFUSED`, `ECONNRESET`, `UnexpectedRedirect`) and
+  their own text (`Unable to connect…`), where Node says `fetch failed` with the code on its
+  cause, and Bun's stack has no frame of ours. The failure diagnostic reads the code from either,
+  then the text, so both count as network failures. A failed DNS lookup under Bun is untested:
+  here a `.invalid` name timed out instead of failing.
+- Stack frames: `at f (src/youtube-fetch.ts:27:12)`, relative to the package, where Node names the
+  bundle's file URL; the diagnostic's source allowlist reads both.
+- Sentry's `NodeFetch` integration registers but records nothing: a loopback `fetch` gives an
+  `http` breadcrumb and a span under Node, and neither under Bun, which has no undici diagnostics
+  channels. So Windows reports have no HTTP breadcrumbs, and requests' traces no HTTP spans. A small
+  way back without a dependency: have the worker's own `NetworkFetch` add the breadcrumb (method,
+  host, status) through `Telemetry`; `@sentry/node` doesn't export the core's fetch hook. Not built.
+- `node:sqlite` (`DatabaseSync`, BLOBs as `Uint8Array`), `node:module`'s `SourceMap`, `readline`
+  on stdin, `child_process`, and stdout with a reply of several MiB to a slow reader all work as
+  they are.
+
+**Measured** on Linux x64 with the Linux build of the same exe (first reply to `{}`, median of 5):
+Node 104 ms and 95 MiB, compiled 109 ms and 81 MiB; with reports on, Node 323 ms and 116 MiB,
+compiled 120 ms and 86 MiB (one bundle, where Node loads `@sentry/node` file by file).
+
+**CI** (`windows-scripts`) builds it and runs `sidecars/youtube-worker/exe-smoke.ts` on it, with no
+network and only the system folder on `PATH`: `{}` is refused and the worker exits cleanly with
+reports off (nothing posted) and on (its session reaches a stand-in Sentry on 127.0.0.1), and a
+4 MiB browser import from a synthetic Firefox profile reaches a slow reader whole. A crash can't be
+caused in the shipped worker, so a fixture built by build-exe.ts with the same Bun, target and flags
+(another entry) is crashed: its report is tagged `runtime: bun`, its frame is in-app, and it
+registers the same integrations as under Node (names only, as above). Not tried yet: a real
+YouTube request through it, a Windows desktop, and how Sentry shows its frames.
 
 ## Sessions in Credential Manager (DEV-831)
 

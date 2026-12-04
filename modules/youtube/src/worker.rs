@@ -45,36 +45,57 @@ impl WorkerProgram {
         }
     }
 
-    /// What `GHOST_TV_WORKER` names: a `.js` or `.mjs` file is a script, anything else compiled.
+    /// What `GHOST_TV_WORKER` names: an `.exe` is compiled; anything else, an extensionless file
+    /// too, is a script for Node, as every override was before the compiled worker.
     fn named(path: PathBuf) -> Self {
-        let script = path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("js") || ext.eq_ignore_ascii_case("mjs"));
-        if script { Self::Script(path) } else { Self::Compiled(path) }
+        if path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("exe")) { Self::Compiled(path) } else { Self::Script(path) }
     }
 }
 
-/// Where the worker may be, in order; the first that exists runs, and a missing worker is
-/// reported as the first. `GHOST_TV_WORKER` (the AppImage's `AppRun` sets it), else a debug
-/// build's source tree (`sidecars/youtube-worker/dist/main.js`, built with `npm run build`), else
-/// where the package puts it. A release build never names the build machine's source tree.
-fn candidates() -> Vec<WorkerProgram> {
-    if let Some(path) = std::env::var_os("GHOST_TV_WORKER") {
-        return vec![WorkerProgram::named(PathBuf::from(path))];
+/// The worker to run: `GHOST_TV_WORKER` (the AppImage's `AppRun` sets it), else a debug build's
+/// source tree (`sidecars/youtube-worker/dist/main.js`, built with `npm run build`), else where
+/// the package puts it. A release build never names the build machine's source tree.
+fn locate() -> Result<WorkerProgram, String> {
+    if let Some(program) = overridden(std::env::var_os("GHOST_TV_WORKER"))? {
+        return Ok(program);
     }
     #[cfg(debug_assertions)]
-    let found = vec![WorkerProgram::Script(PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../../sidecars/youtube-worker/dist/main.js")))];
+    let found = Some(WorkerProgram::Script(PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../../sidecars/youtube-worker/dist/main.js"))));
     #[cfg(not(debug_assertions))]
-    let found = installed(&std::env::current_exe().unwrap_or_default(), cfg!(windows));
-    found
+    let found = std::env::current_exe().ok().and_then(|exe| installed(&exe, cfg!(windows)));
+    found.ok_or_else(|| {
+        "The YouTube worker couldn't be located (ghost-tv couldn't tell where it is installed), so YouTube can't load; the rest of the app still works. Reinstall ghost-tv.".to_owned()
+    })
 }
 
-/// A release build's worker: on Windows the compiled one beside the app, then the AppImage's
-/// layout, `usr/lib/ghost-tv/youtube-worker/dist/main.js` beside `usr/bin/`.
+/// `GHOST_TV_WORKER`'s worker, made absolute so it never depends on where the app was started or
+/// on `PATH`; none when it's unset or empty.
+fn overridden(value: Option<std::ffi::OsString>) -> Result<Option<WorkerProgram>, String> {
+    let Some(value) = value.filter(|value| !value.is_empty()) else {
+        return Ok(None);
+    };
+    let path = std::path::absolute(&value).map_err(|e| {
+        format!(
+            "GHOST_TV_WORKER ({}) isn't a path the YouTube worker can run from ({e}), so YouTube can't load; the rest of the app still works. Set it to the worker's full path, or unset it.",
+            value.to_string_lossy()
+        )
+    })?;
+    Ok(Some(WorkerProgram::named(path)))
+}
+
+/// A release build's worker beside the app `exe` (an absolute path): on Windows the compiled one
+/// in the same folder; elsewhere the AppImage's layout, `usr/lib/ghost-tv/youtube-worker/dist/main.js`
+/// beside `usr/bin/`.
 #[cfg(any(test, not(debug_assertions)))]
-fn installed(exe: &Path, windows: bool) -> Vec<WorkerProgram> {
-    let root = exe.parent().and_then(Path::parent).unwrap_or(Path::new(""));
-    let bundle = root.join("lib").join("ghost-tv").join("youtube-worker").join("dist").join("main.js");
-    let compiled = windows.then(|| WorkerProgram::Compiled(exe.with_file_name(COMPILED_NAME)));
-    compiled.into_iter().chain([WorkerProgram::Script(bundle)]).collect()
+fn installed(exe: &Path, windows: bool) -> Option<WorkerProgram> {
+    if !exe.is_absolute() {
+        return None;
+    }
+    if windows {
+        return Some(WorkerProgram::Compiled(exe.with_file_name(COMPILED_NAME)));
+    }
+    let root = exe.parent().and_then(Path::parent)?;
+    Some(WorkerProgram::Script(root.join("lib").join("ghost-tv").join("youtube-worker").join("dist").join("main.js")))
 }
 
 /// What to do about a missing worker: build it (development), or reinstall (a package).
@@ -104,12 +125,12 @@ fn unstarted(program: &WorkerProgram, error: &std::io::Error) -> String {
 
 impl Worker {
     pub fn spawn(waker: Waker, reports: Reports) -> Result<Self, String> {
-        let candidates = candidates();
-        let Some(program) = candidates.iter().find(|program| program.path().exists()) else {
-            return Err(candidates.first().map_or_else(|| "The YouTube worker couldn't be located. Reinstall ghost-tv.".to_owned(), missing));
-        };
-        let mut command = (reports.command)(program);
-        if let WorkerProgram::Compiled(path) = program
+        let program = locate()?;
+        if !program.path().exists() {
+            return Err(missing(&program));
+        }
+        let mut command = (reports.command)(&program);
+        if let WorkerProgram::Compiled(path) = &program
             && let Some(folder) = path.parent()
         {
             // Its stack frames name sources relatively (src/…ts): Sentry's context lines must not
@@ -117,7 +138,7 @@ impl Worker {
             command.current_dir(folder);
         }
         command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit());
-        let mut child = ghost_sys::spawn_helper(&mut command).map_err(|e| unstarted(program, &e))?;
+        let mut child = ghost_sys::spawn_helper(&mut command).map_err(|e| unstarted(&program, &e))?;
         let stdin = child.stdin.take().ok_or("the worker has no stdin")?;
         let stdout = child.stdout.take().ok_or("the worker has no stdout")?;
         let (tx, replies) = mpsc::channel();
@@ -203,26 +224,51 @@ mod tests {
 
     #[test]
     fn a_release_build_looks_for_the_worker_where_the_appimage_puts_it() {
+        let mount = std::env::temp_dir().join(".mount_ghost").join("usr");
         assert_eq!(
-            super::installed(Path::new("/tmp/.mount_ghost/usr/bin/ghost-tv"), false),
-            [WorkerProgram::Script(PathBuf::from("/tmp/.mount_ghost/usr/lib/ghost-tv/youtube-worker/dist/main.js"))]
+            super::installed(&mount.join("bin").join("ghost-tv"), false),
+            Some(WorkerProgram::Script(mount.join("lib").join("ghost-tv").join("youtube-worker").join("dist").join("main.js")))
         );
     }
 
     #[test]
-    fn a_windows_release_runs_the_compiled_worker_beside_the_app_first() {
-        let app = Path::new("install").join("ghost-tv.exe");
-        let found = super::installed(&app, true);
-        assert_eq!(found.first(), Some(&WorkerProgram::Compiled(Path::new("install").join(COMPILED_NAME))));
-        assert!(matches!(found.get(1), Some(WorkerProgram::Script(_))), "then Node and the bundle, as before: {found:?}");
+    fn a_windows_release_runs_only_the_compiled_worker_beside_the_app() {
+        let folder = std::env::temp_dir().join("Programs").join("ghost-tv");
+        assert_eq!(super::installed(&folder.join("ghost-tv.exe"), true), Some(WorkerProgram::Compiled(folder.join(COMPILED_NAME))));
     }
 
     #[test]
-    fn the_override_names_a_script_or_a_compiled_worker() {
-        for script in ["/w/dist/main.js", "/w/dist/main.MJS"] {
+    fn a_release_build_that_cant_tell_where_it_is_looks_nowhere() {
+        for windows in [true, false] {
+            assert_eq!(super::installed(Path::new(""), windows), None, "never a bare name in the current folder or on PATH");
+            assert_eq!(super::installed(Path::new("ghost-tv.exe"), windows), None);
+        }
+        assert_eq!(super::installed(Path::new("/ghost-tv"), false), None, "no folder above the binary's");
+    }
+
+    #[test]
+    fn an_unset_or_empty_override_is_no_override() {
+        assert_eq!(super::overridden(None), Ok(None));
+        assert_eq!(super::overridden(Some("".into())), Ok(None));
+    }
+
+    #[test]
+    fn a_relative_override_is_made_absolute() {
+        let Ok(Some(program)) = super::overridden(Some("dist/main.js".into())) else {
+            panic!("a relative override should be taken");
+        };
+        assert!(program.path().is_absolute(), "{program:?}");
+        assert!(program.path().ends_with(Path::new("dist").join("main.js")), "{program:?}");
+        let absolute = std::env::temp_dir().join("w").join("main.js");
+        assert_eq!(super::overridden(Some(absolute.clone().into())), Ok(Some(WorkerProgram::Script(absolute))));
+    }
+
+    #[test]
+    fn the_override_runs_scripts_and_extensionless_files_with_node_and_an_exe_as_it_is() {
+        for script in ["/w/dist/main.js", "/w/dist/main.MJS", "/w/dist/main.cjs", "/w/bin/worker"] {
             assert_eq!(WorkerProgram::named(PathBuf::from(script)), WorkerProgram::Script(PathBuf::from(script)));
         }
-        for compiled in ["C:/w/ghost-tv-youtube-worker.exe", "/w/build/ghost-tv-youtube-worker"] {
+        for compiled in ["C:/w/ghost-tv-youtube-worker.exe", "C:/w/WORKER.EXE"] {
             assert_eq!(WorkerProgram::named(PathBuf::from(compiled)), WorkerProgram::Compiled(PathBuf::from(compiled)));
         }
     }

@@ -247,16 +247,16 @@ jobs:
       - if: ${{ !cancelled() }}
         run: bun install --frozen-lockfile
         working-directory: sidecars
-      # `bun run check`, split: the host service's tests assume POSIX file modes and paths, and
-      # it ships for Windows in 0.2.0 (DEV-845).
       # The worker as the Windows app runs it: compiled with Bun's runtime, no Node. The smoke test
-      # has no network: a request refused before any (`{}`), and a stand-in Sentry on 127.0.0.1.
+      # has no network: a stand-in Sentry on 127.0.0.1, and requests answered without any.
       - name: Compiled worker build and smoke test (required)
         if: ${{ !cancelled() }}
         run: |
           npm run build:exe
           node sidecars/youtube-worker/exe-smoke.ts sidecars/youtube-worker/build/ghost-tv-youtube-worker.exe
           echo "Compiled worker: $(du -h sidecars/youtube-worker/build/ghost-tv-youtube-worker.exe | cut -f1)" >> "$GITHUB_STEP_SUMMARY"
+      # `bun run check`, split: the host service's tests assume POSIX file modes and paths, and
+      # it ships for Windows in 0.2.0 (DEV-845).
       - name: Sidecars lint, format, typecheck, contract (required)
         if: ${{ !cancelled() }}
         run: bun run lint && bun run fmt:check && bun run typecheck && bun run contract:check
