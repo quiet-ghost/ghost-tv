@@ -33,7 +33,6 @@ use media_ui::grid::More;
 use protocol::Section;
 use rune::{Cx, El, Tx};
 use rune_kit::Kit;
-use std::path::Path;
 use std::process::Command;
 
 pub const MODE: &str = "youtube";
@@ -48,20 +47,23 @@ pub struct Reports {
     pub breadcrumb: fn(&'static str, &str),
     /// Starts timing an operation (`name`, `op`); [`Trace::finish`] ends it.
     pub trace: fn(&str, &str) -> Trace,
-    /// The command that runs the worker's script (with reporting on or off, as the app decided).
-    pub node: fn(&Path) -> Command,
+    /// The command that runs the worker (with reporting on or off, as the app decided).
+    pub command: fn(&worker::WorkerProgram) -> Command,
 }
 
 impl Reports {
-    /// Reports nothing; the worker runs under plain `node` (tests).
+    /// Reports nothing; the worker runs under plain `node`, or as it is when compiled (tests).
     pub const NONE: Reports = Reports {
         error: |_, _, _| {},
         breadcrumb: |_, _| {},
         trace: |_, _| Trace::none(),
-        node: |script| {
-            let mut cmd = Command::new("node");
-            cmd.arg(script);
-            cmd
+        command: |program| match program {
+            worker::WorkerProgram::Script(script) => {
+                let mut cmd = Command::new("node");
+                cmd.arg(script);
+                cmd
+            }
+            worker::WorkerProgram::Compiled(exe) => Command::new(exe),
         },
     };
 }

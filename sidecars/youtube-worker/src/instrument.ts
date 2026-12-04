@@ -1,4 +1,5 @@
 import * as Sentry from "@sentry/node";
+import { SentryRuntime } from "./sentry-runtime.js";
 import { SentryScrub, type ScrubContext } from "./sentry-scrub.js";
 import { Repeats, SentryVolume } from "./sentry-volume.js";
 import { Telemetry } from "./telemetry.js";
@@ -27,6 +28,8 @@ if (env["GHOST_TV_SENTRY"] === "on" && dsn !== "") {
     // Never the machine's hostname.
     serverName: "ghost-tv-worker",
     tracesSampleRate: environment === "dev" ? 0.1 : 0.02,
+    // Bun's runtime (the compiled worker) reports itself as Node.
+    initialScope: { tags: SentryRuntime.tags(process.versions) },
     includeLocalVariables: false,
     dataCollection: {
       userInfo: false,
@@ -57,7 +60,7 @@ if (env["GHOST_TV_SENTRY"] === "on" && dsn !== "") {
       Sentry.nodeContextIntegration({ app: false, device: false, culture: false, cloudResource: false }),
     ],
     beforeSend: (event) => {
-      const scrubbed = SentryScrub.report(SentryVolume.trim(event), context());
+      const scrubbed = SentryScrub.report(SentryVolume.trim(SentryRuntime.markInApp(event)), context());
       if (scrubbed === null) return null;
       const admitted = repeats.admit(scrubbed, Date.now());
       if (admitted.kind === "send") return admitted.event;

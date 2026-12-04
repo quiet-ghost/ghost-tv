@@ -163,7 +163,22 @@ below are under `usr/share/licenses/ghost-tv/` unless another folder is given (e
 - **libva** (MIT), Intel's VA-API library: a copy the Linux AppImage uses only on a system that has
   none (`usr/lib/fallback/va/`, its licence beside it).
 - **Node.js** (MIT; the third-party code it bundles is under the licences its `LICENSE` lists),
-  which runs the YouTube worker: `node/LICENSE`. <https://nodejs.org>
+  which runs the YouTube worker in the Linux AppImage: `node/LICENSE`. <https://nodejs.org>
+- **Bun** (MIT), whose runtime is built into the YouTube worker in the Windows package
+  (`ghost-tv-youtube-worker.exe`, compiled with `bun build --compile`; the version is
+  `packageManager` in `sidecars/package.json`). Bun statically links JavaScriptCore and WebCore
+  code from WebKit (LGPL-2.0 and LGPL-2.1, some files BSD) and TinyCC (LGPL-2.1), and the other
+  libraries its `LICENSE.md` lists (permissive licences, and zstd under BSD). Its licence and that
+  list ship beside the worker as `bun/LICENSE.md`.
+
+  > This release includes Bun's runtime, with JavaScriptCore and WebCore from WebKit and TinyCC,
+  > licensed under the GNU Lesser General Public License. To use a modified version, build Bun
+  > from its source (<https://github.com/oven-sh/bun> at the tag `bun-v<version>`, with the WebKit
+  > revision that tag pins in `scripts/build/deps/webkit.ts` from <https://github.com/oven-sh/WebKit>;
+  > Bun's `LICENSE.md` says how to relink it), then rebuild the worker with it from ghost-tv's
+  > source (`npm run build:exe`, `sidecars/youtube-worker/build-exe.ts`) and replace
+  > `ghost-tv-youtube-worker.exe`. The source of the exact versions included is at those
+  > addresses, and will be provided on request for at least three years from the release date.
 - **yt-dlp** (Unlicense), its onedir PyInstaller build. That build includes GPL-3.0-or-later code,
   so as a whole it is GPL-3.0-or-later and its source is offered with it: upstream's
   `yt-dlp-<version>.tar.gz` is attached to each release, and the tag is at

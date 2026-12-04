@@ -7,6 +7,7 @@
   "engines": { "node": ">=22.18.0" },
   "scripts": {
     "build": "npm run build --workspace @ghost-tv/youtube-worker",
+    "build:exe": "npm run build:exe --workspace @ghost-tv/youtube-worker --",
     "typecheck": "npm run typecheck --workspace @ghost-tv/youtube-worker && tsc -p scripts/tsconfig.json && tsc -p apps/site/redirect/tsconfig.json",
     "test": "npm run test --workspace @ghost-tv/youtube-worker && node --test scripts/release/*.test.ts",
     "lint": "oxlint --deny-warnings .",

@@ -1,6 +1,7 @@
 # Build output
 target/
 sidecars/youtube-worker/dist/
+sidecars/youtube-worker/build/
 sidecars/overlay/dist/
 sidecars/build/
 node_modules/

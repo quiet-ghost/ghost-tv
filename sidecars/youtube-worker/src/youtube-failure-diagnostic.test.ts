@@ -25,6 +25,45 @@ describe("credential-safe YouTube failure diagnostics", () => {
     expect(describeYouTubeFailure(error)).toBe("network/youtube-fetch:10");
   });
 
+  // Bun's own frames in the compiled worker (build-exe.ts) name the sources relative to the package.
+  it("identifies adapter locations in the compiled worker's frames", () => {
+    const error = new TypeError("fetch failed");
+    error.stack = "TypeError: fetch failed\n"
+      + "    at <anonymous> (src/youtube-fetch.ts:27:12)";
+    expect(describeYouTubeFailure(error)).toBe("network/youtube-fetch:27");
+  });
+
+  it("counts Bun's connection failures as network failures", () => {
+    const error = new TypeError("ECONNREFUSED: Unable to connect. Is the computer able to access the url?");
+    error.stack = "TypeError: ECONNREFUSED: Unable to connect. Is the computer able to access the url?\n"
+      + "    at request (../../node_modules/youtubei.js/dist/src/utils/HTTPClient.js:90:32)";
+    expect(describeYouTubeFailure(error)).toBe("network/HTTPClient:90");
+  });
+
+  // As Bun 1.4.5 throws them, read on loopback: the error's own `code`, whatever its text says.
+  it.each([
+    ["ECONNRESET", "ECONNRESET: The socket connection was closed unexpectedly."],
+    ["UnexpectedRedirect", "UnexpectedRedirect fetching \"https://www.youtube.com/\"."],
+    ["ECONNREFUSED", "synthetic-unrecognised-wording"],
+  ])("counts a failure with Bun's code %s as a network failure", (code, message) => {
+    const error = Object.assign(new TypeError(message), { code });
+    error.stack = `TypeError: ${message}`;
+    expect(describeYouTubeFailure(error)).toBe("network");
+  });
+
+  // Node's fetch says only "fetch failed"; its cause has the code.
+  it("counts a failure whose cause has a network code as a network failure", () => {
+    const error = new TypeError("synthetic-unrecognised-wording", { cause: Object.assign(new Error("x"), { code: "ENOTFOUND" }) });
+    error.stack = "TypeError: synthetic-unrecognised-wording";
+    expect(describeYouTubeFailure(error)).toBe("network");
+  });
+
+  it("keeps a type error with some other code a type error", () => {
+    const error = Object.assign(new TypeError("synthetic"), { code: "ERR_INVALID_ARG_TYPE" });
+    error.stack = "TypeError: synthetic";
+    expect(describeYouTubeFailure(error)).toBe("type_error");
+  });
+
   it.each(["synthetic-private-token", { message: "synthetic-private-token" }, null])(
     "does not inspect or stringify a non-Error thrown value",
     (error) => expect(describeYouTubeFailure(error)).toBe("unknown"),

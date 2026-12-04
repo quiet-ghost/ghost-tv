@@ -10,6 +10,7 @@
     "**/dist/**",
     "target/**",
     "sidecars/build/**",
+    "sidecars/youtube-worker/build/**",
     "sidecars/data/**",
     ".agent/**",
     ".agents/**",
