@@ -107,10 +107,23 @@ fn check_link(url: &str) -> io::Result<()> {
 /// such as a development build beside the installed one) are kept, as is anything named
 /// otherwise. Returns the files that couldn't be deleted, and why; a missing `dir` has none.
 pub fn remove_leftovers(dir: &Path, prefix: &str, suffix: &str) -> Vec<(PathBuf, io::Error)> {
-    remove_leftovers_with(dir, prefix, suffix, platform::running)
+    remove_leftovers_with(dir, prefix, suffix, Leftover::File, platform::running)
 }
 
-fn remove_leftovers_with(dir: &Path, prefix: &str, suffix: &str, running: impl Fn(u32) -> bool) -> Vec<(PathBuf, io::Error)> {
+/// [`remove_leftovers`] for folders named `<prefix><pid>-<n>` (a sign-in browser's profile),
+/// deleted with all they hold. Links are never followed.
+pub fn remove_leftover_dirs(dir: &Path, prefix: &str) -> Vec<(PathBuf, io::Error)> {
+    remove_leftovers_with(dir, prefix, "", Leftover::Dir, platform::running)
+}
+
+/// What [`remove_leftovers_with`] removes; other entries are left alone.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Leftover {
+    File,
+    Dir,
+}
+
+fn remove_leftovers_with(dir: &Path, prefix: &str, suffix: &str, kind: Leftover, running: impl Fn(u32) -> bool) -> Vec<(PathBuf, io::Error)> {
     let entries = match std::fs::read_dir(dir) {
         Ok(entries) => entries,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Vec::new(),
@@ -123,7 +136,13 @@ fn remove_leftovers_with(dir: &Path, prefix: &str, suffix: &str, running: impl F
         if pid == std::process::id() || running(pid) {
             continue;
         }
-        match std::fs::remove_file(entry.path()) {
+        let is_dir = entry.file_type().is_ok_and(|t| t.is_dir());
+        let removed = match kind {
+            Leftover::File if !is_dir => std::fs::remove_file(entry.path()),
+            Leftover::Dir if is_dir => std::fs::remove_dir_all(entry.path()),
+            _ => continue,
+        };
+        match removed {
             Err(e) if e.kind() != io::ErrorKind::NotFound => failed.push((entry.path(), e)),
             _ => {}
         }
@@ -218,7 +237,7 @@ mod private_tests {
         for name in names {
             drop(create_private_file(&dir.join(name)).expect("create a file"));
         }
-        let failed = remove_leftovers_with(&dir, "x-", ".conf", |pid| pid == 222);
+        let failed = remove_leftovers_with(&dir, "x-", ".conf", Leftover::File, |pid| pid == 222);
         assert!(failed.is_empty(), "{failed:?}");
         let mut left: Vec<String> = std::fs::read_dir(&dir).expect("list").map(|e| e.expect("entry").file_name().to_string_lossy().into_owned()).collect();
         left.sort();
@@ -227,6 +246,28 @@ mod private_tests {
         assert_eq!(left, kept, "only the ended process's files go");
         std::fs::remove_dir_all(&dir).expect("clean up");
         assert!(remove_leftovers(&dir, "x-", ".conf").is_empty(), "a missing folder has nothing to remove");
+    }
+
+    #[test]
+    fn leftover_folders_of_ended_processes_are_removed_with_what_they_hold() {
+        let dir = std::env::temp_dir().join(format!("ghost-sys-leftover-dirs-{}", std::process::id()));
+        create_private_dir(&dir).expect("create the folder");
+        let own = format!("signin-{}-5", std::process::id());
+        for name in ["signin-111-1", "signin-222-2", own.as_str(), "signin-home"] {
+            std::fs::create_dir_all(dir.join(name).join("Default")).expect("create a profile");
+            drop(create_private_file(&dir.join(name).join("Default").join("Cookies")).expect("create a file"));
+        }
+        // A file named like a profile isn't one.
+        drop(create_private_file(&dir.join("signin-111-9")).expect("create a file"));
+        let failed = remove_leftovers_with(&dir, "signin-", "", Leftover::Dir, |pid| pid == 222);
+        assert!(failed.is_empty(), "{failed:?}");
+        let mut left: Vec<String> = std::fs::read_dir(&dir).expect("list").map(|e| e.expect("entry").file_name().to_string_lossy().into_owned()).collect();
+        left.sort();
+        let mut kept = vec!["signin-222-2", own.as_str(), "signin-home", "signin-111-9"];
+        kept.sort_unstable();
+        assert_eq!(left, kept, "only the ended process's folders go; a running one's stays");
+        std::fs::remove_dir_all(&dir).expect("clean up");
+        assert!(remove_leftover_dirs(&dir, "signin-").is_empty(), "a missing folder has nothing to remove");
     }
 
     #[test]

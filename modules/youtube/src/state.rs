@@ -2,10 +2,10 @@
 //! watch page's details.
 
 use crate::Reports;
-use crate::protocol::{ChannelInfo, Request, VideoDetails};
+use crate::protocol::{ChannelInfo, Request, VideoDetails, WorkerError};
 use crate::resolve::Resolver;
-use crate::worker::Worker;
-use browser_signin::{Check, SignIn};
+use crate::worker::{Reply, Worker};
+use browser_signin::{Check, CookieKeyLoad, Engine, Profile, SignIn, Site};
 use ghost_player::Dvr;
 use rune::{Tx, Waker};
 use std::sync::mpsc;
@@ -76,7 +76,18 @@ pub struct YouTube {
     pub details: Option<WatchDetails>,
     /// The card the pointer rests on and since when; resolving starts after `HOVER_DWELL`.
     hover: Option<(String, Instant)>,
+    /// Browser imports waiting on their profile's cookie key (Windows), sent once it's read.
+    keyed: Vec<KeyedImport>,
+    waker: Option<Waker>,
     reports: Reports,
+}
+
+/// A browser import whose request id is taken but whose request waits on `key`.
+struct KeyedImport {
+    request: u64,
+    profile: Profile,
+    site: Site,
+    key: CookieKeyLoad,
 }
 
 impl YouTube {
@@ -89,6 +100,8 @@ impl YouTube {
             channel: None,
             details: None,
             hover: None,
+            keyed: Vec::new(),
+            waker: None,
             reports,
         }
     }
@@ -96,6 +109,7 @@ impl YouTube {
     /// Starts the worker and the resolver. `Err`: why the worker couldn't start (the resolver
     /// runs either way).
     pub fn start(&mut self, waker: Waker) -> Result<(), String> {
+        self.waker = Some(waker.clone());
         self.worker = Worker::spawn(waker.clone(), self.reports);
         let runtime = crate::js_runtime::JsRuntime::find();
         (self.reports.breadcrumb)("resolve", &runtime.describe());
@@ -115,9 +129,63 @@ impl YouTube {
         matches!(self.account, Account::SignedIn { .. })
     }
 
+    /// Starts reading `site`'s session from `profile`, once; its replies carry the id returned.
+    /// Where the app reads a Chromium profile's cookie key (Windows), that's read first on a
+    /// thread, and the request goes from [`YouTube::send_keyed`] once it's read.
+    pub fn import(&mut self, profile: &Profile, site: Site) -> Result<u64, String> {
+        let worker = match &mut self.worker {
+            Ok(w) => w,
+            Err(e) => return Err(e.clone()),
+        };
+        let waker = self.waker.clone();
+        let wake = move || {
+            if let Some(w) = waker {
+                w();
+            }
+        };
+        let key = if profile.engine == Engine::Chromium { CookieKeyLoad::import(&profile.dir, wake) } else { None };
+        let Some(key) = key else { return worker.send(Request::BrowserImport { profile, site, cookie_key: None }) };
+        let request = worker.reserve();
+        self.keyed.push(KeyedImport { request, profile: profile.clone(), site, key });
+        Ok(request)
+    }
+
+    /// Sends the imports whose cookie key has been read. One that can't be sent comes back as
+    /// its reply (the failure), for the app to take as the worker's.
+    pub fn send_keyed(&mut self) -> Vec<Reply> {
+        let mut failed = Vec::new();
+        let mut waiting = Vec::new();
+        for mut import in std::mem::take(&mut self.keyed) {
+            let Some(key) = import.key.get() else {
+                waiting.push(import);
+                continue;
+            };
+            let request = Request::BrowserImport { profile: &import.profile, site: import.site, cookie_key: Some(&key) };
+            let sent = match &mut self.worker {
+                Ok(w) => w.send_as(import.request, request),
+                Err(e) => Err(e.clone()),
+            };
+            if let Err(message) = sent {
+                failed.push(Reply {
+                    id: Some(import.request),
+                    outcome: Err(WorkerError { code: "worker_unavailable".into(), message }),
+                    session_update: None,
+                });
+            }
+        }
+        self.keyed = waiting;
+        failed
+    }
+
     /// Tells the worker to stop the browser import `request` (killing a keyring lookup waiting on
-    /// its unlock prompt). Its late replies are ignored: nothing waits on that id any more.
+    /// its unlock prompt). Its late replies are ignored: nothing waits on that id any more. One
+    /// still waiting on its cookie key is dropped before it's sent.
     pub fn cancel_import(&mut self, request: u64) {
+        let waiting = self.keyed.len();
+        self.keyed.retain(|import| import.request != request);
+        if self.keyed.len() != waiting {
+            return;
+        }
         // Without a running worker there's no import left to stop: nothing to tell the person.
         if let Ok(w) = &mut self.worker
             && let Err(e) = w.send(Request::Cancel { request })

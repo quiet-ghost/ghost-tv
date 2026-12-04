@@ -302,9 +302,16 @@ CI pipes a generated Y4M clip through it headless.
   `%APPDATA%/Opera Software`, Firefox and its forks under `%APPDATA%` (`Mozilla/Firefox/profiles.ini`,
   profiles in `Profiles/`). Helium's folder (`imput/Helium`) is assumed, not checked.
 - **Chromium's key:** `Local State`'s `os_crypt.encrypted_key`, unwrapped by the app with DPAPI for
-  the signed-in user (`browser_signin::cookie_key_field`, no UI, no elevation). The app sends the
-  key to the worker in the request (`cookie_key`, private pipe only); the worker decrypts `v10`
-  values with AES-256-GCM. On Linux there is no `cookie_key` and the keyring path is unchanged.
+  the signed-in user (`browser_signin::CookieKeyLoad`, no UI, no elevation). It's read once per
+  import or sign-in window, on a thread of its own, and kept with that sign-in; building a request
+  reads nothing. The app sends the key to the worker in the request (`cookie_key`, private pipe
+  only); the worker decrypts `v10` values with AES-256-GCM. On Linux there is no `cookie_key` and
+  the keyring path is unchanged.
+- **The key in memory:** the key itself is cleared when the sign-in that read it ends. Its hex is
+  built once and moved into the request's JSON value, cleared there once written; the request
+  line, written at its final size, is cleared once sent. Not cleared: the copies the OS pipe and
+  the worker (a JavaScript string and `Buffer`) hold, and stack copies left by moves while the
+  key is read. Requests have no `Debug`, and send errors name only the method.
 - **App-bound encryption (`v20`, Chrome 127+):** never read. If any of the site's cookies is `v20`
   the import fails with "This browser protects its cookies from other apps (app-bound
   encryption), so ghost-tv can't read them and nothing was imported. Sign in in a new window
@@ -318,13 +325,25 @@ CI pipes a generated Y4M clip through it headless.
   account's profile) gets its own message.
 - **Sign-in window:** the browser is found through `GHOST_TV_BROWSER`, the registry's App Paths and
   the usual install folders, preferring Helium, Chromium, Brave, Vivaldi and Edge over Chrome
-  (Chrome's app-bound cookies can't be read).
+  (Chrome's app-bound cookies can't be read). Its throwaway profile is
+  `%LOCALAPPDATA%\ghost-tv\run\signin-<pid>-<nonce>` (`ghost_sys::dirs`), else
+  `%TEMP%\ghost-tv\signin-<pid>-<nonce>`. That's ordinary disk, so the first sign-in of a run
+  deletes, on a thread, the profiles whose ghost-tv no longer runs (a crash, a kill, or quitting
+  with the window open); a running process's are kept. Because the running browser locks its
+  cookies, the sign-in is read only once the person closes the window, so the guide, the Connect
+  dialog and the timeout message (YouTube and Twitch) say to close it; on Linux the window still
+  closes on its own. Its key is read again every half second until the browser has written
+  `Local State`, and the window isn't asked about until then. Once it has closed, the last ask
+  waits up to 1.5 s for a key still being read, then goes with what's known. Its own failures
+  have their own messages: cookies that don't decrypt, a database it may not read, a key Windows
+  won't unlock for this account (import instead, or set `GHOST_TV_BROWSER` to another browser),
+  and a request without `cookie_key` (an app and worker that don't match).
 
 Not yet tried on a real Windows profile: everything above is covered by unit tests on synthetic
 databases and a DPAPI round trip in CI. To check on a Windows PC: import from Edge with Edge
 closed (works), with Edge open (the "close the browser" message), from Chrome 127+ (the app-bound
 message), from Firefox (works), and sign in with the window (Edge is picked when Chrome is also
-installed).
+installed; the guide says to close the window, and closing it after signing in finishes).
 
 ## Scripts and sidecars
 

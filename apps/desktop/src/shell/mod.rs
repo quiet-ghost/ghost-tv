@@ -94,6 +94,7 @@ pub fn on_close(s: &mut Shell, tx: &mut Tx) {
         s.app_mut().stop_playback();
         return;
     }
+    vault::on_quit();
     update::quit(s);
     tx.quit();
 }
@@ -102,6 +103,7 @@ pub fn on_close(s: &mut Shell, tx: &mut Tx) {
 /// what closing does, then a staged update finishes.
 pub fn on_quit(s: &mut Shell, _: &mut Tx) {
     s.close();
+    vault::on_quit();
     update::quit(s);
 }
 

@@ -31,12 +31,20 @@ pub fn sidebar_notes(s: &Shell) -> Vec<(String, bool)> {
     };
     let web_hint = match &tw.web {
         Web::Off { notice: Some(n) } => Some((n.clone(), true)),
-        Web::Window { .. } => Some(("Finish signing in to Twitch in the browser window. It closes on its own once twitch.tv is signed in.".to_owned(), false)),
+        Web::Window { .. } => Some((window_note(browser_signin::Finish::HOST).to_owned(), false)),
         Web::Importing { from, .. } => Some((format!("Reading your Twitch session from {from}…"), false)),
         Web::Checking { .. } => Some(("Checking your Twitch session with Twitch…".to_owned(), false)),
         _ => None,
     };
     [hint, web_hint].into_iter().flatten().collect()
+}
+
+/// The guide's note while the perks' sign-in window is open.
+fn window_note(finish: browser_signin::Finish) -> &'static str {
+    match finish {
+        browser_signin::Finish::ClosesItself => "Finish signing in to Twitch in the browser window. It closes on its own once twitch.tv is signed in.",
+        browser_signin::Finish::PersonCloses => "Sign in to Twitch in the browser window, then close the window to finish.",
+    }
 }
 
 /// The top bar's account button in Twitch mode.
@@ -153,4 +161,18 @@ fn signed_out(notice: Option<&str>, k: &'static Kit) -> El {
 pub fn avatar_url(s: &Shell, login: &str, pt: f32) -> Option<String> {
     let scale = (window(s).images)(s).map_or(2.0, ghost_images::Images::scale);
     state(s).avatar(login).map(|url| twitch_core::helix::avatar_sized(url, pt * scale))
+}
+
+#[cfg(test)]
+mod tests {
+    use browser_signin::Finish;
+
+    #[test]
+    fn the_window_note_says_to_close_the_window_where_it_does_not_close_itself() {
+        assert_eq!(
+            super::window_note(Finish::ClosesItself),
+            "Finish signing in to Twitch in the browser window. It closes on its own once twitch.tv is signed in."
+        );
+        assert_eq!(super::window_note(Finish::PersonCloses), "Sign in to Twitch in the browser window, then close the window to finish.");
+    }
 }

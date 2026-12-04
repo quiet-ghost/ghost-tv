@@ -108,6 +108,8 @@ fn main() {
         // `--snap --settle` with sample images (`GHOST_TV_SCENE_IMAGES`) waits for them to decode.
         .settle_ready(std::time::Duration::from_secs(20), |s| app::scene_images::settled(shell::AppState::app(s)))
         .run();
+    // A quit from the tray with the window closed passes no window hook.
+    shell::vault::on_quit();
 }
 
 /// The streamer tools' window hooks.

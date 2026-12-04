@@ -206,11 +206,12 @@ pub fn detect() -> Vec<Profile> {
 
 #[cfg(not(windows))]
 fn this_users_folders() -> Folders {
-    let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else { return Folders::default() };
+    let Some(home) = ghost_sys::dirs::home() else { return Folders::default() };
     let config = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).filter(|p| p.is_absolute()).unwrap_or_else(|| home.join(".config"));
     Folders { home: Some(home), config: Some(config), ..Folders::default() }
 }
 
+/// The browsers' own folders, not ghost-tv's (`ghost_sys::dirs`), so the variables as set.
 #[cfg(windows)]
 fn this_users_folders() -> Folders {
     let var = |name: &str| std::env::var_os(name).map(PathBuf::from).filter(|p| p.is_absolute());

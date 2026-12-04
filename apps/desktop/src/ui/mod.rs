@@ -405,11 +405,16 @@ fn sidebar(sh: &Shell, open: bool, k: &Kit) -> El {
     match &s.youtube.account {
         Account::SignedOut { notice: Some(n) } => side.child(note(n.clone(), k.c.danger.fg)),
         Account::Importing { from, .. } => side.child(note(format!("Reading your YouTube session from {from}…"), k.c.text_weak)),
-        Account::SigningIn { .. } => side.child(note(
-            "Finish signing in in the browser window. It closes on its own once YouTube is signed in.".to_owned(),
-            k.c.text_weak,
-        )),
+        Account::SigningIn { .. } => side.child(note(signing_in_note(browser_signin::Finish::HOST).to_owned(), k.c.text_weak)),
         _ => side,
+    }
+}
+
+/// The guide's note while YouTube's sign-in window is open.
+fn signing_in_note(finish: browser_signin::Finish) -> &'static str {
+    match finish {
+        browser_signin::Finish::ClosesItself => "Finish signing in in the browser window. It closes on its own once YouTube is signed in.",
+        browser_signin::Finish::PersonCloses => "Sign in to YouTube in the browser window, then close the window to finish.",
     }
 }
 
@@ -487,6 +492,13 @@ mod tests {
         rt.pointer_down(x, y);
         rt.pointer_up(x, y);
         rt.frame(1.0 / 60.0);
+    }
+
+    #[test]
+    fn the_sign_in_note_says_to_close_the_window_where_it_does_not_close_itself() {
+        use browser_signin::Finish;
+        assert_eq!(super::signing_in_note(Finish::ClosesItself), "Finish signing in in the browser window. It closes on its own once YouTube is signed in.");
+        assert_eq!(super::signing_in_note(Finish::PersonCloses), "Sign in to YouTube in the browser window, then close the window to finish.");
     }
 
     #[test]
