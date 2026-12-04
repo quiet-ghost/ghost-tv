@@ -61,11 +61,16 @@ pub enum CookieKeyField {
 }
 
 impl CookieKeyField {
-    /// The wire form. No file or OS access. Secret: the key's hex goes into the value; whoever
-    /// sends it clears that string once it's written (`/key`).
+    /// The wire form. No file or OS access. Secret: the key's hex is moved into the value, its
+    /// only copy; whoever sends it clears that string once it's written (`/key`).
     pub fn to_json(&self) -> serde_json::Value {
         match self {
-            CookieKeyField::Key(key) => serde_json::json!({ "kind": "aes256_gcm", "key": key.hex() }),
+            CookieKeyField::Key(key) => {
+                let mut fields = serde_json::Map::new();
+                fields.insert("kind".to_owned(), serde_json::Value::from("aes256_gcm"));
+                fields.insert("key".to_owned(), serde_json::Value::String(key.hex()));
+                serde_json::Value::Object(fields)
+            }
             CookieKeyField::Unavailable(e) => serde_json::json!({ "kind": "unavailable", "reason": e.wire() }),
         }
     }
@@ -161,7 +166,7 @@ impl CookieKeyLoad {
 
     /// Reads with `read` on a thread; `retry`: the pause between tries while the key isn't there.
     #[cfg_attr(not(any(windows, test)), allow(dead_code))]
-    fn spawn(
+    pub(crate) fn spawn(
         dir: PathBuf,
         read: impl Fn(&Path) -> Result<CookieKey, CookieKeyError> + Send + 'static,
         retry: Option<Duration>,

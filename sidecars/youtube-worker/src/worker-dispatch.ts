@@ -33,12 +33,17 @@ export class WorkerRequests extends Context.Service<WorkerRequests, {
           Effect.catchTags({
             AppBoundEncryption: () => Effect.fail(new ProviderUnavailable({ message: SIGN_IN_APP_BOUND })),
             CookieKeyUnavailable: ({ reason }) => Effect.fail(new ProviderUnavailable({
-              message: `The sign-in browser's cookie key couldn't be read (${cookieKeyProblem(reason)}). Close the sign-in window and try again.`,
+              message: reason === "unprotect_failed"
+                ? SIGN_IN_KEY_REFUSED
+                : `The sign-in browser's cookie key couldn't be read (${cookieKeyProblem(reason)}). Close the sign-in window and try again.`,
             })),
             CookiesUndecryptable: (failure) => Effect.fail(new ProviderUnavailable({ message: signInFailureMessage(failure) })),
             CookieDatabaseUnreadable: () => Effect.fail(signInUnreadable()),
             CookieDatabaseLocked: () => Effect.fail(signInUnreadable()),
-            CookieDatabaseDenied: (failure) => Effect.fail(new ProviderUnavailable({ message: signInFailureMessage(failure) })),
+            // Windows wording only where the app read the key (Windows); Linux keeps the general one.
+            CookieDatabaseDenied: (failure) => Effect.fail(request.cookie_key === undefined
+              ? signInUnreadable()
+              : new ProviderUnavailable({ message: signInFailureMessage(failure) })),
           }),
           Effect.catchDefect(() => Effect.fail(signInUnreadable())),
           Effect.result,
@@ -96,6 +101,10 @@ export function signInFailureMessage(failure: CookiesUndecryptable | CookieDatab
         + "Check that security software isn't blocking ghost-tv's folder and sign in again, or import from a browser you're already signed in to instead.",
   });
 }
+
+/** Windows refused to unlock the sign-in browser's cookie key: the app has already closed the window. */
+export const SIGN_IN_KEY_REFUSED = "Windows wouldn't unlock the sign-in browser's cookie key for this account, so ghost-tv can't see that you signed in and nothing was saved. "
+  + "Import from a browser you're already signed in to instead, or set GHOST_TV_BROWSER to another Chromium-based browser (Edge, Brave, Vivaldi or Chromium) and sign in again.";
 
 /** A sign-in window request without the cookie key the app reads on Windows: the app and worker don't match. */
 export const SIGN_IN_NO_COOKIE_KEY = "ghost-tv's app didn't send the sign-in browser's cookie key, so the sign-in can't be read and nothing was saved. "

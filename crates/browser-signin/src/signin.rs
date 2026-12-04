@@ -60,6 +60,8 @@ pub struct SignIn {
     /// Its profile's cookie key, read once its browser has written it (Windows only).
     key: Option<CookieKeyLoad>,
     pub started: Instant,
+    /// When the window was first seen closed.
+    closed_at: Option<Instant>,
 }
 
 /// Where the window's sign-in check stands.
@@ -220,24 +222,60 @@ fn private_dir() -> std::fs::DirBuilder {
     b
 }
 
-/// ghost-tv's own short-lived folder when the environment names one (`$XDG_RUNTIME_DIR`,
-/// `%LOCALAPPDATA%\ghost-tv\run`), else the temp folder. Absolute, as the worker requires of the
-/// profile folder it's asked about.
-fn runtime_dir() -> PathBuf {
-    runtime_dir_in(&|name| std::env::var_os(name), std::env::temp_dir())
+/// The sign-in profiles' folder name prefix: `signin-<pid>-<nonce>`.
+const PROFILE_PREFIX: &str = "signin-";
+
+/// How long the window's last ask, once it has closed, waits for a key still being read: the
+/// browser may have written `Local State` just before it exited.
+const CLOSED_GRACE: Duration = Duration::from_millis(1500);
+
+/// Where the sign-in profiles go: `$XDG_RUNTIME_DIR/<app_id>`, `%LOCALAPPDATA%\ghost-tv\run`
+/// (already ghost-tv's own), else `<app_id>` in the temp folder. Absolute, as the worker requires
+/// of the profile folder it's asked about.
+fn profiles_dir(app_id: &str) -> PathBuf {
+    profiles_dir_in(&|name| std::env::var_os(name), std::env::temp_dir(), app_id)
 }
 
-fn runtime_dir_in(var: &dyn Fn(&str) -> Option<std::ffi::OsString>, temp: PathBuf) -> PathBuf {
+fn profiles_dir_in(var: &dyn Fn(&str) -> Option<std::ffi::OsString>, temp: PathBuf, app_id: &str) -> PathBuf {
     use ghost_sys::dirs::{Env, Kind, Layout};
-    Env { var, temp: &temp }.owned(Layout::HOST, Kind::Run).unwrap_or(temp)
+    let run = Env { var, temp: &temp }.owned(Layout::HOST, Kind::Run);
+    match run {
+        Some(run) if Layout::HOST == Layout::Windows => run,
+        Some(run) => run.join(app_id),
+        None => temp.join(app_id),
+    }
+}
+
+/// Deletes the profiles of sign-ins whose ghost-tv no longer runs (a crash, a kill, or quitting
+/// with the window open skips `finish`). On Windows they'd otherwise stay on disk, signed in.
+fn remove_leftover_profiles(dir: &std::path::Path) {
+    for (path, e) in ghost_sys::remove_leftover_dirs(dir, PROFILE_PREFIX) {
+        eprintln!("ghost-tv: couldn't delete the leftover sign-in profile {}: {e}", path.display());
+    }
+}
+
+/// The key to send with an ask, or None to wait. Once the window has been closed for
+/// `CLOSED_GRACE` (`closed_for`), what's known is sent, read or not.
+fn key_to_send(key: &mut CookieKeyLoad, closed_for: Option<Duration>) -> Option<CookieKeyField> {
+    match (key.get(), closed_for) {
+        (Some(field), _) => Some(field),
+        (None, Some(closed)) if closed >= CLOSED_GRACE => Some(key.now()),
+        (None, _) => None,
+    }
 }
 
 impl SignIn {
     /// Opens the window on `site`'s login page, its throwaway profile in `app_id`'s runtime folder.
     pub fn start(site: Site, app_id: &str) -> Result<Self, String> {
         let browser = find_browser().ok_or(NO_BROWSER)?;
+        let dir = profiles_dir(app_id);
+        static SWEPT: std::sync::Once = std::sync::Once::new();
+        let swept = dir.clone();
+        SWEPT.call_once(|| {
+            std::thread::spawn(move || remove_leftover_profiles(&swept));
+        });
         let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
-        let profile = runtime_dir().join(app_id).join(format!("signin-{}-{nonce}", std::process::id()));
+        let profile = dir.join(format!("{PROFILE_PREFIX}{}-{nonce}", std::process::id()));
         private_dir()
             .create(&profile)
             .map_err(|e| format!("Couldn't create the sign-in profile folder {}: {e}", profile.display()))?;
@@ -264,7 +302,7 @@ impl SignIn {
                 format!("Couldn't open {} for signing in: {e}", browser.display())
             })?;
         let key = CookieKeyLoad::sign_in(&profile);
-        Ok(Self { child, profile, key, started: Instant::now() })
+        Ok(Self { child, profile, key, started: Instant::now(), closed_at: None })
     }
 
     /// Whether the person closed the sign-in window.
@@ -281,10 +319,13 @@ impl SignIn {
         match check {
             Check::Idle { next } if Instant::now() >= *next => {
                 let last = self.exited();
+                if last {
+                    self.closed_at.get_or_insert_with(Instant::now);
+                }
+                let closed_for = self.closed_at.map(|at| at.elapsed());
                 let cookie_key = match &mut self.key {
                     None => None,
-                    Some(key) if last => Some(key.now()),
-                    Some(key) => match key.get() {
+                    Some(key) => match key_to_send(key, closed_for) {
                         Some(field) => Some(field),
                         None => return Due::Wait,
                     },
@@ -320,6 +361,7 @@ impl SignIn {
 mod tests {
     use super::windows_browsers::{WindowsLookup, find_windows_browser};
     use std::path::{Path, PathBuf};
+    use std::time::Duration;
 
     /// A Windows machine on paper: folders by variable, App Paths entries, and the files there.
     #[derive(Default)]
@@ -395,10 +437,11 @@ mod tests {
     fn the_sign_in_profile_goes_to_the_runtime_folder_else_temp() {
         let temp = PathBuf::from("/tmp");
         let with = |value: &'static str| move |name: &str| (name == "XDG_RUNTIME_DIR").then(|| std::ffi::OsString::from(value));
-        assert_eq!(super::runtime_dir_in(&with("/run/user/1000"), temp.clone()), PathBuf::from("/run/user/1000"));
-        assert_eq!(super::runtime_dir_in(&with("relative"), temp.clone()), temp);
-        assert_eq!(super::runtime_dir_in(&with(""), temp.clone()), temp);
-        assert_eq!(super::runtime_dir_in(&|_| None, temp.clone()), temp);
+        let dir = |var: &dyn Fn(&str) -> Option<std::ffi::OsString>| super::profiles_dir_in(var, temp.clone(), "ghost-tv");
+        assert_eq!(dir(&with("/run/user/1000")), PathBuf::from("/run/user/1000/ghost-tv"));
+        assert_eq!(dir(&with("relative")), PathBuf::from("/tmp/ghost-tv"));
+        assert_eq!(dir(&with("")), PathBuf::from("/tmp/ghost-tv"));
+        assert_eq!(dir(&|_| None), PathBuf::from("/tmp/ghost-tv"));
     }
 
     #[cfg(windows)]
@@ -406,8 +449,45 @@ mod tests {
     fn the_sign_in_profile_goes_under_ghost_tv_s_local_folder_on_windows() {
         let temp = PathBuf::from(r"C:\Temp");
         let local = |name: &str| (name == "LOCALAPPDATA").then(|| std::ffi::OsString::from(r"C:\Users\A\AppData\Local"));
-        assert_eq!(super::runtime_dir_in(&local, temp.clone()), PathBuf::from(r"C:\Users\A\AppData\Local\ghost-tv\run"));
-        assert_eq!(super::runtime_dir_in(&|_| None, temp.clone()), temp);
+        assert_eq!(super::profiles_dir_in(&local, temp.clone(), "ghost-tv"), PathBuf::from(r"C:\Users\A\AppData\Local\ghost-tv\run"));
+        assert_eq!(super::profiles_dir_in(&|_| None, temp.clone(), "ghost-tv"), PathBuf::from(r"C:\Temp\ghost-tv"));
+    }
+
+    /// A key read that finds the key only once `written` is set (the browser wrote it).
+    fn load(written: &std::sync::Arc<std::sync::atomic::AtomicBool>) -> crate::CookieKeyLoad {
+        let written = written.clone();
+        let read = move |_: &Path| {
+            if written.load(std::sync::atomic::Ordering::SeqCst) {
+                Ok(crate::CookieKey::from([7; 32]))
+            } else {
+                Err(crate::CookieKeyError::NoLocalState)
+            }
+        };
+        crate::CookieKeyLoad::spawn(PathBuf::from("unused"), read, Some(Duration::from_millis(5)), || {})
+    }
+
+    #[test]
+    fn a_closed_window_waits_briefly_for_a_key_still_being_read() {
+        use super::{CLOSED_GRACE, key_to_send};
+        use crate::{CookieKeyError, CookieKeyField};
+        let written = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut key = load(&written);
+        // Open, or only just closed: not asked about yet.
+        assert!(key_to_send(&mut key, None).is_none());
+        assert!(key_to_send(&mut key, Some(Duration::ZERO)).is_none());
+        // The browser wrote it as it exited: the key goes with the last ask.
+        written.store(true, std::sync::atomic::Ordering::SeqCst);
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let mut sent = None;
+        while sent.is_none() && std::time::Instant::now() < deadline {
+            sent = key_to_send(&mut key, Some(Duration::from_millis(500)));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(matches!(sent, Some(CookieKeyField::Key(_))));
+        // A key that never comes: past the grace period, the last ask says why.
+        let mut never = load(&std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)));
+        assert!(key_to_send(&mut never, Some(CLOSED_GRACE - Duration::from_millis(1))).is_none());
+        assert!(matches!(key_to_send(&mut never, Some(CLOSED_GRACE)), Some(CookieKeyField::Unavailable(CookieKeyError::NoLocalState))));
     }
 
     #[test]
