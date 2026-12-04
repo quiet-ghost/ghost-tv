@@ -8,11 +8,12 @@ const context = { home: "/home/tester", accounts: ["Test Person", "testlogin"] }
 const scrub = (text: string): string => SentryScrub.text(text, context);
 
 // Shared with the app's scrub.rs, which runs the same cases.
-const homeCases = Schema.decodeUnknownSync(Schema.Array(Schema.Struct({
-  home: Schema.NullOr(Schema.String),
-  input: Schema.String,
-  expected: Schema.String,
-})))(JSON.parse(readFileSync(new URL("./sentry-scrub-home-cases.json", import.meta.url), "utf8")));
+const sharedCases = Schema.decodeUnknownSync(Schema.Array(Schema.Union([
+  Schema.Struct({ home: Schema.NullOr(Schema.String), input: Schema.String, expected: Schema.String }),
+  Schema.Struct({ home: Schema.NullOr(Schema.String), report: Schema.Unknown, expected: Schema.Unknown }),
+])))(JSON.parse(readFileSync(new URL("./sentry-scrub-home-cases.json", import.meta.url), "utf8")));
+const homeCases = sharedCases.filter((c) => "input" in c);
+const reportCases = sharedCases.filter((c) => "report" in c);
 
 describe("crash report scrubbing", () => {
   it("removes credential header values", () => {
@@ -96,8 +97,12 @@ describe("crash report scrubbing", () => {
     });
   });
 
-  it.each(homeCases)("scrubs home folders: $input", ({ home, input, expected }) => {
-    expect(SentryScrub.text(input, { home: home ?? undefined, accounts: [] })).toBe(expected);
+  it.each(homeCases)("scrubs home folders: $input", (c) => {
+    expect("input" in c && SentryScrub.text(c.input, { home: c.home ?? undefined, accounts: [] })).toBe(c.expected);
+  });
+
+  it.each(reportCases)("scrubs reports as the app does", (c) => {
+    expect("report" in c && SentryScrub.report(c.report, { home: c.home ?? undefined, accounts: [] })).toEqual(c.expected);
   });
 
   it("scrubs keys as the app does, the last in code point order winning a collision", () => {

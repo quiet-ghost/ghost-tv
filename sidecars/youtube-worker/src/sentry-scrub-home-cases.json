@@ -240,6 +240,47 @@
     "expected": "{\\\\\\\\\\\\\\\"token\\\\\\\\\\\\\\\":\\\\\\\\\\\\\\\"[Filtered]\\\\\\\\\\\\\\\"}"
   },
   {
+    "home": null,
+    "input": "/Users/a/Users/b",
+    "expected": "~~"
+  },
+  {
+    "home": null,
+    "input": "/home/sam/home/bob/x",
+    "expected": "~~/x"
+  },
+  {
+    "home": null,
+    "input": "{\"token\":\"ab\\\\\",\"x\":\"keep\"}",
+    "expected": "{\"token\":\"[Filtered]\",\"x\":\"keep\"}"
+  },
+  {
+    "home": null,
+    "input": "{\"token\":\"ab\\\\\"} and more",
+    "expected": "{\"token\":\"[Filtered]\"} and more"
+  },
+  {
+    "home": null,
+    "report": {
+      "tags": {
+        "user": "bob",
+        "server_name": "host",
+        "area": "player"
+      },
+      "user": {
+        "id": "1"
+      },
+      "server_name": "x",
+      "message": "m"
+    },
+    "expected": {
+      "tags": {
+        "area": "player"
+      },
+      "message": "m"
+    }
+  },
+  {
     "home": "C:\\Users\\sampleviewer",
     "input": "C:\\Program Files\\ghost-tv\\ghost-tv.exe",
     "expected": "C:\\Program Files\\ghost-tv\\ghost-tv.exe"

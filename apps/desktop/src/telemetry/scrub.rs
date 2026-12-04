@@ -60,6 +60,9 @@ const SCHEMES: &[&str] = &["Bearer", "OAuth", "Basic"];
 /// Top-level report fields that are ours and must stay as they are.
 const KEEP: &[&str] = &["release", "environment", "dist"];
 
+/// Report fields that are dropped, at any depth: the machine's name, and who uses it.
+const DROP: &[&str] = &["server_name", "user"];
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Secret {
     /// Its value runs to the end of the line (or its closing quote).
@@ -114,9 +117,6 @@ impl Scrub<'_> {
     pub fn report<T: Serialize + DeserializeOwned>(&self, report: T) -> Option<T> {
         let mut value = serde_json::to_value(report).ok()?;
         if let Value::Object(map) = &mut value {
-            // The machine's name: Sentry fills it from the hostname.
-            map.remove("server_name");
-            map.remove("user");
             for (key, v) in std::mem::take(map) {
                 if KEEP.contains(&key.as_str()) {
                     map.insert(key, v);
@@ -149,6 +149,9 @@ impl Scrub<'_> {
     /// `key: v` into `map`, both scrubbed. Keys that scrub to the same key keep only the value of
     /// the last in key order (the order `map` iterates in); the others are dropped.
     fn entry(&self, map: &mut serde_json::Map<String, Value>, key: String, mut v: Value) {
+        if DROP.contains(&key.as_str()) {
+            return;
+        }
         self.value(&key, &mut v);
         map.insert(self.text(&key), v);
     }
@@ -261,12 +264,12 @@ fn pairs(s: &str) -> String {
     out
 }
 
-/// Where a value quoted at `depth` ends: the first `quote` after exactly `depth` backslashes (more
-/// escape a quote inside it).
+/// Where a value quoted at `depth` ends: the first `quote` after `r` backslashes with
+/// `r % (2 * (depth + 1)) == depth`; the rest escape a quote or end in an escaped backslash.
 fn closing_quote(body: &str, quote: char, depth: usize) -> usize {
     let b = body.as_bytes();
     body.match_indices(quote)
-        .find(|(at, _)| b[..*at].iter().rev().take_while(|c| **c == b'\\').count() == depth)
+        .find(|(at, _)| b[..*at].iter().rev().take_while(|c| **c == b'\\').count() % (2 * (depth + 1)) == depth)
         .map_or(body.len(), |(at, _)| at - depth)
 }
 
@@ -398,7 +401,8 @@ fn posix_homes(s: &str) -> String {
     let mut i = 0;
     while i < b.len() {
         let base = ["/home/", "/Users/"].into_iter().find(|base| s[i..].starts_with(base));
-        let boundary = i == 0 || !b[i - 1].is_ascii_alphanumeric();
+        // Right after a replaced name counts too: `/home/a/home/b` is two home folders.
+        let boundary = i == copied || !b[i - 1].is_ascii_alphanumeric();
         let name = base.filter(|_| boundary).map_or(0, |base| {
             let tail = &s[i + base.len()..];
             tail.find(|c: char| c == '/' || ends_url(c)).unwrap_or(tail.len())
@@ -641,10 +645,10 @@ mod tests {
     }
 
     #[derive(serde::Deserialize)]
-    struct HomeCase {
-        home: Option<String>,
-        input: String,
-        expected: String,
+    #[serde(untagged)]
+    enum HomeCase {
+        Text { home: Option<String>, input: String, expected: String },
+        Report { home: Option<String>, report: Value, expected: Value },
     }
 
     #[test]
@@ -656,9 +660,24 @@ mod tests {
         };
         assert!(!cases.is_empty());
         for case in cases {
-            let out = Scrub { home: case.home.as_deref(), accounts: &[] }.text(&case.input);
-            assert_eq!(out, case.expected, "input {:?}, home {:?}", case.input, case.home);
+            match case {
+                HomeCase::Text { home, input, expected } => {
+                    let out = Scrub { home: home.as_deref(), accounts: &[] }.text(&input);
+                    assert_eq!(out, expected, "input {input:?}, home {home:?}");
+                }
+                HomeCase::Report { home, report, expected } => {
+                    let out = Scrub { home: home.as_deref(), accounts: &[] }.report(report.clone());
+                    assert_eq!(out, Some(expected), "report {report}, home {home:?}");
+                }
+            }
         }
+    }
+
+    #[test]
+    fn json_maps_iterate_in_key_order() {
+        // Which value wins when two keys scrub to the same key depends on this order.
+        let map: serde_json::Map<String, Value> = [("b", 1), ("c", 2), ("a", 3)].into_iter().map(|(k, v)| (k.to_owned(), v.into())).collect();
+        assert_eq!(map.keys().map(String::as_str).collect::<Vec<_>>(), ["a", "b", "c"]);
     }
 
     #[test]

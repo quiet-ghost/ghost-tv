@@ -108,7 +108,7 @@ function closingQuote(text: string, from: number, quote: string, depth: number):
   for (let at = text.indexOf(quote, from); at >= 0; at = text.indexOf(quote, at + 1)) {
     let run = 0;
     while (at - run > from && text.charAt(at - run - 1) === "\\") run++;
-    if (run === depth) return at - depth;
+    if (run % (2 * (depth + 1)) === depth) return at - depth;
   }
   return text.length;
 }
@@ -329,7 +329,31 @@ function home(text: string, folder: string | undefined): string {
     out = replacePath(out, own, false);
   }
   out = windowsProfiles(out);
-  return out.replace(new RegExp(`(?<![A-Za-z0-9])/(?:home|Users)/[^/${SPACE}"'<>\`]+`, "gu"), "~");
+  return posixHomes(out);
+}
+
+const POSIX_NAME_END = new RegExp(`[/${SPACE}"'<>\`]`, "u");
+
+/** `/home/<name>` and `/Users/<name>` as `~`, where no letter or digit comes before them. */
+function posixHomes(text: string): string {
+  let out = "";
+  let copied = 0;
+  let i = 0;
+  while (i < text.length) {
+    const base = text.startsWith("/home/", i) ? "/home/" : text.startsWith("/Users/", i) ? "/Users/" : null;
+    // Right after a replaced name counts too: `/home/a/home/b` is two home folders.
+    const boundary = i === copied || !/[A-Za-z0-9]/u.test(text.charAt(i - 1));
+    const name = base === null ? i : i + base.length;
+    const len = base !== null && boundary ? findFrom(text, name, POSIX_NAME_END) - name : 0;
+    if (len === 0) {
+      i++;
+      continue;
+    }
+    out += `${text.slice(copied, i)}~`;
+    copied = name + len;
+    i = copied;
+  }
+  return out + text.slice(copied);
 }
 
 function names(text: string, accounts: readonly string[]): string {
