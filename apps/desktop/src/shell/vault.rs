@@ -17,7 +17,10 @@ use rune::credentials::Credentials;
 use rune::credentials::CredentialError;
 use split::{Outcome, SplitError};
 use std::fmt;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{LazyLock, Mutex, OnceLock, PoisonError, mpsc};
+use zeroize::Zeroizing;
 
 /// One keyring entry.
 pub type Slot = VaultKey;
@@ -128,18 +131,21 @@ fn detail(e: &SplitError) -> String {
 }
 
 pub fn save_slot(slot: Slot, secret: String) {
-    submit(Write::Save(slot, secret));
+    submit(Write::Save(slot, Zeroizing::new(secret)));
 }
 
 pub fn clear_slot(slot: Slot) {
     submit(Write::Clear(slot));
 }
 
-/// At exit: waits a moment for the saves and sign-outs asked for so far, so a session renewed or
-/// a sign-out just before closing still reaches the store. One stuck longer (a store waiting on
-/// an unlock prompt) ends with the process, leaving the old secret or the new one, never a mix.
-pub fn on_close() {
-    if !WRITER.flush(std::time::Duration::from_secs(1)) {
+/// When the app quits (not when its window closes into the tray): waits a moment for the saves
+/// and sign-outs asked for so far, so a session renewed or a sign-out just before quitting still
+/// reaches the store. One stuck longer (a store waiting on an unlock prompt) ends with the
+/// process, leaving the old secret or the new one, never a mix. Waits once per run: a quit can
+/// pass more than one quit hook.
+pub fn on_quit() {
+    static WAITED: AtomicBool = AtomicBool::new(false);
+    if !WAITED.swap(true, Ordering::Relaxed) && !WRITER.flush(std::time::Duration::from_secs(1)) {
         eprintln!(
             "ghost-tv: a session save or sign-out was still running at exit and may not have reached {VAULT_STORE}; the next launch uses what it holds."
         );
@@ -158,6 +164,8 @@ fn write_to_store(write: Write) {
 }
 
 fn submit(write: Write) {
+    #[cfg(test)]
+    tests::request(&write);
     if let Err(Unstarted { write, error }) = WRITER.submit(write) {
         // Not a store error, but the store wasn't reached: the message still says what's kept.
         let cause = SplitError::Store(CredentialError::Failed(format!("couldn't start the thread that writes to it: {error}")));
@@ -170,7 +178,7 @@ fn submit(write: Write) {
 
 /// A save or sign-out waiting for the writer. No `Debug`: it holds the secret.
 enum Write {
-    Save(Slot, String),
+    Save(Slot, Zeroizing<String>),
     Clear(Slot),
 }
 
@@ -182,10 +190,22 @@ enum Done {
 }
 
 impl Write {
+    /// Runs the write. A store call that panics is a failed write of its slot, so the writes
+    /// queued after it still run.
     fn run(self, store: &dyn split::Entries, limit: Option<usize>) -> Done {
+        // A fixed cause, not the panic's message: that could quote what was being written.
+        let panicked = || SplitError::Store(CredentialError::Failed("the credential store call stopped unexpectedly".into()));
         match self {
-            Self::Save(slot, secret) => Done::Saved(slot, save_in(store, limit, slot, &secret)),
-            Self::Clear(slot) => Done::Cleared(slot, clear_in(store, limit, slot)),
+            Self::Save(slot, secret) => Done::Saved(
+                slot,
+                catch_unwind(AssertUnwindSafe(|| save_in(store, limit, slot, &secret)))
+                    .unwrap_or_else(|_| Err(WriteError::Save { slot, cause: panicked() })),
+            ),
+            Self::Clear(slot) => Done::Cleared(
+                slot,
+                catch_unwind(AssertUnwindSafe(|| clear_in(store, limit, slot)))
+                    .unwrap_or_else(|_| Err(WriteError::Clear { slot, cause: panicked() })),
+            ),
         }
     }
 }
@@ -400,7 +420,7 @@ fn report(record: impl FnOnce(&mut Reports) -> bool) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::split::tests::Fake;
     use super::split::{BLOB_LIMIT, MAX_PARTS};
     use super::*;
@@ -591,15 +611,43 @@ mod tests {
         assert_eq!(toasts(&mut r), [false]);
     }
 
+    use std::cell::RefCell;
     use std::collections::BTreeMap;
     use std::sync::{Arc, Condvar};
     use std::time::Duration;
+
+    /// A save or sign-out asked of the vault, by the slot's service name.
+    #[derive(Debug, PartialEq, Eq)]
+    pub enum Requested {
+        Save(&'static str, String),
+        Clear(&'static str),
+    }
+
+    thread_local! {
+        static REQUESTED: RefCell<Vec<Requested>> = const { RefCell::new(Vec::new()) };
+    }
+
+    /// Kept per thread, so each test sees only what it asked for.
+    pub(super) fn request(write: &Write) {
+        let r = match write {
+            Write::Save(slot, secret) => Requested::Save(slot.service, secret.as_str().to_owned()),
+            Write::Clear(slot) => Requested::Clear(slot.service),
+        };
+        REQUESTED.with_borrow_mut(|all| all.push(r));
+    }
+
+    /// The saves and sign-outs this thread asked for since the last call, in order: the writer
+    /// runs them in that order, so the last one for a slot is what the store ends with.
+    pub fn requested() -> Vec<Requested> {
+        REQUESTED.with_borrow_mut(std::mem::take)
+    }
 
     /// Long enough never to be reached unless the writer is stuck; nothing waits on it to order.
     const STUCK: Duration = Duration::from_secs(20);
 
     /// A store threads share. While held, each write or delete waits at the door, and the test
-    /// can wait until one is there; `fail_next` fails the next one through.
+    /// can wait until one is there; `fail_next` fails the next one through, `panic_next` panics in
+    /// it.
     #[derive(Default)]
     struct Gated {
         map: Mutex<BTreeMap<String, Vec<u8>>>,
@@ -612,6 +660,7 @@ mod tests {
         held: bool,
         waiting: usize,
         fail_next: bool,
+        panic_next: bool,
     }
 
     impl Gated {
@@ -631,6 +680,10 @@ mod tests {
                 door = self.turn.wait(door).unwrap_or_else(PoisonError::into_inner);
             }
             door.waiting -= 1;
+            if std::mem::take(&mut door.panic_next) {
+                drop(door);
+                panic!("the fake store panics");
+            }
             if std::mem::take(&mut door.fail_next) { Err(CredentialError::Denied) } else { Ok(()) }
         }
 
@@ -653,6 +706,10 @@ mod tests {
 
         fn fail_next(&self) {
             self.door().fail_next = true;
+        }
+
+        fn panic_next(&self) {
+            self.door().panic_next = true;
         }
 
         fn stored(&self, slot: Slot) -> Option<String> {
@@ -689,7 +746,7 @@ mod tests {
     }
 
     fn save(w: &Writer<impl Fn(Write) + Clone + Send + 'static>, slot: Slot, secret: &str) {
-        assert!(w.submit(Write::Save(slot, secret.into())).is_ok());
+        assert!(w.submit(Write::Save(slot, Zeroizing::new(secret.into()))).is_ok());
     }
 
     fn clear(w: &Writer<impl Fn(Write) + Clone + Send + 'static>, slot: Slot) {
@@ -805,6 +862,68 @@ mod tests {
         assert!(w.flush(STUCK));
         assert_eq!(store.stored(YOUTUBE).as_deref(), Some("SID=1"));
         assert_eq!(finished(&done), [Done::Saved(YOUTUBE, Ok(()))]);
+    }
+
+    #[test]
+    fn a_store_call_that_panics_is_a_reported_failure_and_the_queue_goes_on() {
+        let store = Arc::new(Gated::default());
+        let (w, done) = writer(&store);
+        save(&w, YOUTUBE, "SID=old");
+        assert!(w.flush(STUCK));
+        store.hold();
+        save(&w, YOUTUBE, "SID=new");
+        store.one_waiting();
+        store.panic_next();
+        clear(&w, YOUTUBE);
+        save(&w, TWITCH, "{}");
+        store.release();
+        assert!(w.flush(STUCK));
+        let failed = WriteError::Save {
+            slot: YOUTUBE,
+            cause: SplitError::Store(CredentialError::Failed("the credential store call stopped unexpectedly".into())),
+        };
+        assert_eq!(
+            finished(&done),
+            [
+                Done::Saved(YOUTUBE, Ok(())),
+                Done::Saved(YOUTUBE, Err(failed.clone())),
+                Done::Cleared(YOUTUBE, Ok(())),
+                Done::Saved(TWITCH, Ok(())),
+            ]
+        );
+        assert_eq!(store.stored(YOUTUBE), None, "the sign-out queued behind it still ran");
+        assert_eq!(store.stored(TWITCH).as_deref(), Some("{}"));
+        assert!(Reports::default().saved(YOUTUBE, Err(failed.clone())), "reported as a failed save");
+        assert!(!failed.to_string().contains("panics") && !failed.to_string().contains("SID"));
+    }
+
+    #[test]
+    fn flush_after_the_writer_thread_ended_returns_at_once_and_the_next_write_starts_another() {
+        let store = Arc::new(Gated::default());
+        let (w, done) = writer(&store);
+        *w.jobs.lock().unwrap_or_else(PoisonError::into_inner) = Some(mpsc::channel().0);
+        assert!(w.flush(Duration::ZERO), "nothing left to wait for");
+        save(&w, TWITCH, "{}");
+        assert!(w.flush(STUCK));
+        assert_eq!(finished(&done), [Done::Saved(TWITCH, Ok(()))]);
+    }
+
+    /// The app's own entry points reach the shared writer in the order they were called; tests
+    /// store into a throwaway in-memory store (`store`), never the machine's.
+    #[test]
+    fn save_slot_and_clear_slot_queue_on_the_shared_writer_in_order() {
+        save_slot(TWITCH, r#"{"access_token":"a"}"#.into());
+        clear_slot(TWITCH);
+        save_slot(TWITCH, r#"{"access_token":"b"}"#.into());
+        assert_eq!(
+            requested(),
+            [
+                Requested::Save(TWITCH.service, r#"{"access_token":"a"}"#.into()),
+                Requested::Clear(TWITCH.service),
+                Requested::Save(TWITCH.service, r#"{"access_token":"b"}"#.into()),
+            ]
+        );
+        assert!(WRITER.flush(STUCK), "the shared writer ran them");
     }
 
     #[test]

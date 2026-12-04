@@ -31,7 +31,6 @@ impl Module for Core {
     fn register(&self, b: &mut Builder) {
         b.stages(&[INGEST, REACT, PERSIST]).key_bands(&[GLOBAL, OVERLAY, PAGE, LOW]);
         b.setup("app.setup", |s, waker| crate::app::setup(s.app_mut(), waker));
-        b.close("shell.vault", |_| super::vault::on_close());
         b.close("app.close", |s| crate::app::on_close(s.app_mut()));
         keys(b);
         pages(b);

@@ -1074,13 +1074,7 @@ impl App {
     }
 
     pub(crate) fn on_reply(&mut self, reply: Reply) {
-        if let Some(update) = reply.session_update {
-            if let Account::SignedIn { cookie, .. } = &mut self.youtube.account {
-                cookie.clone_from(&update.cookie);
-                self.share_session();
-            }
-            vault::save(update.cookie);
-        }
+        let renewed = self.renewed(reply.id, reply.session_update);
         let Some(id) = reply.id else {
             if let Err(e) = reply.outcome {
                 self.notice = Some(e.message);
@@ -1100,9 +1094,7 @@ impl App {
                 };
                 match reply.outcome {
                     Ok(WorkerResult::Status { account, account_name, account_handle, account_avatar }) if account == "connected" => {
-                        if fresh {
-                            vault::save(cookie.clone());
-                        }
+                        let cookie = start::signed_in(cookie, fresh, renewed);
                         self.youtube.account =
                             Account::SignedIn { name: account_name.unwrap_or_default(), handle: account_handle, avatar: account_avatar, cookie };
                         self.share_session();
