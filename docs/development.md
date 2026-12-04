@@ -299,14 +299,19 @@ video that can't start, with stream-resolution failures as breadcrumbs and logs,
 some resolutions and worker requests. Development builds always send them; release builds only once Settings › General › "Send crash and error
 reports" is on (off by default; turning it off stops the app at once, the worker at its next
 start). Without a DSN nothing is set up. Every report is scrubbed first (`apps/desktop/src/telemetry/scrub.rs`,
-`sidecars/youtube-worker/src/sentry-scrub.ts`): cookie, authorization and token values (also in
-JSON escaped inside a string), session cookies, stream-URL queries, `edl://` URLs, emails, handles
-and the signed-in accounts' names, the hostname, and home folders (as `~`): the user's own
-(`$HOME`, `%USERPROFILE%` on Windows), any `/home/<name>` or `/Users/<name>`, and any
-`<drive>:\Users\<name>`. Windows paths match in any case, with either slash, doubled or not, and a
-Windows profile name runs to a character Windows forbids in file names, so a name with spaces goes
-whole (with nothing after it, so do the words that follow). Both scrubbers run the same home-folder
-cases (`sidecars/youtube-worker/src/sentry-scrub-home-cases.json`).
+`sidecars/youtube-worker/src/sentry-scrub.ts`), every key and every string value: cookie,
+authorization and token values (also in JSON escaped inside a string, at any depth), session
+cookies, stream-URL queries, `edl://` URLs, emails, handles and the signed-in accounts' names, the
+hostname, and home folders (as `~`): the user's own (`$HOME`, `%USERPROFILE%` on Windows), any
+`/home/<name>` or `/Users/<name>`, and any `<drive>:\Users\<name>`, also as Git Bash, WSL and
+Cygwin write it (`/c/Users/`, `/mnt/c/Users/`, `/cygdrive/c/Users/`). Windows paths match in any
+case, with either slash, doubled or not. A drive letter right after a `/` counts only in a `file:`
+URL, so a web URL's path (`https://x.test/a:/users/b`) stays. A Windows profile name runs to a
+character Windows forbids in file names, so a name with spaces goes whole (with nothing after it, so
+do the words that follow, unless a quote before the path closes after the name). The user's own
+Windows home folder also ends at a space, quote or punctuation, unless what follows is a longer
+folder's name. Keys that scrub to the same key keep one value (the last in key order). Both
+scrubbers run the same cases (`sidecars/youtube-worker/src/sentry-scrub-home-cases.json`).
 
 Release builds carry both DSNs, built in at compile time from `GHOST_TV_SENTRY_DSN_APP` and
 `GHOST_TV_SENTRY_DSN_WORKER` (`option_env!`, like `GHOST_TV_CHANNEL`); the app hands the worker

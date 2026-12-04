@@ -33,6 +33,11 @@ describe("crash report scrubbing", () => {
     expect(scrub(".youtube.com\tTRUE\t/\tTRUE\t0\tSID\tfakevalue")).toBe(".youtube.com\tTRUE\t/\tTRUE\t0\tSID\t[Filtered]");
   });
 
+  it("keeps letters beyond ASCII before an email or URL", () => {
+    expect(scrub("naïveuser@example.com")).toBe("naï[email]");
+    expect(scrub("éhttps://x.googlevideo.com/v?sig=FAKE")).toBe("éhttps://x.googlevideo.com/v?[Filtered]");
+  });
+
   it("removes secrets in escaped JSON", () => {
     expect(scrub(String.raw`body {\"access_token\":\"fakeaccess\",\"x\":1}`))
       .toBe(String.raw`body {\"access_token\":\"[Filtered]\",\"x\":1}`);
@@ -93,6 +98,14 @@ describe("crash report scrubbing", () => {
 
   it.each(homeCases)("scrubs home folders: $input", ({ home, input, expected }) => {
     expect(SentryScrub.text(input, { home: home ?? undefined, accounts: [] })).toBe(expected);
+  });
+
+  it("scrubs keys as the app does, the last in code point order winning a collision", () => {
+    const windows = { home: "C:\\Users\\Sample Viewer", accounts: [] };
+    const report = {
+      contexts: { files: { "C:\\Users\\Sample Viewer\\x": 1, "c:/users/sample viewer/x": 2, "~/x": 3, "C:\\Users\\Sample Viewer\\y": [4] } },
+    };
+    expect(SentryScrub.report(report, windows)).toEqual({ contexts: { files: { "~\\x": 1, "~/x": 3, "~\\y": [4] } } });
   });
 
   it("leaves no part of a Windows profile name anywhere in a report", () => {

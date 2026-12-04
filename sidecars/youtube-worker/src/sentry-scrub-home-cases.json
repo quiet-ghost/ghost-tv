@@ -82,12 +82,162 @@
   {
     "home": null,
     "input": "open 'C:\\Users\\Sample Viewer': denied",
-    "expected": "open '~: denied"
+    "expected": "open '~': denied"
   },
   {
     "home": "\\\\fileserver\\homes\\sampleviewer",
     "input": "\\\\FILESERVER\\homes\\sampleviewer\\docs",
     "expected": "~\\docs"
+  },
+  {
+    "home": "C:\\Users\\Sample Viewer",
+    "input": "failed to read C:\\Users\\Sample Viewer, falling back to defaults (os error 5)",
+    "expected": "failed to read ~, falling back to defaults (os error 5)"
+  },
+  {
+    "home": "C:\\Users\\Sample Viewer",
+    "input": "(C:\\Users\\Sample Viewer) at C:\\Users\\Sample Viewer: denied",
+    "expected": "(~) at ~: denied"
+  },
+  {
+    "home": "C:\\Users\\Sample Viewer",
+    "input": "home is C:\\Users\\Sample Viewer. Next C:\\Users\\Sample Viewer.",
+    "expected": "home is ~. Next ~."
+  },
+  {
+    "home": "C:\\Users\\Sample Viewer",
+    "input": "[\"C:\\\\Users\\\\Sample Viewer\"]; 'C:\\Users\\Sample Viewer'",
+    "expected": "[\"~\"]; '~'"
+  },
+  {
+    "home": "C:\\Users\\Sample",
+    "input": "C:\\Users\\Sample.old\\x",
+    "expected": "~\\x"
+  },
+  {
+    "home": "C:\\Users\\Sample",
+    "input": "C:\\Users\\Sample.old is gone",
+    "expected": "~"
+  },
+  {
+    "home": "C:\\Users\\Sample",
+    "input": "C:\\Users\\Sample Viewer\\x",
+    "expected": "~\\x"
+  },
+  {
+    "home": "C:\\Users\\Sample",
+    "input": "C:\\Users\\Sample, then C:\\Temp\\x",
+    "expected": "~, then C:\\Temp\\x"
+  },
+  {
+    "home": "C:\\Users\\Sample",
+    "input": "C:\\Users\\Sample) and /tmp/x",
+    "expected": "~/tmp/x"
+  },
+  {
+    "home": null,
+    "input": "'C:\\Users\\O'Brien'",
+    "expected": "'~'"
+  },
+  {
+    "home": null,
+    "input": "'C:\\Users\\O'Brien\\x'",
+    "expected": "'~\\x'"
+  },
+  {
+    "home": null,
+    "input": "'C:\\Users\\O'Brien",
+    "expected": "'~"
+  },
+  {
+    "home": null,
+    "input": "`C:\\Users\\Sample Viewer` failed",
+    "expected": "`~` failed"
+  },
+  {
+    "home": null,
+    "input": "'C:\\Users\\a' and 'C:\\Users\\b'",
+    "expected": "'~' and '~'"
+  },
+  {
+    "home": null,
+    "input": "C:\\Users\\Sample Viewer' x",
+    "expected": "~"
+  },
+  {
+    "home": null,
+    "input": "/mnt/c/Users/Sample Viewer/x",
+    "expected": "~/x"
+  },
+  {
+    "home": null,
+    "input": "/c/Users/sampleviewer/x and /c/users/sampleviewer",
+    "expected": "~/x and ~"
+  },
+  {
+    "home": null,
+    "input": "/cygdrive/c/Users/sampleviewer/x",
+    "expected": "~/x"
+  },
+  {
+    "home": null,
+    "input": "cd \"/mnt/d/USERS/sampleviewer\"",
+    "expected": "cd \"~\""
+  },
+  {
+    "home": null,
+    "input": "https://x.test/api/c/users/list /api/c/Users/list",
+    "expected": "https://x.test/api/c/users/list /api/c/Users/list"
+  },
+  {
+    "home": null,
+    "input": "/mnt/c/Program Files/x /c/Usersx/a /mnt/c/Users/",
+    "expected": "/mnt/c/Program Files/x /c/Usersx/a /mnt/c/Users/"
+  },
+  {
+    "home": null,
+    "input": "https://x.test/a:/users/bob http://c:/users/bob",
+    "expected": "https://x.test/a:/users/bob http://c:/users/bob"
+  },
+  {
+    "home": null,
+    "input": "https://x.test/?path=C:\\Users\\sampleviewer\\x",
+    "expected": "https://x.test/?path=~\\x"
+  },
+  {
+    "home": null,
+    "input": "FILE://C:/Users/sampleviewer/x",
+    "expected": "FILE://~/x"
+  },
+  {
+    "home": "C:\\Users\\Sample Viewer",
+    "input": "C:\\Users\\Sample Viewer\\AppData\\x.json",
+    "expected": "~\\AppData\\x.json"
+  },
+  {
+    "home": null,
+    "input": "{\"access_token\":\"a\\\"b\",\"x\":1}",
+    "expected": "{\"access_token\":\"[Filtered]\",\"x\":1}"
+  },
+  {
+    "home": null,
+    "input": "{\\\"token\\\":\\\"abc\\\"}",
+    "expected": "{\\\"token\\\":\\\"[Filtered]\\\"}"
+  },
+  {
+    "home": null,
+    "input": "{\\\"access_token\\\":\\\"a\\\\\\\"b\\\",\\\"x\\\":1}",
+    "expected": "{\\\"access_token\\\":\\\"[Filtered]\\\",\\\"x\\\":1}"
+  },
+  {
+    "home": null,
+    "input": "{\\\\\\\"token\\\\\\\":\\\\\\\"abc\\\\\\\",\\\\\\\"x\\\\\\\":1}",
+    "expected": "{\\\\\\\"token\\\\\\\":\\\\\\\"[Filtered]\\\\\\\",\\\\\\\"x\\\\\\\":1}"
+  },
+  {
+    "home": null,
+    "input": "{\\\\\\\\\\\\\\\"token\\\\\\\\\\\\\\\":\\\\\\\\\\\\\\\"abc\\\\\\\\\\\\\\\"}",
+    "expected": "{\\\\\\\\\\\\\\\"token\\\\\\\\\\\\\\\":\\\\\\\\\\\\\\\"[Filtered]\\\\\\\\\\\\\\\"}"
   },
   {
     "home": "C:\\Users\\sampleviewer",
@@ -128,5 +278,10 @@
     "home": null,
     "input": "/home/sampleviewer/a",
     "expected": "~/a"
+  },
+  {
+    "home": "/home/sampleviewer",
+    "input": "/home/sampleviewer\u0085next \ufeff/home/sampleviewer\ufeffx",
+    "expected": "~\u0085next \ufeff~"
   }
 ]

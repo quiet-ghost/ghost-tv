@@ -4,7 +4,7 @@ import * as Predicate from "effect/Predicate";
  * What a crash or error report must never carry, removed before it leaves (the worker's Sentry
  * beforeSend, beforeBreadcrumb, beforeSendLog and beforeSendTransaction). The same rules as the
  * app's (apps/desktop/src/telemetry/scrub.rs), in the same order. Reports are scrubbed as JSON,
- * every string value; a report that can't be is dropped.
+ * every string value and every key; a report that can't be is dropped.
  */
 
 const FILTERED = "[Filtered]";
@@ -45,11 +45,14 @@ function secretKind(dotted: string): SecretKind | null {
 }
 
 const KEY_CHAR = /[A-Za-z0-9_-]/u;
-const TOKEN_END = /[\s&;,"'}\])<>]/u;
-const URL_END = /[\s"'<>`]/u;
+/** Whitespace as the app's Rust (`char::is_whitespace`) has it; JavaScript's `\s` differs on U+0085 and U+FEFF. */
+const SPACE = "\\t-\\r \\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000";
+const TOKEN_END = new RegExp(`[${SPACE}&;,"'}\\])<>]`, "u");
+const URL_END = new RegExp(`[${SPACE}"'<>\`]`, "u");
+const WHITESPACE = new RegExp(`[${SPACE}]`, "u");
 const EMAIL_LOCAL = /[A-Za-z0-9._%+-]/u;
 const HANDLE = /[\p{L}\p{N}._-]/u;
-const HANDLE_BOUNDARY = /[\s(["',:/]/u;
+const HANDLE_BOUNDARY = new RegExp(`[${SPACE}(["',:/]`, "u");
 
 function findFrom(text: string, from: number, end: RegExp): number {
   for (let i = from; i < text.length; i++) {
@@ -81,20 +84,33 @@ function streamUrl(url: string): string {
 }
 
 function streamUrls(text: string): string {
-  return text.replace(/[A-Za-z]+:\/\/[^\s"'<>`]*/gu, streamUrl);
+  return text.replace(new RegExp(`[A-Za-z]+://[^${SPACE}"'<>\`]*`, "gu"), streamUrl);
 }
 
-/** The key that ends text (a closing quote, maybe escaped as in JSON in a string, and spaces may follow it). */
-function keyBefore(text: string): string | null {
-  let end = text.length;
-  while (end > 0 && (text.charAt(end - 1) === " " || text.charAt(end - 1) === "\t")) end--;
-  if (end > 0 && (text.charAt(end - 1) === "\"" || text.charAt(end - 1) === "'")) {
+/** The key that ends text[from, to) (a closing quote, escaped as in JSON in a string or not, and spaces may follow it). */
+function keyBefore(text: string, from: number, to: number): string | null {
+  let end = to;
+  while (end > from && (text.charAt(end - 1) === " " || text.charAt(end - 1) === "\t")) end--;
+  if (end > from && (text.charAt(end - 1) === "\"" || text.charAt(end - 1) === "'")) {
     end--;
-    if (text.charAt(end - 1) === "\\") end--;
+    while (end > from && text.charAt(end - 1) === "\\") end--;
   }
   let start = end;
-  while (start > 0 && KEY_CHAR.test(text.charAt(start - 1))) start--;
+  while (start > from && KEY_CHAR.test(text.charAt(start - 1))) start--;
   return start < end ? text.slice(start, end) : null;
+}
+
+/**
+ * Where a value quoted at `depth` (the backslashes before its opening quote) ends: the first
+ * `quote` after exactly `depth` backslashes (more escape a quote inside it).
+ */
+function closingQuote(text: string, from: number, quote: string, depth: number): number {
+  for (let at = text.indexOf(quote, from); at >= 0; at = text.indexOf(quote, at + 1)) {
+    let run = 0;
+    while (at - run > from && text.charAt(at - run - 1) === "\\") run++;
+    if (run === depth) return at - depth;
+  }
+  return text.length;
 }
 
 function pairs(text: string): string {
@@ -104,19 +120,22 @@ function pairs(text: string): string {
     const previous = text.charAt(sep - 1);
     const next = text.charAt(sep + 1);
     if (sep < copied || previous === ":" || previous === "=" || next === ":" || next === "/" || next === "=") continue;
-    const key = keyBefore(text.slice(copied, sep));
+    const key = keyBefore(text, copied, sep);
     const kind = key === null ? null : secretKind(key);
     if (kind === null) continue;
     let start = sep + 1;
     while (text.charAt(start) === " " || text.charAt(start) === "\t") start++;
-    const escaped = text.charAt(start) === "\\" && (text.charAt(start + 1) === "\"" || text.charAt(start + 1) === "'");
-    if (escaped) start++;
+    // JSON inside a string quotes with `\"`, inside that with `\\\"`, and so on.
+    let depth = 0;
+    while (text.charAt(start + depth) === "\\") depth++;
+    const opening = text.charAt(start + depth);
+    if (depth > 0 && (opening === "\"" || opening === "'")) start += depth;
+    else depth = 0;
     const quote = text.charAt(start) === "\"" || text.charAt(start) === "'" ? text.charAt(start) : null;
     if (quote !== null) start++;
     let end: number;
     if (quote !== null) {
-      end = text.indexOf(escaped ? `\\${quote}` : quote, start);
-      if (end < 0) end = text.length;
+      end = closingQuote(text, start, quote, depth);
     } else if (kind === "header") {
       end = findFrom(text, start, /[\r\n]/u);
     } else {
@@ -133,7 +152,7 @@ function pairs(text: string): string {
 function schemes(text: string): string {
   let out = text;
   for (const scheme of SCHEMES) {
-    out = out.replace(new RegExp(`(^|[^A-Za-z0-9])${scheme} ([^\\s&;,"'}\\])<>]+)`, "gu"),
+    out = out.replace(new RegExp(`(^|[^A-Za-z0-9])${scheme} ([^${SPACE}&;,"'}\\])<>]+)`, "gu"),
       (whole: string, lead: string, token: string) => (token === FILTERED ? whole : `${lead}${scheme} ${FILTERED}`));
   }
   return out;
@@ -184,25 +203,118 @@ function asciiLower(text: string): string {
   return text.replace(/[A-Z]/gu, (c) => c.toLowerCase());
 }
 
-function replacePath(text: string, path: string, ignoreCase: boolean): string {
-  const haystack = ignoreCase ? asciiLower(text) : text;
-  const needle = ignoreCase ? asciiLower(path) : path;
+/**
+ * `path` as `~` where a path starts with it. `windows` folds ASCII letters only, and also takes
+ * `path` followed by punctuation that ends a phrase, unless that turns out to be the start of a
+ * longer folder name (another profile's).
+ */
+function replacePath(text: string, path: string, windows: boolean): string {
+  const haystack = windows ? asciiLower(text) : text;
+  const needle = windows ? asciiLower(path) : path;
   let out = "";
   let copied = 0;
   for (let at = haystack.indexOf(needle); at >= 0; at = haystack.indexOf(needle, at + needle.length)) {
-    const next = text.charAt(at + needle.length);
-    out += text.slice(copied, at) + (next === "" || next === "/" || next === "\\" || URL_END.test(next) ? "~" : text.slice(at, at + needle.length));
-    copied = at + needle.length;
+    const end = at + needle.length;
+    const next = text.charAt(end);
+    const ends = windows ? endsWindowsHome(text, end) : next === "" || next === "/" || next === "\\" || URL_END.test(next);
+    out += text.slice(copied, at) + (ends ? "~" : text.slice(at, end));
+    copied = end;
   }
   return out + text.slice(copied);
 }
 
 /**
- * `C:\Users\<name>` and the like, in any case, with either slash, doubled or not (JSON in a
- * message). The name runs to a character Windows forbids in a file name, so one with spaces goes
- * whole, even if that takes some of the words after it.
+ * Where a Windows profile's name ends: a character Windows forbids in a file name. Spaces don't
+ * end it, so `C:\Users\Sample Viewer` goes whole, even if that takes some words after it.
  */
-const WINDOWS_PROFILE = /(^|[^A-Za-z0-9])[A-Za-z]:[\\/]+[Uu][Ss][Ee][Rr][Ss][\\/]+[^\\/:*?"<>|\p{Cc}]+/gu;
+const ENDS_PROFILE_NAME = /[\\/:*?"<>|\p{Cc}]/u;
+
+/**
+ * Whether a Windows home folder ends at text[at]: at a separator or the end, or at a space, quote
+ * or punctuation (`.` only before a space or the end) when what follows, up to the next character
+ * a name can't have, isn't a longer folder's name (`Sample Viewer\` after `C:\Users\Sample`).
+ */
+function endsWindowsHome(text: string, at: number): boolean {
+  const next = text.charAt(at);
+  if (next === "" || next === "/" || next === "\\") return true;
+  const phrase = next === "."
+    ? at + 1 >= text.length || WHITESPACE.test(text.charAt(at + 1))
+    : URL_END.test(next) || ",;)]}:".includes(next);
+  const terminator = text.charAt(findFrom(text, at, ENDS_PROFILE_NAME));
+  return phrase && terminator !== "/" && terminator !== "\\";
+}
+
+/**
+ * Where the name in a Windows profile path starting at text[i] starts: `C:\Users\` in any case
+ * with either slash, doubled or not (JSON in a message), or `/c/Users/`, `/mnt/c/Users/` and
+ * `/cygdrive/c/Users/` (Git Bash, WSL, Cygwin).
+ */
+function profileNameStart(text: string, i: number): number | null {
+  if (i > 0 && /[A-Za-z0-9]/u.test(text.charAt(i - 1))) return null;
+  const seps = (from: number, sep: RegExp): number => {
+    let n = 0;
+    while (from + n < text.length && sep.test(text.charAt(from + n))) n++;
+    return n;
+  };
+  const letter = (at: number): boolean => /[A-Za-z]/u.test(text.charAt(at));
+  let users: number;
+  let sep: RegExp;
+  if (letter(i) && text.charAt(i + 1) === ":") {
+    // After a `/` only in a `file:` URL: elsewhere that's a URL's path (`https://x.test/a:/users/b`).
+    const before = asciiLower(text.slice(Math.max(0, i - 8), i));
+    if (text.charAt(i - 1) === "/" && !before.endsWith("file://") && !before.endsWith("file:///")) return null;
+    sep = /[\\/]/u;
+    const n = seps(i + 2, sep);
+    if (n === 0) return null;
+    users = i + 2 + n;
+  } else if (text.charAt(i) === "/") {
+    const mount = text.startsWith("mnt/", i + 1) ? 4 : text.startsWith("cygdrive/", i + 1) ? 9 : 0;
+    const drive = i + 1 + mount;
+    if (!letter(drive) || text.charAt(drive + 1) !== "/") return null;
+    sep = /\//u;
+    users = drive + 2;
+  } else {
+    return null;
+  }
+  if (asciiLower(text.slice(users, users + 5)) !== "users") return null;
+  const n = seps(users + 5, sep);
+  return n > 0 ? users + 5 + n : null;
+}
+
+/**
+ * How long the profile name at text[from] is. Opened by a quote (`'`, `` ` ``), it ends at that
+ * quote's first match followed by a space, punctuation or the end, unless a separator ends what
+ * follows (then the quote is part of a folder's name).
+ */
+function profileNameLength(text: string, from: number, quote: string | null): number {
+  const run = findFrom(text, from, ENDS_PROFILE_NAME);
+  const terminator = text.charAt(run);
+  if (quote === null || terminator === "/" || terminator === "\\") return run - from;
+  for (let k = from; k < run; k++) {
+    if (text.charAt(k) === quote && (k + 1 === run || " ,;.)]}!".includes(text.charAt(k + 1)))) return k - from;
+  }
+  return run - from;
+}
+
+/** Windows profile paths (see profileNameStart) as `~`. */
+function windowsProfiles(text: string): string {
+  let out = "";
+  let copied = 0;
+  let i = 0;
+  while (i < text.length) {
+    const name = profileNameStart(text, i);
+    const before = text.charAt(i - 1);
+    const len = name === null ? 0 : profileNameLength(text, name, before === "'" || before === "`" ? before : null);
+    if (name === null || len === 0) {
+      i++;
+      continue;
+    }
+    out += `${text.slice(copied, i)}~`;
+    copied = name + len;
+    i = copied;
+  }
+  return out + text.slice(copied);
+}
 
 function home(text: string, folder: string | undefined): string {
   const own = folder?.replace(/[\\/]+$/u, "");
@@ -216,8 +328,8 @@ function home(text: string, folder: string | undefined): string {
   } else if (own !== undefined && own.length > 1) {
     out = replacePath(out, own, false);
   }
-  out = out.replace(WINDOWS_PROFILE, "$1~");
-  return out.replace(/(^|[^A-Za-z0-9])\/(?:home|Users)\/[^/\s"'<>`]+/gu, "$1~");
+  out = windowsProfiles(out);
+  return out.replace(new RegExp(`(?<![A-Za-z0-9])/(?:home|Users)/[^/${SPACE}"'<>\`]+`, "gu"), "~");
 }
 
 function names(text: string, accounts: readonly string[]): string {
@@ -226,6 +338,31 @@ function names(text: string, accounts: readonly string[]): string {
     out = out.split(name).join("[account]");
   }
   return out;
+}
+
+/** a before b, by code point (the app's key order), not by UTF-16 unit. */
+function codePointsBefore(a: string, b: string): boolean {
+  const x = [...a];
+  const y = [...b];
+  for (let i = 0; i < Math.min(x.length, y.length); i++) {
+    const d = (x[i]?.codePointAt(0) ?? 0) - (y[i]?.codePointAt(0) ?? 0);
+    if (d !== 0) return d < 0;
+  }
+  return x.length < y.length;
+}
+
+/**
+ * An object's entries with their keys scrubbed (their values already are). Keys that scrub to the same key keep
+ * only the value of the last in code point order, as the app does; the others are dropped.
+ */
+function scrubKeys(entries: ReadonlyArray<readonly [string, unknown]>, context: ScrubContext): Array<[string, unknown]> {
+  const kept = new Map<string, { readonly from: string; readonly value: unknown }>();
+  for (const [from, value] of entries) {
+    const key = SentryScrub.text(from, context);
+    const other = kept.get(key);
+    if (other === undefined || codePointsBefore(other.from, from)) kept.set(key, { from, value });
+  }
+  return [...kept].map(([key, { value }]) => [key, value]);
 }
 
 export const SentryScrub = {
@@ -242,7 +379,8 @@ export const SentryScrub = {
         if (DROP.has(key)) return undefined;
         if (KEEP.has(key) || value === null) return value;
         if (secretKind(key) !== null) return FILTERED;
-        return Predicate.isString(value) ? SentryScrub.text(value, context) : value;
+        if (Predicate.isString(value)) return SentryScrub.text(value, context);
+        return Predicate.isObject(value) && !Array.isArray(value) ? Object.fromEntries(scrubKeys(Object.entries(value), context)) : value;
       });
     } catch {
       return null;
