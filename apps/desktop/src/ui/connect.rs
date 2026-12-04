@@ -528,12 +528,21 @@ fn wait(s: &App, service: Service, goal: Goal, method: &Method, k: &'static Kit)
             "Waiting for keyring",
         ),
         Method::Import { from, .. } => (status_row("connect-reading", format!("Reading your {name} session from {from}\u{2026}"), k), "Waiting for sign-in"),
-        _ => (
-            step_text(format!("A browser window opens so you can sign in to {name}. It closes on its own once you're signed in; come back here then."), k),
-            "Waiting for sign-in",
-        ),
+        _ => (step_text(window_step(name, browser_signin::Finish::HOST), k), "Waiting for sign-in"),
     };
     col().key("connect-wait").w_full().gap(20.0).child(lead).child(actions().child(cancel(k)).child(waiting(button, k)))
+}
+
+/// What the dialog says while the sign-in window for `name` is open.
+fn window_step(name: &str, finish: browser_signin::Finish) -> String {
+    match finish {
+        browser_signin::Finish::ClosesItself => {
+            format!("A browser window opens so you can sign in to {name}. It closes on its own once you're signed in; come back here then.")
+        }
+        browser_signin::Finish::PersonCloses => {
+            format!("A browser window opens so you can sign in to {name}. Once you're signed in, close the window to finish; come back here then.")
+        }
+    }
 }
 
 /// Twitch's device code, large, with the page to enter it on (opencode-rune's Console sign-in).
@@ -702,6 +711,19 @@ mod tests {
     use browser_signin::ImportWait;
     use crate::connect::{Goal, Method, Phase, Service, Step};
     use rune::{Env, Runtime};
+
+    #[test]
+    fn the_window_step_says_to_close_the_window_where_it_does_not_close_itself() {
+        use browser_signin::Finish;
+        assert_eq!(
+            super::window_step("Twitch", Finish::ClosesItself),
+            "A browser window opens so you can sign in to Twitch. It closes on its own once you're signed in; come back here then."
+        );
+        assert_eq!(
+            super::window_step("YouTube", Finish::PersonCloses),
+            "A browser window opens so you can sign in to YouTube. Once you're signed in, close the window to finish; come back here then."
+        );
+    }
 
     fn runtime(scene: fn(&mut App)) -> Runtime<Shell> {
         let mut s = App::new();

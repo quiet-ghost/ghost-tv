@@ -13,13 +13,13 @@ import * as Queue from "effect/Queue";
 import * as Result from "effect/Result";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
-import { CookieDatabaseUnreadable, type CookieSite } from "./browser-cookies.js";
+import { CookieDatabaseDenied, CookieDatabaseUnreadable, type CookieSite } from "./browser-cookies.js";
 import {
   AppBoundEncryption, BrowserSessions, CookieKeyUnavailable, CookiesUndecryptable, KeyringTimedOut, KeyringUnavailable, NoCookieDatabase, NoSecretTool,
   UnsupportedEncryption, importFailureMessage, type ImportSource,
 } from "./browser-session.js";
 import { Keyring, type KeyringAnswer } from "./chromium-keyring.js";
-import { WorkerRequests } from "./worker-dispatch.js";
+import { SIGN_IN_NO_COOKIE_KEY, WorkerRequests, signInFailureMessage, signInKeyMissing } from "./worker-dispatch.js";
 import { WorkerLoop } from "./worker-loop.js";
 import { parseWorkerRequest } from "./worker-protocol.js";
 import { YouTubeCatalog } from "./youtube-catalog.js";
@@ -370,6 +370,31 @@ describe("Windows replies in the worker", () => {
     expect(JSON.stringify(signIn)).toContain("set GHOST_TV_BROWSER to another Chromium-based browser");
     expect(JSON.stringify([imported, signIn])).not.toContain(TOKEN);
   }));
+
+  it.effect("tells the sign-in window its cookies couldn't be decrypted, without the key or the cookie", () => Effect.gen(function* () {
+    const dir = windowsChromium([[".youtube.com", "SAPISID", TOKEN, "v10"]]);
+    const wrong = { kind: "aes256_gcm", key: "ab".repeat(32) } as const;
+    const signIn = yield* handle(JSON.stringify({ id: "3", method: "browser_session", profile_dir: dir, site: "youtube", cookie_key: wrong }));
+    expect(signIn).toEqual({ id: "3", ok: false, error: { code: "provider_unavailable", message: signInFailureMessage(new CookiesUndecryptable()) } });
+    expect(JSON.stringify(signIn)).not.toContain(TOKEN);
+    expect(JSON.stringify(signIn)).not.toContain("abab");
+  }));
+
+  it("words the sign-in window's denied database and missing key as the import dialog does, naming no value", () => {
+    const denied = signInFailureMessage(new CookieDatabaseDenied({ file: "Cookies" }));
+    expect(denied).toContain("isn't allowed to read the sign-in browser's cookie database (Cookies)");
+    expect(denied).toContain("nothing was saved");
+    expect(signInFailureMessage(new CookiesUndecryptable())).toContain("couldn't be decrypted");
+    for (const message of [denied, signInFailureMessage(new CookiesUndecryptable()), SIGN_IN_NO_COOKIE_KEY]) {
+      expect(message).toContain("import from a browser you're already signed in to instead");
+      expect(message).not.toContain(TOKEN);
+      expect(message).not.toContain(WINDOWS_KEY.toString("hex"));
+    }
+    // Only Windows needs the app's key; Linux reads the sign-in profile with Chromium's fixed one.
+    expect(signInKeyMissing("win32", undefined)).toBe(true);
+    expect(signInKeyMissing("win32", COOKIE_KEY)).toBe(false);
+    expect(signInKeyMissing("linux", undefined)).toBe(false);
+  });
 });
 
 describe("browser_import requests", () => {

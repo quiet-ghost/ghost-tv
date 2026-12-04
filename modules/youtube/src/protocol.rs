@@ -1,10 +1,11 @@
 //! The worker's JSON-lines protocol (`sidecars/youtube-worker/src/worker-protocol.ts`), as typed Rust values.
 //! Session cookies cross this boundary only on the worker's private pipe: never log them.
 
-use browser_signin::Site;
+use browser_signin::{CookieKeyField, Site};
 use media_core::Video;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use zeroize::{Zeroize, Zeroizing};
 
 /// The HTTPS hosts YouTube's images come from (the URLs come from YouTube's pages via the worker).
 pub const IMAGE_HOSTS: &[&str] = &["https://i.ytimg.com/", "https://i9.ytimg.com/", "https://yt3.ggpht.com/", "https://yt3.googleusercontent.com/"];
@@ -205,16 +206,19 @@ impl Section {
     }
 }
 
-
+/// A request to the worker. Deliberately no `Debug`: some carry a session cookie or a cookie key,
+/// so only [`Request::method`] may be logged or put in an error.
 pub enum Request<'a> {
     Connect { cookie: &'a str },
     Search { query: &'a str },
     Section(Section),
     NextPage { cursor: &'a str },
     /// Has the throwaway sign-in window (its `--user-data-dir`) signed in to `site`?
-    BrowserSession { profile_dir: &'a str, site: Site },
-    /// Reads `site`'s session from a browser profile the person picked, once.
-    BrowserImport { profile: &'a browser_signin::Profile, site: Site },
+    /// `cookie_key`: its key, where the app reads it (Windows).
+    BrowserSession { profile_dir: &'a str, site: Site, cookie_key: Option<&'a CookieKeyField> },
+    /// Reads `site`'s session from a browser profile the person picked, once. `cookie_key`: a
+    /// Chromium profile's key, where the app reads it (Windows).
+    BrowserImport { profile: &'a browser_signin::Profile, site: Site, cookie_key: Option<&'a CookieKeyField> },
     Disconnect,
     Channel { channel_id: &'a str, tab: ChannelTab, sort: ChannelSort },
     ChannelInfo { channel_id: &'a str },
@@ -239,17 +243,17 @@ impl Request<'_> {
             }),
             Request::Section(section) => json!({ "id": id, "method": "section", "section": section.wire() }),
             Request::NextPage { cursor } => json!({ "id": id, "method": "next_page", "cursor": cursor }),
-            Request::BrowserSession { profile_dir, site } => with_cookie_key(
+            Request::BrowserSession { profile_dir, site, cookie_key } => with_cookie_key(
                 json!({ "id": id, "method": "browser_session", "profile_dir": profile_dir, "site": site.wire() }),
-                std::path::Path::new(profile_dir),
+                *cookie_key,
             ),
-            Request::BrowserImport { profile, site } => {
-                let j = json!({
+            Request::BrowserImport { profile, site, cookie_key } => with_cookie_key(
+                json!({
                     "id": id, "method": "browser_import", "engine": profile.engine.wire(),
                     "profile_dir": profile.dir.to_string_lossy(), "keyring": profile.keyring, "site": site.wire(),
-                });
-                if profile.engine == browser_signin::Engine::Chromium { with_cookie_key(j, &profile.dir) } else { j }
-            }
+                }),
+                *cookie_key,
+            ),
             Request::Disconnect => json!({ "id": id, "method": "disconnect" }),
             Request::Channel { channel_id, tab, sort } => json!({
                 "id": id, "method": "channel", "channel_id": channel_id, "tab": tab.wire(), "sort": sort.wire(),
@@ -260,6 +264,24 @@ impl Request<'_> {
             Request::SearchSuggestions { query } => json!({ "id": id, "method": "search_suggestions", "query": query }),
             Request::Cancel { request } => json!({ "id": id, "method": "cancel", "request": request.to_string() }),
         }
+    }
+
+    /// The line the worker reads: JSON and a newline, cleared when dropped (it can carry a
+    /// session cookie or a cookie key). Written once at its final size, and the key's hex is
+    /// cleared from the JSON value it came from. `Err` names the method only.
+    pub fn to_line(&self, id: u64) -> Result<Zeroizing<Vec<u8>>, String> {
+        let unencodable = || format!("Couldn't encode the {} request for the YouTube worker. Nothing was sent; try again.", self.method());
+        let mut json = self.to_json(id);
+        let mut size = Count(0);
+        serde_json::to_writer(&mut size, &json).map_err(|_| unencodable())?;
+        let mut line = Zeroizing::new(Vec::with_capacity(size.0 + 1));
+        let written = serde_json::to_writer(&mut *line, &json);
+        if let Some(Value::String(hex)) = json.pointer_mut("/cookie_key/key") {
+            hex.zeroize();
+        }
+        written.map_err(|_| unencodable())?;
+        line.push(b'\n');
+        Ok(line)
     }
 
     /// For diagnostics: the method, never the arguments (a connect carries a secret).
@@ -282,13 +304,27 @@ impl Request<'_> {
     }
 }
 
-/// Adds Chromium's cookie key for `dir` where the app reads it itself (Windows). Secret: the
-/// request goes only down the worker's private pipe.
-fn with_cookie_key(mut request: Value, dir: &std::path::Path) -> Value {
-    if let (Some(fields), Some(key)) = (request.as_object_mut(), browser_signin::cookie_key_field(dir)) {
-        fields.insert("cookie_key".to_owned(), key);
+/// Adds the cookie key the app read (Windows). Secret: the request goes only down the worker's
+/// private pipe, as [`Request::to_line`] writes it.
+fn with_cookie_key(mut request: Value, key: Option<&CookieKeyField>) -> Value {
+    if let (Some(fields), Some(key)) = (request.as_object_mut(), key) {
+        fields.insert("cookie_key".to_owned(), key.to_json());
     }
     request
+}
+
+/// Counts what a serializer writes, so the line it's written into is allocated once at its size.
+struct Count(usize);
+
+impl std::io::Write for Count {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0 += buf.len();
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -364,17 +400,38 @@ mod tests {
         let mut profile = browser_signin::Profile::sample("Helium", "Default", browser_signin::Engine::Chromium, false);
         profile.dir = "/home/u/.config/net.imput.helium/Default".into();
         profile.keyring = &["chromium", "helium"];
-        let mut j = Request::BrowserImport { profile: &profile, site: Site::Twitch }.to_json(3);
-        // Windows adds the profile's cookie key (here: unavailable, there's no Local State).
-        let key = j.as_object_mut().and_then(|o| o.remove("cookie_key"));
-        assert_eq!(key.is_some(), cfg!(windows));
+        let j = Request::BrowserImport { profile: &profile, site: Site::Twitch, cookie_key: None }.to_json(3);
         assert_eq!(
             j,
             json!({ "id": "3", "method": "browser_import", "engine": "chromium",
                 "profile_dir": "/home/u/.config/net.imput.helium/Default", "keyring": ["chromium", "helium"], "site": "twitch" })
         );
-        let w = Request::BrowserSession { profile_dir: "/run/p", site: Site::YouTube }.to_json(4);
+        let w = Request::BrowserSession { profile_dir: "/run/p", site: Site::YouTube, cookie_key: None }.to_json(4);
         assert_eq!(w["site"], "youtube");
+    }
+
+    /// A key the app read is sent as given; without one there's no field, on Windows too: the
+    /// request never looks at the profile itself.
+    #[test]
+    fn a_browser_read_carries_only_the_key_it_was_given() {
+        let bare = Request::BrowserSession { profile_dir: "/run/p", site: Site::YouTube, cookie_key: None }.to_json(1);
+        assert_eq!(bare.get("cookie_key"), None);
+        let why = CookieKeyField::Unavailable(browser_signin::CookieKeyError::NoLocalState);
+        let told = Request::BrowserSession { profile_dir: "/run/p", site: Site::YouTube, cookie_key: Some(&why) }.to_json(2);
+        assert_eq!(told["cookie_key"], json!({ "kind": "unavailable", "reason": "no_local_state" }));
+    }
+
+    #[test]
+    fn a_line_with_a_key_is_the_json_and_a_newline() {
+        let key = CookieKeyField::Key(std::sync::Arc::new(browser_signin::CookieKey::from([0x5a; 32])));
+        let profile = browser_signin::Profile::sample("Edge", "Default", browser_signin::Engine::Chromium, false);
+        let request = Request::BrowserImport { profile: &profile, site: Site::YouTube, cookie_key: Some(&key) };
+        let line = request.to_line(6).unwrap();
+        assert_eq!(line.last(), Some(&b'\n'));
+        assert_eq!(line.capacity(), line.len(), "allocated once at its size");
+        let sent: Value = serde_json::from_slice(&line).unwrap();
+        assert_eq!(sent, request.to_json(6));
+        assert_eq!(sent["cookie_key"]["key"], "5a".repeat(32));
     }
 
     #[test]

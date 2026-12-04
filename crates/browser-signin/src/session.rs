@@ -19,8 +19,9 @@ pub fn ticket() -> u64 {
 pub enum ReadFrom {
     /// A profile the person uses ([`crate::detect`]), read once.
     Profile(Profile),
-    /// The sign-in window's throwaway profile (`--user-data-dir`), asked until it has signed in.
-    Window { profile_dir: String },
+    /// The sign-in window's throwaway profile (`--user-data-dir`), asked until it has signed in,
+    /// with its cookie key where the app reads it (Windows; `Debug` hides the key).
+    Window { profile_dir: String, cookie_key: Option<crate::CookieKeyField> },
 }
 
 /// Read `site`'s session `from` a browser; the answer is a [`SessionRead`] with `ticket`.
@@ -73,5 +74,13 @@ mod tests {
         assert!(a != 0 && b != a);
         let read = SessionRead { ticket: a, answer: SessionAnswer::Found("secret-token".into()) };
         assert!(!format!("{read:?}").contains("secret-token"));
+    }
+
+    #[test]
+    fn a_window_read_keeps_its_cookie_key_out_of_debug() {
+        let key = crate::CookieKeyField::Key(std::sync::Arc::new(crate::CookieKey::from([0xab; 32])));
+        let read = ReadSession { ticket: 1, site: Site::Twitch, from: ReadFrom::Window { profile_dir: "/run/p".into(), cookie_key: Some(key) } };
+        let shown = format!("{read:?}");
+        assert!(!shown.contains("abab") && !shown.contains("171"), "{shown}");
     }
 }

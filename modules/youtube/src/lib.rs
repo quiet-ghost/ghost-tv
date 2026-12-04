@@ -249,6 +249,16 @@ impl Module for Youtube {
     }
 }
 
+/// What the sign-in window says once it's been open too long.
+pub fn timed_out(finish: browser_signin::Finish) -> &'static str {
+    match finish {
+        browser_signin::Finish::ClosesItself => "Signing in timed out. Try again.",
+        browser_signin::Finish::PersonCloses => {
+            "Signing in timed out: the sign-in is only read once the browser window is closed. Try again, and close the window once you're signed in."
+        }
+    }
+}
+
 fn on_off(on: bool) -> String {
     if on { "On" } else { "Off" }.into()
 }
@@ -285,4 +295,15 @@ fn search_row(s: &Shell, query: &str) -> Vec<PaletteRow> {
 /// Searches for `query` (the window's search, in either mode).
 fn search(s: &mut Shell, _: &PaletteRow, query: &str, tx: &mut Tx) {
     (window(s).search)(s, query.trim(), tx);
+}
+
+#[cfg(test)]
+mod tests {
+    use browser_signin::Finish;
+
+    #[test]
+    fn a_timed_out_window_reminds_to_close_it_where_it_does_not_close_itself() {
+        assert_eq!(super::timed_out(Finish::ClosesItself), "Signing in timed out. Try again.");
+        assert!(super::timed_out(Finish::PersonCloses).contains("close the window once you're signed in"));
+    }
 }

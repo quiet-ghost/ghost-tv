@@ -281,12 +281,12 @@ fn poll_window(s: &mut Shell, _: f64, tx: &mut Tx) -> bool {
     match browser.due(check) {
         browser_signin::Due::Wait => false,
         browser_signin::Due::TimedOut => {
-            state_mut(s).web.fail("Signing in to Twitch timed out. Try again.".into());
+            state_mut(s).web.fail(window_timed_out(browser_signin::Finish::HOST).into());
             true
         }
-        browser_signin::Due::Ask { profile, last } => {
+        browser_signin::Due::Ask { profile, last, cookie_key } => {
             let ticket = browser_signin::ticket();
-            let read = ReadSession { ticket, site: Site::Twitch, from: ReadFrom::Window { profile_dir: profile } };
+            let read = ReadSession { ticket, site: Site::Twitch, from: ReadFrom::Window { profile_dir: profile, cookie_key } };
             if s.emit(&read, tx) {
                 if let Web::Window { check, .. } = &mut state_mut(s).web {
                     *check = browser_signin::Check::Asking { request: ticket, last };
@@ -296,6 +296,16 @@ fn poll_window(s: &mut Shell, _: f64, tx: &mut Tx) -> bool {
                 state_mut(s).web.fail("The YouTube worker isn't running, so the sign-in window can't be read.".into());
                 true
             }
+        }
+    }
+}
+
+/// What the perks' sign-in window says once it's been open too long.
+fn window_timed_out(finish: browser_signin::Finish) -> &'static str {
+    match finish {
+        browser_signin::Finish::ClosesItself => "Signing in to Twitch timed out. Try again.",
+        browser_signin::Finish::PersonCloses => {
+            "Signing in to Twitch timed out: the sign-in is only read once the browser window is closed. Try again, and close the window once you're signed in."
         }
     }
 }
@@ -369,4 +379,15 @@ fn search_row(s: &Shell, query: &str) -> Vec<PaletteRow> {
 /// Searches for `query` (the window's search, in either mode).
 fn search(s: &mut Shell, _: &PaletteRow, query: &str, tx: &mut Tx) {
     (window(s).search)(s, query.trim(), tx);
+}
+
+#[cfg(test)]
+mod tests {
+    use browser_signin::Finish;
+
+    #[test]
+    fn a_timed_out_window_reminds_to_close_it_where_it_does_not_close_itself() {
+        assert_eq!(super::window_timed_out(Finish::ClosesItself), "Signing in to Twitch timed out. Try again.");
+        assert!(super::window_timed_out(Finish::PersonCloses).contains("close the window once you're signed in"));
+    }
 }
