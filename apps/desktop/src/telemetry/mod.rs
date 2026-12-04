@@ -249,6 +249,8 @@ pub fn breadcrumb(area: &'static str, message: &str) {
 }
 
 /// A trace of one operation (`name`, `op` as Sentry groups them); finish it when it ends.
+// Transactions skip the scrubber (this sentry has no `before_send_transaction`): their names,
+// and the tags, extra and contexts they pick up from the scope, must stay fixed strings.
 pub fn transaction(name: &str, op: &str) -> sentry::Transaction {
     sentry::start_transaction(sentry::TransactionContext::new(name, op))
 }

@@ -1,0 +1,328 @@
+[
+  {
+    "home": "C:\\Users\\sampleviewer",
+    "input": "open C:\\Users\\sampleviewer\\AppData\\Local\\Google\\Chrome\\User Data\\Default\\Network\\Cookies failed",
+    "expected": "open ~\\AppData\\Local\\Google\\Chrome\\User Data\\Default\\Network\\Cookies failed"
+  },
+  {
+    "home": "C:\\Users\\sampleviewer",
+    "input": "c:\\users\\SAMPLEVIEWER\\x",
+    "expected": "~\\x"
+  },
+  {
+    "home": "C:\\Users\\sampleviewer",
+    "input": "C:/Users/sampleviewer/y",
+    "expected": "~/y"
+  },
+  {
+    "home": "C:\\Users\\sampleviewer",
+    "input": "file:///C:/Users/sampleviewer/AppData/x.js:10:5",
+    "expected": "file:///~/AppData/x.js:10:5"
+  },
+  {
+    "home": "C:\\Users\\sampleviewer",
+    "input": "{\"path\":\"C:\\\\Users\\\\sampleviewer\\\\AppData\\\\Local\\\\Google\\\\Chrome\\\\User Data\\\\Local State\"}",
+    "expected": "{\"path\":\"~\\\\AppData\\\\Local\\\\Google\\\\Chrome\\\\User Data\\\\Local State\"}"
+  },
+  {
+    "home": "C:\\Users\\sampleviewer",
+    "input": "\\\\?\\C:\\Users\\sampleviewer\\AppData",
+    "expected": "\\\\?\\~\\AppData"
+  },
+  {
+    "home": "C:\\Users\\sampleviewer",
+    "input": "home is \"C:\\Users\\sampleviewer\"",
+    "expected": "home is \"~\""
+  },
+  {
+    "home": "C:\\Users\\sampleviewer",
+    "input": "C:\\Users\\sampleviewer.old\\x",
+    "expected": "~\\x"
+  },
+  {
+    "home": "C:\\Users\\sampleviewer",
+    "input": "C:\\Users\\otherviewer\\AppData",
+    "expected": "~\\AppData"
+  },
+  {
+    "home": "C:\\Users\\sampleviewer",
+    "input": "\"D:\\\\Users\\\\otherviewer\\\\x\"",
+    "expected": "\"~\\\\x\""
+  },
+  {
+    "home": null,
+    "input": "EPERM: operation not permitted, open 'C:\\Users\\sampleviewer\\AppData\\Local\\x.db'",
+    "expected": "EPERM: operation not permitted, open '~\\AppData\\Local\\x.db'"
+  },
+  {
+    "home": null,
+    "input": "c:/USERS//sampleviewer/x",
+    "expected": "~/x"
+  },
+  {
+    "home": null,
+    "input": "C:\\Users\\SAMPLE~1\\AppData\\Local\\Temp\\x.tmp",
+    "expected": "~\\AppData\\Local\\Temp\\x.tmp"
+  },
+  {
+    "home": null,
+    "input": "\\\\?\\C:\\Users\\sampleviewer\\x",
+    "expected": "\\\\?\\~\\x"
+  },
+  {
+    "home": null,
+    "input": "C:\\Users\\Sample Viewer\\AppData\\Local State",
+    "expected": "~\\AppData\\Local State"
+  },
+  {
+    "home": null,
+    "input": "missing C:\\Users\\Sample Viewer and more",
+    "expected": "missing ~"
+  },
+  {
+    "home": null,
+    "input": "open 'C:\\Users\\Sample Viewer': denied",
+    "expected": "open '~': denied"
+  },
+  {
+    "home": "\\\\fileserver\\homes\\sampleviewer",
+    "input": "\\\\FILESERVER\\homes\\sampleviewer\\docs",
+    "expected": "~\\docs"
+  },
+  {
+    "home": "C:\\Users\\Sample Viewer",
+    "input": "failed to read C:\\Users\\Sample Viewer, falling back to defaults (os error 5)",
+    "expected": "failed to read ~, falling back to defaults (os error 5)"
+  },
+  {
+    "home": "C:\\Users\\Sample Viewer",
+    "input": "(C:\\Users\\Sample Viewer) at C:\\Users\\Sample Viewer: denied",
+    "expected": "(~) at ~: denied"
+  },
+  {
+    "home": "C:\\Users\\Sample Viewer",
+    "input": "home is C:\\Users\\Sample Viewer. Next C:\\Users\\Sample Viewer.",
+    "expected": "home is ~. Next ~."
+  },
+  {
+    "home": "C:\\Users\\Sample Viewer",
+    "input": "[\"C:\\\\Users\\\\Sample Viewer\"]; 'C:\\Users\\Sample Viewer'",
+    "expected": "[\"~\"]; '~'"
+  },
+  {
+    "home": "C:\\Users\\Sample",
+    "input": "C:\\Users\\Sample.old\\x",
+    "expected": "~\\x"
+  },
+  {
+    "home": "C:\\Users\\Sample",
+    "input": "C:\\Users\\Sample.old is gone",
+    "expected": "~"
+  },
+  {
+    "home": "C:\\Users\\Sample",
+    "input": "C:\\Users\\Sample Viewer\\x",
+    "expected": "~\\x"
+  },
+  {
+    "home": "C:\\Users\\Sample",
+    "input": "C:\\Users\\Sample, then C:\\Temp\\x",
+    "expected": "~, then C:\\Temp\\x"
+  },
+  {
+    "home": "C:\\Users\\Sample",
+    "input": "C:\\Users\\Sample) and /tmp/x",
+    "expected": "~/tmp/x"
+  },
+  {
+    "home": null,
+    "input": "'C:\\Users\\O'Brien'",
+    "expected": "'~'"
+  },
+  {
+    "home": null,
+    "input": "'C:\\Users\\O'Brien\\x'",
+    "expected": "'~\\x'"
+  },
+  {
+    "home": null,
+    "input": "'C:\\Users\\O'Brien",
+    "expected": "'~"
+  },
+  {
+    "home": null,
+    "input": "`C:\\Users\\Sample Viewer` failed",
+    "expected": "`~` failed"
+  },
+  {
+    "home": null,
+    "input": "'C:\\Users\\a' and 'C:\\Users\\b'",
+    "expected": "'~' and '~'"
+  },
+  {
+    "home": null,
+    "input": "C:\\Users\\Sample Viewer' x",
+    "expected": "~"
+  },
+  {
+    "home": null,
+    "input": "/mnt/c/Users/Sample Viewer/x",
+    "expected": "~/x"
+  },
+  {
+    "home": null,
+    "input": "/c/Users/sampleviewer/x and /c/users/sampleviewer",
+    "expected": "~/x and ~"
+  },
+  {
+    "home": null,
+    "input": "/cygdrive/c/Users/sampleviewer/x",
+    "expected": "~/x"
+  },
+  {
+    "home": null,
+    "input": "cd \"/mnt/d/USERS/sampleviewer\"",
+    "expected": "cd \"~\""
+  },
+  {
+    "home": null,
+    "input": "https://x.test/api/c/users/list /api/c/Users/list",
+    "expected": "https://x.test/api/c/users/list /api/c/Users/list"
+  },
+  {
+    "home": null,
+    "input": "/mnt/c/Program Files/x /c/Usersx/a /mnt/c/Users/",
+    "expected": "/mnt/c/Program Files/x /c/Usersx/a /mnt/c/Users/"
+  },
+  {
+    "home": null,
+    "input": "https://x.test/a:/users/bob http://c:/users/bob",
+    "expected": "https://x.test/a:/users/bob http://c:/users/bob"
+  },
+  {
+    "home": null,
+    "input": "https://x.test/?path=C:\\Users\\sampleviewer\\x",
+    "expected": "https://x.test/?path=~\\x"
+  },
+  {
+    "home": null,
+    "input": "FILE://C:/Users/sampleviewer/x",
+    "expected": "FILE://~/x"
+  },
+  {
+    "home": "C:\\Users\\Sample Viewer",
+    "input": "C:\\Users\\Sample Viewer\\AppData\\x.json",
+    "expected": "~\\AppData\\x.json"
+  },
+  {
+    "home": null,
+    "input": "{\"access_token\":\"a\\\"b\",\"x\":1}",
+    "expected": "{\"access_token\":\"[Filtered]\",\"x\":1}"
+  },
+  {
+    "home": null,
+    "input": "{\\\"token\\\":\\\"abc\\\"}",
+    "expected": "{\\\"token\\\":\\\"[Filtered]\\\"}"
+  },
+  {
+    "home": null,
+    "input": "{\\\"access_token\\\":\\\"a\\\\\\\"b\\\",\\\"x\\\":1}",
+    "expected": "{\\\"access_token\\\":\\\"[Filtered]\\\",\\\"x\\\":1}"
+  },
+  {
+    "home": null,
+    "input": "{\\\\\\\"token\\\\\\\":\\\\\\\"abc\\\\\\\",\\\\\\\"x\\\\\\\":1}",
+    "expected": "{\\\\\\\"token\\\\\\\":\\\\\\\"[Filtered]\\\\\\\",\\\\\\\"x\\\\\\\":1}"
+  },
+  {
+    "home": null,
+    "input": "{\\\\\\\\\\\\\\\"token\\\\\\\\\\\\\\\":\\\\\\\\\\\\\\\"abc\\\\\\\\\\\\\\\"}",
+    "expected": "{\\\\\\\\\\\\\\\"token\\\\\\\\\\\\\\\":\\\\\\\\\\\\\\\"[Filtered]\\\\\\\\\\\\\\\"}"
+  },
+  {
+    "home": null,
+    "input": "/Users/a/Users/b",
+    "expected": "~~"
+  },
+  {
+    "home": null,
+    "input": "/home/sam/home/bob/x",
+    "expected": "~~/x"
+  },
+  {
+    "home": null,
+    "input": "{\"token\":\"ab\\\\\",\"x\":\"keep\"}",
+    "expected": "{\"token\":\"[Filtered]\",\"x\":\"keep\"}"
+  },
+  {
+    "home": null,
+    "input": "{\"token\":\"ab\\\\\"} and more",
+    "expected": "{\"token\":\"[Filtered]\"} and more"
+  },
+  {
+    "home": null,
+    "report": {
+      "tags": {
+        "user": "bob",
+        "server_name": "host",
+        "area": "player"
+      },
+      "user": {
+        "id": "1"
+      },
+      "server_name": "x",
+      "message": "m"
+    },
+    "expected": {
+      "tags": {
+        "area": "player"
+      },
+      "message": "m"
+    }
+  },
+  {
+    "home": "C:\\Users\\sampleviewer",
+    "input": "C:\\Program Files\\ghost-tv\\ghost-tv.exe",
+    "expected": "C:\\Program Files\\ghost-tv\\ghost-tv.exe"
+  },
+  {
+    "home": "C:\\Users\\sampleviewer",
+    "input": "C:\\Windows\\System32\\kernel32.dll",
+    "expected": "C:\\Windows\\System32\\kernel32.dll"
+  },
+  {
+    "home": "C:\\Users\\sampleviewer",
+    "input": "C:\\ProgramData\\Users.txt",
+    "expected": "C:\\ProgramData\\Users.txt"
+  },
+  {
+    "home": "C:\\Users\\sampleviewer",
+    "input": "C:\\Users and C:\\Users\\",
+    "expected": "C:\\Users and C:\\Users\\"
+  },
+  {
+    "home": "C:\\Users\\sampleviewer",
+    "input": "https://www.youtube.com/watch?v=abc",
+    "expected": "https://www.youtube.com/watch?v=abc"
+  },
+  {
+    "home": "C:\\Users\\sampleviewer",
+    "input": "Users can sign in; 3 users online",
+    "expected": "Users can sign in; 3 users online"
+  },
+  {
+    "home": "/home/sampleviewer",
+    "input": "/home/sampleviewer/a and /home/sampleviewer\\b",
+    "expected": "~/a and ~\\b"
+  },
+  {
+    "home": null,
+    "input": "/home/sampleviewer/a",
+    "expected": "~/a"
+  },
+  {
+    "home": "/home/sampleviewer",
+    "input": "/home/sampleviewer\u0085next \ufeff/home/sampleviewer\ufeffx",
+    "expected": "~\u0085next \ufeff~"
+  }
+]
