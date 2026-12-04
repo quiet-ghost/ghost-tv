@@ -362,7 +362,11 @@ mod tests {
         let exe = WorkerProgram::Compiled(std::path::PathBuf::from("install").join("ghost-tv-youtube-worker.exe"));
         let compiled = worker_command_with(&exe, None, false);
         for var in ["HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy", "NO_PROXY", "no_proxy"] {
-            assert_eq!(env(&compiled, var), Some(None), "{var} is removed");
+            // Windows' names ignore case: there both spellings are one entry, under the first.
+            let removed = compiled.get_envs().any(|(key, value)| {
+                value.is_none() && if cfg!(windows) { key.eq_ignore_ascii_case(var) } else { key == var }
+            });
+            assert!(removed, "{var} is removed");
         }
         let script = worker_command_with(&WorkerProgram::Script(std::path::PathBuf::from("main.js")), None, false);
         assert_eq!(env(&script, "HTTPS_PROXY"), None, "Node's environment is left as it was");
