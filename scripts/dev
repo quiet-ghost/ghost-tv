@@ -156,6 +156,8 @@ build_stream() {
 export GHOST_STREAM_SERVICE="$service_bin"
 
 export GHOST_TV_CHANNEL=dev
+# A release build only looks for the worker where a package puts it, never in the source tree.
+export GHOST_TV_WORKER="${GHOST_TV_WORKER:-$root/sidecars/youtube-worker/dist/main.js}"
 export RUNE_PERF_WARN="${RUNE_PERF_WARN:-1}"
 build_flags=()
 bin=target/debug/ghost-tv
