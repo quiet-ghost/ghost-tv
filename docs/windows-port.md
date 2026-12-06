@@ -64,12 +64,19 @@ helper (the sign-in browser) is asked to close its windows with `WM_CLOSE`, as i
 would, and killed only if it has none; the caller's deadline follows up as on Linux.
 
 **Tools.** `ghost_sys::tools` looks for yt-dlp, Streamlink and QuickJS in this order: the tool's
-variable (`GHOST_TV_YTDLP`, `GHOST_TV_STREAMLINK`, `GHOST_TV_QJS`), the managed folder
-(`%LOCALAPPDATA%\ghost-tv\tools`), `tools\` next to the executable, then `PATH`, with `.exe`
-names. The managed folder is skipped when its base isn't the user's own (no `LOCALAPPDATA` or
-`USERPROFILE`, so it would be in the temp folder, or a relative path), and so are relative `PATH`
-entries. In a tools folder a tool is `<name>.exe` or `<name>\<name>.exe`; Streamlink may also be
-`streamlink\bin\streamlink.exe` (its portable build). Nothing writes the managed folder yet.
+variable (`GHOST_TV_YTDLP`, `GHOST_TV_STREAMLINK`, `GHOST_TV_QJS`), an updated yt-dlp or
+Streamlink in the managed folder (`%LOCALAPPDATA%\ghost-tv\tools`), `tools\` next to the
+executable, then `PATH`, with `.exe` names. The tools updater writes the managed folder
+(`tools\<tool>\<version>_<id>\`, `<id>` the start of its archive's SHA-256, chosen by its `current` pointer and verified by a marker file; a
+loose `yt-dlp.exe` dropped there is never used); it is skipped when its base isn't the user's own
+(no `LOCALAPPDATA` or `USERPROFILE`, so it would be in the temp folder, or a relative path), and so
+are relative `PATH` entries. An updated version is used only when it is newer than the one in
+`tools\`, read from `tools\versions.txt` (`<tool> <version>` per line, for example
+`yt-dlp 2026.11.23` and `streamlink 8.6.3-1`); an install without that file has no shipped version
+to compare, so any updated one counts as newer. In `tools\` a tool is `<name>.exe` or
+`<name>\<name>.exe`; Streamlink may also be `streamlink\bin\streamlink.exe` (its portable build).
+Windows reserved names (`CON`, `NUL`, `COM1`…) and names ending in a dot or space are refused when
+an update is unpacked.
 
 **Folders.** `ghost_sys::dirs`:
 

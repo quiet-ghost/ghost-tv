@@ -1,0 +1,20 @@
+{
+  "ytdlp": {
+    "repo": "yt-dlp/yt-dlp",
+    "fingerprint": "AC0CBBE6848D6A873464AF4E57CF65933B5A7581"
+  },
+  "streamlink": {
+    "linux_repo": "streamlink/streamlink-appimage",
+    "windows_repo": "streamlink/windows-builds"
+  },
+  "hold": {},
+  "min_age_hours": {
+    "yt-dlp": 0,
+    "streamlink": 72
+  },
+  "stall_hours": 48,
+  "smoke": {
+    "videos": ["dQw4w9WgXcQ", "M7lc1UVf-VE", "jNQXAC9IVRw"],
+    "channels": ["rifftrax", "theburntpeanut_247", "missmikkaa247", "lacyoffline_"]
+  }
+}

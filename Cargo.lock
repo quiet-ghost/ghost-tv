@@ -1493,6 +1493,7 @@ name = "ghost-sys"
 version = "0.0.1"
 dependencies = [
  "libc",
+ "tempfile",
  "windows-sys 0.61.2",
 ]
 
@@ -1555,6 +1556,7 @@ dependencies = [
 name = "ghost-update"
 version = "0.0.1"
 dependencies = [
+ "ghost-sys",
  "minisign",
  "minisign-verify",
  "proptest",

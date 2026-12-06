@@ -81,6 +81,11 @@ pub fn auto_switch(sh: &Shell, cx: &mut Cx<Shell>, _: &mut Vec<El>) -> El {
     switch(sh.app().settings.auto_update, "Update ghost-tv automatically").on_toggle(update::toggle_auto).build(k).key("switch-auto-update")
 }
 
+pub fn tools_switch(sh: &Shell, cx: &mut Cx<Shell>, _: &mut Vec<El>) -> El {
+    let k = style::controls(super::kit(sh, cx));
+    switch(sh.app().settings.update_tools, "Update yt-dlp and Streamlink automatically").on_toggle(crate::shell::tools::toggle).build(k).key("switch-update-tools")
+}
+
 /// Restart once an update is ready, Update while one is offered, else Check now.
 pub fn status_button(sh: &Shell, cx: &mut Cx<Shell>, _: &mut Vec<El>) -> El {
     let k = style::controls(super::kit(sh, cx));

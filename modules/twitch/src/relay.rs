@@ -51,7 +51,7 @@ pub fn streamlink() -> Option<PathBuf> {
 
 /// What to say when [`streamlink`] finds none.
 pub fn missing() -> String {
-    format!("Streamlink isn't installed, so Twitch streams can't play. {}", Tool::Streamlink.how_to_get())
+    Tool::Streamlink.missing("Streamlink", "Twitch streams can't play")
 }
 
 /// Streamlink's arguments for `login`'s live stream. `cap` limits the height (`best` among the

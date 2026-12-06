@@ -17,6 +17,7 @@ pull requests (conventional titles) ─▶ master ─▶ release PR "chore(maste
 - [The Linux AppImage](#the-linux-appimage)
 - [How updates work](#how-updates-work)
 - [The feed](#the-feed)
+- [The tools list](#the-tools-list)
 - [Sentry](#sentry)
 - [Update signing keys](#update-signing-keys)
 - [Release mode](#release-mode)
@@ -75,7 +76,7 @@ DEV-849). Types that aren't user-facing (`docs`, `ci`, `chore`, `refactor`, `tes
 
 | Job | What it does |
 | --- | --- |
-| Plan | Decides the kind of run (below) and the version. |
+| Plan | Decides the kind of run (below) and the version, and checks the settings built into both builds: a release stops here if `GHOST_TV_SENTRY_DSN_APP`, `GHOST_TV_SENTRY_DSN_WORKER`, `GHOST_TV_UPDATE_PUBKEY`, `GHOST_TV_UPDATE_PUBKEY_SPARE`, `GHOST_TV_TOOLS_PUBKEY` or `GHOST_TV_TOOLS_PUBKEY_SPARE` is missing; another run warns, and without the update keys builds with a channel. |
 | Linux AppImage (build) | Restores runtime.yml's LGPL libmpv/FFmpeg package from its cache (or builds it the same way), builds the app in the manylinux_2_28 container and the AppImage (`scripts/appimage/build.sh`), generates `THIRD_PARTY_NOTICES.md`. |
 | AppImage on ubuntu-22.04 / 24.04 | `scripts/appimage/smoke.sh` on each runner, and again in a clean `ubuntu` container with only the libraries a desktop has (no libva, so the bundled fallback is used); `scripts/appimage/release-mode.sh` on each runner ([Release mode](#release-mode)). |
 | Windows runtime | Restores runtime.yml's LGPL libmpv/FFmpeg package for Windows from its cache (or cross-builds it the same way, on Linux). |
@@ -131,6 +132,7 @@ needs glibc 2.28 or newer (any distribution since 2018), like the runtime, Node 
 | `usr/lib/ghost-tv/tools/yt-dlp/` | yt-dlp's onedir build (`yt-dlp_linux.zip`) |
 | `usr/lib/ghost-tv/tools/streamlink/` | Streamlink's official AppImage, extracted (no nested FUSE) |
 | `usr/lib/ghost-tv/tools/qjs` | QuickJS-NG, where the app's resolver looks for it (DEV-842) |
+| `usr/lib/ghost-tv/tools/versions.txt` | the shipped tools' versions from `pins.txt` (`<tool> <version>`), which updated ones must be newer than ([The tools list](#the-tools-list)) |
 | `ghost-tv.desktop`, icons, `dev.quietghost.ghost_tv.metainfo.xml` | `scripts/appimage/`, `assets/icons/hicolor` |
 | `usr/share/licenses/ghost-tv/` | `LICENSE`, `THIRD_PARTY_NOTICES.md` (`scripts/notices`; Settings › About reads it here), the runtime's licences and manifest, Node's and QuickJS-NG's licences |
 
@@ -147,8 +149,8 @@ entry stays `ghost-tv.desktop`, matching the window's app id so desktops show th
 
 **Pinned downloads:** Node, yt-dlp (and its source), Streamlink, QuickJS-NG, appimagetool, the
 AppImage runtime and sentry-cli (a build tool, never shipped) are pinned with their SHA-256 in `scripts/appimage/pins.txt`; how to update one is
-at its top. Until the signed tools list (DEV-841) updates yt-dlp and Streamlink between releases,
-a yt-dlp fix reaches users only with a new release.
+at its top. Between releases the signed tools list keeps yt-dlp and Streamlink current
+([The tools list](#the-tools-list)); the pins are the versions every install starts from.
 
 ### What the AppImage needs from the system
 
@@ -271,6 +273,469 @@ the same files and checksums.
 test or dry run without the update keys sets the channel to its kind, which lets it build without
 them and keeps its updater off.
 
+## The tools list
+
+yt-dlp and Streamlink break more often than ghost-tv releases, so between releases the app keeps
+them current from `tools.json`, a list of tested versions signed with **its own key pair**, not
+the update feed's ([Tools list keys](#tools-list-keys)). The AppImage (and the Windows install)
+still ship pinned versions; the list only ever moves forward from those, unless it says
+`rollback`. QuickJS-NG and libmpv are not in it: they change only with app releases.
+
+**Where it is.** Every published list gets a release of its own, which nothing changes once it
+is published (so the repository can turn on GitHub's immutable releases), and one small file
+names the current one:
+
+```text
+https://raw.githubusercontent.com/quiet-ghost/ghost-tv/tools-list/latest              the pointer
+https://github.com/quiet-ghost/ghost-tv/releases/download/tools-<sequence>/tools.json
+https://github.com/quiet-ghost/ghost-tv/releases/download/tools-<sequence>/tools.json.minisig
+https://github.com/quiet-ghost/ghost-tv/releases/download/tools-<sequence>/streamlink-….zip
+```
+
+- **`tools-<sequence>`** (the list's `sequence`, in decimal) is a **prerelease**, never
+  "latest", so `releases/latest`, the app feed's address, never points at one. It holds the list,
+  its signature, and the Streamlink repacks this list was the first to name; a later list whose
+  repack is the same file (same SHA-256) points at the earlier release instead of uploading it
+  again. yt-dlp's archives stay on yt-dlp's own releases.
+- **The pointer** is the only thing that changes: the file `latest` on the branch `tools-list`,
+  holding the current sequence in decimal and a newline. It isn't signed and doesn't need to be:
+  it can only name a sequence, and the app only ever uses the signed list it then fetches.
+
+**How the app reads it** (`crates/ghost-update/src/tools/mod.rs`, `check`):
+
+1. GET the pointer, reading at most 32 bytes, and parse it strictly (`pointer.rs`): ASCII digits
+   and at most one final `\n`, no leading zero, 1 to 100,000,000,000. Anything else (a sign,
+   spaces, CR, a byte-order mark, a second line, a larger body) is an error.
+2. **Equal to the last sequence this install took, or below it** (a stale cache, or the branch
+   moved back): nothing new is fetched and nothing is wrong; the list this run already verified
+   is applied again (so a download that failed for a passing reason is retried), and only the
+   first check after a start fetches it, when the pointer names it. A lower pointer is logged,
+   not shown, and doesn't count as a failed check.
+3. Higher: GET `tools-<sequence>/tools.json` and its `.minisig`, verify the signature over those
+   exact bytes with the tools list keys **before** reading them, and require the list's own
+   `sequence` to equal the pointer's (a mismatch is an error, never a fallback). The rest is
+   below.
+
+GitHub serves `raw.githubusercontent.com` from a cache that can lag a few minutes, so the pointer
+may name a release not yet served, or be missing. A **404 for the pointer, the list or its
+signature** is "not yet": checked again in 15 minutes (then with the usual backoff), and the first
+one in a row isn't shown as an error (a check asked for says it will try again).
+
+**What someone who can write the pointer but has no key gets:** point it at an older sequence
+(nothing new: ignored), at one that doesn't exist (an error, retried with backoff), at a release
+whose list carries another sequence (refused), or leave it where it is (the install keeps the
+versions it has). Never below what an install accepted, and never anything unsigned. The tests:
+`the_pointer_is_read_strictly`, `a_pointer_below_the_taken_sequence_is_nothing_new`,
+`an_older_list_is_refused_after_a_newer_one`, `a_pointer_ahead_of_its_release_is_not_yet_an_error`,
+`the_same_pointer_fetches_nothing_new` in `crates/ghost-update/tests/tools.rs`.
+
+```json
+{
+  "schema": 1,
+  "app": "ghost-tv",
+  "kind": "tools",
+  "sequence": 1796472000,
+  "published": "2026-12-05T12:00:00Z",
+  "tools": {
+    "yt-dlp": {
+      "version": "2026.11.23",
+      "rollback": false,
+      "targets": {
+        "linux-x86_64": {
+          "url": "https://github.com/yt-dlp/yt-dlp/releases/download/2026.11.23/yt-dlp_linux.zip",
+          "size": 41243981,
+          "sha256": "cc4a3aa98fb438a1dac04a6fb006fe57acbeed00fc12db9ec84e3036dbbe6ccb",
+          "exe": "yt-dlp_linux"
+        },
+        "windows-x86_64": { "url": "…/yt-dlp_win.zip", "size": 23918721, "sha256": "…", "exe": "yt-dlp.exe" }
+      }
+    },
+    "streamlink": {
+      "version": "8.6.3-1",
+      "targets": {
+        "linux-x86_64": { "url": "https://github.com/quiet-ghost/ghost-tv/releases/download/tools-1796450400/streamlink-8.6.3-1-linux-x86_64-0a23f2d238da.zip", "size": …, "sha256": "…", "exe": "AppRun" },
+        "windows-x86_64": { "url": "https://github.com/quiet-ghost/ghost-tv/releases/download/tools-1796450400/streamlink-8.6.3-1-windows-x86_64-705dd53a978c.zip", "size": …, "sha256": "…", "exe": "bin/streamlink.exe" }
+      }
+    }
+  }
+}
+```
+
+- `kind: "tools"` and no `channel`: a signed `stable.json` can't pass for a tools list, nor the
+  other way round; and each is verified only with its own keys.
+- `sequence` only goes up (the workflow uses the publishing time in **seconds**, and at least the
+  last published one plus 1), and may be at most 100,000,000,000: a list signed with milliseconds
+  by mistake is refused. Each install remembers the highest it took (`tools/.sequence-1`, the `1`
+  being `SEQUENCE_EPOCH` in `crates/ghost-update/src/tools/list.rs`) and **refuses an older list**,
+  so an old signed list can't be played back to move it to an old version. If a list ever carried
+  a sequence far too high, an app release that raises the epoch starts counting anew. There is no
+  expiry, as there is none on the feed: someone who can block the list can keep an install on the
+  versions it has (never older ones).
+- **Whoever can write the `tools-list` branch** can also point installs at any list still
+  published that is newer than what they took, including one a later list superseded (for
+  example the list from before a rollback), and hold them there by not moving the pointer on.
+  They can't move an install below the sequence it accepted, or make it use anything unsigned.
+  Retention limits how many old lists exist to choose from: only the current and previous lists'
+  releases (and those they point into) are kept. Protect the branch with a ruleset (Settings ›
+  Rules › New branch ruleset, target `tools-list`): **Restrict deletions** and **Block force
+  pushes**, nothing that would stop the Tools workflow's own fast-forward push.
+- `version`: the upstream's own (`2026.11.23`, `8.6.3-1`), compared number by number.
+- Each `url` must be a file directly under its tool's fixed prefix, checked when the list is read:
+  yt-dlp's under `https://github.com/yt-dlp/yt-dlp/releases/download/<tag>/`, Streamlink's under
+  `https://github.com/quiet-ghost/ghost-tv/releases/download/tools-<sequence>/` (both its builds
+  are our repacks), where the tag is exactly `tools-` and 1 to 12 digits, no leading zero, at most
+  100,000,000,000 and at most this list's own sequence (this list's release or an earlier one).
+  All three addresses come from one constant, `REPOSITORY` in `crates/ghost-update/src/tools/mod.rs`.
+  Plain path segments only (no `..`, `%`, query or fragment). GitHub's redirect to
+  its asset storage is followed over HTTPS only. `size` is at most 512 MiB and checked while
+  downloading; `sha256` is checked before anything is unpacked. `exe` is the program inside the
+  zip (relative, no `..`; `.exe` on Windows).
+- Each artifact is a **zip**: yt-dlp's own onedir zips; for Streamlink our repack of its official
+  builds (CI verifies them first): the Linux AppImage's contents (so the app never runs or mounts
+  an AppImage; its `AppRun` is run directly, as the bundled copy is) and the Windows portable
+  build without `ffmpeg\`, which ghost-tv doesn't use.
+- Unknown fields and tools are ignored; another `schema` is refused.
+
+**What the app does with it** (`crates/ghost-update/src/tools/`):
+
+- Shipped builds with the tools list keys built in only (the same rule as the feed: never in
+  debug, headless, smoke or channel builds), while Settings › General › "Update yt-dlp and
+  Streamlink automatically" is on (the default): 20 s after start-up, off the UI thread, then once
+  a day; after failures again in 15 minutes, doubling with each failure in a row up to once a day.
+  An archive that failed in a run isn't downloaded again until the list changes (its sequence),
+  and a failed update is a toast the first time, then only in the settings row. Plain GETs with
+  `User-Agent: ghost-tv/<version>`, nothing else: the pointer each check, the list and its
+  signature only when the pointer moves (or once after a start).
+- A version is taken only if it is newer than both the one in use and the shipped one: the
+  version in `versions.txt` beside the shipped tools (`usr/lib/ghost-tv/tools/versions.txt` in the
+  AppImage, written by `scripts/appimage/build.sh`; `tools\versions.txt` in the Windows install),
+  `<tool> <version>` per line. An AppImage without the file falls back to the `pins.txt` the app
+  was built with; no shipped copy found, or a Windows install without the file, means no shipped
+  version, so any listed version counts as newer.
+- It goes to `tools/<tool>/<version>_<id>/` under the data folder (`<id>`: the first 12 hex digits
+  of the archive's SHA-256, so an archive re-published for the same version goes in beside a copy a
+  running ghost-tv holds, and the pointer, `current <version> <id>`, switches to it): downloaded to `tools/.tmp/`, unpacked
+  there defensively (no paths out of the folder, no absolute paths, drive letters or backslashes,
+  no device files, no names the app keeps there (`.ghost-tv-tool`, `.lock`), for Windows no
+  reserved device names or names ending in a dot or space, links only on Linux and only
+  descending from their own folder, at most 20,000 files and 1 GiB, owner-only permissions,
+  executable only where the zip says or for the program), given its lock and marker files (never
+  over existing ones), checked with `<exe> --version` (tried twice before it counts as failed),
+  then renamed into place whole; then the tool's `current` pointer is switched by an atomic
+  rename. A crash at any point leaves the previous version in use; the next run clears `.tmp/`.
+- One ghost-tv updates at a time (a lock file); another (a development build beside the
+  installed app) skips that round. Every ghost-tv holds a shared lock on each version it may run
+  (taken before its start-up check), so the cleanup (everything but the current and previous
+  versions) never removes one in use.
+- **Lookup** (`ghost_sys::tools`): the tool's variable (`GHOST_TV_YTDLP`, `GHOST_TV_STREAMLINK`;
+  a value inside the AppImage, which `AppRun` sets, counts as the shipped copy), then the managed
+  version the pointer names, then the previous one, then the shipped copy, then `PATH`. yt-dlp and
+  Streamlink are looked up when each video or stream starts, so a play never switches mid-way and
+  the next one uses a new version. A managed version is used only with its marker and when its
+  folder isn't writable by other users; a folder put there by hand is ignored. That guards
+  against accidents and other users, not against a program running as you, which could change
+  what you run anyway.
+- **Start-up checks never run on the UI thread or for a play.** Lookups for a play (yt-dlp per
+  video, Streamlink per stream) use only checks already done in this run: the app checks the managed versions on a thread at start-up, and the
+  updater checks a new one before putting it in place. Until a version's check has passed, a play
+  uses the version before it, or the shipped copy. A version whose check fails (a non-zero exit tried twice; a timeout once) is recorded
+  with its archive's SHA-256 and skipped for **a week** (a record dated more than a day ahead, from
+  a wrong clock, is ignored), then tried again; it is reported once, and not shown as in use. A rollback to a version that failed here goes to the shipped copy.
+- **What retrying costs:** a version that keeps failing its start-up check is tried again once a
+  week; a download that keeps failing its size or hash check is tried again at most about once a
+  day (once per list, with the backoff after failures reaching daily). A check is tried twice only
+  after a non-zero exit, never after a timeout.
+- Turning the setting off stops updating; versions already downloaded stay in use (they were
+  verified and are newer than the shipped ones). An app update that ships a newer version than
+  the managed one makes the shipped one win.
+
+**Rollback:** an entry with `"rollback": true` moves that tool to exactly its version, even an
+older one (the shipped version when they match, which then runs the shipped copy), and pins it
+there: the fallback is then the shipped copy, not the version rolled back from. Since a rollback
+is a newer list, the bad list can't be replayed over it. The next ordinary list moves the tool on
+again, so CI holds the rollback in each list until it is lifted ([The Tools workflow](#the-tools-workflow)).
+
+### Tools list keys
+
+Two minisign key pairs of their own, current and spare, made and kept exactly like the
+[update signing keys](#update-signing-keys) but never the same ones:
+
+```sh
+minisign -G -p ghost-tv-tools.pub -s ghost-tv-tools.key              # the current key
+minisign -G -p ghost-tv-tools-spare.pub -s ghost-tv-tools-spare.key  # the spare, kept offline
+```
+
+With minisign 2.0 or later add **`-E`** to each `-G` (and to the update keys' too): 2.0 makes
+post-quantum keys (`U0…`, `.minisig2`) by default, which the app can't read; it needs Ed25519 keys
+(`RW…`). The workflows sign with Ubuntu's minisign 0.11, which reads only Ed25519 keys too.
+
+The build reads the public keys at compile time from **`GHOST_TV_TOOLS_PUBKEY`** and
+**`GHOST_TV_TOOLS_PUBKEY_SPARE`** (repository variables of those names; the release workflow and
+`scripts/appimage/build.sh` pass them in). A build without them carries placeholder keys whose
+secret keys never existed and doesn't update tools; it never falls back to the update keys. The
+trusted keys are compile-time constants: no file, setting, environment variable or list adds or
+replaces one in a release build. Only a debug build testing a list takes a key at run time
+(`GHOST_TV_TOOLS_TEST_PUBKEY`, below).
+
+**Testing it by hand:** a debug build checks test lists when `GHOST_TV_TOOLS_LIST` names the
+folder they are served from (loopback `http://` allowed only there), laid out as published:
+`<folder>/latest` and `<folder>/tools-<sequence>/tools.json` with its `.minisig`. It verifies them
+with `GHOST_TV_TOOLS_TEST_PUBKEY` if set, else the tools keys it was built with. Its tools go to
+`tools-test/` beside `tools/` in the data folder, which release builds never read, so nothing a
+test key signed reaches the installed app; release builds ignore both variables:
+
+```sh
+minisign -G -E -W -p /tmp/t.pub -s /tmp/t.key   # -E: Ed25519, with minisign 2.0 or later
+mkdir -p /tmp/tl/tools-2
+# /tmp/tl/tools-2/tools.json: sequence 2, a yt-dlp newer than pins.txt's, url http://127.0.0.1:8000/y.zip
+minisign -S -s /tmp/t.key -m /tmp/tl/tools-2/tools.json && echo 2 > /tmp/tl/latest
+(cd /tmp/tl && python3 -m http.server 8000)
+GHOST_TV_TOOLS_LIST=http://127.0.0.1:8000 \
+  GHOST_TV_TOOLS_TEST_PUBKEY="$(tail -1 /tmp/t.pub)" cargo run -p ghost-tv
+```
+`cargo test -p ghost-update --test tools` covers the same path end to end on loopback: signed
+lists behind a pointer, stub tools in zips, a pointer moved back or ahead of its release, a
+mismatched list, a rollback, hostile zips, two ghost-tvs at once.
+
+### The Tools workflow
+
+`.github/workflows/tools.yml` ("Tools") produces the list, every 6 hours and by hand (Actions ›
+Tools › Run workflow), in four jobs:
+
+1. **verify** runs nothing it downloads:
+   - **The published list** (`scripts/tools/previous.sh`): the pointer (read through the API,
+     not the raw host's cache) and, from the release it names, `tools.json` and its signature,
+     verified with `GHOST_TV_TOOLS_PUBKEY` (or the spare), and required to carry the pointer's
+     sequence. No pointer (GitHub's 404): no list yet. Any other fetch failure stops the run. A
+     pointer that isn't a sequence, a missing release or list, a list that doesn't verify or
+     carries another sequence stops a publishing run; a dry run warns and goes on as if there
+     were none (as it does without the public key). A list without a signature stops any run.
+     The verified list only gives the lowest `sequence`, the version to keep when a release is
+     too new (below), the smoke test's baseline, and the releases to keep; nothing else in it is
+     reused.
+   - **The tools releases** (`scripts/tools/releases.sh`): every `tools-*` tag there is (a new
+     sequence goes past all of them), and which of the previous list's repacks GitHub reports in
+     a published release with their SHA-256, fully uploaded: a new list points at those instead
+     of uploading the same 45 MB again.
+   - **Fetch and verify** (`scripts/tools/upstream.ts`): the newest stable release of yt-dlp
+     (`yt-dlp/yt-dlp`) and of Streamlink's builds (`streamlink/streamlink-appimage`,
+     `streamlink/windows-builds`, which must be at the same version), or the tags `hold` names in
+     `scripts/tools/tools.config.json`. Each release must be published, not a prerelease, and
+     immutable, and exactly one asset must have each expected name. yt-dlp: `SHA2-256SUMS` must
+     carry a good signature (`SHA2-256SUMS.sig`) from the key kept in
+     `scripts/tools/yt-dlp-signing-key.asc` (upstream's `public.key`, fingerprint
+     `AC0C BBE6 848D 6A87 3464 AF4E 57CF 6593 3B5A 7581`, pinned in the config) and no bad one,
+     and `yt-dlp_linux.zip` and `yt-dlp_win.zip` must match it and GitHub's asset digests.
+     Streamlink: the x86_64 AppImage without FFmpeg and the portable zip must match GitHub's asset
+     digests. Every file must also pass `gh release verify-asset`: GitHub's signed attestation of
+     what an immutable release holds. (Streamlink's build repositories publish no
+     build-provenance attestations for these files, so `gh attestation verify` has nothing to
+     check.)
+   - **Minimum age** (owner-tunable, `min_age_hours` in `tools.config.json`): a release younger
+     than this isn't listed yet, and the version the published list names (else the pinned one)
+     is listed again; the next run looks again. Defaults: **yt-dlp 0** (its checksums carry an
+     independent GPG signature, and a quick fix is the point of this feature) and **Streamlink
+     72** (nothing independent signs its builds; three days for a bad or hijacked release to be
+     noticed upstream is its main defence). A run by hand may waive it once (`waive_min_age`).
+   - **Repack Streamlink** (`scripts/tools/repack.sh`): the AppImage's squashfs read with
+     `unsquashfs` from where its ELF runtime ends (a header that isn't a little-endian ELF64
+     executable stops the run), which gives the same files as `--appimage-extract` (checked: the
+     repacks of 8.6.3-1 are byte-identical either way); the portable build without its top folder
+     and `ffmpeg\`. Deterministic zips; links that leave their folder, any link in the Windows
+     build, and special files stop the run.
+   - **Write the list** (`scripts/tools/list.ts`): every target's URL, size and SHA-256 from what
+     this run verified, each repack named with the start of its hash
+     (`streamlink-<version>-<target>-<sha256[:12]>.zip`) so no published file is ever replaced,
+     and the app's own checks (URL prefixes, sizes, archive file counts and unpacked size,
+     `.exe` names, versions, the sequence bound) or the run stops. A list that offers nothing new
+     isn't published. The job's outputs carry the SHA-256 of `tools.json` and of every file it
+     names, the list's `sequence` and `tag`, the releases to `keep` and `delete`, and how long
+     the newest unlisted release has been out; the
+     list is also signed with a throwaway key, and kept as the run's `tools` artifact. The
+     scripts' own tests run here first (they need minisign, gpg and squashfs-tools).
+2. **smoke** is the only job that runs the downloaded programs, and it runs them only inside a
+   container (`scripts/tools/contained.sh`), the new builds and the baseline alike:
+   `node:24-bookworm-slim`, pinned by digest (the workflows' Node, which the smoke script needs;
+   Debian's glibc and bash for yt-dlp's onedir build and Streamlink's tree, which brings its own
+   Python), run as `nobody` with no capabilities and `no-new-privileges`, a read-only root and a
+   private `/tmp`, its own process namespace (the runner's processes, and so its runtime token,
+   aren't visible), no Docker socket, and none of the runner's variables, with an init process
+   (`--init`) and a name unique to the run. The inputs and the scripts are mounted read-only; the
+   only thing that leaves it is `results.json` in a folder of its own (whose parent it can't
+   write), which the runner opens without following links or blocking, reads only if it is a
+   regular file of at most 1 MiB, and parses as untrusted data (`scripts/tools/smoke-result.ts`:
+   anything else is broken, said in fixed words, with nothing of the file quoted). Everything a
+   container prints goes to the log between `::stop-commands::` markers whose token only the
+   runner knows, so none of it is taken as a workflow command, and table cells lose every control
+   character. The network stays on, as a bridge network of its own
+   (`scripts/tools/smoke-network.sh`): `iptables` rules drop its traffic to the cloud's metadata
+   address (169.254.169.254), to the Azure host address (168.63.129.16, except DNS) and to the
+   runner itself. Before the run, `scripts/tools/isolation-probe.sh` asserts all this from inside
+   the container (the exact set of mounts, only `/out` and the private `/tmp` writable, those
+   addresses unreachable, the internet reachable) and prints it in the summary. A run that
+   outlasts 35 minutes is stopped (`timeout -k`), a later step kills the containers whatever
+   happened, and the result step still reads what was written. Each tool is killed outright
+   (SIGKILL) at its own timeout. The job itself has no token (`permissions: {}`), no stored
+   credentials and no dependency cache.
+
+   The checks (`scripts/tools/smoke.ts`), on the Linux builds: `yt-dlp -J` on each video in the
+   config through the fast `visionos` client and through the default clients with the pinned
+   QuickJS-NG, as the app resolves, and `streamlink --json` on each channel, at most 60 s each.
+   The same checks run on a **baseline**, the builds the published list names (else the pinned
+   ones). Each check is **pass**; **inconclusive** (YouTube's "Sign in to confirm you're not a
+   bot", "Video unavailable", "This video is unavailable" or "This content isn't available";
+   Twitch's "No playable streams found", an offline channel; or a failure the baseline shares,
+   which is the runner's network); or **broken** (anything else: extraction, signature or
+   challenge errors, crashes, timeouts; and a check the new build fails twice while the baseline
+   passes it, a regression). The result is **pass** with at least one pass per yt-dlp client and
+   for Streamlink and nothing broken, **broken** if anything is (the job fails), else
+   **inconclusive**: nothing is published and the run doesn't fail; the next run tries again.
+   Results are written after each check, so a run cut short still shows what it found. **When
+   it stalls:** an inconclusive publishing run that had a new list to publish fails with an error
+   once a release not yet listed has been listable (past its `min_age_hours`; a held tool never
+   counts) for longer than `stall_hours` (48 by default, in `tools.config.json`), so the owner
+   hears that updates have stopped; a dry run only warns.
+
+   **The smoke test checks that a build works; it is not a security control.** A malicious build
+   could fake a pass. The security controls are the upstream signature and digest checks, the
+   minimum age, the tools list's own key, and keeping the smoke job's programs contained.
+
+   **YouTube blocks GitHub's runners by IP:** in the runs made while setting this up, one heavily
+   watched video (`dQw4w9WgXcQ`) resolved through both clients every time and every other video
+   met the bot check or "unavailable", so a run passes on that one video; on 2026-12-06 even that
+   one failed for both builds ("Requested format is not available"), an inconclusive run, since
+   the baseline failed the same way. The channels are 24/7
+   ones, an organisation's first (RiffTrax), tried in order. A run by hand with **smoke: skip**
+   publishes without the smoke test, for when the services refuse the runners for days; never
+   when a tool is broken.
+3. **artifact** checks the `tools` artifact against verify's outputs on every run
+   (`scripts/tools/check-artifact.sh`; job outputs can't be changed by a later job, an artifact
+   could): the list's SHA-256 and sequence, every repack's SHA-256, that the list names exactly
+   the files verify checked, that its repacks in the new release are exactly the artifact's and
+   any other is in a release it keeps, and that the artifact holds nothing else.
+4. **publish**, only on master with `GHOST_TV_TOOLS_PUBLISH` set to `true` and the smoke test
+   passed (or skipped by hand), checks out only `scripts/tools` and runs the same check on the
+   artifact. Then it signs with the tools list key from the `tools` environment (only on
+   `refs/heads/master`), checks the signature against `GHOST_TV_TOOLS_PUBKEY`, and, in this order:
+   1. **The release** (`scripts/tools/publish.sh`): creates `tools-<sequence>` as a **draft**
+      (prerelease, "latest" off, tag on the run's commit), or reuses the draft a failed attempt
+      left; uploads the repacks it introduces, `tools.json.minisig` and `tools.json` (an asset of
+      the same name is kept only if GitHub reports its SHA-256 and a finished upload, others are
+      deleted and uploaded again, assets of no file here are deleted); reads every digest back;
+      only then **publishes** it. It then checks it is published, a prerelease, every digest,
+      and that the latest release isn't a tools one, and logs whether it is immutable (the
+      repository setting itself needs admin access, so with the workflow's token it reads the
+      release's own `immutable` flag; where the setting is readable and on, a mutable release
+      fails the run). A release already published by an earlier attempt of the same run is only
+      checked, never changed.
+   2. **The pointer** (`scripts/tools/pointer.sh`): one commit setting `latest` on the
+      `tools-list` branch to the sequence, pushed without force to `refs/heads/tools-list` only
+      (the branch is created, with no history, the first time). A pointer already at or past it
+      is left alone; a refused push fails the run with what to do.
+   3. **Old releases** (`scripts/tools/prune.sh`), only with a verified previous list: the
+      published `tools-*` releases verify listed to delete, with their tags, and drafts of
+      `tools-*` releases not kept. Kept: the new list's release, the previous list's, and every
+      release either list points into.
+
+Pull requests that change `scripts/tools/` or the workflow run it as a dry run.
+
+**The releases and the pointer.** Each published list is a release `tools-<sequence>`: a
+prerelease, never latest, holding `tools.json`, its signature and the repacks it introduced, and
+nothing changes it once published, so the repository can turn on immutable releases. The only
+thing that moves is the pointer, `latest` on the `tools-list` branch, whose history is one commit
+per published list. The Releases page shows **one prerelease per changed list** (a new yt-dlp or
+Streamlink version, or a rollback; four runs a day publish only when something changed), and at
+most a few at a time: everything but the current and previous lists' releases and the ones they
+point into is deleted after each publish. A deleted release's tag can't be used again once
+immutable releases are on; sequences never repeat, so that's fine.
+
+**Other workflows ignore them:** `release.yml` runs only on tags `v*.*.*`; release-please parses
+only tags with a `x.y.z` version (`tools-1796472000` doesn't parse, and is skipped) and its
+release search stays within depth because old tools releases are deleted; `site.yml` and the
+site's `release.json` come from the app release's own `stable.json`; the app feed reads
+`releases/latest`, which a prerelease never is (publish checks it); no workflow runs on release
+events or on pushes to `tools-list`.
+
+**When a run fails**, nothing an install reads changes until the pointer moves, and that is last:
+
+| Where it stopped | What is left | What the next run does |
+| --- | --- | --- |
+| verify, smoke, artifact, or signing | nothing | publishes normally |
+| creating the draft or uploading | a draft `tools-N` | Re-run failed jobs: reuses the draft and fixes its files. A new run (a new sequence): publishes `tools-M`; the draft is deleted with old releases |
+| a digest didn't read back | the draft, never published | the same |
+| after publishing, before the pointer | `tools-N` published, nothing points at it | Re-run failed jobs: checks the release is exactly its files, then moves the pointer. A new run doesn't adopt it: it publishes `tools-M` past it, and deletes `tools-N` with old releases (it's neither list's) |
+| the pointer push (refused, or the branch moved) | `tools-N` published | the same; fix the cause the error names (a ruleset on `tools-list`, the token's permissions) |
+| deleting old releases | everything published; a few old releases | the next publish deletes them |
+
+**What an install sees meanwhile:** the pointer at the old sequence (it keeps its versions), or,
+for a few minutes after a publish, a pointer ahead of what GitHub serves (the app retries in 15
+minutes without showing an error the first time).
+
+**Rolling back a tool** is a new list with a higher sequence, never moving the pointer back
+(installs ignore a pointer below the list they took): set `hold` (below) and let the next run publish, or run the
+workflow by hand.
+
+**Protecting `tools-list`:** the repository's ruleset covers only the default branch, so it doesn't
+apply to `tools-list` and doesn't block the workflow. A ruleset on `tools-list` with **Restrict
+deletions** and **Block force pushes** is safe to add: the workflow only fast-forwards. Don't use
+**Restrict updates** or **Require a pull request**: they block the workflow's own push. The
+pointer needs no more than that: it isn't trusted. Someone who can push to it, without the tools
+key, can point it at an older sequence (ignored by installs that took a newer one), at one that
+doesn't exist (an error, retried with backoff) or leave it where it is (installs keep their
+versions); never to anything unsigned, and never below the list an install accepted. An install
+that never took the current list (a fresh one, or one that was offline) can be pointed at the
+previous one, which is signed and still kept, and may carry a `"rollback": true` entry; only
+the two kept lists are there to choose from.
+
+**Turning it on** (nothing is published until then), in this order:
+
+1. Make the [tools list keys](#tools-list-keys) and set the repository **variables**
+   `GHOST_TV_TOOLS_PUBKEY` and `GHOST_TV_TOOLS_PUBKEY_SPARE` (the `RW…` lines). Releases build
+   them into the app; installs from a release built without them never update tools. Ship a
+   release with them before publishing a list.
+2. Settings › Environments › New environment **`tools`**: deployment branches "Selected branches
+   and tags" with `master` only; environment secrets **`TOOLS_MINISIGN_SECRET_KEY`** (the whole
+   `ghost-tv-tools.key` file) and **`TOOLS_MINISIGN_PASSWORD`** (its passphrase). Put them **only**
+   in this environment, never as repository secrets: a repository secret of the same name can be
+   read by a workflow on any branch. Never the release key: the release environment keeps its own.
+3. Protect `master` (Settings › Rules: require pull requests, no force-pushes): anyone who can
+   push there can change this workflow and so use the tools key.
+4. Turn on **immutable releases**: Settings › General › Releases › "Enable release immutability".
+   It applies to releases published from then on (app and tools alike); both workflows publish a
+   complete draft. One consequence for the app's release workflow: its `publish` job can't be
+   re-run once the release is published (it uploads with `--clobber`, which an immutable release
+   refuses); `site` and `sentry` can be re-run on their own.
+5. Repository variable **`GHOST_TV_TOOLS_PUBLISH`** = `true` (anything else, or unset, keeps
+   every run a dry run).
+6. Run Actions › Tools › Run workflow on master once. Check the run's summary (the release
+   `tools-<sequence>` published, immutable, the pointer moved), the Releases page (a prerelease,
+   not latest), and `https://raw.githubusercontent.com/quiet-ghost/ghost-tv/tools-list/latest`.
+   **The first run may need `smoke: skip`:** when YouTube blocks the runner, every smoke run is
+   inconclusive and nothing is ever published. Skipping it once is acceptable after checking the
+   run's verify job: the builds are verified against their projects' signatures and digests
+   either way (the smoke test isn't a security control), the minimum age still applies, and the
+   next scheduled runs smoke-test what follows.
+7. Optionally, a ruleset for `tools-list` (Settings › Rules › New branch ruleset, target
+   `tools-list`): Restrict deletions, Block force pushes; nothing else (above).
+
+**What a leaked key allows:** the tools key signs only the tools list, and the app takes from a
+list only yt-dlp from `github.com/yt-dlp/yt-dlp`'s releases and Streamlink from this repository's
+`tools-<sequence>` releases. A leaked tools key lets someone move installs to any yt-dlp release that exists
+(an old, vulnerable one), and, with write access to this repository's releases as well, to a
+Streamlink build of their own. It can't update the app (the feed has its own keys), and installs
+always start from the versions they ship. A leaked update key can't sign a tools list.
+
+**Rotating to the spare** (the current tools key leaked, or was lost): make a new pair to become
+the next spare; put the spare's secret key and passphrase in the `tools` environment as
+`TOOLS_MINISIGN_SECRET_KEY` and `TOOLS_MINISIGN_PASSWORD`, and set `GHOST_TV_TOOLS_PUBKEY` to the
+spare's public key and `GHOST_TV_TOOLS_PUBKEY_SPARE` to the new pair's. Installs already trust the
+spare, so lists signed with it work at once; the next release builds in the new pair, and lists
+signed with the old key are refused from then on.
+
+**A bad upstream release:** set `hold` in `scripts/tools/tools.config.json` to the last good tag
+(`"hold": { "yt-dlp": "2026.11.23" }`) and merge it: the next run lists that version with
+`"rollback": true`, which moves every install back (the shipped copy if it's the same version).
+Remove the hold once upstream has a fixed release; the next list moves installs on.
 ## Sentry
 
 Release builds ship without their debug info, and the worker as a bundle, so a crash report from
@@ -336,6 +801,9 @@ minisign -G -p ghost-tv-update.pub -s ghost-tv-update.key              # the cur
 minisign -G -p ghost-tv-update-spare.pub -s ghost-tv-update-spare.key  # the spare
 ```
 
+With minisign 2.0 or later add `-E` to each `-G`: the app reads only Ed25519 keys (`RW…`), not
+2.0's default post-quantum ones.
+
 Each asks for a passphrase that encrypts its secret key. Use a long, different one for each.
 
 ### Where they go
@@ -377,6 +845,7 @@ A shipped build is the viewer (`--no-default-features`) built in release mode wi
 | `--version` | `ghost-tv 0.1.0`, answered before anything else starts | `release-mode.sh` |
 | Crash reports | off until Settings › General turns them on; nothing reaches Sentry before | `consent` test; `release-mode.sh` (a loopback DSN receives nothing) |
 | Updater | checks the signed feed; off in debug, headless, smoke and channel builds; `GHOST_TV_UPDATE_FEED` ignored | `decide` test; `release-mode.sh` |
+| Tools updater | checks the signed tools list under the same rules, with its own built-in keys; `GHOST_TV_TOOLS_LIST` and `GHOST_TV_TOOLS_TEST_PUBKEY` ignored | `decide` and `tests_never_update_tools` tests |
 | Scenes (`--scene`, `--list-scenes`), `GHOST_TV_SCENE_IMAGES`, `GHOST_TV_SCENE_DEMO` | none: no scenes, and no headless tooling (Rune's `tooling` feature is off) | `scenes_in` test; `release-mode.sh` |
 | `GHOST_TV_SMOKE*` | ignored | `allowed` test (`smoke.rs`); `release-mode.sh` |
 | `GHOST_TV_KEYRING=memory`, `GHOST_TV_THEME`, `GHOST_TV_APPEARANCE`, `GHOST_TV_ACCENT` | ignored: the OS keyring and the saved theme | `in_memory` test (ghost-kernel) |
@@ -426,17 +895,20 @@ Once, in the repository's settings on GitHub:
    | --- | --- |
    | `GHOST_TV_UPDATE_PUBKEY` | the current public key, the `RW…` line of `ghost-tv-update.pub` |
    | `GHOST_TV_UPDATE_PUBKEY_SPARE` | the spare's public key, the `RW…` line of `ghost-tv-update-spare.pub` |
+   | `GHOST_TV_TOOLS_PUBKEY` | the tools list's current public key, the `RW…` line of `ghost-tv-tools.pub` ([Tools list keys](#tools-list-keys)); a release run stops without it (as without the update keys), since a release built without it would never update yt-dlp and Streamlink |
+   | `GHOST_TV_TOOLS_PUBKEY_SPARE` | the tools list's spare public key, from `ghost-tv-tools-spare.pub`; a release run stops without it too |
    | `GHOST_TV_SENTRY_DSN_APP` | the DSN of the Sentry project `ghost-tv-app` (DEV-854) |
    | `GHOST_TV_SENTRY_DSN_WORKER` | the DSN of `ghost-tv-worker` |
    | `SENTRY_ORG` | the Sentry organization's slug |
    | `SENTRY_PROJECT_APP` | `ghost-tv-app` (where the Rust debug info goes) |
    | `SENTRY_PROJECT_WORKER` | `ghost-tv-worker` (where the worker's source maps go) |
 
-   A release run stops before building if a `GHOST_TV_*` variable is missing (a release build
-   can't compile without the update keys, DEV-824); without `SENTRY_AUTH_TOKEN` or the `SENTRY_*`
+   A release run stops in Plan, before either build starts, if a `GHOST_TV_*` variable above is
+   missing (a release build can't compile without the update keys, DEV-824); without `SENTRY_AUTH_TOKEN` or the `SENTRY_*`
    variables it publishes and warns that nothing went to Sentry.
 
-The keys themselves: [Update signing keys](#update-signing-keys).
+The keys themselves: [Update signing keys](#update-signing-keys). The tools list's own switch
+(the `tools` environment and `GHOST_TV_TOOLS_PUBLISH`): [The Tools workflow](#the-tools-workflow).
 
 ## Windows
 
@@ -759,18 +1231,20 @@ Windows machine shows how the exiting app and virus scanners hold files. With th
 
 ## CI cost
 
-The repository is private, so Actions minutes count (Linux 1×, Windows 2×).
+The repository is public, so GitHub-hosted runners cost no Actions minutes. The times below are
+what each run takes on them, for planning and for the repository's 10 GB cache, not a bill.
 
-- **Release PR** and **PR title**: about a minute each per run (GitHub rounds each job up to a
-  minute).
-- **Release**, Linux part: about 27 billed minutes a run (measured 2026-12-02 on a dry run and a
+- **Release PR** and **PR title**: under a minute each per run.
+- **Release**, Linux part: about 27 runner minutes a run (measured 2026-12-02 on a dry run and a
   test tag): the build job takes 21–23 minutes, 15 of them the app's release build in the
   container (no Rust cache, to keep the repository's 10 GB cache for CI); the two smoke jobs about a
   minute each; the feed and release under a minute. The runtime comes from runtime.yml's cache; a
   cache miss adds its build (about 25 minutes).
 - **Release**, Windows part: the setup's build on `windows-latest` (the app's release build without a
-  Rust cache, the setup, the worker, the notices) and the smoke test, billed at 2×; the Windows
-  runtime comes from runtime.yml's cache like the Linux one.
+  Rust cache, the setup, the worker, the notices) and the smoke test; the Windows runtime comes
+  from runtime.yml's cache like the Linux one.
 - A pull request that changes `scripts/appimage/`, `scripts/windows/`, `scripts/release/`,
   `apps/setup/` or `release.yml` runs the same dry run, again per push. The Sentry job adds about
   a minute to each run.
+- **Tools**: a few minutes a run, in four jobs (about 300 MB of downloads, two repacks, the
+  smoke test twice: new builds and baseline), four runs a day; a pull request that changes `scripts/tools/` or `tools.yml` runs it once per push.

@@ -1,5 +1,6 @@
 //! ghost-tv's updater: checks the signed release feed and replaces the app in place (the
-//! AppImage on Linux, the install folder on Windows). The app draws its UI.
+//! AppImage on Linux, the install folder on Windows), and keeps yt-dlp and Streamlink current from
+//! the signed tools list ([`tools`]). The app draws its UI.
 //!
 //! Parts are adapted from opencode-rune's `features/updater` (MIT, see `LICENSE.opencode-rune`).
 
@@ -17,13 +18,14 @@ pub mod marker;
 pub mod service;
 pub mod state;
 pub mod status;
+pub mod tools;
 pub mod version;
 
 pub use decide::{Bucket, Decision, Method, Next, Offer, Policy};
 pub use error::{Fetch, UpdateError};
 pub use feed::{Feed, FeedError, Target, Transport};
 pub use install::{Install, Manual, Restart};
-pub use keys::{KeyError, KeyRole, Keys, SignatureError};
+pub use keys::{KeyError, KeyRole, Keys, SignatureError, ToolsKeys};
 pub use marker::Start;
 pub use service::{Command, Config, Event, Service};
 pub use status::{Notice, Status};

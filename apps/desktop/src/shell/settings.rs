@@ -296,7 +296,12 @@ mod tests {
 
     #[test]
     fn a_query_finds_rows_by_title_description_keyword_and_section() {
-        assert_eq!(titles("DARK")[0], "Color scheme", "keywords, any case");
+        assert!(titles("DARK").contains(&"Color scheme".to_owned()), "keywords, any case");
+        // The tools row's title matches "dark" fuzzily and comes first, under General; within
+        // Appearance, Color scheme still leads.
+        let k = kernel();
+        let appearance: Vec<String> = shown(&k, "catppuccin dark").into_iter().filter(|i| i.section().id == "appearance").map(|i| i.title().to_owned()).collect();
+        assert_eq!(appearance.first().map(String::as_str), Some("Color scheme"), "{appearance:?}");
         assert_eq!(titles("appearance"), ["Color scheme", "Accent colour"], "section");
         assert_eq!(titles("accent"), ["Accent colour"]);
         assert_eq!(titles("bot"), ["Use my account if YouTube asks"], "description");

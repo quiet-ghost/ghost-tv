@@ -2,7 +2,8 @@
 //!
 //! - Child processes: [`spawn_helper`], [`terminate`], [`end_with_parent`].
 //! - Per-user folders: [`dirs`]. Files only this user may read: [`create_private_file`].
-//! - The tools ghost-tv runs (yt-dlp, Streamlink, QuickJS): [`tools`].
+//! - The tools ghost-tv runs (yt-dlp, Streamlink, QuickJS): [`tools`], and the updated versions
+//!   in the managed tools folder: [`managed`].
 //! - The default browser: [`open_url`].
 //!
 //! With `mpv-surface`, this is the only crate allowed `unsafe` code
@@ -16,6 +17,7 @@
 #![allow(unsafe_code)]
 
 pub mod dirs;
+pub mod managed;
 pub mod tools;
 
 use std::fs::File;

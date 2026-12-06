@@ -125,6 +125,26 @@ What works today, in detail.
   once; one that doesn't start is undone on the next launch. A copy that can't replace itself (a
   cargo build, Flatpak, Snap) links the release page instead. Settings › General ›
   Updates shows the last check, with Check now. How releases feed it, and the signing keys: `docs/releasing.md`.
+- **yt-dlp and Streamlink updates** (shipped builds): Settings › General › Updates › "Update
+  yt-dlp and Streamlink automatically" (on by default, separate from "Check for updates") checks
+  ghost-tv's signed tools list 20 s after start-up and once a day (sooner after a failure,
+  backing off from 15 minutes). A newer tested version is downloaded, checked (signature, size,
+  SHA-256, a `--version` start-up check) and unpacked into `tools/<tool>/<version>_<id>/` (`<id>`: the first 12 hex digits of the archive's
+  SHA-256) in the data
+  folder (`~/.local/share/ghost-tv/tools/`, `%LOCALAPPDATA%\ghost-tv\tools\`); the next video or
+  stream uses it, never one already playing (each looks yt-dlp or Streamlink up when it starts).
+  The previous version and the one ghost-tv ships stay as fallbacks. Start-up checks never run on
+  the UI thread: the app checks the updated versions on a thread at start-up and the updater checks
+  a new one before using it, and until a version's check has passed a play uses the version before
+  it. A version that fails its check (tried twice) is skipped for a week for that archive, and the
+  app says so once. Turning the setting off stops updating; versions already downloaded stay in
+  use (they were verified, and are newer than the shipped ones). The row shows the versions in use
+  and the last check; a failed update says which tool and that the current one still works, as a
+  toast the first time (or when checking was asked for) and in the row after that. The list is
+  verified with its own built-in keys (`GHOST_TV_TOOLS_PUBKEY*` at build time); a build without
+  them doesn't update tools. QuickJS-NG and libmpv change only with app releases. Lookup order and
+  the files: `crates/ghost-sys/src/tools.rs`, `crates/ghost-sys/src/managed.rs`; the list and its
+  rules: `docs/releasing.md`, "The tools list".
 - Sign in by importing your session from a browser you already use, or in a real browser window
   (see below), then Home, Shorts, Subscriptions, History, Watch later and Liked videos.
 - Shorts have their own guide entry: vertical cards, six across in a desktop window, with title and
@@ -519,6 +539,11 @@ GHOST_TV_STREAMLINK_LOG=1 cargo run -p ghost-tv     # Streamlink's log on stderr
 GHOST_TV_MPV_LOG=all=info cargo run -p ghost-tv      # mpv's log on stderr
 GHOST_TV_UPDATE_FEED=http://127.0.0.1:8000/stable.json cargo run -p ghost-tv   # debug: check a test
                                     # update feed (built with GHOST_TV_UPDATE_PUBKEY*; docs/releasing.md)
+GHOST_TV_TOOLS_LIST=http://127.0.0.1:8000 GHOST_TV_TOOLS_TEST_PUBKEY=RW… cargo run -p ghost-tv
+                                    # debug: check test tools lists served as published (latest,
+                                    # tools-<sequence>/tools.json and .minisig), signed with that
+                                    # key; its tools go to tools-test/ in the data folder, which
+                                    # release builds never read (docs/releasing.md, "The tools list")
 ```
 
 Debug builds print Rune performance warnings (blocking the UI thread, commits during scroll,

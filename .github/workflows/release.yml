@@ -81,14 +81,16 @@ jobs:
           GHOST_TV_SENTRY_DSN_WORKER: ${{ vars.GHOST_TV_SENTRY_DSN_WORKER }}
           GHOST_TV_UPDATE_PUBKEY: ${{ vars.GHOST_TV_UPDATE_PUBKEY }}
           GHOST_TV_UPDATE_PUBKEY_SPARE: ${{ vars.GHOST_TV_UPDATE_PUBKEY_SPARE }}
+          GHOST_TV_TOOLS_PUBKEY: ${{ vars.GHOST_TV_TOOLS_PUBKEY }}
+          GHOST_TV_TOOLS_PUBKEY_SPARE: ${{ vars.GHOST_TV_TOOLS_PUBKEY_SPARE }}
         run: |
           # The variables a release must have; add a name here and to the env above.
-          required="GHOST_TV_SENTRY_DSN_APP GHOST_TV_SENTRY_DSN_WORKER GHOST_TV_UPDATE_PUBKEY GHOST_TV_UPDATE_PUBKEY_SPARE"
+          required="GHOST_TV_SENTRY_DSN_APP GHOST_TV_SENTRY_DSN_WORKER GHOST_TV_UPDATE_PUBKEY GHOST_TV_UPDATE_PUBKEY_SPARE GHOST_TV_TOOLS_PUBKEY GHOST_TV_TOOLS_PUBKEY_SPARE"
           missing=
           for name in $required; do [ -n "${!name}" ] || missing="$missing $name"; done
           if [ -n "$missing" ]; then
             if [ "$KIND" = release ]; then
-              echo "::error::Repository variables missing:$missing. A release built without them can't report crashes or check its updates. Add them (docs/releasing.md, \"What the owner sets up\") and run the release workflow again on the tag."
+              echo "::error::Repository variables missing:$missing. A release built without them can't report crashes, check its updates or update yt-dlp and Streamlink. Add them (docs/releasing.md, \"What the owner sets up\") and run the release workflow again on the tag."
               exit 1
             fi
             echo "::warning::Repository variables missing:$missing (fine for a $KIND run: this build has none built in)."
@@ -156,6 +158,8 @@ jobs:
           GHOST_TV_SENTRY_DSN_WORKER: ${{ vars.GHOST_TV_SENTRY_DSN_WORKER }}
           GHOST_TV_UPDATE_PUBKEY: ${{ vars.GHOST_TV_UPDATE_PUBKEY }}
           GHOST_TV_UPDATE_PUBKEY_SPARE: ${{ vars.GHOST_TV_UPDATE_PUBKEY_SPARE }}
+          GHOST_TV_TOOLS_PUBKEY: ${{ vars.GHOST_TV_TOOLS_PUBKEY }}
+          GHOST_TV_TOOLS_PUBKEY_SPARE: ${{ vars.GHOST_TV_TOOLS_PUBKEY_SPARE }}
         run: |
           # Any channel turns the updater off, so a release sets none (plan's settings step).
           if [ -n "$CHANNEL" ]; then export GHOST_TV_CHANNEL=$CHANNEL; fi
