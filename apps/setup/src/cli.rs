@@ -50,9 +50,11 @@ impl Args {
     }
 }
 
-/// A `--dir` value that names a folder the plain way: absolute (`C:\…` or `\\server\share\…`),
-/// no device or `\\?\` namespace, no alternate stream (`:` past the drive), no control characters.
-/// Where it may go is checked later (`paths::refuse`).
+/// A `--dir` value that names a folder the plain way: absolute (`C:\…` or `\\server\share\…`) and
+/// below the drive or share, no device or `\\?\` namespace, no alternate stream (`:` past the
+/// drive), no control characters, and no part Windows would read otherwise: `.`, `..`, a trailing
+/// dot or space, a device name (`NUL`, `COM1`, `CONIN$`…). Where it may go is checked later
+/// (`paths::refuse`).
 pub fn folder(value: OsString) -> Result<PathBuf, String> {
     let text = value.to_string_lossy().into_owned();
     let bad = |why: &str| Err(format!("--dir {text:?} {why}"));
@@ -71,6 +73,25 @@ pub fn folder(value: OsString) -> Result<PathBuf, String> {
     }
     if text.chars().any(char::is_control) {
         return bad("has a control character in it");
+    }
+    let below = if drive { &normal[3..] } else { normal[2..].splitn(3, '\\').nth(2).unwrap_or("") };
+    let parts: Vec<&str> = below.split('\\').filter(|p| !p.is_empty()).collect();
+    if parts.is_empty() {
+        return bad("is the top of a drive or share; give a folder in it, such as C:\\Apps\\ghost-tv");
+    }
+    for part in parts {
+        if part == "." || part == ".." {
+            return bad("has a '.' or '..' part; give the folder's full path");
+        }
+        if part.ends_with('.') || part.ends_with(' ') {
+            return bad(&format!("has a part ending in a dot or a space ({part:?}), which Windows drops"));
+        }
+        if part.chars().any(|ch| matches!(ch, '<' | '>' | '"' | '|' | '?' | '*')) {
+            return bad(&format!("has a character Windows doesn't allow in a name ({part:?})"));
+        }
+        if ghost_update::folder::windows_name_problem(part) == Some("names a Windows device") {
+            return bad(&format!("has a part that names a Windows device ({part:?}), not a folder"));
+        }
     }
     Ok(PathBuf::from(text))
 }
@@ -138,9 +159,20 @@ mod tests {
 
     #[test]
     fn hostile_folders_are_refused() {
-        for ok in [r"C:\Apps\ghost-tv", "D:/Apps", r"\\server\share\ghost-tv", r"C:\A\..\B"] {
+        for ok in [r"C:\Apps\ghost-tv", "D:/Apps", r"\\server\share\ghost-tv", r"C:\Apps\ghost.tv", r"C:\Apps\console", r"C:\Apps\com10"] {
             assert!(folder(ok.into()).is_ok(), "{ok}");
         }
+        let said = |value: &str| folder(value.into()).unwrap_err();
+        assert!(said(r"C:\").contains("top of a drive"));
+        assert!(said("D:/").contains("top of a drive"));
+        assert!(said(r"\\server\share\").contains("top of a drive or share"));
+        assert!(said(r"C:\Apps.\ghost-tv").contains("ending in a dot or a space"));
+        assert!(said(r"C:\Apps\ghost-tv ").contains("ending in a dot or a space"));
+        assert!(said(r"C:\A\..\B").contains("'..'"));
+        for device in [r"C:\NUL\ghost-tv", r"C:\Apps\com1", r"C:\Apps\CONIN$", "C:\\Apps\\lpt\u{b9}.x", r"\\server\share\aux"] {
+            assert!(said(device).contains("names a Windows device"), "{device}");
+        }
+        assert!(said(r"C:\Apps\a?b").contains("doesn't allow"));
         for bad in ["Apps", r"..\Apps", r"\Apps", r"\\?\C:\Apps", r"\\.\PhysicalDrive0", r"C:\Apps:stream", "C:Apps", r"\\server", "C:\\A\nB", ""] {
             assert!(folder(bad.into()).is_err(), "{bad:?}");
         }
