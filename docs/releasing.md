@@ -559,7 +559,8 @@ GHOST_TV_CHANNEL=dev node scripts/windows/build.ts --runtime .runtime/windows/li
 menu, registry, Credential Manager, a running ghost-tv), so they run only in CI (`CI=true`) or with
 `--on-a-throwaway-machine`, and the smoke test refuses to start where ghost-tv, its data or any
 `ghost-tv.*` credential already is. In CI the smoke test runs with a standard user's rights
-(`scripts/windows/as-standard-user.ts`, `runas /trustlevel:0x20000`).
+(`scripts/windows/as-standard-user.ts`, `runas /trustlevel:0x20000`: Administrators deny-only), and
+first checks that writing a key under `HKLM\Software` and a folder in `Program Files` is refused.
 
 **In the release workflow**, every build job publishes the SHA-256 of the files it uploads as job
 outputs (`scripts/release/sums.sh`); the smoke jobs check their artifacts against them before they

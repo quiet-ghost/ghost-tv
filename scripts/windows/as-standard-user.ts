@@ -1,6 +1,7 @@
 /**
  * Runs a command as this Windows account with a standard user's rights (`runas /trustlevel:0x20000`,
- * "Basic User": the Administrators group is deny-only and the integrity level medium), waits for it,
+ * "Basic User": the Administrators group is deny-only, though the integrity label stays as it was),
+ * waits for it,
  * prints its output and exits with its exit code. On a CI runner, whose account is an administrator,
  * that makes any write outside the account's own folders and keys fail, where it would otherwise
  * succeed unseen.
