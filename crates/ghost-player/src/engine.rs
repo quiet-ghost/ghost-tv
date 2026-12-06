@@ -36,7 +36,9 @@ pub struct Playback {
     muted: bool,
 }
 
-fn options() -> Options {
+/// The mpv options ghost-tv plays with, after mpv-surface's defaults. Public so the packaged
+/// builds' checks start the player exactly as the app does (`examples/headless_player.rs`).
+pub fn mpv_options() -> Options {
     let mut options = vec![
         ("ytdl".to_owned(), "no".to_owned()),
         ("demuxer-max-bytes".to_owned(), "96MiB".to_owned()),
@@ -54,7 +56,7 @@ impl Playback {
     pub fn start(waker: Waker, volume: f64, muted: bool) -> Self {
         let surface = NativeSurface::new();
         surface.set_waker(waker.clone());
-        let options = options();
+        let options = mpv_options();
         let (tx, rx) = mpsc::channel();
         let (thread_surface, thread_options) = (surface.clone(), options.clone());
         std::thread::spawn(move || {
