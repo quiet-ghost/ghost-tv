@@ -236,7 +236,8 @@ fn uninstall(say: &Say, exe: &Path) -> Exit {
     } else {
         None
     };
-    let start = shell::start_menu().map(|dir| dir.join(SHORTCUT));
+    // Only the shortcut that starts this install's ghost-tv, read while its target still exists.
+    let link = shell::start_menu().map(|dir| dir.join(SHORTCUT)).filter(|l| shell::shortcut_target(l).is_some_and(|t| same(&t, &root.join(EXE))));
     let removed = match remove::install(&root, moved.as_deref()) {
         Ok(removed) => removed,
         Err(why) => {
@@ -247,7 +248,7 @@ fn uninstall(say: &Say, exe: &Path) -> Exit {
         }
     };
     let mut left: Vec<String> = removed.left.iter().map(|(p, e)| format!("{} ({e})", p.display())).collect();
-    if let Some(link) = start.filter(|l| shell::shortcut_target(l).is_some_and(|t| same(&t, &root.join(EXE))))
+    if let Some(link) = link
         && let Err(e) = std::fs::remove_file(&link)
     {
         left.push(format!("{} ({e})", link.display()));

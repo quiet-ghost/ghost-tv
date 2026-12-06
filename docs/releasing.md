@@ -1,10 +1,11 @@
 # Releasing ghost-tv
 
 How a release is made, end to end, what it publishes so installed copies update themselves, and
-what the owner sets up once. Stable channel only; Linux first, Windows once the Windows app builds.
+what the owner sets up once. Stable channel only, for Linux and Windows (x64).
 The pieces: release-please (versions and the changelog), `scripts/appimage/` (the AppImage),
-`.github/workflows/release.yml` (the release), and the updater, `crates/ghost-update`, shown in the
-app by `apps/desktop/src/shell/update.rs`.
+`scripts/windows/` and `apps/setup` (the Windows setup), `.github/workflows/release.yml` (the
+release), and the updater, `crates/ghost-update`, shown in the app by
+`apps/desktop/src/shell/update.rs`.
 
 ```
 pull requests (conventional titles) ─▶ master ─▶ release PR "chore(master): release X.Y.Z"
@@ -41,9 +42,9 @@ pull requests (conventional titles) ─▶ master ─▶ release PR "chore(maste
 3. **Merge the release pull request** when you want to release. release-please then creates a
    **draft** GitHub Release with its notes and the tag `vX.Y.Z`, and starts the release workflow on
    the tag (a tag made with the workflow's own token can't start it by itself).
-4. **The release workflow** (`.github/workflows/release.yml`, "Release") builds the AppImage,
-   tests it on clean Ubuntu 22.04 and 24.04, writes and signs the update feed, attaches every file
-   to the draft and publishes it. Then it uploads the app's debug info and the worker's source maps
+4. **The release workflow** (`.github/workflows/release.yml`, "Release") builds the AppImage and
+   the Windows setup, tests them on clean Ubuntu 22.04 and 24.04 and Windows, writes and signs the
+   update feed, attaches every file to the draft and publishes it. Then it uploads the app's debug info and the worker's source maps
    to Sentry and puts the new downloads on the site.
 5. **Check the release**: the release page, <https://ghost-tv.quietghost.dev>, and an installed
    copy updating to it (DEV-827's smoke test).
@@ -77,7 +78,9 @@ DEV-849). Types that aren't user-facing (`docs`, `ci`, `chore`, `refactor`, `tes
 | Plan | Decides the kind of run (below) and the version. |
 | Linux AppImage (build) | Restores runtime.yml's LGPL libmpv/FFmpeg package from its cache (or builds it the same way), builds the app in the manylinux_2_28 container and the AppImage (`scripts/appimage/build.sh`), generates `THIRD_PARTY_NOTICES.md`. |
 | AppImage on ubuntu-22.04 / 24.04 | `scripts/appimage/smoke.sh` on each runner, and again in a clean `ubuntu` container with only the libraries a desktop has (no libva, so the bundled fallback is used); `scripts/appimage/release-mode.sh` on each runner ([Release mode](#release-mode)). |
-| Windows installer | Placeholder, skipped (see [Windows](#windows)). |
+| Windows runtime | Restores runtime.yml's LGPL libmpv/FFmpeg package for Windows from its cache (or cross-builds it the same way, on Linux). |
+| Windows setup (build) | On `windows-latest`: `scripts/windows/build.ts` builds the viewer, the setup, the compiled worker and the install folder, and from it the update zip and the setup ([Windows](#windows)). |
+| Windows setup on windows-latest | `scripts/windows/smoke.ts`: installs, checks, upgrades and uninstalls the setup on a clean runner, and runs `scripts/windows/release-mode.ts` on the installed app. |
 | Feed, checksums, GitHub Release | `stable.json` and its minisign signature, `SHA256SUMS`, the notes; uploads everything to the draft and publishes it. |
 | Sentry | Checks the debug files, then (release runs only) creates the Sentry release `ghost-tv@X.Y.Z` and uploads the app's debug info and sources and the worker's source maps ([Sentry](#sentry)). |
 | Site downloads | Writes `apps/site/public/release.json` from the feed, commits it to master as `chore(site): downloads for vX.Y.Z`, and runs the Site workflow. |
@@ -88,15 +91,19 @@ DEV-849). Types that aren't user-facing (`docs`, `ci`, `chore`, `refactor`, `tes
 - **test**: a tag `v0.0.0-test.N`. Builds, signs the feed with a throwaway key and fills a draft
   release that stays a draft. Sentry checks the files but uploads nothing; no site. Delete the draft and the tag afterwards
   (`gh release delete v0.0.0-test.N --cleanup-tag`).
-- **dry run**: a pull request that changes `scripts/appimage/`, `scripts/release/` or the
-  workflow, or Actions › Release › Run workflow on a branch. Builds and tests the AppImage, writes
-  and signs the feed with a throwaway key, checks the Sentry files, and keeps it all as the run's
-  artifacts (`appimage`, `debug-linux`, `release-files`). Nothing is published or uploaded.
+- **dry run**: a pull request that changes `scripts/appimage/`, `scripts/windows/`,
+  `scripts/release/`, `apps/setup/` or the workflow, or Actions › Release › Run workflow on a
+  branch. Builds and tests the AppImage and the Windows setup, writes and signs the feed with a
+  throwaway key, checks the Sentry files, and keeps it all as the run's artifacts (`appimage`,
+  `debug-linux`, `windows`, `debug-windows`, `windows-ci`, `release-files`). Nothing is
+  published or uploaded.
 
-**What a release has attached:** `ghost-tv-X.Y.Z-x86_64.AppImage`, `stable.json` and
-`stable.json.minisig`, `SHA256SUMS`, `THIRD_PARTY_NOTICES.md`, the LGPL source offer
-`libmpv-<mpv>-ffmpeg-<ffmpeg>-lgpl-linux-x64-sources.tar` (the exact sources and build scripts),
-and yt-dlp's source `yt-dlp-<version>.tar.gz`.
+**What a release has attached:** `ghost-tv-X.Y.Z-x86_64.AppImage`,
+`ghost-tv-X.Y.Z-windows-x86_64-setup.exe` (what people download on Windows),
+`ghost-tv-X.Y.Z-windows-x86_64.zip` (what the updater downloads), `stable.json` and
+`stable.json.minisig`, `SHA256SUMS`, `THIRD_PARTY_NOTICES.md`, the LGPL source offers
+`libmpv-<mpv>-ffmpeg-<ffmpeg>-lgpl-linux-x64-sources.tar` and `…-windows-x64-sources.tar` (the
+exact sources and build scripts), and yt-dlp's source `yt-dlp-<version>.tar.gz`.
 
 ## The Linux AppImage
 
@@ -433,25 +440,108 @@ The keys themselves: [Update signing keys](#update-signing-keys).
 
 ## Windows
 
-The workflow has a skipped placeholder job, `windows`. When the Windows app builds (DEV-806):
+A per-user install, with no administrator and no UAC prompt, in `%LOCALAPPDATA%\Programs\ghost-tv`:
+the folder the updater swaps (`crates/ghost-update/src/folder.rs`). Unsigned for 0.1.0, so
+SmartScreen warns on first run; the download page says so (DEV-835/DEV-850 decide signing).
 
-- build the per-user installer (DEV-836) and the update zip (the install folder's contents,
-  `ghost-tv.exe` at its top, with `THIRD_PARTY_NOTICES.md` beside it for Settings › About) on
-  `windows-latest` from runtime.yml's `runtime-windows-x64` package (link with `-L native=<package>/lib`; ship `bin/libmpv-2.dll`,
-  `av*.dll`, `sw*.dll`; `docs/runtime-builds.md`), with the same `GHOST_TV_*` settings, and the
-  tools' Windows builds: yt-dlp's `yt-dlp_win.zip`, Streamlink's portable zip without `ffmpeg\`,
-  `qjs.exe`, and the compiled worker: `npm ci && npm run build:exe` with the Bun that
-  `sidecars/package.json` pins on `PATH` makes `sidecars/youtube-worker/build/ghost-tv-youtube-worker.exe`
-  (about 117 MiB; no Node needed), which goes beside `ghost-tv.exe`. CI's Windows job already
-  builds it and runs `node sidecars/youtube-worker/exe-smoke.ts <exe>` on it. Ship Bun's
-  `LICENSE.md` from that version's tag (`bun-v<version>` in oven-sh/bun) beside it as
-  `bun/LICENSE.md`: `licenses/notices.md` names it, for the LGPL code Bun links;
-- sign it as DEV-835/DEV-850 decide (unsigned for 0.1.0);
-- upload the installer, the zip and the PDBs (DEV-838) as a `windows` artifact;
-- in `publish`: download it, add `--target windows-x86_64=<zip>` to `feed.ts`, attach the
-  installer and the zip and list them in `SHA256SUMS`; in `sentry`: upload the PDBs; in `smoke`: add a `windows-latest` leg;
-- the site's hero line already says "for Linux and Windows"; until Windows ships, `site.js` should
-  name only the platforms `release.json` lists.
+**The setup** is `ghost-tv-X.Y.Z-windows-x86_64-setup.exe`: `apps/setup`'s `ghost-tv-setup` with the
+update zip appended and its SHA-256 in a trailer (`apps/setup/src/payload.rs`). It checks that
+digest before it writes anything, unpacks beside the install (`.ghost-tv.setup-<pid>`) and swaps
+the folder in with the updater's own code, so an upgrade never leaves a half-written install. Then
+it writes the Start menu shortcut and the uninstall entry. Its message boxes ask to install, say
+when ghost-tv is running (Retry), and offer to open it. No desktop shortcut.
+
+| Written | Where |
+| --- | --- |
+| The app | `%LOCALAPPDATA%\Programs\ghost-tv\` (below) |
+| Start menu | `ghost-tv.lnk` in the user's Start menu Programs folder, starting `ghost-tv.exe` in the profile folder (so nothing holds the install open against an update), with `ghost-tv.ico`. No AppUserModelID: the app sets none, so Windows groups its window by the exe's path, which the shortcut starts |
+| Apps & features | `HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\dev.quietghost.ghost_tv`: name, version, publisher (`quietghost`), icon, install location, `UninstallString` and `QuietUninstallString` (`ghost-tv-uninstall.exe --uninstall [--silent]`), estimated size, `NoModify`, `NoRepair` |
+
+Nothing outside the profile, nothing under `HKLM`. The app's own data is elsewhere
+(`%APPDATA%\ghost-tv`, `%LOCALAPPDATA%\ghost-tv`, its three Credential Manager entries), and the
+uninstaller removes it only when asked.
+
+**The install folder** (`apps/setup/src/layout.rs` is the list; `ghost-tv-pack check` checks it):
+
+| File | From |
+| --- | --- |
+| `ghost-tv.exe` | the viewer (`--no-default-features`), release, with the same `GHOST_TV_*` settings as the AppImage; Windows subsystem (no console); its PDB (line tables) goes to the `debug-windows` artifact for Sentry (DEV-838), never into the install |
+| `ghost-tv-uninstall.exe` | `ghost-tv-setup` without a payload: the uninstaller |
+| `ghost-tv-youtube-worker.exe` | the compiled worker (`npm ci && npm run build:exe`, checked with `exe-smoke.ts`) |
+| `libmpv-2.dll`, `av*.dll`, `sw*.dll` | runtime.yml's `runtime-windows-x64` package (`bin/`), LGPL, beside the exe under their own names so they can be replaced |
+| `vcruntime140.dll` | the Visual C++ runtime the exe imports (Rust's MSVC build; mpv-surface needs the shared C runtime), from Visual Studio's redistributable folder, when the exe imports them: `build.ts` reads every program's imports and fails on any DLL that is neither beside it nor part of Windows |
+| `ghost-tv.ico` | `assets/ghost-tv.ico` (the exe has no icon resource; the window sets its icon at run time) |
+| `LICENSE`, `THIRD_PARTY_NOTICES.md` | Settings › About reads the notices beside the exe |
+| `bun\LICENSE.md` | Bun's licence at the pinned version, for the runtime in the worker |
+| `licenses\runtime\`, `licenses\quickjs-ng\LICENSE` | the runtime's licences and `manifest.json`; QuickJS-NG's |
+| `tools\yt-dlp\` | yt-dlp's onedir build (`yt-dlp_win.zip`: `yt-dlp.exe`, `_internal\`) |
+| `tools\streamlink\` | Streamlink's portable zip (`bin\streamlink.exe`, `Python\`, `pkgs\`) without its `ffmpeg\` |
+| `tools\qjs.exe` | QuickJS-NG |
+
+The tools are where `ghost_sys::tools` looks: `tools\` beside the executable. Each download is
+pinned with its SHA-256 in `scripts/windows/pins.txt` (how to update one is at its top); yt-dlp
+stays at the AppImage's version, whose source the release attaches.
+
+**The update zip** `ghost-tv-X.Y.Z-windows-x86_64.zip` is that folder's contents, `ghost-tv.exe` at
+its top, entries `a/b` with no links, in a fixed order with fixed timestamps
+(`apps/setup/src/archive.rs`). The setup carries the same bytes. The install may gain files the
+zip doesn't have: Streamlink's Python writes `__pycache__\` under `tools\streamlink\pkgs\` the first
+time it runs (the folder is the user's); an update replaces the folder whole, so they go with it. A test unpacks it with the
+updater's `Folder::stage`/`apply` (`archive.rs`), and the smoke test does the same against the
+real install (`ghost-tv-pack stage`).
+
+**Command line** (exit codes: 0 done, 1 failed with the install as it was, 2 bad arguments,
+3 ghost-tv is running, 4 the setup file is damaged, 5 cancelled, 6 uninstalled with files left,
+7 failed with the install possibly incomplete: run the setup again):
+
+```text
+ghost-tv-X.Y.Z-windows-x86_64-setup.exe [--silent | /S] [--launch] [--dir <folder>] [--log <file>]
+ghost-tv-uninstall.exe --uninstall [--silent | /S] [--remove-data] [--dir <folder>] [--log <file>]
+```
+
+A running ghost-tv (any program running from the install folder: the app, its worker, a tool) stops
+both with exit 3 and nothing changed; the window asks to close it and Retry. `--remove-data` (or
+Yes to the uninstaller's question) also deletes `%APPDATA%\ghost-tv`, `%LOCALAPPDATA%\ghost-tv` and
+the Credential Manager entries `ghost-tv.youtube-session`, `ghost-tv.twitch-session`,
+`ghost-tv.twitch-web-session` and their `.part-*` entries, and nothing else. The uninstaller moves
+itself beside the folder before deleting it (Windows can rename a running program, not delete it);
+a hidden `cmd` deletes that copy a few seconds after it exits.
+
+**Building it by hand**, on Windows with the pinned Rust toolchain, Visual Studio's C++ tools,
+Node 24, Bun 1.4.5 and cargo-about 0.9.3:
+
+```sh
+gh run download <runtime.yml run id> -n runtime-windows-x64 -D .runtime/windows   # or a release run's artifact
+GHOST_TV_CHANNEL=dev node scripts/windows/build.ts --runtime .runtime/windows/libmpv-*-windows-x64.zip
+# target/windows/dist: the setup, the zip, debug/ghost_tv.pdb, ci/ghost-tv-pack.exe
+```
+
+`scripts/windows/smoke.ts` installs into the account's real profile, Start menu, registry and
+Credential Manager, so run it only on a throwaway machine (CI does); `release-mode.ts` runs an
+installed exe with an empty profile and is safe anywhere.
+
+**On a real Windows PC** (what CI can't show): download the `windows` artifact of a Release run
+(a pull request's dry run or Actions › Release › Run workflow), then:
+
+1. Run the setup from Downloads. SmartScreen's "Windows protected your PC" names an unknown
+   publisher (unsigned): More info › Run anyway. No UAC (administrator) prompt should follow.
+2. The setup asks to install, then offers to open ghost-tv: the window opens, with no console
+   window beside it, and its taskbar button has the ghost-tv icon.
+3. Start menu: "ghost-tv" with its icon; pinned to the taskbar, a pin and the open window share one
+   button. Settings › Apps › Installed apps lists ghost-tv, its version, publisher quietghost and a
+   size.
+4. Play a YouTube video and a Twitch stream; Settings › About opens the notices.
+5. Run the setup again with ghost-tv open: it says ghost-tv is running; close it, Retry: it
+   replaces the install, and settings and sign-ins are still there.
+6. Uninstall from Installed apps: it asks whether to remove settings and sign-ins too. Answer No:
+   `%LOCALAPPDATA%\Programs\ghost-tv`, the Start menu entry and the Installed apps entry go;
+   `%APPDATA%\ghost-tv` stays. Reinstall, uninstall with Yes: those go too, and Credential Manager
+   has no `ghost-tv.*` entries.
+
+**Not done here:** signing (DEV-850), uploading the PDB to Sentry (DEV-838), refreshing the
+uninstall entry's version after an in-app update (the updater swaps the folder but doesn't touch
+the registry yet: Installed apps shows the setup's version until the next setup), and a progress
+window: the setup shows nothing while it unpacks (a few seconds).
 
 ## Checking the updater by hand
 
@@ -476,8 +566,8 @@ path end to end against a loopback server (`crates/ghost-update/tests/loopback.r
 ## Checking the Windows updater
 
 The folder swap is unit-tested on Linux and compiled and tested on Windows CI, but only a real
-Windows machine shows how the exiting app and virus scanners hold files. Once DEV-836's installer
-exists, on a Windows 10 and a Windows 11 machine:
+Windows machine shows how the exiting app and virus scanners hold files. With the setup
+([Windows](#windows)), on a Windows 10 and a Windows 11 machine:
 
 1. Install version N per-user (`%LOCALAPPDATA%\Programs\ghost-tv`). Publish N+1 to a test feed
    (or a draft release with a debug build and `GHOST_TV_UPDATE_FEED`).
@@ -503,10 +593,14 @@ The repository is private, so Actions minutes count (Linux 1×, Windows 2×).
 
 - **Release PR** and **PR title**: about a minute each per run (GitHub rounds each job up to a
   minute).
-- **Release**, Linux only: about 27 billed minutes a run (measured 2026-12-02 on a dry run and a
+- **Release**, Linux part: about 27 billed minutes a run (measured 2026-12-02 on a dry run and a
   test tag): the build job takes 21–23 minutes, 15 of them the app's release build in the
   container (no Rust cache, to keep the repository's 10 GB cache for CI); the two smoke jobs about a
   minute each; the feed and release under a minute. The runtime comes from runtime.yml's cache; a
   cache miss adds its build (about 25 minutes).
-- A pull request that changes `scripts/appimage/`, `scripts/release/` or `release.yml` runs the
-  same dry run, about 27 minutes again per push. The Sentry job adds about a minute to each run.
+- **Release**, Windows part: the setup's build on `windows-latest` (the app's release build without a
+  Rust cache, the setup, the worker, the notices) and the smoke test, billed at 2×; the Windows
+  runtime comes from runtime.yml's cache like the Linux one.
+- A pull request that changes `scripts/appimage/`, `scripts/windows/`, `scripts/release/`,
+  `apps/setup/` or `release.yml` runs the same dry run, again per push. The Sentry job adds about
+  a minute to each run.

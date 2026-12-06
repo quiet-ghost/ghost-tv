@@ -52,20 +52,33 @@ fn check(folder: &Path) -> Result<(), String> {
 }
 
 /// The updater's half of the contract, on a real install: `Folder::stage` unpacks the zip beside
-/// it, and the staged folder must hold exactly the installed files. The install isn't touched.
+/// it, and the staged folder must hold exactly the zip's files, every one of them also in the
+/// install. (The install may hold more: Streamlink's Python writes `__pycache__` there when it runs.)
+/// The install isn't touched.
 fn stage(root: &Path, zip: &Path) -> Result<(), String> {
     let folder = Folder::new(root.to_path_buf());
     let version = Version::parse("999.0.0").map_err(|e| e.to_string())?;
+    let mut entries: Vec<String> = {
+        let file = std::fs::File::open(zip).map_err(|e| format!("couldn't open {} ({e})", zip.display()))?;
+        let archive = zip::ZipArchive::new(file).map_err(|e| format!("{} isn't a zip ({e})", zip.display()))?;
+        let names = archive.file_names().collect::<Result<Vec<_>, _>>().map_err(|e| format!("{} has a bad entry name ({e})", zip.display()))?;
+        names.into_iter().filter(|n| !n.ends_with('/')).map(|n| n.into_owned()).collect()
+    };
+    entries.sort();
     let staged = folder
         .stage(&version, |dest| std::fs::copy(zip, dest).map(drop).map_err(|e| ghost_update::UpdateError::io("copy", dest, &e)))
         .map_err(|e| format!("the updater couldn't stage {} beside {} ({e})", zip.display(), root.display()))?;
     let result = (|| {
         let (installed, unpacked) = (layout::files(root).map_err(|e| e.to_string())?, layout::files(&staged).map_err(|e| e.to_string())?);
-        if installed != unpacked {
-            let only = |a: &[String], b: &[String]| a.iter().filter(|f| !b.contains(f)).cloned().collect::<Vec<_>>().join(", ");
-            return Err(format!("the staged update and the install differ: only installed [{}], only staged [{}]", only(&installed, &unpacked), only(&unpacked, &installed)));
+        if unpacked != entries {
+            return Err(format!("the staged update isn't the zip: {} files staged, {} in the zip", unpacked.len(), entries.len()));
         }
-        println!("{}: the updater staged {} files at {}, the same as the install", zip.display(), unpacked.len(), staged.display());
+        let missing: Vec<&String> = entries.iter().filter(|f| !installed.contains(f)).collect();
+        if !missing.is_empty() {
+            return Err(format!("the install lacks files the update has: {missing:?}"));
+        }
+        let extra = installed.len() - entries.len();
+        println!("{}: the updater staged its {} files at {}; the install has all of them ({extra} more, written since)", zip.display(), unpacked.len(), staged.display());
         Ok(())
     })();
     std::fs::remove_dir_all(&staged).map_err(|e| format!("couldn't remove {} ({e})", staged.display()))?;
