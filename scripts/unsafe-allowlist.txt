@@ -3,7 +3,7 @@
 # included). It goes down when unsafe code goes, and rises only with new FFI that has been
 # reviewed, each block with its `// SAFETY:` comment. Every other crate root has
 # #![forbid(unsafe_code)].
-crates/mpv-surface 127  # libmpv, EGL, GL and Vulkan FFI; on Windows libmpv-2.dll loaded at run time, WGL, D3D11 and the CRT descriptors mpv reads pipes through
+crates/mpv-surface 130  # libmpv (with the mpv_node it sends for the demuxer cache), EGL, GL and Vulkan FFI; on Windows libmpv-2.dll loaded at run time, WGL, D3D11 and the CRT descriptors mpv reads pipes through
 crates/ghost-sys 15  # kill(2) and prctl(2); on Windows Job Objects for child processes, OpenProcess to tell a live process, WM_CLOSE to a child's windows and ShellExecute for links
 crates/browser-signin 6  # Windows only: DPAPI (CryptUnprotectData) for Chromium's cookie key, and the registry's App Paths for installed browsers
 apps/setup 9  # Windows only: the setup's Start menu shortcut (COM), its message boxes, the known Start menu folder, the processes running from the install (Toolhelp), and deleting the app's Credential Manager entries

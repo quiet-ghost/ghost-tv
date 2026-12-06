@@ -106,8 +106,9 @@ pub fn scene_watch(s: &mut App) {
         s.now = Some(NowPlaying { video: v.clone(), start: Start::Resolving { video_id: v.video_id.clone(), resume: None }, dock: Dock::Page });
     }
     s.queue = videos.into_iter().skip(3).take(3).collect();
-    // A third of the way in, so the seek bar shows.
+    // A third of the way in, so the seek bar shows, loaded to halfway and again past a seek ahead.
     (s.player_view.duration, s.player_view.time_tenths) = (Some(180.0), 600);
+    s.player_view.buffered = vec![[0.0, 0.5], [0.7, 0.82]];
 }
 
 pub fn scene_theater(s: &mut App) {
