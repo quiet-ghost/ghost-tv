@@ -376,6 +376,23 @@ try {
   }
   summary(`- Streamlink's Python: ${loaded.map((l) => l.slice(root.length + 1)).join(", ")} (from the install)`);
 
+  step("yt-dlp loads the Visual C++ runtime from the install");
+  // `--batch-file -` reads every URL from stdin before it does anything: with stdin held open it
+  // waits, contacting no site, with its Python loaded.
+  const ytDlpWaiting = spawn(join(root, "tools", "yt-dlp", "yt-dlp.exe"), ["--ignore-config", "--batch-file", "-"], { stdio: ["pipe", "ignore", "ignore"], windowsHide: true });
+  try {
+    await sleep(5000);
+    if (ytDlpWaiting.exitCode !== null) fail("yt-dlp", `yt-dlp --batch-file - exited (${ytDlpWaiting.exitCode}) instead of waiting for its input`);
+    const ytModules = powershell(`(Get-Process -Id ${ytDlpWaiting.pid}).Modules | Where-Object { $_.ModuleName -like 'vcruntime140*' } | ForEach-Object { $_.FileName }`);
+    console.log(ytModules.trim());
+    const ytRuntime = ytModules.split(/\r?\n/).find((l) => l.toLowerCase().endsWith("\\vcruntime140.dll"));
+    if (ytRuntime === undefined) fail("yt-dlp", "yt-dlp didn't load vcruntime140.dll");
+    if (!ytRuntime.toLowerCase().startsWith(`${root.toLowerCase()}\\`)) fail("yt-dlp", `yt-dlp loaded vcruntime140.dll from ${ytRuntime}, outside the install`);
+    summary(`- yt-dlp: ${ytRuntime.slice(root.length + 1)} (from the install)`);
+  } finally {
+    run("taskkill.exe", ["/PID", String(ytDlpWaiting.pid), "/T", "/F"]);
+  }
+
   step("tools\\versions.txt names the shipped tools' versions, and they agree with the tools");
   const listed = readFileSync(join(root, "tools", "versions.txt"), "utf8");
   if (listed.includes("\r")) fail("versions", "tools\\versions.txt has CR line endings; it must be LF");
