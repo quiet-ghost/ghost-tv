@@ -5,8 +5,7 @@
 //!
 //! The choice, first found wins:
 //! 1. `deno` on PATH: the fastest on the fallback (about 2–3.5 s against 5.5–6.7 s).
-//! 2. QuickJS-NG (`qjs`): `GHOST_TV_QJS` (development), then the managed copy, then the one the
-//!    package ships (the Windows install's `tools\qjs.exe` next to the exe; the AppImage's
+//! 2. QuickJS-NG (`qjs`): `GHOST_TV_QJS` (development), then the one the package ships (the Windows install's `tools\qjs.exe` next to the exe; the AppImage's
 //!    `usr/lib/ghost-tv/tools/qjs`), then `qjs` on PATH (`ghost_sys::tools`).
 //! 3. None: the fast path still works; videos that need the fallback fail to resolve.
 
@@ -41,6 +40,7 @@ impl JsRuntime {
             .overridden
             .clone()
             .filter(|p| is_file(p))
+            .or_else(|| probe.shipped.clone().filter(|p| is_file(p)))
             .or_else(|| probe.installed(Tool::Qjs, &is_file))
             .or_else(|| probe.on_path(Tool::Qjs.name(), &is_file));
         match found {
@@ -95,6 +95,7 @@ mod tests {
     fn probe(qjs_override: Option<&str>) -> Probe {
         Probe {
             overridden: qjs_override.map(PathBuf::from),
+            shipped: None,
             managed: Some(PathBuf::from("/data/tools")),
             exe_dir: Some(PathBuf::from("/app/bin")),
             path: Some(std::env::join_paths([abs("/usr/bin"), abs("/opt/deno")]).unwrap()),
@@ -129,7 +130,7 @@ mod tests {
     #[test]
     fn without_deno_or_override_the_bundled_qjs_then_path() {
         let managed = choose(&probe(None), &[exe("/data/tools/qjs"), exe("/app/bin/tools/qjs")]);
-        assert_eq!(managed, JsRuntime::QuickJs(exe("/data/tools/qjs")), "an updated copy wins over the shipped one");
+        assert_eq!(managed, JsRuntime::QuickJs(exe("/app/bin/tools/qjs")), "QuickJS-NG changes only with app releases: a file in the managed folder isn't used");
         let windows_install = choose(&probe(None), &[exe("/app/bin/tools/qjs"), exe(&abs("/usr/bin/qjs"))]);
         assert_eq!(windows_install, JsRuntime::QuickJs(exe("/app/bin/tools/qjs")));
         let appimage = choose(&probe(None), &[exe("/app/bin/../lib/ghost-tv/tools/qjs"), exe(&abs("/usr/bin/qjs"))]);

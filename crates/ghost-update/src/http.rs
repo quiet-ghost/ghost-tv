@@ -82,9 +82,14 @@ impl Client {
 
     /// An unchanged feed (304) reuses the cached signature.
     pub fn fetch_feed(&self, url: &str) -> Result<Signed, UpdateError> {
+        self.fetch_signed(url, Fetch::Feed, Fetch::Signature)
+    }
+
+    /// A small signed file and its `.minisig` beside it (the feed, the tools list), not yet verified.
+    pub fn fetch_signed(&self, url: &str, what: Fetch, signature_of: Fetch) -> Result<Signed, UpdateError> {
         let mut cache = self.cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let etag = cache.as_ref().filter(|c| c.url == url).map(|c| c.etag.clone());
-        let mut response = self.get(Fetch::Feed, url, FEED_TIMEOUT, etag.as_deref())?;
+        let mut response = self.get(what, url, FEED_TIMEOUT, etag.as_deref())?;
         if response.status().as_u16() == 304
             && let Some(cached) = cache.as_ref()
         {
@@ -96,10 +101,10 @@ impl Client {
             .and_then(|v| v.to_str().ok())
             .map(|v| v.trim().to_owned())
             .filter(|v| !v.is_empty() && !v.chars().any(char::is_control));
-        let feed = Self::read_limited(Fetch::Feed, &mut response, MAX_FEED_BYTES)?;
+        let feed = Self::read_limited(what, &mut response, MAX_FEED_BYTES)?;
         let signature_url = format!("{url}.minisig");
-        let mut response = self.get(Fetch::Signature, &signature_url, FEED_TIMEOUT, None)?;
-        let signature = Self::read_limited(Fetch::Signature, &mut response, MAX_SIGNATURE_BYTES)?;
+        let mut response = self.get(signature_of, &signature_url, FEED_TIMEOUT, None)?;
+        let signature = Self::read_limited(signature_of, &mut response, MAX_SIGNATURE_BYTES)?;
         let signature = String::from_utf8(signature).map_err(|_| UpdateError::Signature(crate::SignatureError::Malformed("not text".into())))?;
         let signed = Signed { feed, signature };
         *cache = new_etag.map(|etag| Cached { url: url.to_owned(), etag, signed: signed.clone() });
@@ -108,15 +113,20 @@ impl Client {
 
     /// A failed download leaves no file.
     pub fn download(&self, target: &Target, dest: &Path, progress: &mut dyn FnMut(u64, u64)) -> Result<(), UpdateError> {
-        let result = self.download_inner(target, dest, progress);
+        self.download_as(Fetch::Download, target, dest, progress)
+    }
+
+    /// [`Client::download`], with errors naming `what`.
+    pub fn download_as(&self, what: Fetch, target: &Target, dest: &Path, progress: &mut dyn FnMut(u64, u64)) -> Result<(), UpdateError> {
+        let result = self.download_inner(what, target, dest, progress);
         if result.is_err() {
             std::fs::remove_file(dest).ok();
         }
         result
     }
 
-    fn download_inner(&self, target: &Target, dest: &Path, progress: &mut dyn FnMut(u64, u64)) -> Result<(), UpdateError> {
-        let mut response = self.get(Fetch::Download, &target.url, DOWNLOAD_TIMEOUT, None)?;
+    fn download_inner(&self, what: Fetch, target: &Target, dest: &Path, progress: &mut dyn FnMut(u64, u64)) -> Result<(), UpdateError> {
+        let mut response = self.get(what, &target.url, DOWNLOAD_TIMEOUT, None)?;
         let mut file = std::fs::File::create(dest).map_err(|e| UpdateError::io("create", dest, &e))?;
         let mut reader = response.body_mut().as_reader();
         let mut hasher = Sha256::new();
@@ -124,13 +134,13 @@ impl Client {
         let mut written: u64 = 0;
         progress(0, target.size);
         loop {
-            let n = reader.read(&mut buf).map_err(|e| UpdateError::Network { fetch: Fetch::Download, detail: e.to_string() })?;
+            let n = reader.read(&mut buf).map_err(|e| UpdateError::Network { fetch: what, detail: e.to_string() })?;
             if n == 0 {
                 break;
             }
             written += n as u64;
             if written > target.size {
-                return Err(UpdateError::TooLarge { fetch: Fetch::Download, limit: target.size });
+                return Err(UpdateError::TooLarge { fetch: what, limit: target.size });
             }
             let chunk = buf.get(..n).unwrap_or_default();
             hasher.update(chunk);

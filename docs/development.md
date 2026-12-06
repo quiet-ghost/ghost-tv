@@ -120,7 +120,20 @@ What works today, in detail.
   once; one that doesn't start is undone on the next launch. A copy that can't replace itself (a
   cargo build, Flatpak, Snap) links the release page instead. Settings › General ›
   Updates shows the last check, with Check now. How releases feed it, and the signing keys: `docs/releasing.md`.
-- Sign in by importing your session from a browser you already use, or in a real browser window
+- **yt-dlp and Streamlink updates** (shipped builds): Settings › General › Updates › "Update
+  yt-dlp and Streamlink automatically" (on by default, separate from "Check for updates") checks
+  ghost-tv's signed tools list 20 s after start-up and once a day (sooner after a failure,
+  backing off from 15 minutes). A newer tested version is downloaded, checked (signature, size,
+  SHA-256, a `--version` start-up check) and unpacked into `tools/<tool>/<version>/` in the data
+  folder (`~/.local/share/ghost-tv/tools/`, `%LOCALAPPDATA%\ghost-tv\tools\`); the next video or
+  stream uses it, never one already playing. The previous version and the one ghost-tv ships stay
+  as fallbacks: an updated version that fails its start-up check is skipped, and the app says so
+  once. Turning the setting off stops updating; versions already downloaded stay in use (they were
+  verified, and are newer than the shipped ones). The row shows the versions in use and the last
+  check; a failed update says which tool, that the current one still works, and is shown once as
+  a toast. QuickJS-NG and libmpv change only with app releases. Lookup order and the files:
+  `crates/ghost-sys/src/tools.rs`, `crates/ghost-sys/src/managed.rs`; the list and its rules:
+  `docs/releasing.md`, "The tools list".- Sign in by importing your session from a browser you already use, or in a real browser window
   (see below), then Home, Shorts, Subscriptions, History, Watch later and Liked videos.
 - Shorts have their own guide entry: vertical cards, six across in a desktop window, with title and
   views; a click plays one on the watch page, pillarboxed. YouTube has no Shorts grid feed (its
@@ -514,7 +527,10 @@ GHOST_TV_STREAMLINK_LOG=1 cargo run -p ghost-tv     # Streamlink's log on stderr
 GHOST_TV_MPV_LOG=all=info cargo run -p ghost-tv      # mpv's log on stderr
 GHOST_TV_UPDATE_FEED=http://127.0.0.1:8000/stable.json cargo run -p ghost-tv   # debug: check a test
                                     # update feed (built with GHOST_TV_UPDATE_PUBKEY*; docs/releasing.md)
-```
+GHOST_TV_TOOLS_LIST=http://127.0.0.1:8000/tools.json GHOST_TV_TOOLS_PUBKEY=RW… cargo run -p ghost-tv
+                                    # debug: check a test tools list signed with that key; it
+                                    # writes to the real data folder, so set XDG_DATA_HOME to a
+                                    # scratch folder (docs/releasing.md, "The tools list")```
 
 Debug builds print Rune performance warnings (blocking the UI thread, commits during scroll,
 idle redraws); keep them at zero.

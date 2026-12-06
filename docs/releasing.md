@@ -16,6 +16,7 @@ pull requests (conventional titles) ─▶ master ─▶ release PR "chore(maste
 - [The Linux AppImage](#the-linux-appimage)
 - [How updates work](#how-updates-work)
 - [The feed](#the-feed)
+- [The tools list](#the-tools-list)
 - [Sentry](#sentry)
 - [Update signing keys](#update-signing-keys)
 - [Release mode](#release-mode)
@@ -140,8 +141,8 @@ entry stays `ghost-tv.desktop`, matching the window's app id so desktops show th
 
 **Pinned downloads:** Node, yt-dlp (and its source), Streamlink, QuickJS-NG, appimagetool, the
 AppImage runtime and sentry-cli (a build tool, never shipped) are pinned with their SHA-256 in `scripts/appimage/pins.txt`; how to update one is
-at its top. Until the signed tools list (DEV-841) updates yt-dlp and Streamlink between releases,
-a yt-dlp fix reaches users only with a new release.
+at its top. Between releases the signed tools list keeps yt-dlp and Streamlink current
+([The tools list](#the-tools-list)); the pins are the versions every install starts from.
 
 ### What the AppImage needs from the system
 
@@ -264,6 +265,124 @@ the same files and checksums.
 test or dry run without the update keys sets the channel to its kind, which lets it build without
 them and keeps its updater off.
 
+## The tools list
+
+yt-dlp and Streamlink break more often than ghost-tv releases, so between releases the app keeps
+them current from `tools.json`, a list of tested versions signed with the **same release key** as
+the feed (one trust root). The AppImage (and the Windows install) still ship the versions pinned
+in `scripts/appimage/pins.txt`; the list only ever moves forward from those, unless it says
+`rollback`. QuickJS-NG and libmpv are not in it: they change only with app releases.
+
+The app reads
+
+```text
+https://github.com/quiet-ghost/ghost-tv/releases/download/tools/tools.json
+https://github.com/quiet-ghost/ghost-tv/releases/download/tools/tools.json.minisig
+```
+
+assets of a fixed **prerelease** tagged `tools` that the Tools workflow updates in place (a
+prerelease, so `releases/latest`, the app feed's address, never points at it).
+
+```json
+{
+  "schema": 1,
+  "app": "ghost-tv",
+  "kind": "tools",
+  "sequence": 1796472000,
+  "published": "2026-12-05T12:00:00Z",
+  "tools": {
+    "yt-dlp": {
+      "version": "2026.11.23",
+      "rollback": false,
+      "targets": {
+        "linux-x86_64": {
+          "url": "https://github.com/yt-dlp/yt-dlp/releases/download/2026.11.23/yt-dlp_linux.zip",
+          "size": 41243981,
+          "sha256": "cc4a3aa98fb438a1dac04a6fb006fe57acbeed00fc12db9ec84e3036dbbe6ccb",
+          "exe": "yt-dlp_linux"
+        },
+        "windows-x86_64": { "url": "…/yt-dlp_win.zip", "size": 23918721, "sha256": "…", "exe": "yt-dlp.exe" }
+      }
+    },
+    "streamlink": {
+      "version": "8.6.3-1",
+      "targets": {
+        "linux-x86_64": { "url": "https://github.com/quiet-ghost/ghost-tv/releases/download/tools/streamlink-8.6.3-1-linux-x86_64.zip", "size": …, "sha256": "…", "exe": "AppRun" },
+        "windows-x86_64": { "url": "…/streamlink-8.6.3-1-windows-x86_64.zip", "size": …, "sha256": "…", "exe": "bin/streamlink.exe" }
+      }
+    }
+  }
+}
+```
+
+- `kind: "tools"` and no `channel`: a signed `stable.json` can't pass for a tools list, nor the
+  other way round.
+- `sequence` only goes up (the workflow uses the publishing time in seconds, and at least the
+  last published one plus 1). Each install remembers the highest it took and **refuses an older
+  list**, so an old signed list can't be played back to move it to an old version. There is no
+  expiry, as there is none on the feed: someone who can block the list can keep an install on the
+  versions it has (never older ones).
+- `version`: the upstream's own (`2026.11.23`, `8.6.3-1`), compared number by number.
+- Every `url` is `https://` on `github.com` (the app refuses any other host; GitHub's redirect to
+  its asset storage is followed over HTTPS only). `size` is at most 512 MiB and checked while
+  downloading; `sha256` is checked before anything is unpacked. `exe` is the program inside the
+  zip (relative, no `..`; `.exe` on Windows).
+- Each artifact is a **zip**: yt-dlp's own onedir zips; for Streamlink our repack of its official
+  builds (CI verifies them first): the Linux AppImage's contents (so the app never runs or mounts
+  an AppImage; its `AppRun` is run directly, as the bundled copy is) and the Windows portable
+  build without `ffmpeg\`, which ghost-tv doesn't use.
+- Unknown fields and tools are ignored; another `schema` is refused.
+
+**What the app does with it** (`crates/ghost-update/src/tools/`):
+
+- Shipped builds only (the same rule as the feed: never in debug, headless, smoke or channel
+  builds), while Settings › General › "Update yt-dlp and Streamlink automatically" is on (the
+  default): 20 s after start-up, off the UI thread, then once a day; after a failure again in 15
+  minutes, doubling up to the day. A plain GET with `User-Agent: ghost-tv/<version>`, nothing else.
+- A version is taken only if it is newer than both the one in use and the shipped one. It goes to
+  `tools/<tool>/<version>/` under the data folder: downloaded to `tools/.tmp/`, unpacked there
+  defensively (no paths out of the folder, no absolute paths, drive letters or backslashes, no
+  device files, links only on Linux and only below their own folder, at most 20,000 files and
+  1 GiB, owner-only permissions, executable only where the zip says or for the program), checked
+  with `<exe> --version`, given its marker file, then renamed into place whole; then the tool's
+  `current` pointer is switched by an atomic rename. A crash at any point leaves the previous
+  version in use; the next run clears `.tmp/`.
+- One ghost-tv updates at a time (a lock file); another (a development build beside the
+  installed app) skips that round. Every ghost-tv holds a shared lock on each version it runs, so
+  the cleanup (everything but the current and previous versions) never removes one in use, and
+  a version is chosen when a play starts, so a play never switches mid-way.
+- **Lookup** (`ghost_sys::tools`): the tool's variable (`GHOST_TV_YTDLP`, `GHOST_TV_STREAMLINK`;
+  a value inside the AppImage, which `AppRun` sets, counts as the shipped copy), then the managed
+  version the pointer names, then the previous one, then the shipped copy, then `PATH`. A managed
+  version is used only with its marker and when its folder isn't writable by other users; a
+  folder put there by hand is ignored. That guards against accidents and other users, not
+  against a program running as you, which could change what you run anyway. Its first use in a
+  run checks `--version`; one that fails is recorded, skipped from then on, and reported once.
+- Turning the setting off stops updating; versions already downloaded stay in use (they were
+  verified and are newer than the shipped ones). An app update that ships a newer version than
+  the managed one makes the shipped one win.
+
+**Rollback:** an entry with `"rollback": true` moves that tool to exactly its version, even an
+older one (the shipped version when they match, which then runs the shipped copy), and pins it
+there: the fallback is then the shipped copy, not the version rolled back from. Since a rollback
+is a newer list, the bad list can't be replayed over it. The next ordinary list moves the tool on
+again, so CI holds the rollback in each list until it is lifted (Tools workflow, below).
+
+**Testing it by hand:** a debug build checks a test list when `GHOST_TV_TOOLS_LIST` names one
+(loopback `http://` allowed only there) and verifies it with `GHOST_TV_TOOLS_PUBKEY` if set, else
+the keys it was built with. It writes to the real data folder, so give it a scratch one:
+
+```sh
+minisign -G -W -p /tmp/t.pub -s /tmp/t.key
+# /tmp/tl/tools.json names a yt-dlp newer than pins.txt's, url http://127.0.0.1:8000/y.zip
+minisign -S -s /tmp/t.key -m /tmp/tl/tools.json && (cd /tmp/tl && python3 -m http.server 8000)
+XDG_DATA_HOME=/tmp/tl-data GHOST_TV_TOOLS_LIST=http://127.0.0.1:8000/tools.json \
+  GHOST_TV_TOOLS_PUBKEY="$(tail -1 /tmp/t.pub)" cargo run -p ghost-tv
+```
+
+`cargo test -p ghost-update --test tools` covers the same path end to end on loopback: signed
+lists, stub tools in zips, a replayed list, a rollback, hostile zips, two ghost-tvs at once.
+
 ## Sentry
 
 Release builds ship without their debug info, and the worker as a bundle, so a crash report from
@@ -370,6 +489,7 @@ A shipped build is the viewer (`--no-default-features`) built in release mode wi
 | `--version` | `ghost-tv 0.1.0`, answered before anything else starts | `release-mode.sh` |
 | Crash reports | off until Settings › General turns them on; nothing reaches Sentry before | `consent` test; `release-mode.sh` (a loopback DSN receives nothing) |
 | Updater | checks the signed feed; off in debug, headless, smoke and channel builds; `GHOST_TV_UPDATE_FEED` ignored | `decide` test; `release-mode.sh` |
+| Tools updater | checks the signed tools list under the same rules; `GHOST_TV_TOOLS_LIST` and `GHOST_TV_TOOLS_PUBKEY` ignored | `decide` and `tests_never_update_tools` tests |
 | Scenes (`--scene`, `--list-scenes`), `GHOST_TV_SCENE_IMAGES`, `GHOST_TV_SCENE_DEMO` | none: no scenes, and no headless tooling (Rune's `tooling` feature is off) | `scenes_in` test; `release-mode.sh` |
 | `GHOST_TV_SMOKE*` | ignored | `allowed` test (`smoke.rs`); `release-mode.sh` |
 | `GHOST_TV_KEYRING=memory`, `GHOST_TV_THEME`, `GHOST_TV_APPEARANCE`, `GHOST_TV_ACCENT` | ignored: the OS keyring and the saved theme | `in_memory` test (ghost-kernel) |

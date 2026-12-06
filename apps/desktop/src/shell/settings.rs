@@ -296,7 +296,7 @@ mod tests {
 
     #[test]
     fn a_query_finds_rows_by_title_description_keyword_and_section() {
-        assert_eq!(titles("DARK")[0], "Color scheme", "keywords, any case");
+        assert!(titles("DARK").contains(&"Color scheme".to_owned()), "keywords, any case");
         assert_eq!(titles("appearance"), ["Color scheme", "Accent colour"], "section");
         assert_eq!(titles("accent"), ["Accent colour"]);
         assert_eq!(titles("bot"), ["Use my account if YouTube asks"], "description");

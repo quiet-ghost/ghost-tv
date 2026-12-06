@@ -1,0 +1,460 @@
+//! The tools updater end to end: signed lists on a loopback server, stub tools in zips, temp
+//! folders. Keys are made per test and never kept; nothing reaches the network.
+
+// allow-unwrap-in-tests covers only #[test] functions; the helpers here are test code too.
+#![allow(clippy::unwrap_used)]
+
+use std::collections::HashMap;
+use std::io::{BufRead as _, BufReader, Write as _};
+use std::net::TcpListener;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use ghost_sys::managed::{self, Host, ToolVersion};
+use ghost_sys::tools::Tool;
+use ghost_update::Fetch;
+use ghost_update::http::{Client, Sha256};
+use ghost_update::tools::list::{self, Artifact};
+use ghost_update::tools::service::{Command, Config, Event, Service};
+use ghost_update::tools::{self as t, Change, Context, ToolError, ToolsError, ToolsFolder};
+use ghost_update::{Keys, SignatureError, Transport, UpdateError, Version};
+
+const TARGET: &str = "linux-x86_64";
+
+type Files = Arc<Mutex<HashMap<String, Vec<u8>>>>;
+
+struct Server {
+    base: String,
+    files: Files,
+    hits: Arc<Mutex<u32>>,
+    /// Bytes to send instead of a path's own, keeping its declared length (a lying server).
+    lie: Arc<Mutex<HashMap<String, Vec<u8>>>>,
+}
+
+impl Server {
+    fn start() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let files: Files = Arc::default();
+        let hits: Arc<Mutex<u32>> = Arc::default();
+        let lie: Arc<Mutex<HashMap<String, Vec<u8>>>> = Arc::default();
+        let (f, h, l) = (files.clone(), hits.clone(), lie.clone());
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let (f, h, l) = (f.clone(), h.clone(), l.clone());
+                std::thread::spawn(move || serve(stream, &f, &h, &l));
+            }
+        });
+        Self { base, files, hits, lie }
+    }
+
+    fn put(&self, path: &str, bytes: impl Into<Vec<u8>>) {
+        self.files.lock().unwrap().insert(path.to_owned(), bytes.into());
+    }
+
+    fn url(&self, path: &str) -> String {
+        format!("{}{path}", self.base)
+    }
+
+    fn hits(&self) -> u32 {
+        *self.hits.lock().unwrap()
+    }
+}
+
+fn serve(stream: std::net::TcpStream, files: &Files, hits: &Mutex<u32>, lie: &Mutex<HashMap<String, Vec<u8>>>) {
+    let mut reader = BufReader::new(stream.try_clone().unwrap());
+    let mut line = String::new();
+    reader.read_line(&mut line).ok();
+    let path = line.split_whitespace().nth(1).unwrap_or("/").to_owned();
+    loop {
+        let mut header = String::new();
+        if reader.read_line(&mut header).unwrap_or(0) == 0 || header.trim().is_empty() {
+            break;
+        }
+    }
+    *hits.lock().unwrap() += 1;
+    let body = lie.lock().unwrap().get(&path).cloned().or_else(|| files.lock().unwrap().get(&path).cloned());
+    let mut out = stream;
+    let response = match body {
+        None => b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
+        Some(body) => {
+            let mut r = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).into_bytes();
+            r.extend_from_slice(&body);
+            r
+        }
+    };
+    out.write_all(&response).ok();
+}
+
+struct Pair {
+    public: String,
+    pk: minisign::PublicKey,
+    sk: minisign::SecretKey,
+}
+
+fn pair() -> Pair {
+    let kp = minisign::KeyPair::generate_unencrypted_keypair().unwrap();
+    Pair { public: kp.pk.to_base64(), pk: kp.pk, sk: kp.sk }
+}
+
+fn sign(p: &Pair, data: &[u8]) -> String {
+    minisign::sign(Some(&p.pk), &p.sk, std::io::Cursor::new(data), Some("tools.json"), None).unwrap().into_string()
+}
+
+fn v(s: &str) -> ToolVersion {
+    ToolVersion::parse(s).unwrap()
+}
+
+/// A tool's zip: its program prints `version` and exits with `code`.
+fn tool_zip(exe: &str, version: &str, code: u8) -> Vec<u8> {
+    use zip::write::SimpleFileOptions;
+    let mut out = std::io::Cursor::new(Vec::new());
+    let mut w = zip::ZipWriter::new(&mut out);
+    let o = SimpleFileOptions::default();
+    w.start_file(exe, o.unix_permissions(0o755)).unwrap();
+    w.write_all(format!("#!/bin/sh\necho {version}\nexit {code}\n").as_bytes()).unwrap();
+    w.start_file("_internal/data.txt", o.unix_permissions(0o644)).unwrap();
+    w.write_all(version.as_bytes()).unwrap();
+    w.finish().unwrap();
+    out.into_inner()
+}
+
+struct World {
+    server: Server,
+    key: Pair,
+    keys: Keys,
+    client: Client,
+    _dir: tempfile::TempDir,
+    folder: ToolsFolder,
+}
+
+fn world() -> World {
+    let (key, spare) = (pair(), pair());
+    let keys = Keys::from_text(&key.public, &spare.public).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let folder = ToolsFolder::new(dir.path().join("ghost-tv").join("tools"));
+    World { server: Server::start(), key, keys, client: Client::new(Transport::AllowLoopback, &Version::parse("0.1.0").unwrap()), _dir: dir, folder }
+}
+
+fn shipped(tool: Tool) -> Option<ToolVersion> {
+    match tool {
+        Tool::YtDlp => Some(v("2026.11.23")),
+        Tool::Streamlink => Some(v("8.6.3-1")),
+        Tool::Qjs => None,
+    }
+}
+
+/// Accepts any program: for tests that aren't about the start-up check.
+fn accept(_: &Path) -> Result<(), String> {
+    Ok(())
+}
+
+#[cfg(unix)]
+fn real_check(exe: &Path) -> Result<(), String> {
+    managed::self_check(exe, Duration::from_secs(10))
+}
+
+impl World {
+    /// Publishes a signed list naming yt-dlp `version` (`zip` its archive), and returns its JSON.
+    fn publish(&self, sequence: u64, version: &str, rollback: bool, zip: &[u8]) -> Vec<u8> {
+        let path = format!("/yt-dlp-{version}.zip");
+        self.server.put(&path, zip.to_vec());
+        let list = serde_json::json!({
+            "schema": 1, "app": "ghost-tv", "kind": "tools", "sequence": sequence, "published": "2026-12-05T00:00:00Z",
+            "tools": { "yt-dlp": { "version": version, "rollback": rollback, "targets": {
+                TARGET: { "url": self.server.url(&path), "size": zip.len(), "sha256": Sha256::of(zip), "exe": "yt-dlp_linux" }
+            } } }
+        });
+        let bytes = serde_json::to_vec_pretty(&list).unwrap();
+        self.server.put("/tools.json.minisig", sign(&self.key, &bytes));
+        self.server.put("/tools.json", bytes.clone());
+        bytes
+    }
+
+    fn check_with(&self, check: &dyn Fn(&Path) -> Result<(), String>) -> Result<Vec<t::Outcome>, ToolsError> {
+        let cx = Context { target: TARGET, shipped: &shipped, check };
+        t::check(&self.client, &self.keys, &self.server.url("/tools.json"), Transport::AllowLoopback, &self.folder, &cx, &mut |_, _, _| {})
+    }
+
+    fn check(&self) -> Result<Vec<t::Outcome>, ToolsError> {
+        self.check_with(&accept)
+    }
+
+    fn ytdlp(&self) -> Option<PathBuf> {
+        managed::pick_with(self.folder.root(), Tool::YtDlp, shipped(Tool::YtDlp).as_ref(), &Quiet)
+    }
+}
+
+struct Quiet;
+
+impl Host for Quiet {
+    fn self_check(&self, _: &Path) -> Result<(), String> {
+        Ok(())
+    }
+    fn hold(&self, _: &Path) {}
+    fn report(&self, _: String) {}
+}
+
+fn change(outcomes: &[t::Outcome]) -> &Result<Change, (ToolVersion, ToolError)> {
+    &outcomes.iter().find(|o| o.tool == Tool::YtDlp).unwrap().result
+}
+
+#[cfg(unix)]
+#[test]
+fn a_signed_list_updates_the_tool_and_it_resolves_to_the_new_version() {
+    let w = world();
+    w.publish(1, "2026.12.01", false, &tool_zip("yt-dlp_linux", "2026.12.01", 0));
+    assert_eq!(w.ytdlp(), None, "before: the shipped copy");
+    let outcomes = w.check_with(&real_check).unwrap();
+    assert_eq!(change(&outcomes), &Ok(Change::Updated { version: v("2026.12.01") }));
+    let exe = w.ytdlp().unwrap();
+    assert!(exe.ends_with("yt-dlp/2026.12.01/yt-dlp_linux"), "{}", exe.display());
+    let out = std::process::Command::new(&exe).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "2026.12.01");
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&exe), 0o700);
+        assert_eq!(mode(&exe.with_file_name("_internal").join("data.txt")), 0o600);
+    }
+    // The same list again changes nothing and downloads nothing.
+    let before = w.server.hits();
+    assert_eq!(change(&w.check().unwrap()), &Ok(Change::Nothing { in_use: Some(v("2026.12.01")) }));
+    assert_eq!(w.server.hits() - before, 2, "only the list and its signature");
+}
+
+#[test]
+fn the_list_must_be_signed_with_the_built_in_key() {
+    let w = world();
+    let bytes = w.publish(1, "2026.12.01", false, &tool_zip("yt-dlp_linux", "2026.12.01", 0));
+    let stranger = pair();
+    w.server.put("/tools.json.minisig", sign(&stranger, &bytes));
+    assert_eq!(w.check(), Err(ToolsError::Signature(SignatureError::UnknownKey)), "another key");
+    w.server.put("/tools.json.minisig", sign(&w.key, &bytes));
+    let mut tampered = bytes.clone();
+    let at = tampered.windows(10).position(|win| win == b"2026.12.01").unwrap();
+    tampered[at + 9] = b'9';
+    w.server.put("/tools.json", tampered);
+    assert_eq!(w.check(), Err(ToolsError::Signature(SignatureError::Invalid)), "changed after signing");
+    w.server.files.lock().unwrap().remove("/tools.json.minisig");
+    assert!(matches!(w.check(), Err(ToolsError::Fetch(UpdateError::Status { fetch: Fetch::ToolsListSignature, status: 404 }))), "unsigned");
+    assert_eq!(w.ytdlp(), None, "nothing changed");
+    let message = ToolsError::Signature(SignatureError::UnknownKey).to_string();
+    assert!(message.contains("tools list") && !message.contains("update feed"), "{message}");
+}
+
+#[test]
+fn an_older_list_is_refused_after_a_newer_one() {
+    let w = world();
+    let old = w.publish(5, "2026.12.01", false, &tool_zip("yt-dlp_linux", "2026.12.01", 0));
+    let old_sig = sign(&w.key, &old);
+    w.publish(6, "2026.12.05", false, &tool_zip("yt-dlp_linux", "2026.12.05", 0));
+    assert_eq!(change(&w.check().unwrap()), &Ok(Change::Updated { version: v("2026.12.05") }));
+    // Played back: validly signed, but older.
+    w.server.put("/tools.json", old);
+    w.server.put("/tools.json.minisig", old_sig);
+    assert_eq!(w.check(), Err(ToolsError::Replayed { got: 5, seen: 6 }));
+    assert!(w.ytdlp().unwrap().to_string_lossy().contains("2026.12.05"));
+}
+
+#[test]
+fn a_download_that_is_too_large_or_wrong_is_discarded() {
+    let w = world();
+    let zip = tool_zip("yt-dlp_linux", "2026.12.01", 0);
+    w.publish(1, "2026.12.01", false, &zip);
+    let mut longer = zip.clone();
+    longer.extend_from_slice(&[0; 4096]);
+    w.server.lie.lock().unwrap().insert("/yt-dlp-2026.12.01.zip".into(), longer);
+    let outcomes = w.check().unwrap();
+    assert!(matches!(change(&outcomes), Err((_, ToolError::Update(UpdateError::TooLarge { fetch: Fetch::Tool, .. })))), "{outcomes:?}");
+    let mut other = zip.clone();
+    let last = other.len() - 30;
+    other[last] ^= 0xff;
+    w.server.lie.lock().unwrap().insert("/yt-dlp-2026.12.01.zip".into(), other);
+    let outcomes = w.check().unwrap();
+    assert!(matches!(change(&outcomes), Err((_, ToolError::Update(UpdateError::Hash)))), "{outcomes:?}");
+    assert_eq!(w.ytdlp(), None, "the shipped copy still runs");
+    assert!(!w.folder.root().join("yt-dlp/2026.12.01").exists());
+    let message = change(&outcomes).as_ref().unwrap_err().1.to_string();
+    assert!(message.contains("SHA-256"), "{message}");
+}
+
+#[test]
+fn an_interrupted_download_or_unpack_leaves_the_previous_version_in_use() {
+    let w = world();
+    w.publish(1, "2026.12.01", false, &tool_zip("yt-dlp_linux", "2026.12.01", 0));
+    w.check().unwrap();
+    let previous = w.ytdlp().unwrap();
+    // The connection drops part way.
+    let zip = tool_zip("yt-dlp_linux", "2026.12.05", 0);
+    w.publish(2, "2026.12.05", false, &zip);
+    w.server.lie.lock().unwrap().insert("/yt-dlp-2026.12.05.zip".into(), zip[..zip.len() / 2].to_vec());
+    assert!(change(&w.check().unwrap()).is_err());
+    assert_eq!(w.ytdlp(), Some(previous.clone()));
+    // A crash part way through unpacking: what it left is never used, and cleared next time.
+    let half = w.folder.root().join(".tmp").join("yt-dlp-1-1");
+    std::fs::create_dir_all(half.join("_internal")).unwrap();
+    std::fs::write(half.join("yt-dlp_linux"), "half").unwrap();
+    let unmarked = w.folder.root().join("yt-dlp").join("2026.12.05");
+    std::fs::create_dir_all(&unmarked).unwrap();
+    std::fs::write(unmarked.join("yt-dlp_linux"), "half").unwrap();
+    assert_eq!(w.ytdlp(), Some(previous));
+    w.server.lie.lock().unwrap().clear();
+    assert_eq!(change(&w.check().unwrap()), &Ok(Change::Updated { version: v("2026.12.05") }));
+    assert!(!half.exists(), "the leftover is cleared");
+    assert!(w.ytdlp().unwrap().to_string_lossy().contains("2026.12.05"));
+}
+
+#[test]
+fn hostile_archives_are_refused_before_anything_runs() {
+    let w = world();
+    let mut out = std::io::Cursor::new(Vec::new());
+    let mut z = zip::ZipWriter::new(&mut out);
+    z.start_file("yt-dlp_linux", zip::write::SimpleFileOptions::default()).unwrap();
+    z.write_all(b"x").unwrap();
+    z.start_file("../../escaped", zip::write::SimpleFileOptions::default()).unwrap();
+    z.write_all(b"x").unwrap();
+    z.finish().unwrap();
+    w.publish(1, "2026.12.01", false, &out.into_inner());
+    let ran = Mutex::new(false);
+    let check = |_: &Path| {
+        *ran.lock().unwrap() = true;
+        Ok(())
+    };
+    assert!(matches!(change(&w.check_with(&check).unwrap()), Err((_, ToolError::Update(UpdateError::Archive { .. })))));
+    assert!(!*ran.lock().unwrap(), "never started");
+    assert!(!w.folder.root().parent().unwrap().join("escaped").exists());
+    assert_eq!(w.ytdlp(), None);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_version_that_fails_its_start_up_check_is_not_used_or_tried_again() {
+    let w = world();
+    w.publish(1, "2026.12.01", false, &tool_zip("yt-dlp_linux", "2026.12.01", 0));
+    w.check_with(&real_check).unwrap();
+    w.publish(2, "2026.12.05", false, &tool_zip("yt-dlp_linux", "2026.12.05", 1));
+    let outcomes = w.check_with(&real_check).unwrap();
+    assert!(matches!(change(&outcomes), Err((version, ToolError::SelfCheck(_))) if *version == v("2026.12.05")), "{outcomes:?}");
+    assert!(w.ytdlp().unwrap().to_string_lossy().contains("2026.12.01"), "the previous one");
+    assert!(!w.folder.root().join("yt-dlp/2026.12.05").exists());
+    let before = w.server.hits();
+    w.check_with(&real_check).unwrap();
+    assert_eq!(w.server.hits() - before, 2, "not downloaded again");
+    let message = format!("Couldn't update yt-dlp to 2026.12.05: {}", change(&outcomes).as_ref().unwrap_err().1);
+    assert!(message.contains("didn't start"), "{message}");
+}
+
+#[test]
+fn a_rollback_list_moves_users_back_and_a_later_list_moves_them_on() {
+    let w = world();
+    w.publish(1, "2026.12.01", false, &tool_zip("yt-dlp_linux", "2026.12.01", 0));
+    w.check().unwrap();
+    let bad = w.publish(2, "2026.12.05", false, &tool_zip("yt-dlp_linux", "2026.12.05", 0));
+    let bad_sig = sign(&w.key, &bad);
+    w.check().unwrap();
+    assert!(w.ytdlp().unwrap().to_string_lossy().contains("2026.12.05"));
+    // 2026.12.05 turns out bad: CI holds yt-dlp at 2026.12.01 with a newer list.
+    w.publish(3, "2026.12.01", true, &tool_zip("yt-dlp_linux", "2026.12.01", 0));
+    assert_eq!(change(&w.check().unwrap()), &Ok(Change::RolledBack { version: v("2026.12.01") }));
+    assert!(w.ytdlp().unwrap().to_string_lossy().contains("2026.12.01"));
+    assert_eq!(managed::read_pointer(w.folder.root(), Tool::YtDlp).previous, None, "no falling back onto the bad one");
+    // The bad list can't be played back to undo it.
+    w.server.put("/tools.json", bad);
+    w.server.put("/tools.json.minisig", bad_sig);
+    assert_eq!(w.check(), Err(ToolsError::Replayed { got: 2, seen: 3 }));
+    // Even below the shipped version, then back to the shipped one.
+    w.publish(4, "2026.11.01", true, &tool_zip("yt-dlp_linux", "2026.11.01", 0));
+    assert_eq!(change(&w.check().unwrap()), &Ok(Change::RolledBack { version: v("2026.11.01") }));
+    assert!(w.ytdlp().unwrap().to_string_lossy().contains("2026.11.01"));
+    w.publish(5, "2026.11.23", true, &tool_zip("yt-dlp_linux", "2026.11.23", 0));
+    assert_eq!(change(&w.check().unwrap()), &Ok(Change::Shipped));
+    assert_eq!(w.ytdlp(), None);
+    // The next ordinary list moves on.
+    w.publish(6, "2026.12.09", false, &tool_zip("yt-dlp_linux", "2026.12.09", 0));
+    assert_eq!(change(&w.check().unwrap()), &Ok(Change::Updated { version: v("2026.12.09") }));
+    assert!(!managed::read_pointer(w.folder.root(), Tool::YtDlp).pinned);
+}
+
+#[test]
+fn a_version_in_use_is_kept_until_released() {
+    let w = world();
+    for (seq, ver) in [(1, "2026.12.01"), (2, "2026.12.05")] {
+        w.publish(seq, ver, false, &tool_zip("yt-dlp_linux", ver, 0));
+        w.check().unwrap();
+    }
+    // A play (here or in another ghost-tv) runs 2026.12.01, now the previous version.
+    let oldest = w.folder.root().join("yt-dlp/2026.12.01");
+    let held = managed::hold_shared(&oldest).unwrap();
+    w.publish(3, "2026.12.09", false, &tool_zip("yt-dlp_linux", "2026.12.09", 0));
+    w.check().unwrap();
+    assert!(oldest.join("yt-dlp_linux").exists(), "not removed while in use");
+    drop(held);
+    w.publish(4, "2026.12.10", false, &tool_zip("yt-dlp_linux", "2026.12.10", 0));
+    w.check().unwrap();
+    assert!(!oldest.exists(), "removed once free");
+    let left: Vec<String> = std::fs::read_dir(w.folder.root().join("yt-dlp")).unwrap().flatten().filter(|e| e.path().is_dir()).map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+    let mut left = left;
+    left.sort();
+    assert_eq!(left, ["2026.12.09", "2026.12.10"], "current and previous");
+}
+
+#[test]
+fn two_ghost_tvs_updating_at_once_do_not_collide() {
+    let w = world();
+    let zip = tool_zip("yt-dlp_linux", "2026.12.01", 0);
+    let bytes = w.publish(1, "2026.12.01", false, &zip);
+    let parsed = list::parse(&bytes, Transport::AllowLoopback).unwrap();
+    let started = Arc::new(std::sync::Barrier::new(2));
+    let (folder, list_a, gate) = (w.folder.clone(), parsed.clone(), started.clone());
+    let zip_a = zip.clone();
+    let slow = std::thread::spawn(move || {
+        let cx = Context { target: TARGET, shipped: &shipped, check: &accept };
+        t::apply(&folder, &list_a, &cx, &mut |_, _: &Artifact, dest: &Path| {
+            gate.wait();
+            std::thread::sleep(Duration::from_millis(300));
+            std::fs::write(dest, &zip_a).map_err(|e| UpdateError::io("write", dest, &e))
+        })
+    });
+    started.wait();
+    let cx = Context { target: TARGET, shipped: &shipped, check: &accept };
+    let second = t::apply(&w.folder, &parsed, &cx, &mut |_, _: &Artifact, dest: &Path| std::fs::write(dest, &zip).map_err(|e| UpdateError::io("write", dest, &e)));
+    assert_eq!(second, Err(ToolsError::Busy), "the other one does the work");
+    assert_eq!(change(&slow.join().unwrap().unwrap()), &Ok(Change::Updated { version: v("2026.12.01") }));
+    assert!(w.ytdlp().is_some());
+}
+
+#[test]
+fn turned_off_it_checks_nothing_and_turned_on_it_checks() {
+    let w = world();
+    w.publish(1, "2026.12.01", false, &tool_zip("yt-dlp_linux", "2026.12.01", 0));
+    let store = ghost_update::state::Store::new(w.folder.root().parent().unwrap().join("tools-update.json"));
+    let config = Config {
+        list_url: w.server.url("/tools.json"),
+        transport: Transport::AllowLoopback,
+        keys: w.keys.clone(),
+        folder: w.folder.clone(),
+        target: TARGET.into(),
+        running: Version::parse("0.1.0").unwrap(),
+        store,
+        enabled: false,
+        first_check: Duration::ZERO,
+        interval: Duration::from_secs(3600),
+        retry: Duration::from_secs(60),
+    };
+    let service = Service::start(config, || {});
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(w.server.hits(), 0, "off: nothing is asked");
+    service.send(Command::Enabled(true));
+    let mut checked = false;
+    for _ in 0..100 {
+        std::thread::sleep(Duration::from_millis(50));
+        if service.events().iter().any(|e| matches!(e, Event::Checked { .. })) {
+            checked = true;
+            break;
+        }
+    }
+    assert!(checked, "on: it checks");
+    assert!(w.server.hits() >= 2);
+}
