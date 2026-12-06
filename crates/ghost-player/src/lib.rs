@@ -18,6 +18,6 @@ pub use engine::Playback;
 pub use live::{Dvr, LIVE_SLACK, LiveClock};
 pub use media_core::Quality;
 pub use mpv_surface::Phase;
-pub use session::{Advanced, Controls, Dock, NowPlaying, PlayerView, Start};
+pub use session::{Advanced, Controls, Dock, NowPlaying, PlayerView, Start, buffered_bar};
 pub use source::{Opened, Pipe, PlayError, Source};
 pub use stream::Stream;

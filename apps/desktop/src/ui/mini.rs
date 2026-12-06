@@ -182,16 +182,12 @@ fn picture(s: &App, video: &media_core::Video, k: &'static Kit) -> El {
     }
     let v = &s.player_view;
     let progress = v.duration.filter(|d| *d > 0.0).map(|d| (v.time_tenths as f64 / 10.0 / d).clamp(0.0, 1.0) as f32);
-    match progress {
-        Some(p) => pic.child(
-            el().key("mini-progress")
-                .pin(Some(0.0), None, Some(0.0), Some(0.0))
-                .h(3.0)
-                .fill(Color::WHITE.alpha(0.22))
-                .child(el().w_frac(p).h_full().fill(Ink::of(k).fill)),
-        ),
-        None => pic,
+    let Some(p) = progress else { return pic };
+    let mut bar = el().key("mini-progress").pin(Some(0.0), None, Some(0.0), Some(0.0)).h(3.0).fill(Color::WHITE.alpha(0.22));
+    if !v.buffered.is_empty() {
+        bar = bar.child(watch::buffered(&v.buffered, Color::WHITE.alpha(0.4)).key("mini-buffered"));
     }
+    pic.child(bar.child(el().w_frac(p).h_full().fill(Ink::of(k).fill)))
 }
 
 /// Expand and play/pause, centred over a scrim while the pointer's over the video.
