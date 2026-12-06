@@ -1,6 +1,11 @@
 //! Feeds are signed with minisign (prehashed; legacy signatures refused) by one of two built-in
 //! keys: the current one, and an offline spare so a leaked key can be rotated. Without
 //! `GHOST_TV_UPDATE_PUBKEY*` at build time a build carries placeholders and never updates.
+//!
+//! The tools list has a pair of its own ([`ToolsKeys`], `GHOST_TV_TOOLS_PUBKEY*`), a separate type
+//! so neither set can verify the other's file. Trusted keys are compile-time constants: no file,
+//! setting, environment variable or list adds or replaces one in a release build (a debug build
+//! may take a test key for a test list, `GHOST_TV_TOOLS_TEST_PUBKEY`).
 
 use std::fmt;
 
@@ -26,6 +31,28 @@ pub const SPARE: &str = match option_env!("GHOST_TV_UPDATE_PUBKEY_SPARE") {
 
 pub const BUILT_IN: bool = matches!(option_env!("GHOST_TV_UPDATE_PUBKEY"), Some(k) if !k.is_empty())
     && matches!(option_env!("GHOST_TV_UPDATE_PUBKEY_SPARE"), Some(k) if !k.is_empty());
+
+pub const TOOLS_PUBKEY_VAR: &str = "GHOST_TV_TOOLS_PUBKEY";
+pub const TOOLS_PUBKEY_SPARE_VAR: &str = "GHOST_TV_TOOLS_PUBKEY_SPARE";
+
+/// PLACEHOLDER, NOT A TOOLS LIST KEY: its secret key was never stored, so nothing verifies.
+pub const TOOLS_PLACEHOLDER: &str = "RWSwexfDBwn62HwafnmpZ1UyqIqTB5/Rml2IZeKhLLmsC5bKBFzRa8n0";
+/// PLACEHOLDER, NOT A TOOLS LIST KEY, as [`TOOLS_PLACEHOLDER`].
+pub const TOOLS_PLACEHOLDER_SPARE: &str = "RWSqm7n2c5dApraWnJw1pF4oq3IK/SD2JaKJ4FEkadwxJ2R8+pLPaYuC";
+
+pub const TOOLS_CURRENT: &str = match option_env!("GHOST_TV_TOOLS_PUBKEY") {
+    Some(key) if !key.is_empty() => key,
+    _ => TOOLS_PLACEHOLDER,
+};
+
+pub const TOOLS_SPARE: &str = match option_env!("GHOST_TV_TOOLS_PUBKEY_SPARE") {
+    Some(key) if !key.is_empty() => key,
+    _ => TOOLS_PLACEHOLDER_SPARE,
+};
+
+/// Without both, the tools updater stays off.
+pub const TOOLS_BUILT_IN: bool = matches!(option_env!("GHOST_TV_TOOLS_PUBKEY"), Some(k) if !k.is_empty())
+    && matches!(option_env!("GHOST_TV_TOOLS_PUBKEY_SPARE"), Some(k) if !k.is_empty());
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum KeyRole {
@@ -118,6 +145,26 @@ impl Keys {
     }
 }
 
+/// The tools list's keys: [`Keys`] by another type, so code that checks the list can't be handed
+/// the feed's keys, nor the other way round.
+#[derive(Clone, Debug)]
+pub struct ToolsKeys(Keys);
+
+impl ToolsKeys {
+    /// With the placeholders every signature is refused.
+    pub fn built_in() -> Result<Self, KeyError> {
+        Self::from_text(TOOLS_CURRENT, TOOLS_SPARE)
+    }
+
+    pub fn from_text(current: &str, spare: &str) -> Result<Self, KeyError> {
+        Keys::from_text(current, spare).map(Self)
+    }
+
+    pub fn verify(&self, data: &[u8], minisig: &str) -> Result<KeyRole, SignatureError> {
+        self.0.verify(data, minisig)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -177,5 +224,24 @@ mod tests {
         // Placeholders in CI, the release keys in the release workflow.
         Keys::built_in().unwrap();
         assert_eq!(BUILT_IN, CURRENT != PLACEHOLDER && SPARE != PLACEHOLDER_SPARE);
+        let tools = ToolsKeys::from_text(TOOLS_PLACEHOLDER, TOOLS_PLACEHOLDER_SPARE).unwrap();
+        assert_eq!(tools.verify(FEED, &sign(&p, FEED)), Err(SignatureError::UnknownKey));
+        ToolsKeys::built_in().unwrap();
+        assert_eq!(TOOLS_BUILT_IN, TOOLS_CURRENT != TOOLS_PLACEHOLDER && TOOLS_SPARE != TOOLS_PLACEHOLDER_SPARE);
+        let all = [PLACEHOLDER, PLACEHOLDER_SPARE, TOOLS_PLACEHOLDER, TOOLS_PLACEHOLDER_SPARE];
+        assert!(all.iter().enumerate().all(|(i, a)| all.iter().skip(i + 1).all(|b| a != b)), "four different keys");
+    }
+
+    #[test]
+    fn each_file_verifies_only_with_its_own_keys() {
+        let (update, update_spare, tools, tools_spare) = (pair(), pair(), pair(), pair());
+        let feed_keys = Keys::from_text(&update.public, &update_spare.public).unwrap();
+        let tools_keys = ToolsKeys::from_text(&tools.public, &tools_spare.public).unwrap();
+        let list = br#"{"schema":1,"kind":"tools"}"#;
+        assert_eq!(tools_keys.verify(list, &sign(&tools, list)), Ok(KeyRole::Current));
+        assert_eq!(tools_keys.verify(list, &sign(&update, list)), Err(SignatureError::UnknownKey), "a list signed with the update key");
+        assert_eq!(tools_keys.verify(list, &sign(&update_spare, list)), Err(SignatureError::UnknownKey));
+        assert_eq!(feed_keys.verify(FEED, &sign(&tools, FEED)), Err(SignatureError::UnknownKey), "a feed signed with the tools key");
+        assert_eq!(feed_keys.verify(FEED, &sign(&tools_spare, FEED)), Err(SignatureError::UnknownKey));
     }
 }

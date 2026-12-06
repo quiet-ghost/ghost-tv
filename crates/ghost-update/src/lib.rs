@@ -25,7 +25,7 @@ pub use decide::{Bucket, Decision, Method, Next, Offer, Policy};
 pub use error::{Fetch, UpdateError};
 pub use feed::{Feed, FeedError, Target, Transport};
 pub use install::{Install, Manual, Restart};
-pub use keys::{KeyError, KeyRole, Keys, SignatureError};
+pub use keys::{KeyError, KeyRole, Keys, SignatureError, ToolsKeys};
 pub use marker::Start;
 pub use service::{Command, Config, Event, Service};
 pub use status::{Notice, Status};

@@ -11,14 +11,14 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use ghost_sys::managed::{self, Host, ToolVersion};
+use ghost_sys::managed::{self, Host, Mode, ToolVersion};
 use ghost_sys::tools::Tool;
 use ghost_update::Fetch;
 use ghost_update::http::{Client, Sha256};
 use ghost_update::tools::list::{self, Artifact};
 use ghost_update::tools::service::{Command, Config, Event, Service};
-use ghost_update::tools::{self as t, Change, Context, ToolError, ToolsError, ToolsFolder};
-use ghost_update::{Keys, SignatureError, Transport, UpdateError, Version};
+use ghost_update::tools::{self as t, Attempts, Change, Context, ToolError, ToolsError, ToolsFolder};
+use ghost_update::{SignatureError, ToolsKeys, Transport, UpdateError, Version};
 
 const TARGET: &str = "linux-x86_64";
 
@@ -123,7 +123,7 @@ fn tool_zip(exe: &str, version: &str, code: u8) -> Vec<u8> {
 struct World {
     server: Server,
     key: Pair,
-    keys: Keys,
+    keys: ToolsKeys,
     client: Client,
     _dir: tempfile::TempDir,
     folder: ToolsFolder,
@@ -131,7 +131,7 @@ struct World {
 
 fn world() -> World {
     let (key, spare) = (pair(), pair());
-    let keys = Keys::from_text(&key.public, &spare.public).unwrap();
+    let keys = ToolsKeys::from_text(&key.public, &spare.public).unwrap();
     let dir = tempfile::tempdir().unwrap();
     let folder = ToolsFolder::new(dir.path().join("ghost-tv").join("tools"));
     World { server: Server::start(), key, keys, client: Client::new(Transport::AllowLoopback, &Version::parse("0.1.0").unwrap()), _dir: dir, folder }
@@ -173,8 +173,13 @@ impl World {
     }
 
     fn check_with(&self, check: &dyn Fn(&Path) -> Result<(), String>) -> Result<Vec<t::Outcome>, ToolsError> {
-        let cx = Context { target: TARGET, shipped: &shipped, check };
-        t::check(&self.client, &self.keys, &self.server.url("/tools.json"), Transport::AllowLoopback, &self.folder, &cx, &mut |_, _, _| {})
+        self.check_keeping(check, &mut Attempts::default())
+    }
+
+    /// As one running app does: what failed this run stays known between checks.
+    fn check_keeping(&self, check: &dyn Fn(&Path) -> Result<(), String>, attempts: &mut Attempts) -> Result<Vec<t::Outcome>, ToolsError> {
+        let cx = Context { target: TARGET, shipped: &shipped, check, passed: &|_| {} };
+        t::check(&self.client, &self.keys, &self.server.url("/tools.json"), Transport::AllowLoopback, &self.folder, &cx, attempts, &mut |_, _, _| {})
     }
 
     fn check(&self) -> Result<Vec<t::Outcome>, ToolsError> {
@@ -182,14 +187,17 @@ impl World {
     }
 
     fn ytdlp(&self) -> Option<PathBuf> {
-        managed::pick_with(self.folder.root(), Tool::YtDlp, shipped(Tool::YtDlp).as_ref(), &Quiet)
+        managed::pick(self.folder.root(), Tool::YtDlp, shipped(Tool::YtDlp).as_ref(), &Quiet, Mode::Check)
     }
 }
 
 struct Quiet;
 
 impl Host for Quiet {
-    fn self_check(&self, _: &Path) -> Result<(), String> {
+    fn known(&self, _: &Path) -> Option<Result<(), String>> {
+        Some(Ok(()))
+    }
+    fn check(&self, _: &Path) -> Result<(), String> {
         Ok(())
     }
     fn hold(&self, _: &Path) {}
@@ -410,16 +418,16 @@ fn two_ghost_tvs_updating_at_once_do_not_collide() {
     let (folder, list_a, gate) = (w.folder.clone(), parsed.clone(), started.clone());
     let zip_a = zip.clone();
     let slow = std::thread::spawn(move || {
-        let cx = Context { target: TARGET, shipped: &shipped, check: &accept };
-        t::apply(&folder, &list_a, &cx, &mut |_, _: &Artifact, dest: &Path| {
+        let cx = Context { target: TARGET, shipped: &shipped, check: &accept, passed: &|_| {} };
+        t::apply(&folder, &list_a, &cx, &mut Attempts::default(), &mut |_, _: &Artifact, dest: &Path| {
             gate.wait();
             std::thread::sleep(Duration::from_millis(300));
             std::fs::write(dest, &zip_a).map_err(|e| UpdateError::io("write", dest, &e))
         })
     });
     started.wait();
-    let cx = Context { target: TARGET, shipped: &shipped, check: &accept };
-    let second = t::apply(&w.folder, &parsed, &cx, &mut |_, _: &Artifact, dest: &Path| std::fs::write(dest, &zip).map_err(|e| UpdateError::io("write", dest, &e)));
+    let cx = Context { target: TARGET, shipped: &shipped, check: &accept, passed: &|_| {} };
+    let second = t::apply(&w.folder, &parsed, &cx, &mut Attempts::default(), &mut |_, _: &Artifact, dest: &Path| std::fs::write(dest, &zip).map_err(|e| UpdateError::io("write", dest, &e)));
     assert_eq!(second, Err(ToolsError::Busy), "the other one does the work");
     assert_eq!(change(&slow.join().unwrap().unwrap()), &Ok(Change::Updated { version: v("2026.12.01") }));
     assert!(w.ytdlp().is_some());
@@ -457,4 +465,106 @@ fn turned_off_it_checks_nothing_and_turned_on_it_checks() {
     }
     assert!(checked, "on: it checks");
     assert!(w.server.hits() >= 2);
+}
+#[test]
+fn a_broken_entry_is_downloaded_once_per_list() {
+    let w = world();
+    let zip = tool_zip("yt-dlp_linux", "2026.12.01", 0);
+    w.publish(1, "2026.12.01", false, &zip);
+    let mut other = zip.clone();
+    let last = other.len() - 30;
+    other[last] ^= 0xff;
+    w.server.lie.lock().unwrap().insert("/yt-dlp-2026.12.01.zip".into(), other);
+    let mut attempts = Attempts::default();
+    let before = w.server.hits();
+    for _ in 0..3 {
+        let outcomes = w.check_keeping(&accept, &mut attempts).unwrap();
+        assert!(matches!(change(&outcomes), Err((_, ToolError::Update(UpdateError::Hash)))), "{outcomes:?}");
+    }
+    assert_eq!(w.server.hits() - before, 3 * 2 + 1, "the list and its signature each time, the archive once");
+    // A new list (here the same entry, signed again) gets one more try.
+    w.publish(2, "2026.12.01", false, &zip);
+    let before = w.server.hits();
+    w.check_keeping(&accept, &mut attempts).unwrap();
+    assert_eq!(w.server.hits() - before, 3);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_rollback_to_a_version_that_failed_here_goes_to_the_shipped_copy() {
+    let w = world();
+    // 2026.12.01 doesn't start on this machine; 2026.12.05 does, and turns out bad for everyone.
+    w.publish(1, "2026.12.01", false, &tool_zip("yt-dlp_linux", "2026.12.01", 1));
+    assert!(matches!(change(&w.check_with(&real_check).unwrap()), Err((_, ToolError::SelfCheck(_)))));
+    w.publish(2, "2026.12.05", false, &tool_zip("yt-dlp_linux", "2026.12.05", 0));
+    w.check_with(&real_check).unwrap();
+    assert!(w.ytdlp().unwrap().to_string_lossy().contains("2026.12.05"));
+    // The list rolls back to 2026.12.01, which can't run here: off 2026.12.05 all the same.
+    w.publish(3, "2026.12.01", true, &tool_zip("yt-dlp_linux", "2026.12.01", 1));
+    assert_eq!(change(&w.check_with(&real_check).unwrap()), &Ok(Change::Shipped));
+    assert_eq!(w.ytdlp(), None);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_failure_belongs_to_its_archive() {
+    let w = world();
+    w.publish(1, "2026.12.05", false, &tool_zip("yt-dlp_linux", "2026.12.05", 1));
+    assert!(change(&w.check_with(&real_check).unwrap()).is_err());
+    // The same version rebuilt (another archive): tried, not skipped as failed.
+    let fixed = tool_zip("yt-dlp_linux", "2026.12.05", 0);
+    w.publish(2, "2026.12.05", false, &fixed);
+    assert_eq!(change(&w.check_with(&real_check).unwrap()), &Ok(Change::Updated { version: v("2026.12.05") }));
+}
+
+#[test]
+fn an_archive_naming_the_apps_own_files_is_refused() {
+    use zip::write::SimpleFileOptions;
+    for reserved in [".lock", ".ghost-tv-tool"] {
+        let w = world();
+        let mut out = std::io::Cursor::new(Vec::new());
+        let mut z = zip::ZipWriter::new(&mut out);
+        z.start_file("yt-dlp_linux", SimpleFileOptions::default().unix_permissions(0o755)).unwrap();
+        z.write_all(b"#!/bin/sh\nexit 0\n").unwrap();
+        z.add_symlink(reserved, "yt-dlp_linux", SimpleFileOptions::default()).unwrap();
+        z.finish().unwrap();
+        w.publish(1, "2026.12.01", false, &out.into_inner());
+        assert!(matches!(change(&w.check().unwrap()), Err((_, ToolError::Update(UpdateError::Archive { .. })))), "{reserved}");
+        assert_eq!(w.ytdlp(), None);
+    }
+}
+
+#[test]
+fn sequences_are_kept_per_epoch_and_bounded() {
+    let w = world();
+    w.publish(1_796_472_000, "2026.12.01", false, &tool_zip("yt-dlp_linux", "2026.12.01", 0));
+    w.check().unwrap();
+    let kept = std::fs::read_to_string(w.folder.root().join(format!(".sequence-{}", list::SEQUENCE_EPOCH))).unwrap();
+    assert_eq!(kept.trim(), "sequence 1796472000");
+    // Signed with milliseconds by mistake: refused, so it can't freeze this install.
+    w.publish(1_796_472_000_000, "2026.12.05", false, &tool_zip("yt-dlp_linux", "2026.12.05", 0));
+    assert!(matches!(w.check(), Err(ToolsError::List(list::ListError::Sequence(_)))));
+    assert_eq!(w.folder.sequence(), 1_796_472_000);
+}
+
+#[test]
+fn a_new_version_is_usable_by_the_next_play_without_running_anything() {
+    let w = world();
+    w.publish(1, "2026.12.01", false, &tool_zip("yt-dlp_linux", "2026.12.01", 0));
+    let passed = Mutex::new(Vec::new());
+    let cx = Context { target: TARGET, shipped: &shipped, check: &accept, passed: &|exe| passed.lock().unwrap().push(exe.to_path_buf()) };
+    t::check(&w.client, &w.keys, &w.server.url("/tools.json"), Transport::AllowLoopback, &w.folder, &cx, &mut Attempts::default(), &mut |_, _, _| {}).unwrap();
+    let exe = w.folder.root().join("yt-dlp/2026.12.01/yt-dlp_linux");
+    assert_eq!(*passed.lock().unwrap(), vec![exe.clone()], "the checked program, at its final path");
+    assert_eq!(managed::pick(w.folder.root(), Tool::YtDlp, shipped(Tool::YtDlp).as_ref(), &Quiet, Mode::Cached), Some(exe));
+}
+
+#[test]
+fn a_list_signed_with_another_key_is_refused() {
+    let w = world();
+    let bytes = w.publish(1, "2026.12.01", false, &tool_zip("yt-dlp_linux", "2026.12.01", 0));
+    // As if signed with the app update key: a key the tools keys don't hold.
+    let update = pair();
+    w.server.put("/tools.json.minisig", sign(&update, &bytes));
+    assert_eq!(w.check(), Err(ToolsError::Signature(SignatureError::UnknownKey)));
 }

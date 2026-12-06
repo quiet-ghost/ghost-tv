@@ -238,8 +238,37 @@ pub fn ytdlp_args(runtime: &JsRuntime) -> Vec<String> {
 }
 
 /// yt-dlp: `GHOST_TV_YTDLP`, then the managed and shipped copies, then PATH (`ghost_sys::tools`).
+/// Starts nothing, so the UI thread may ask.
 pub fn ytdlp() -> Option<PathBuf> {
     Tool::YtDlp.find()
+}
+
+/// [`ytdlp`], running an updated version's start-up check if it hasn't run: resolver threads only.
+fn ytdlp_checked() -> Option<PathBuf> {
+    Tool::YtDlp.find_checked()
+}
+
+/// How the resolver finds yt-dlp: `present` once at start (on the UI thread; it starts nothing),
+/// `per_request` on its own threads before each resolve, so a version the tools updater puts in
+/// place mid-run is used from the next video on.
+#[derive(Clone, Copy)]
+pub struct Lookup {
+    pub present: fn() -> Option<PathBuf>,
+    pub per_request: fn() -> Option<PathBuf>,
+}
+
+impl Lookup {
+    pub const SYSTEM: Lookup = Lookup { present: ytdlp, per_request: ytdlp_checked };
+}
+
+fn missing() -> String {
+    format!("yt-dlp isn't installed, so videos can't play. {}", Tool::YtDlp.how_to_get())
+}
+
+/// Finds yt-dlp for this request, then resolves.
+fn run_found(lookup: Lookup, args: &[String], id: &str, session: Option<&str>) -> Result<Resolved, String> {
+    let ytdlp = (lookup.per_request)().ok_or_else(missing)?;
+    run(&ytdlp, args, id, session)
 }
 
 /// yt-dlp's `visionos` player client answers in ~1.4 s with URLs YouTube accepts at once, up to
@@ -383,7 +412,9 @@ struct Queue {
 type Done = (String, Result<Resolved, String>);
 
 pub struct Resolver {
-    ytdlp: Option<PathBuf>,
+    lookup: Lookup,
+    /// yt-dlp was found at start; without it every request fails with a message saying so.
+    available: bool,
     args: Arc<Vec<String>>,
     waker: Waker,
     queue: Arc<Queue>,
@@ -403,11 +434,12 @@ pub struct Resolver {
 impl Resolver {
     /// `args` are yt-dlp's base arguments. Without yt-dlp every request fails with a message
     /// saying so.
-    pub fn new(ytdlp: Option<PathBuf>, args: Vec<String>, waker: Waker, reports: Reports) -> Self {
+    pub fn new(lookup: Lookup, args: Vec<String>, waker: Waker, reports: Reports) -> Self {
         let queue = Arc::new(Queue { jobs: Mutex::new(Vec::new()), ready: Condvar::new() });
         let (tx, done) = mpsc::channel();
         let args = Arc::new(args);
-        if let Some(ytdlp) = ytdlp.clone() {
+        let available = (lookup.present)().is_some();
+        if available {
             // Background requests resolve one at a time: it's CPU-heavy and the newest matters.
             let (queue, tx, waker, args) = (queue.clone(), tx.clone(), waker.clone(), args.clone());
             std::thread::Builder::new().name("stream-resolve".into()).spawn(move || loop {
@@ -421,7 +453,7 @@ impl Resolver {
                         jobs = queue.ready.wait(jobs).unwrap_or_else(|e| e.into_inner());
                     }
                 };
-                let result = run(&ytdlp, &args, &id, None);
+                let result = run_found(lookup, &args, &id, None);
                 if tx.send((id, result)).is_err() {
                     return;
                 }
@@ -432,7 +464,8 @@ impl Resolver {
             }).ok();
         }
         Self {
-            ytdlp,
+            lookup,
+            available,
             args,
             waker,
             queue,
@@ -457,7 +490,7 @@ impl Resolver {
         if self.paused_until.is_some_and(|t| Instant::now() < t) {
             return;
         }
-        if self.ytdlp.is_none() || self.get(video_id).is_some() || !self.asked.insert(video_id.to_owned()) {
+        if !self.available || self.get(video_id).is_some() || !self.asked.insert(video_id.to_owned()) {
             return;
         }
         let mut jobs = self.queue.jobs.lock().unwrap_or_else(|e| e.into_inner());
@@ -471,19 +504,16 @@ impl Resolver {
         if self.get(video_id).is_some() {
             return;
         }
-        let Some(ytdlp) = self.ytdlp.clone() else {
-            self.failed.insert(
-                video_id.to_owned(),
-                format!("yt-dlp isn't installed, so videos can't play. {}", Tool::YtDlp.how_to_get()),
-            );
+        if !self.available {
+            self.failed.insert(video_id.to_owned(), missing());
             return;
-        };
+        }
         self.asked.insert(video_id.to_owned());
-        let (id, args, tx, waker) = (video_id.to_owned(), self.args.clone(), self.tx.clone(), self.waker.clone());
+        let (id, args, tx, waker, lookup) = (video_id.to_owned(), self.args.clone(), self.tx.clone(), self.waker.clone(), self.lookup);
         let (session, trace) = (self.session.clone(), self.reports.trace);
         std::thread::spawn(move || {
             let done = trace("resolve a clicked video", "yt-dlp.resolve");
-            let result = run(&ytdlp, &args, &id, session.as_deref());
+            let result = run_found(lookup, &args, &id, session.as_deref());
             done.finish(result.is_ok());
             if tx.send((id, result)).is_ok() {
                 waker();
@@ -654,5 +684,60 @@ mod tests {
         let stderr = b"[youtube] abc: Downloading webpage\nERROR: [youtube] abcdefghijk: Sign in to confirm your age\n";
         assert_eq!(error_of(stderr), "Sign in to confirm your age");
         assert_eq!(error_of(b""), "yt-dlp couldn't get this video's streams.");
+    }
+
+    #[cfg(unix)]
+    static NOW_RUNNING: Mutex<Option<PathBuf>> = Mutex::new(None);
+
+    #[cfg(unix)]
+    fn current() -> Option<PathBuf> {
+        NOW_RUNNING.lock().unwrap().clone()
+    }
+
+    #[cfg(unix)]
+    /// Waits on this test's thread for the resolver's answer about `id`.
+    fn failure_of(r: &mut Resolver, id: &str) -> String {
+        for _ in 0..500 {
+            r.poll();
+            if let Some(f) = r.failure(id) {
+                return f.to_owned();
+            }
+            #[allow(clippy::disallowed_methods)]
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("no answer for {id}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[allow(clippy::disallowed_methods)]
+    fn each_request_uses_the_yt_dlp_in_place_when_it_starts() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = std::env::temp_dir().join(format!("ghost-tv-resolve-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let stub = |name: &str| {
+            let path = dir.join(name);
+            std::fs::write(&path, format!("#!/bin/sh\necho 'ERROR: [youtube] x: ran {name}' >&2\nexit 1\n")).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+            path
+        };
+        *NOW_RUNNING.lock().unwrap() = Some(stub("first"));
+        let lookup = Lookup { present: current, per_request: current };
+        let mut r = Resolver::new(lookup, Vec::new(), Arc::new(|| {}), crate::Reports::NONE);
+        r.want_now("aaaaaaaaaaa");
+        assert!(failure_of(&mut r, "aaaaaaaaaaa").contains("ran first"));
+        // The tools updater put a new version in place mid-run.
+        *NOW_RUNNING.lock().unwrap() = Some(stub("second"));
+        r.want_now("bbbbbbbbbbb");
+        assert!(failure_of(&mut r, "bbbbbbbbbbb").contains("ran second"), "the next video uses it");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn without_yt_dlp_a_request_says_so() {
+        let lookup = Lookup { present: || None, per_request: || None };
+        let mut r = Resolver::new(lookup, Vec::new(), Arc::new(|| {}), crate::Reports::NONE);
+        r.want_now("ccccccccccc");
+        assert!(r.failure("ccccccccccc").is_some_and(|f| f.contains("isn't installed")));
     }
 }
