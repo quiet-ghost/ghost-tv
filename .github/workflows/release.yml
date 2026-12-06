@@ -732,9 +732,9 @@ jobs:
     permissions:
       contents: write
       actions: write
+    # GH_TOKEN only in the steps that call gh; no install scripts (site.ts needs only effect's JS).
     env:
       VERSION: ${{ needs.plan.outputs.version }}
-      GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -743,13 +743,14 @@ jobs:
         with:
           node-version: 24
           cache: npm
-      - run: npm ci --no-audit --no-fund
+      - run: npm ci --no-audit --no-fund --ignore-scripts
       - name: minisign
         run: sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends minisign && minisign -v
       # The feed as published, checked with the key built into the app: the Linux download's URL,
       # hash and version come from it.
       - name: The published feed (stable.json), its signature verified
         env:
+          GH_TOKEN: ${{ github.token }}
           PUBKEY: ${{ vars.GHOST_TV_UPDATE_PUBKEY }}
         run: |
           mkdir -p dist
@@ -765,6 +766,7 @@ jobs:
       # People download the setup on Windows, not the update zip: it's taken from the published release.
       - name: The Windows setup, from the published release, as the build made it
         env:
+          GH_TOKEN: ${{ github.token }}
           WINDOWS: ${{ needs.windows.outputs.sums }}
         run: |
           gh release download "v$VERSION" --repo "$GITHUB_REPOSITORY" --pattern 'ghost-tv-*-windows-x86_64-setup.exe' --dir "$RUNNER_TEMP/setup"
@@ -772,6 +774,8 @@ jobs:
           cp "$RUNNER_TEMP"/setup/*.exe dist/
       # A push with the workflow's token doesn't trigger site.yml.
       - name: Commit release.json to master
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           node scripts/release/site.ts dist/stable.json apps/site/public/release.json --download "windows-x86_64=$(ls dist/ghost-tv-*-windows-x86_64-setup.exe)"
           if git diff --quiet apps/site/public/release.json; then
