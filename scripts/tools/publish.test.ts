@@ -604,8 +604,12 @@ test("an inconclusive run tells the owner once a release has waited too long", (
   assert.ok(!stalled("broken", 100, 48), "a broken run fails anyway");
   const out = join(scratch, "smoke-out.json");
   writeFileSync(out, results([row("fast:a", "fast", "inconclusive")]));
-  const cli = spawnSync(process.execPath, [join(here, "smoke-result.ts"), "--results", out, "--pending-hours", "60", "--stall-hours", "48"], { encoding: "utf8", env: { ...process.env, GITHUB_STEP_SUMMARY: "", GITHUB_OUTPUT: join(scratch, "gh-out") } });
-  assert.equal(cli.status, 1);
-  assert.match(cli.stderr, /stalled/);
+  const cli = (publishing: string) => spawnSync(process.execPath, [join(here, "smoke-result.ts"), "--results", out, "--pending-hours", "60", "--stall-hours", "48", "--publishing", publishing], { encoding: "utf8", env: { ...process.env, GITHUB_STEP_SUMMARY: "", GITHUB_OUTPUT: join(scratch, "gh-out") } });
+  const publishing = cli("true");
+  assert.equal(publishing.status, 1, "a publishing run fails");
+  assert.match(publishing.stderr, /::error::.*stalled/);
+  const dry = cli("false");
+  assert.equal(dry.status, 0, "a dry run only warns");
+  assert.match(dry.stderr, /::warning::.*stalled/);
   assert.match(readFileSync(join(scratch, "gh-out"), "utf8"), /result=inconclusive/);
 });

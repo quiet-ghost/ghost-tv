@@ -5,10 +5,11 @@
  * summary table and `result=` for the publish job, and exits 1 when broken.
  *
  * When the result is inconclusive and the newest upstream release not yet listed is older than
- * `--stall-hours`, it also exits 1: updates have stalled and the owner should know.
+ * `--stall-hours`, updates have stalled: a publishing run exits 1 so the owner hears of it; a dry
+ * run (a pull request, or publishing not turned on) only warns, since it publishes nothing anyway.
  *
  * Usage: node scripts/tools/smoke-result.ts --results <results.json> \
- *          [--pending-hours <hours>] [--stall-hours <hours>]
+ *          [--pending-hours <hours>] [--stall-hours <hours>] [--publishing true|false]
  */
 import { appendFileSync, existsSync, readFileSync, statSync } from "node:fs";
 import { parseArgs } from "node:util";
@@ -73,7 +74,8 @@ export function stalled(result: Outcome, pendingHours: number, stallHours: numbe
 }
 
 if (import.meta.main) {
-  const { values } = parseArgs({ options: { results: { type: "string" }, "pending-hours": { type: "string" }, "stall-hours": { type: "string" } } });
+  const { values } = parseArgs({ options: { results: { type: "string" }, "pending-hours": { type: "string" }, "stall-hours": { type: "string" }, publishing: { type: "string" } } });
+  const publishing = values.publishing === "true";
   const path = values.results ?? "";
   const text = existsSync(path) && statSync(path).size <= 1 << 20 ? readFileSync(path, "utf8") : null;
   const { result, rows, problem } = decide(text);
@@ -85,7 +87,9 @@ if (import.meta.main) {
   console.log(lines.join("\n"));
   if (process.env["GITHUB_STEP_SUMMARY"]) appendFileSync(process.env["GITHUB_STEP_SUMMARY"], `${lines.join("\n")}\n\n`);
   if (process.env["GITHUB_OUTPUT"]) appendFileSync(process.env["GITHUB_OUTPUT"], `result=${result}\n`);
-  if (halted) {
+  if (halted && !publishing) {
+    console.error(`::warning::yt-dlp and Streamlink updates would count as stalled (a release has waited ${pending.toFixed(0)} h and every check was inconclusive); this dry run doesn't fail for it.`);
+  } else if (halted) {
     console.error(`::error::yt-dlp and Streamlink updates have stalled: a release has waited ${pending.toFixed(0)} h, and the smoke test can't reach YouTube or Twitch from the runners. Run the Tools workflow by hand with smoke: skip after checking the release, or smoke-test from elsewhere (docs/releasing.md).`);
     process.exit(1);
   }

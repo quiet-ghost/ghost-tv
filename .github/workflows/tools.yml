@@ -230,8 +230,9 @@ jobs:
         if: ${{ !cancelled() }}
         env:
           PENDING_HOURS: ${{ needs.verify.outputs.pending_hours }}
+          PUBLISHING: ${{ needs.verify.outputs.publish }}
         run: |
-          node scripts/tools/smoke-result.ts --results /tmp/ghost-tv-smoke/out/results.json \
+          node scripts/tools/smoke-result.ts --results /tmp/ghost-tv-smoke/out/results.json --publishing "$PUBLISHING" \
             --pending-hours "$PENDING_HOURS" --stall-hours "$(jq .stall_hours scripts/tools/tools.config.json)"
 
   artifact:

@@ -562,9 +562,9 @@ Tools › Run workflow), in four jobs:
    for Streamlink and nothing broken, **broken** if anything is (the job fails), else
    **inconclusive**: nothing is published and the run doesn't fail; the next run tries again.
    Results are written after each check, so a run cut short still shows what it found. **When
-   it stalls:** an inconclusive run fails with an error once the newest release not yet listed
-   has been out longer than `stall_hours` (48 by default, in `tools.config.json`), so the owner
-   hears that updates have stopped.
+   it stalls:** an inconclusive publishing run fails with an error once the newest release not
+   yet listed has been out longer than `stall_hours` (48 by default, in `tools.config.json`), so
+   the owner hears that updates have stopped; a dry run only warns.
 
    **The smoke test checks that a build works; it is not a security control.** A malicious build
    could fake a pass. The security controls are the upstream signature and digest checks, the
@@ -572,7 +572,9 @@ Tools › Run workflow), in four jobs:
 
    **YouTube blocks GitHub's runners by IP:** in the runs made while setting this up, one heavily
    watched video (`dQw4w9WgXcQ`) resolved through both clients every time and every other video
-   met the bot check or "unavailable", so a run passes on that one video. The channels are 24/7
+   met the bot check or "unavailable", so a run passes on that one video; on 2026-12-06 even that
+   one failed for both builds ("Requested format is not available"), an inconclusive run, since
+   the baseline failed the same way. The channels are 24/7
    ones, an organisation's first (RiffTrax), tried in order. A run by hand with **smoke: skip**
    publishes without the smoke test, for when the services refuse the runners for days; never
    when a tool is broken.
