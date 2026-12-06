@@ -124,7 +124,8 @@ What works today, in detail.
   yt-dlp and Streamlink automatically" (on by default, separate from "Check for updates") checks
   ghost-tv's signed tools list 20 s after start-up and once a day (sooner after a failure,
   backing off from 15 minutes). A newer tested version is downloaded, checked (signature, size,
-  SHA-256, a `--version` start-up check) and unpacked into `tools/<tool>/<version>/` in the data
+  SHA-256, a `--version` start-up check) and unpacked into `tools/<tool>/<version>_<id>/` (`<id>`: the first 12 hex digits of the archive's
+  SHA-256) in the data
   folder (`~/.local/share/ghost-tv/tools/`, `%LOCALAPPDATA%\ghost-tv\tools\`); the next video or
   stream uses it, never one already playing (each looks yt-dlp or Streamlink up when it starts).
   The previous version and the one ghost-tv ships stay as fallbacks. Start-up checks never run on

@@ -4,10 +4,12 @@
 //! files the updater writes.
 //!
 //! ```text
-//! tools/<tool>/<version>/                the unpacked version, renamed into place whole
-//! tools/<tool>/<version>/.ghost-tv-tool  MARKER: tool, version, program, archive SHA-256
-//! tools/<tool>/<version>/.lock           held shared by every ghost-tv that runs this version
-//! tools/<tool>/current                   POINTER: the version to run, and the one before it
+//! tools/<tool>/<version>_<id>/           the unpacked copy (<id>: the first 12 hex digits of
+//!                                        its archive's SHA-256), renamed into place whole
+//! tools/<tool>/<version>_<id>/.ghost-tv-tool  MARKER: tool, version, program, archive SHA-256
+//! tools/<tool>/<version>_<id>/.lock      held shared by every ghost-tv that runs this copy
+//! tools/<tool>/current                   POINTER: the copy to run (`<version> <id>`), and the
+//!                                        one before it
 //! tools/<tool>/failed                    `<version> <sha256> <unix seconds>`: start-up checks
 //!                                        that failed here, skipped for [`FAILED_FOR`]
 //! ```
@@ -15,6 +17,9 @@
 //! A start-up check (`--version`) runs a program, which takes seconds: only [`Mode::Check`]
 //! lookups, on background threads, run one; the UI thread's [`Mode::Cached`] lookups use the
 //! results ([`Checks`]).
+//!
+//! The archive's id in a folder's name lets a re-published archive of the same version go in
+//! beside the copy a running ghost-tv holds; versions are still compared by version only.
 //!
 //! A version is used only through the pointer and only with its marker, so a folder someone
 //! copied in, or one an interrupted unpack left, is never run. This guards against accidents and
@@ -133,23 +138,61 @@ impl Marker {
     }
 }
 
-/// Which version runs. `pinned`: the signed list rolled this tool back, so it runs even when it is
+/// One installed copy: a version, from one archive.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Slot {
+    pub version: ToolVersion,
+    /// The first 12 hex digits of the archive's SHA-256.
+    pub id: String,
+}
+
+impl Slot {
+    pub fn new(version: &ToolVersion, sha256: &str) -> Self {
+        Self { version: version.clone(), id: sha256.get(..12).unwrap_or(sha256).to_ascii_lowercase() }
+    }
+
+    /// Its folder's name, `<version>_<id>`.
+    pub fn dir_name(&self) -> String {
+        format!("{}_{}", self.version, self.id)
+    }
+
+    /// The copy a folder named `<version>_<id>` holds.
+    pub fn from_dir_name(name: &str) -> Option<Self> {
+        let (version, id) = name.rsplit_once('_')?;
+        Self::parse(version, id)
+    }
+
+    fn parse(version: &str, id: &str) -> Option<Self> {
+        let valid = id.len() == 12 && id.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+        if !valid {
+            return None;
+        }
+        Some(Self { version: ToolVersion::parse(version)?, id: id.to_owned() })
+    }
+
+    /// Whether `sha256` is this copy's archive.
+    pub fn is(&self, sha256: &str) -> bool {
+        sha256.to_ascii_lowercase().starts_with(&self.id)
+    }
+}
+
+/// Which copy runs. `pinned`: the signed list rolled this tool back, so it runs even when it is
 /// older than the copy ghost-tv ships.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Pointer {
-    pub current: Option<ToolVersion>,
-    pub previous: Option<ToolVersion>,
+    pub current: Option<Slot>,
+    pub previous: Option<Slot>,
     pub pinned: bool,
 }
 
 impl Pointer {
     pub fn encode(&self) -> String {
         let mut out = String::new();
-        if let Some(v) = &self.current {
-            out.push_str(&format!("current {v}\n"));
+        if let Some(s) = &self.current {
+            out.push_str(&format!("current {} {}\n", s.version, s.id));
         }
-        if let Some(v) = &self.previous {
-            out.push_str(&format!("previous {v}\n"));
+        if let Some(s) = &self.previous {
+            out.push_str(&format!("previous {} {}\n", s.version, s.id));
         }
         if self.pinned {
             out.push_str("pinned\n");
@@ -161,10 +204,11 @@ impl Pointer {
     pub fn decode(text: &str) -> Self {
         let mut p = Pointer::default();
         for line in text.lines() {
-            match line.split_once(' ') {
-                Some(("current", v)) => p.current = ToolVersion::parse(v),
-                Some(("previous", v)) => p.previous = ToolVersion::parse(v),
-                None if line == "pinned" => p.pinned = true,
+            let words: Vec<&str> = line.split(' ').collect();
+            match words.as_slice() {
+                ["current", v, id] => p.current = Slot::parse(v, id),
+                ["previous", v, id] => p.previous = Slot::parse(v, id),
+                ["pinned"] => p.pinned = true,
                 _ => {}
             }
         }
@@ -176,8 +220,8 @@ pub fn tool_dir(root: &Path, tool: Tool) -> PathBuf {
     root.join(tool.name())
 }
 
-pub fn version_dir(root: &Path, tool: Tool, version: &ToolVersion) -> PathBuf {
-    tool_dir(root, tool).join(version.as_str())
+pub fn slot_dir(root: &Path, tool: Tool, slot: &Slot) -> PathBuf {
+    tool_dir(root, tool).join(slot.dir_name())
 }
 
 fn read_small(path: &Path) -> io::Result<String> {
@@ -236,7 +280,8 @@ fn read_failed_at(root: &Path, tool: Tool, now: u64) -> Vec<Failure> {
             let at = words.next()?.parse().ok()?;
             Some(Failure { version, sha256, at })
         })
-        .filter(|f| now.saturating_sub(f.at) < FAILED_FOR.as_secs())
+        // One dated more than a day ahead was written under a wrong clock: it holds nothing back.
+        .filter(|f| now.saturating_sub(f.at) < FAILED_FOR.as_secs() && f.at <= now.saturating_add(24 * 3600))
         .collect()
 }
 
@@ -268,17 +313,17 @@ fn private(path: &Path) -> bool {
     }
 }
 
-/// The marker of a version the updater put in place, and its program, or why it isn't one.
-pub fn verified(root: &Path, tool: Tool, version: &ToolVersion) -> Result<(Marker, PathBuf), String> {
-    let dir = version_dir(root, tool, version);
+/// The marker of a copy the updater put in place, and its program, or why it isn't one.
+pub fn verified(root: &Path, tool: Tool, slot: &Slot) -> Result<(Marker, PathBuf), String> {
+    let dir = slot_dir(root, tool, slot);
     let marker_path = dir.join(MARKER);
     if !private(&dir) || !private(&marker_path) {
         return Err(format!("{} or its marker is missing, a link, or writable by other users", dir.display()));
     }
     let text = read_small(&marker_path).map_err(|e| format!("its marker can't be read ({e})"))?;
     let marker = Marker::decode(&text).ok_or("its marker isn't valid")?;
-    if marker.tool != tool.name() || marker.version.as_str() != version.as_str() {
-        return Err("its marker names another tool or version".into());
+    if marker.tool != tool.name() || marker.version.as_str() != slot.version.as_str() || !slot.is(&marker.sha256) {
+        return Err("its marker names another tool, version or archive".into());
     }
     let exe = dir.join(&marker.exe);
     if !exe.is_file() {
@@ -308,21 +353,21 @@ pub fn pinned(tool: Tool) -> Option<ToolVersion> {
 /// Current, then previous: the versions that may run, in order, without running anything.
 /// Each is verified, hasn't failed here for its archive, and is newer than the shipped one
 /// unless the list pinned it.
-pub fn candidates(root: &Path, tool: Tool, shipped: Option<&ToolVersion>) -> Vec<(ToolVersion, PathBuf, String)> {
+pub fn candidates(root: &Path, tool: Tool, shipped: Option<&ToolVersion>) -> Vec<(Slot, PathBuf, String)> {
     let pointer = read_pointer(root, tool);
     let failed = read_failed(root, tool);
     [pointer.current.clone(), pointer.previous.clone()]
         .into_iter()
         .flatten()
-        .filter(|v| pointer.pinned || shipped.is_none_or(|s| v > s))
-        .filter_map(|v| verified(root, tool, &v).ok().map(|(m, exe)| (v, exe, m.sha256)))
-        .filter(|(v, _, sha)| !failed.iter().any(|f| f.version.as_str() == v.as_str() && &f.sha256 == sha))
+        .filter(|s| pointer.pinned || shipped.is_none_or(|v| s.version > *v))
+        .filter_map(|s| verified(root, tool, &s).ok().map(|(m, exe)| (s, exe, m.sha256)))
+        .filter(|(s, _, sha)| !failed.iter().any(|f| f.version.as_str() == s.version.as_str() && &f.sha256 == sha))
         .collect()
 }
 
 /// The managed version that runs, as far as is known without running it (for the settings row).
 pub fn in_use(root: &Path, tool: Tool, shipped: Option<&ToolVersion>) -> Option<ToolVersion> {
-    candidates(root, tool, shipped).into_iter().next().map(|(v, _, _)| v)
+    candidates(root, tool, shipped).into_iter().next().map(|(s, _, _)| s.version)
 }
 
 /// Whether a lookup may run a start-up check itself.
@@ -350,9 +395,10 @@ pub trait Host {
 /// that fails it is recorded (so it's skipped until [`FAILED_FOR`] passes) and reported once.
 pub fn pick(root: &Path, tool: Tool, shipped: Option<&ToolVersion>, host: &dyn Host, mode: Mode) -> Option<PathBuf> {
     let name = tool.name();
-    for (version, exe, sha256) in candidates(root, tool, shipped) {
+    for (slot, exe, sha256) in candidates(root, tool, shipped) {
+        let version = &slot.version;
         // Before the check: another ghost-tv's cleanup must not remove it from under us.
-        host.hold(&version_dir(root, tool, &version));
+        host.hold(&slot_dir(root, tool, &slot));
         let verdict = match mode {
             Mode::Cached => host.known(&exe),
             Mode::Check => Some(host.check(&exe)),
@@ -361,7 +407,7 @@ pub fn pick(root: &Path, tool: Tool, shipped: Option<&ToolVersion>, host: &dyn H
             Some(Ok(())) => return Some(exe),
             None => {}
             Some(Err(why)) => {
-                if let Err(e) = add_failed(root, tool, &version, &sha256) {
+                if let Err(e) = add_failed(root, tool, version, &sha256) {
                     eprintln!("ghost-tv: couldn't note that {name} {version} failed ({e}).");
                 }
                 host.report(format!("The updated {name} {version} didn't start ({why}), so ghost-tv went back to the copy before it."));
@@ -373,6 +419,12 @@ pub fn pick(root: &Path, tool: Tool, shipped: Option<&ToolVersion>, host: &dyn H
 
 /// Runs `exe --version`: it must exit 0 within `timeout`.
 pub fn self_check(exe: &Path, timeout: Duration) -> Result<(), String> {
+    check_once(exe, timeout).map_err(|(why, _)| why)
+}
+
+/// [`self_check`]; a failure also says whether the program ran and exited non-zero (worth one
+/// retry), rather than not starting or not answering in time (not worth waiting for again).
+fn check_once(exe: &Path, timeout: Duration) -> Result<(), (String, bool)> {
     let mut command = std::process::Command::new(exe);
     command.arg("--version").stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
     if let Some(dir) = exe.parent() {
@@ -386,29 +438,36 @@ pub fn self_check(exe: &Path, timeout: Duration) -> Result<(), String> {
                 busy += 1;
                 std::thread::sleep(Duration::from_millis(25));
             }
-            started => break started.map_err(|e| format!("it can't be started: {e}"))?,
+            started => break started.map_err(|e| (format!("it can't be started: {e}"), false))?,
         }
     };
     let deadline = Instant::now() + timeout;
     loop {
         match child.try_wait() {
             Ok(Some(status)) if status.success() => return Ok(()),
-            Ok(Some(status)) => return Err(format!("`--version` {status}")),
+            Ok(Some(status)) => return Err((format!("`--version` {status}"), true)),
             Ok(None) if Instant::now() >= deadline => {
                 child.kill().ok();
                 child.wait().ok();
-                return Err(format!("`--version` didn't answer within {} s", timeout.as_secs()));
+                return Err((format!("`--version` didn't answer within {} s", timeout.as_secs()), false));
             }
             Ok(None) => std::thread::sleep(Duration::from_millis(20)),
-            Err(e) => return Err(format!("couldn't wait for `--version`: {e}")),
+            Err(e) => return Err((format!("couldn't wait for `--version`: {e}"), false)),
         }
     }
 }
 
-/// [`self_check`], tried a second time before it counts as failed: a busy machine or a virus
-/// scanner can make one start fail.
+/// [`self_check`], tried a second time after a non-zero exit before it counts as failed (a virus
+/// scanner can make one start fail); never after a timeout, which would double the wait.
 pub fn self_check_twice(exe: &Path) -> Result<(), String> {
-    self_check(exe, SELF_CHECK_TIMEOUT).or_else(|_| self_check(exe, SELF_CHECK_TIMEOUT))
+    self_check_twice_within(exe, SELF_CHECK_TIMEOUT)
+}
+
+fn self_check_twice_within(exe: &Path, timeout: Duration) -> Result<(), String> {
+    match check_once(exe, timeout) {
+        Err((_, true)) => self_check(exe, timeout),
+        other => other.map_err(|(why, _)| why),
+    }
 }
 
 /// Holds the version's lock shared, so no ghost-tv's cleanup can take it exclusively. Dropping
@@ -463,8 +522,9 @@ impl Checks {
         }
         states.push((exe.to_path_buf(), CheckState::Running));
         drop(states);
+        let mut finish = Finish { checks: self, exe, result: None };
         let result = (self.run)(exe);
-        self.record(exe, result.clone());
+        finish.result = Some(result.clone());
         result
     }
 
@@ -475,6 +535,21 @@ impl Checks {
         states.push((exe.to_path_buf(), CheckState::Done(result)));
         drop(states);
         self.finished.notify_all();
+    }
+}
+
+/// Records a check's result however it ends, so one that panics doesn't stay running with
+/// callers waiting on it.
+struct Finish<'a> {
+    checks: &'a Checks,
+    exe: &'a Path,
+    result: Option<Result<(), String>>,
+}
+
+impl Drop for Finish<'_> {
+    fn drop(&mut self) {
+        let result = self.result.take().unwrap_or_else(|| Err("the check didn't finish".into()));
+        self.checks.record(self.exe, result);
     }
 }
 
@@ -568,9 +643,14 @@ pub(crate) mod tests {
         assert_eq!(Marker::decode(&m.encode()), Some(m.clone()));
         assert_eq!(Marker::decode(&m.encode().replace("yt-dlp_linux", "../x")), None, "an exe outside the folder");
         assert_eq!(Marker::decode("ghost-tv tool 2\n"), None);
-        let p = Pointer { current: Some(v("2")), previous: Some(v("1")), pinned: true };
+        let p = Pointer { current: Some(Slot::new(&v("2"), SHA)), previous: Some(Slot::new(&v("1"), &"c".repeat(64))), pinned: true };
         assert_eq!(Pointer::decode(&p.encode()), p);
-        assert_eq!(Pointer::decode("garbage\ncurrent ../x\n"), Pointer::default());
+        assert_eq!(Pointer::decode("garbage\ncurrent ../x\ncurrent 2\ncurrent 2 BBBBBBBBBBBB\n"), Pointer::default(), "no id, or not lowercase hex");
+        let slot = Slot::new(&v("8.6.3-1"), SHA);
+        assert_eq!(slot.dir_name(), "8.6.3-1_bbbbbbbbbbbb");
+        assert_eq!(Slot::from_dir_name("8.6.3-1_bbbbbbbbbbbb"), Some(slot.clone()));
+        assert_eq!(Slot::from_dir_name("8.6.3-1"), None, "a folder without an archive id isn't a copy");
+        assert!(slot.is(SHA) && !slot.is(&"c".repeat(64)));
     }
 
     #[test]
@@ -618,8 +698,12 @@ pub(crate) mod tests {
     pub(crate) const SHA: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 
     /// An installed version, as the updater leaves it.
+    pub(crate) fn slot(version: &str) -> Slot {
+        Slot::new(&v(version), SHA)
+    }
+
     pub(crate) fn install(root: &Path, tool: Tool, version: &str, exe: &str) -> PathBuf {
-        let dir = version_dir(root, tool, &v(version));
+        let dir = slot_dir(root, tool, &slot(version));
         std::fs::create_dir_all(dir.join(exe).parent().expect("parent")).expect("mkdir");
         std::fs::write(dir.join(exe), "#!/bin/sh\n").expect("exe");
         let marker = Marker { tool: tool.name().into(), version: v(version), exe: exe.into(), sha256: SHA.into(), sequence: 1 };
@@ -635,7 +719,7 @@ pub(crate) mod tests {
 
     pub(crate) fn point(root: &Path, tool: Tool, current: Option<&str>, previous: Option<&str>, pinned: bool) {
         std::fs::create_dir_all(tool_dir(root, tool)).expect("mkdir");
-        write_pointer(root, tool, &Pointer { current: current.map(v), previous: previous.map(v), pinned }).expect("pointer");
+        write_pointer(root, tool, &Pointer { current: current.map(slot), previous: previous.map(slot), pinned }).expect("pointer");
     }
 
     #[test]
@@ -662,7 +746,7 @@ pub(crate) mod tests {
         let later = Fake::default();
         assert_eq!(pick(root, Tool::YtDlp, s, &later, Mode::Check), Some(old), "a failed version isn't tried again");
         assert!(later.reports.borrow().is_empty());
-        let none = Fake { broken: vec![new, root.join("yt-dlp/2026.11.30/yt-dlp_linux")], ..Fake::default() };
+        let none = Fake { broken: vec![new, slot_dir(root, Tool::YtDlp, &slot("2026.11.30")).join("yt-dlp_linux")], ..Fake::default() };
         assert_eq!(pick(root, Tool::YtDlp, s, &none, Mode::Check), None, "both fail: the shipped copy");
     }
 
@@ -690,6 +774,8 @@ pub(crate) mod tests {
         let at = read_failed(root, Tool::YtDlp)[0].at;
         assert!(read_failed_at(root, Tool::YtDlp, at + FAILED_FOR.as_secs()).is_empty(), "tried again after a week");
         assert_eq!(read_failed_at(root, Tool::YtDlp, at + FAILED_FOR.as_secs() - 1).len(), 1);
+        assert_eq!(read_failed_at(root, Tool::YtDlp, at - 23 * 3600).len(), 1, "a clock a little behind");
+        assert!(read_failed_at(root, Tool::YtDlp, at - 25 * 3600).is_empty(), "written more than a day ahead: a wrong clock, ignored");
     }
 
     #[test]
@@ -697,19 +783,19 @@ pub(crate) mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let root = dir.path();
         let fake = Fake::default();
-        let dropped = version_dir(root, Tool::YtDlp, &v("2027.1.1"));
+        let dropped = slot_dir(root, Tool::YtDlp, &slot("2027.1.1"));
         std::fs::create_dir_all(&dropped).expect("mkdir");
         std::fs::write(dropped.join("yt-dlp_linux"), "x").expect("exe");
         point(root, Tool::YtDlp, Some("2027.1.1"), None, false);
         assert_eq!(pick(root, Tool::YtDlp, None, &fake, Mode::Check), None, "no marker");
         install(root, Tool::YtDlp, "2027.1.2", "yt-dlp_linux");
-        let wrong = version_dir(root, Tool::YtDlp, &v("2027.1.2")).join(MARKER);
+        let wrong = slot_dir(root, Tool::YtDlp, &slot("2027.1.2")).join(MARKER);
         let text = std::fs::read_to_string(&wrong).expect("marker").replace("2027.1.2", "2027.1.3");
         std::fs::write(&wrong, text).expect("marker");
         point(root, Tool::YtDlp, Some("2027.1.2"), None, false);
         assert_eq!(pick(root, Tool::YtDlp, None, &fake, Mode::Check), None, "a marker for another version");
         install(root, Tool::YtDlp, "2027.1.4", "yt-dlp_linux");
-        std::fs::remove_file(version_dir(root, Tool::YtDlp, &v("2027.1.4")).join("yt-dlp_linux")).expect("rm");
+        std::fs::remove_file(slot_dir(root, Tool::YtDlp, &slot("2027.1.4")).join("yt-dlp_linux")).expect("rm");
         point(root, Tool::YtDlp, Some("2027.1.4"), None, false);
         assert_eq!(pick(root, Tool::YtDlp, None, &fake, Mode::Check), None, "no program");
         install(root, Tool::Streamlink, "8.7.0-1", "AppRun");
@@ -725,7 +811,7 @@ pub(crate) mod tests {
         let root = dir.path();
         install(root, Tool::YtDlp, "2027.1.1", "yt-dlp_linux");
         point(root, Tool::YtDlp, Some("2027.1.1"), None, false);
-        let folder = version_dir(root, Tool::YtDlp, &v("2027.1.1"));
+        let folder = slot_dir(root, Tool::YtDlp, &slot("2027.1.1"));
         std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o777)).expect("chmod");
         assert_eq!(pick(root, Tool::YtDlp, None, &Fake::default(), Mode::Check), None);
         std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o700)).expect("chmod");
@@ -814,5 +900,85 @@ pub(crate) mod tests {
             }
         });
         assert!(free, "free once released");
+    }
+
+    static PANICS: AtomicU32 = AtomicU32::new(0);
+
+    fn panics(_: &Path) -> Result<(), String> {
+        PANICS.fetch_add(1, AtomicOrdering::SeqCst);
+        std::thread::sleep(Duration::from_millis(100));
+        panic!("a check that panics");
+    }
+
+    #[test]
+    fn a_check_that_panics_is_recorded_as_failed_and_wakes_waiters() {
+        let checks = Arc::new(Checks::new(panics));
+        let exe = PathBuf::from("/x/panics");
+        let (a, ea) = (checks.clone(), exe.clone());
+        let first = std::thread::spawn(move || a.check(&ea));
+        std::thread::sleep(Duration::from_millis(20));
+        let (b, eb) = (checks.clone(), exe.clone());
+        let waiter = std::thread::spawn(move || b.check(&eb));
+        assert!(first.join().is_err(), "the panic reaches its caller");
+        assert_eq!(waiter.join().expect("the waiter wakes"), Err("the check didn't finish".into()));
+        assert_eq!(checks.known(&exe), Some(Err("the check didn't finish".into())));
+        assert_eq!(PANICS.load(AtomicOrdering::SeqCst), 1);
+    }
+
+    static SLOW_PICK: AtomicU32 = AtomicU32::new(0);
+
+    fn slow_pick(_: &Path) -> Result<(), String> {
+        SLOW_PICK.fetch_add(1, AtomicOrdering::SeqCst);
+        std::thread::sleep(Duration::from_millis(800));
+        Ok(())
+    }
+
+    /// [`Live`], with its own checks, for a lookup test.
+    struct Local(Arc<Checks>);
+
+    impl Host for Local {
+        fn known(&self, exe: &Path) -> Option<Result<(), String>> {
+            self.0.known(exe)
+        }
+        fn check(&self, exe: &Path) -> Result<(), String> {
+            self.0.check(exe)
+        }
+        fn hold(&self, _: &Path) {}
+        fn report(&self, _: String) {}
+    }
+
+    #[test]
+    fn a_request_during_a_slow_check_gets_the_previous_copy_at_once() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().to_path_buf();
+        let new = install(&root, Tool::YtDlp, "2026.12.01", "yt-dlp_linux");
+        let old = install(&root, Tool::YtDlp, "2026.11.30", "yt-dlp_linux");
+        point(&root, Tool::YtDlp, Some("2026.12.01"), Some("2026.11.30"), false);
+        let checks = Arc::new(Checks::new(slow_pick));
+        checks.record(&old, Ok(()));
+        let (c, r) = (checks.clone(), root.clone());
+        // The start-up thread checks the new copy (slow).
+        let startup = std::thread::spawn(move || pick(&r, Tool::YtDlp, None, &Local(c), Mode::Check));
+        std::thread::sleep(Duration::from_millis(50));
+        let started = Instant::now();
+        assert_eq!(pick(&root, Tool::YtDlp, None, &Local(checks.clone()), Mode::Cached), Some(old), "the previous copy");
+        assert!(started.elapsed() < Duration::from_millis(200), "at once, not after the check");
+        assert_eq!(startup.join().expect("startup"), Some(new.clone()));
+        assert_eq!(pick(&root, Tool::YtDlp, None, &Local(checks), Mode::Cached), Some(new), "the new copy once checked");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_timeout_is_not_retried() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let log = dir.path().join("runs");
+        let path = dir.path().join("slow");
+        std::fs::write(&path, format!("#!/bin/sh\necho run >> {}\nsleep 5\n", log.display())).expect("write");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).expect("chmod");
+        let started = Instant::now();
+        assert!(self_check_twice_within(&path, Duration::from_millis(300)).is_err());
+        assert!(started.elapsed() < Duration::from_secs(2), "one wait, not two");
+        assert_eq!(std::fs::read_to_string(&log).expect("log").lines().count(), 1);
     }
 }

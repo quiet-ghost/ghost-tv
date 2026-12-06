@@ -7,7 +7,7 @@
 use std::fs::File;
 use std::path::{Path, PathBuf};
 
-use ghost_sys::managed::{self, Marker, Pointer, ToolVersion};
+use ghost_sys::managed::{self, Marker, Pointer, Slot, ToolVersion};
 use ghost_sys::tools::Tool;
 
 use crate::error::UpdateError;
@@ -38,9 +38,11 @@ pub struct Wanted<'a> {
     pub sequence: u64,
 }
 
-/// A version in place: its program, and whether this install just ran its start-up check.
+/// A version in place: its copy, its program, and whether this install just ran its start-up
+/// check.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Installed {
+    pub slot: Slot,
     pub exe: PathBuf,
     pub checked: bool,
 }
@@ -83,10 +85,10 @@ impl ToolsFolder {
         managed::write_atomic(&path, &format!("sequence {n}\n")).map_err(|e| UpdateError::io("write", &path, &e))
     }
 
-    /// The tool's pointer, its current version cleared unless it's verified.
+    /// The tool's pointer, its current copy cleared unless it's verified.
     pub fn pointer(&self, tool: Tool) -> Pointer {
         let mut pointer = managed::read_pointer(&self.root, tool);
-        if pointer.current.as_ref().is_some_and(|v| managed::verified(&self.root, tool, v).is_err()) {
+        if pointer.current.as_ref().is_some_and(|s| managed::verified(&self.root, tool, s).is_err()) {
             pointer.current = None;
         }
         pointer
@@ -108,20 +110,25 @@ impl ToolsFolder {
         }
     }
 
-    /// Puts `version` in place unless it already is, verified, from the same archive. `fetch`
-    /// must leave the archive at the path it's given, its size and SHA-256 checked; `check` is
-    /// the start-up check, run after the last write into the folder and before it can be used.
+    /// Puts `version` from `artifact` in place, in its own folder (`<version>_<id>`, so a
+    /// re-published archive goes in beside a copy a running ghost-tv holds), unless it already is,
+    /// verified. `fetch` must leave the archive at the path it's given, its size and SHA-256
+    /// checked; `check` is the start-up check, run after the last write into the folder and
+    /// before it can be used.
     pub fn install(&self, lock: &UpdateLock, wanted: &Wanted, fetch: &mut dyn FnMut(&Artifact, &Path) -> Result<(), UpdateError>, check: &dyn Fn(&Path) -> Result<(), String>) -> Result<Installed, ToolError> {
         let Wanted { tool, version, artifact, sequence } = *wanted;
-        let dir = managed::version_dir(&self.root, tool, version);
-        if let Ok((marker, exe)) = managed::verified(&self.root, tool, version)
+        let slot = Slot::new(version, &artifact.sha256);
+        let dir = managed::slot_dir(&self.root, tool, &slot);
+        if let Ok((marker, exe)) = managed::verified(&self.root, tool, &slot)
             && marker.sha256 == artifact.sha256
             && marker.exe == artifact.exe
         {
-            return Ok(Installed { exe, checked: false });
+            return Ok(Installed { slot, exe, checked: false });
         }
+        // Only a copy of this very archive that isn't complete (an earlier crash, or edited by
+        // hand) and that a running ghost-tv still holds can be in the way.
         if dir.exists() {
-            self.remove_version(lock, tool, version).map_err(|_| ToolError::InUse)?;
+            self.remove_slot(lock, tool, &slot).map_err(|_| ToolError::InUse)?;
         }
         let tmp = self.root.join(TMP);
         make_private_dirs(&tmp)?;
@@ -141,7 +148,7 @@ impl ToolsFolder {
             check(&staged.join(&artifact.exe)).map_err(ToolError::SelfCheck)?;
             make_private_dirs(&managed::tool_dir(&self.root, tool))?;
             std::fs::rename(&staged, &dir).map_err(|e| ToolError::Update(UpdateError::io("move into place", &dir, &e)))?;
-            Ok(Installed { exe: dir.join(&artifact.exe), checked: true })
+            Ok(Installed { exe: dir.join(&artifact.exe), slot: slot.clone(), checked: true })
         })();
         if result.is_err() {
             std::fs::remove_file(&archive).ok();
@@ -150,22 +157,22 @@ impl ToolsFolder {
         result
     }
 
-    /// Versions other than the pointer's current and previous ones, when no ghost-tv holds them.
+    /// Copies other than the pointer's current and previous ones, when no ghost-tv holds them.
     pub fn clean(&self, lock: &UpdateLock, tool: Tool) {
         let pointer = managed::read_pointer(&self.root, tool);
         let Ok(entries) = std::fs::read_dir(managed::tool_dir(&self.root, tool)) else { return };
         for entry in entries.flatten() {
-            let Some(version) = entry.file_name().to_str().and_then(ToolVersion::parse) else { continue };
-            let keep = [&pointer.current, &pointer.previous].iter().any(|v| v.as_ref().is_some_and(|v| v.as_str() == version.as_str()));
+            let Some(slot) = entry.file_name().to_str().and_then(Slot::from_dir_name) else { continue };
+            let keep = [&pointer.current, &pointer.previous].iter().any(|s| s.as_ref() == Some(&slot));
             // One a running ghost-tv holds stays until it doesn't.
             if !keep && entry.file_type().is_ok_and(|t| t.is_dir()) {
-                self.remove_version(lock, tool, &version).ok();
+                self.remove_slot(lock, tool, &slot).ok();
             }
         }
     }
 
-    fn remove_version(&self, _lock: &UpdateLock, tool: Tool, version: &ToolVersion) -> Result<(), UpdateError> {
-        let dir = managed::version_dir(&self.root, tool, version);
+    fn remove_slot(&self, _lock: &UpdateLock, tool: Tool, slot: &Slot) -> Result<(), UpdateError> {
+        let dir = managed::slot_dir(&self.root, tool, slot);
         let lock_path = dir.join(managed::LOCK);
         match std::fs::OpenOptions::new().write(true).open(&lock_path) {
             Ok(file) => match file.try_lock() {
@@ -176,7 +183,7 @@ impl ToolsFolder {
             Err(e) => return Err(UpdateError::io("open", &lock_path, &e)),
         }
         // Out of the way first, so nothing finds a half-removed version.
-        let trash = self.root.join(TMP).join(format!("old-{}-{}-{}", tool.name(), version, std::process::id()));
+        let trash = self.root.join(TMP).join(format!("old-{}-{}-{}", tool.name(), slot.dir_name(), std::process::id()));
         make_private_dirs(&self.root.join(TMP))?;
         std::fs::rename(&dir, &trash).map_err(|e| UpdateError::io("remove", &dir, &e))?;
         std::fs::remove_dir_all(&trash).map_err(|e| UpdateError::io("remove", &trash, &e))

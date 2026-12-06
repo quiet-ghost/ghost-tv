@@ -243,14 +243,11 @@ pub fn ytdlp() -> Option<PathBuf> {
     Tool::YtDlp.find()
 }
 
-/// [`ytdlp`], running an updated version's start-up check if it hasn't run: resolver threads only.
-fn ytdlp_checked() -> Option<PathBuf> {
-    Tool::YtDlp.find_checked()
-}
-
-/// How the resolver finds yt-dlp: `present` once at start (on the UI thread; it starts nothing),
-/// `per_request` on its own threads before each resolve, so a version the tools updater puts in
-/// place mid-run is used from the next video on.
+/// How the resolver finds yt-dlp: `present` on the UI thread (at start, and again while it was
+/// missing, so one that turns up later is used without a restart), `per_request` on its own
+/// threads before each resolve, so a version the tools updater puts in place mid-run is used from
+/// the next video on. Neither waits for a start-up check: a version not checked yet gives way to
+/// the one before it (the app checks them on a thread of its own).
 #[derive(Clone, Copy)]
 pub struct Lookup {
     pub present: fn() -> Option<PathBuf>,
@@ -258,7 +255,7 @@ pub struct Lookup {
 }
 
 impl Lookup {
-    pub const SYSTEM: Lookup = Lookup { present: ytdlp, per_request: ytdlp_checked };
+    pub const SYSTEM: Lookup = Lookup { present: ytdlp, per_request: ytdlp };
 }
 
 fn missing() -> String {
@@ -439,7 +436,7 @@ impl Resolver {
         let (tx, done) = mpsc::channel();
         let args = Arc::new(args);
         let available = (lookup.present)().is_some();
-        if available {
+        {
             // Background requests resolve one at a time: it's CPU-heavy and the newest matters.
             let (queue, tx, waker, args) = (queue.clone(), tx.clone(), waker.clone(), args.clone());
             std::thread::Builder::new().name("stream-resolve".into()).spawn(move || loop {
@@ -480,6 +477,14 @@ impl Resolver {
         }
     }
 
+    /// Whether there's a yt-dlp to run, looked for again while there wasn't one.
+    fn is_available(&mut self) -> bool {
+        if !self.available {
+            self.available = (self.lookup.present)().is_some();
+        }
+        self.available
+    }
+
     /// The session a click may retry with after YouTube's bot check; None to stay anonymous.
     pub fn set_session(&mut self, cookie: Option<&str>) {
         self.session = cookie.map(Arc::from);
@@ -490,7 +495,7 @@ impl Resolver {
         if self.paused_until.is_some_and(|t| Instant::now() < t) {
             return;
         }
-        if !self.available || self.get(video_id).is_some() || !self.asked.insert(video_id.to_owned()) {
+        if !self.is_available() || self.get(video_id).is_some() || !self.asked.insert(video_id.to_owned()) {
             return;
         }
         let mut jobs = self.queue.jobs.lock().unwrap_or_else(|e| e.into_inner());
@@ -504,7 +509,7 @@ impl Resolver {
         if self.get(video_id).is_some() {
             return;
         }
-        if !self.available {
+        if !self.is_available() {
             self.failed.insert(video_id.to_owned(), missing());
             return;
         }
@@ -739,5 +744,32 @@ mod tests {
         let mut r = Resolver::new(lookup, Vec::new(), Arc::new(|| {}), crate::Reports::NONE);
         r.want_now("ccccccccccc");
         assert!(r.failure("ccccccccccc").is_some_and(|f| f.contains("isn't installed")));
+    }
+
+    #[cfg(unix)]
+    static LATE: Mutex<Option<PathBuf>> = Mutex::new(None);
+
+    #[cfg(unix)]
+    fn late() -> Option<PathBuf> {
+        LATE.lock().unwrap().clone()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[allow(clippy::disallowed_methods)]
+    fn a_yt_dlp_that_turns_up_later_is_used_without_a_restart() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = std::env::temp_dir().join(format!("ghost-tv-resolve-late-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut r = Resolver::new(Lookup { present: late, per_request: late }, Vec::new(), Arc::new(|| {}), crate::Reports::NONE);
+        r.want_now("ddddddddddd");
+        assert!(r.failure("ddddddddddd").is_some_and(|f| f.contains("isn't installed")), "none at start");
+        let path = dir.join("late");
+        std::fs::write(&path, "#!/bin/sh\necho 'ERROR: [youtube] x: ran late' >&2\nexit 1\n").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        *LATE.lock().unwrap() = Some(path);
+        r.want_now("eeeeeeeeeee");
+        assert!(failure_of(&mut r, "eeeeeeeeeee").contains("ran late"), "found on the next request");
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

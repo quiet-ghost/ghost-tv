@@ -7,7 +7,7 @@
 //! here isn't taken again while that failure lasts; a rollback to one goes to the shipped copy,
 //! never staying on the version it rolls back from.
 
-use ghost_sys::managed::{Pointer, ToolVersion};
+use ghost_sys::managed::{Pointer, Slot, ToolVersion};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Plan {
@@ -18,15 +18,17 @@ pub enum Plan {
     UseShipped,
 }
 
-/// `pointer.current` must be a version that is installed and verified (clear it otherwise).
-/// `failed`: this version, from the list's archive, failed its start-up check here.
-pub fn plan(version: &ToolVersion, rollback: bool, shipped: Option<&ToolVersion>, pointer: &Pointer, failed: bool) -> Plan {
+/// `pointer.current` must be a copy that is installed and verified (clear it otherwise).
+/// `sha256`: the list's archive for this version; `failed`: it failed its start-up check here.
+/// The same version from another archive (re-published) counts as new.
+pub fn plan(version: &ToolVersion, sha256: &str, rollback: bool, shipped: Option<&ToolVersion>, pointer: &Pointer, failed: bool) -> Plan {
     let current = pointer.current.as_ref();
+    let same = |c: &Slot| c.version == *version && c.is(sha256);
     if rollback {
         if failed || shipped == Some(version) {
             return if *pointer == Pointer::default() { Plan::Keep } else { Plan::UseShipped };
         }
-        if current == Some(version) && pointer.pinned {
+        if current.is_some_and(same) && pointer.pinned {
             return Plan::Keep;
         }
         return Plan::Install { version: version.clone(), pinned: true };
@@ -39,17 +41,17 @@ pub fn plan(version: &ToolVersion, rollback: bool, shipped: Option<&ToolVersion>
         return if pointer.pinned { Plan::UseShipped } else { Plan::Keep };
     }
     match current {
-        Some(c) if c == version && !pointer.pinned => Plan::Keep,
-        Some(c) if version < c && !pointer.pinned => Plan::Keep,
+        Some(c) if same(c) && !pointer.pinned => Plan::Keep,
+        Some(c) if *version < c.version && !pointer.pinned => Plan::Keep,
         _ => Plan::Install { version: version.clone(), pinned: false },
     }
 }
 
-/// The pointer once `version` is in place: the version before it stays as the fallback, except
-/// after a rollback, whose fallback is the shipped copy (not the version rolled back from).
-pub fn moved_to(pointer: &Pointer, version: &ToolVersion, pinned: bool) -> Pointer {
-    let previous = if pinned { None } else { pointer.current.clone().filter(|c| c != version).or_else(|| pointer.previous.clone().filter(|p| p != version)) };
-    Pointer { current: Some(version.clone()), previous, pinned }
+/// The pointer once `slot` is in place: the copy before it stays as the fallback, except after a
+/// rollback, whose fallback is the shipped copy (not the version rolled back from).
+pub fn moved_to(pointer: &Pointer, slot: &Slot, pinned: bool) -> Pointer {
+    let previous = if pinned { None } else { pointer.current.clone().filter(|c| c != slot).or_else(|| pointer.previous.clone().filter(|p| p != slot)) };
+    Pointer { current: Some(slot.clone()), previous, pinned }
 }
 
 #[cfg(test)]
@@ -60,8 +62,19 @@ mod tests {
         ToolVersion::parse(s).unwrap()
     }
 
+    const SHA: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+    fn slot(s: &str) -> Slot {
+        Slot::new(&v(s), SHA)
+    }
+
     fn at(current: Option<&str>, pinned: bool) -> Pointer {
-        Pointer { current: current.map(v), previous: None, pinned }
+        Pointer { current: current.map(slot), previous: None, pinned }
+    }
+
+    /// `plan` for the list's archive `SHA`.
+    fn plan(version: &ToolVersion, rollback: bool, shipped: Option<&ToolVersion>, pointer: &Pointer, failed: bool) -> Plan {
+        super::plan(version, SHA, rollback, shipped, pointer, failed)
     }
 
     fn install(s: &str, pinned: bool) -> Plan {
@@ -102,10 +115,12 @@ mod tests {
 
     #[test]
     fn the_fallback_is_the_version_before() {
-        let p = Pointer { current: Some(v("2")), previous: Some(v("1")), pinned: false };
-        assert_eq!(moved_to(&p, &v("3"), false), Pointer { current: Some(v("3")), previous: Some(v("2")), pinned: false });
-        assert_eq!(moved_to(&p, &v("2"), false), Pointer { current: Some(v("2")), previous: Some(v("1")), pinned: false }, "unchanged");
-        assert_eq!(moved_to(&p, &v("1"), true), Pointer { current: Some(v("1")), previous: None, pinned: true }, "a rollback falls back to the shipped copy");
+        let p = Pointer { current: Some(slot("2")), previous: Some(slot("1")), pinned: false };
+        assert_eq!(moved_to(&p, &slot("3"), false), Pointer { current: Some(slot("3")), previous: Some(slot("2")), pinned: false });
+        assert_eq!(moved_to(&p, &slot("2"), false), Pointer { current: Some(slot("2")), previous: Some(slot("1")), pinned: false }, "unchanged");
+        assert_eq!(moved_to(&p, &slot("1"), true), Pointer { current: Some(slot("1")), previous: None, pinned: true }, "a rollback falls back to the shipped copy");
+        let republished = Slot::new(&v("2"), &"b".repeat(64));
+        assert_eq!(moved_to(&p, &republished, false), Pointer { current: Some(republished.clone()), previous: Some(slot("2")), pinned: false }, "the same version, another archive");
     }
 
     #[test]
@@ -116,5 +131,13 @@ mod tests {
         assert_eq!(plan(&v("2026.12.01"), true, s, &bad, true), Plan::UseShipped, "never stays on the bad version");
         assert_eq!(plan(&v("2026.12.01"), true, s, &Pointer::default(), true), Plan::Keep, "already on the shipped copy");
         assert_eq!(plan(&v("2026.12.01"), true, None, &bad, true), Plan::UseShipped, "no shipped version known: still off the bad one");
+    }
+
+    #[test]
+    fn a_re_published_archive_of_the_version_in_use_is_installed() {
+        let current = at(Some("2026.12.01"), false);
+        assert_eq!(super::plan(&v("2026.12.01"), SHA, false, None, &current, false), Plan::Keep, "the same archive");
+        assert_eq!(super::plan(&v("2026.12.01"), &"b".repeat(64), false, None, &current, false), install("2026.12.01", false), "another archive of it");
+        assert_eq!(super::plan(&v("2026.12.01"), &"b".repeat(64), true, None, &at(Some("2026.12.01"), true), false), install("2026.12.01", true));
     }
 }
