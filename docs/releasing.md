@@ -477,6 +477,7 @@ uninstaller removes it only when asked.
 | `tools\yt-dlp\` | yt-dlp's onedir build (`yt-dlp_win.zip`: `yt-dlp.exe`, `_internal\`) |
 | `tools\streamlink\` | Streamlink's portable zip (`bin\streamlink.exe`, `Python\`, `pkgs\`) without its `ffmpeg\` |
 | `tools\qjs.exe` | QuickJS-NG |
+| `tools\versions.txt` | `<tool> <version>` per shipped tool (`yt-dlp`, `streamlink`, `qjs`), LF, written by `build.ts` from `scripts/windows/pins.txt`: what a tool update is compared against |
 
 The tools are where `ghost_sys::tools` looks: `tools\` beside the executable. Each download is
 pinned with its SHA-256 in `scripts/windows/pins.txt` (how to update one is at its top); yt-dlp

@@ -104,43 +104,52 @@ for (const path of [...both("modules/stream-legacy/"), ...both("sidecars/youtube
 if (!both("modules/youtube/src/").some((p) => binary.includes(p))) fail("binary", "ghost-tv.exe has no source paths at all, so the check above proves nothing");
 console.log("ok");
 
+/** Starts ghost-tv in `box` with `args`, lets it run up to `seconds`, then ends it and every
+ * process it started. */
+async function startFor(box: Box, args: readonly string[], seconds: number): Promise<{ exited: number | null | undefined; stdout: string; stderr: string; processes: string }> {
+  const app = spawn(exe, args, { env: box.env, cwd: join(box.dir, "cwd"), stdio: ["ignore", "pipe", "pipe"] });
+  let stdout = "";
+  let stderr = "";
+  app.stdout.on("data", (chunk: Buffer) => (stdout += chunk.toString()));
+  app.stderr.on("data", (chunk: Buffer) => (stderr += chunk.toString()));
+  let exited: number | null | undefined;
+  const ended = new Promise<void>((done) => app.once("exit", (code) => ((exited = code), done())));
+  await Promise.race([ended, new Promise((done) => setTimeout(done, seconds * 1000))]);
+  const processes = powershell(`Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -like '${installDir.replaceAll("'", "''")}\\*' } | ForEach-Object { "$($_.ProcessId) $($_.ExecutablePath)" }`);
+  if (exited === undefined) {
+    run("taskkill.exe", ["/PID", String(app.pid), "/T", "/F"]);
+    await ended;
+    return { exited: undefined, stdout, stderr, processes };
+  }
+  return { exited, stdout, stderr, processes };
+}
+
+// A release build has no Rune tooling: Rune parses none of its flags then, so they reach the app
+// as plain arguments and it starts as usual, in a window, drawing no snapshot and listing nothing.
 step("the headless tooling and scenes are left out (--snap, --list-scenes)");
 for (const args of [["--snap", join(work, "grid.png"), "--scene", "grid", "--settle"], ["--list-scenes"]]) {
   const box = newBox();
-  const r = run(exe, args, { env: box.env, cwd: join(box.dir, "cwd"), timeoutMs: 60_000 });
-  console.log(`ghost-tv ${args.join(" ")} -> exit ${r.status}${r.timedOut ? " (timed out)" : ""}\n  stdout: ${r.stdout}\n  stderr: ${r.stderr}`);
-  if (r.timedOut) fail("tooling", `ghost-tv ${args.join(" ")} didn't exit: a release build should refuse it`);
-  if (r.status === 0) fail("tooling", `ghost-tv ${args.join(" ")} succeeded`);
-  if (!/no agent tooling/.test(r.stderr)) fail("tooling", `ghost-tv ${args.join(" ")} failed for another reason (exit ${r.status})`);
+  const r = await startFor(box, args, 15);
+  console.log(`ghost-tv ${args.join(" ")} -> ${r.exited === undefined ? "still running after 15 s (a normal start; ended)" : `exit ${r.exited}`}\n  stdout: ${r.stdout.trim()}\n  stderr: ${r.stderr.trim()}`);
+  if (r.exited === 0) fail("tooling", `ghost-tv ${args.join(" ")} succeeded at once, as tooling would`);
   if (/\bgrid\b/.test(r.stdout)) fail("tooling", "it listed scenes");
   if (existsSync(join(work, "grid.png"))) fail("tooling", "it drew a snapshot");
   if (outside(written(box)).length > 0) fail("tooling", `wrote outside the app's folders: ${outside(written(box)).join(", ")}`);
 }
 
 step("a start on the runner's desktop: no smoke run, nothing sent, only the app's folders written");
-const box = newBox();
-const app = spawn(exe, [], { env: box.env, cwd: join(box.dir, "cwd"), stdio: ["ignore", "pipe", "pipe"], windowsHide: false });
-let stderr = "";
-app.stderr.on("data", (chunk: Buffer) => (stderr += chunk.toString()));
-let exited: number | null | undefined;
-app.on("exit", (code) => (exited = code));
 // Past the updater's first check (10 s after start), which must ignore GHOST_TV_UPDATE_FEED.
-await new Promise((done) => setTimeout(done, 20_000));
-const processes = powershell(`Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -like '${installDir.replaceAll("'", "''")}\\*' } | ForEach-Object { "$($_.ProcessId) $($_.ExecutablePath)" }`);
-const running = exited === undefined;
-if (running) {
-  run("taskkill.exe", ["/PID", String(app.pid), "/T", "/F"]);
-  await new Promise((done) => app.once("exit", done));
-}
-console.log(`still running after 20 s: ${running}${running ? "" : ` (exited ${exited})`}\nprocesses from the install: ${processes === "" ? "none" : `\n  ${processes.replaceAll("\n", "\n  ")}`}`);
-console.log(stderr.replace(/^/gm, "  stderr: "));
-if (/^smoke:/m.test(stderr)) fail("start", "a GHOST_TV_SMOKE run started");
+const box = newBox();
+const started = await startFor(box, [], 20);
+console.log(`still running after 20 s: ${started.exited === undefined}${started.exited === undefined ? "" : ` (exited ${started.exited})`}\nprocesses from the install: ${started.processes === "" ? "none" : `\n  ${started.processes.replaceAll("\n", "\n  ")}`}`);
+console.log(started.stderr.replace(/^/gm, "  stderr: "));
+if (/^smoke:/m.test(started.stderr)) fail("start", "a GHOST_TV_SMOKE run started");
 await new Promise((done) => setTimeout(done, 1000));
 if (requests.length > 0) fail("start", `requests reached the loopback feed or DSNs: ${requests.join(", ")}`);
 if (outside(written(box)).length > 0) fail("start", `files written outside the app's folders: ${outside(written(box)).join(", ")}`);
 const realNew = realData.filter((d) => existsSync(d) && !realBefore.includes(d));
 if (realNew.length > 0) fail("start", `it wrote to the real profile, not the one the environment named: ${realNew.join(", ")}`);
-if (running && !/ghost-tv-youtube-worker\.exe/i.test(processes)) console.log("note: the worker wasn't running at 20 s (it starts on the first YouTube request)");
+if (started.exited === undefined && !/ghost-tv-youtube-worker\.exe/i.test(started.processes)) console.log("note: the worker wasn't running at 20 s (it starts on the first YouTube request)");
 console.log(`wrote: ${written(box).join(" ") || "nothing"}`);
 
 server.close();

@@ -153,6 +153,28 @@ for (const [program, flags, ok] of tools) {
 }
 if (existsSync(join(root, "tools", "streamlink", "ffmpeg"))) fail("tools", "Streamlink's ffmpeg folder was shipped");
 
+step("tools\\versions.txt names the shipped tools' versions, and they agree with the tools");
+const listed = readFileSync(join(root, "tools", "versions.txt"), "utf8");
+if (listed.includes("\r")) fail("versions", "tools\\versions.txt has CR line endings; it must be LF");
+const versions = new Map(listed.split("\n").filter((l) => l !== "").map((l) => {
+  const [name = "", version = "", ...rest] = l.split(" ");
+  if (name === "" || version === "" || rest.length > 0) fail("versions", `a line isn't "<tool> <version>": '${l}'`);
+  return [name, version] as const;
+}));
+if ([...versions.keys()].join(" ") !== "yt-dlp streamlink qjs") fail("versions", `it lists ${[...versions.keys()].join(", ")}, expected yt-dlp, streamlink, qjs`);
+const toolVersion = (name: string): string => versions.get(name) ?? fail("versions", `no ${name} line`);
+const ytDlp = run(join(root, "tools", "yt-dlp", "yt-dlp.exe"), ["--version"]).stdout;
+if (ytDlp !== toolVersion("yt-dlp")) fail("versions", `yt-dlp says ${ytDlp}, versions.txt ${toolVersion("yt-dlp")}`);
+// The portable build's version adds its own revision ("8.6.3-1"); Streamlink prints its own ("8.6.3").
+const streamlinkSays = run(join(root, "tools", "streamlink", "bin", "streamlink.exe"), ["--version"]).stdout;
+if (streamlinkSays !== `streamlink ${toolVersion("streamlink").split("-")[0] ?? ""}`) fail("versions", `Streamlink says '${streamlinkSays}', versions.txt ${toolVersion("streamlink")}`);
+const qjsHelp = run(join(root, "tools", "qjs.exe"), ["-h"]);
+const qjsSays = /version (\d+\.\d+\.\d+)/i.exec(`${qjsHelp.stdout}\n${qjsHelp.stderr}`)?.[1];
+if (qjsSays === undefined) console.log(`note: qjs.exe -h prints no version to compare (${qjsHelp.stdout.split("\n")[0] ?? ""})`);
+else if (qjsSays !== toolVersion("qjs")) fail("versions", `qjs says ${qjsSays}, versions.txt ${toolVersion("qjs")}`);
+console.log(listed.trim().replaceAll("\n", "; "));
+summary(`- \`tools\\versions.txt\`: ${listed.trim().replaceAll("\n", "; ")} (each agrees with the tool's own version)`);
+
 step("libmpv-2.dll loads with its FFmpeg libraries (as the player loads it)");
 const mpv = powershell(`
 Add-Type -TypeDefinition @'

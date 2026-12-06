@@ -329,6 +329,9 @@ jobs:
           GHOST_TV_SENTRY_DSN_WORKER: ${{ vars.GHOST_TV_SENTRY_DSN_WORKER }}
           GHOST_TV_UPDATE_PUBKEY: ${{ vars.GHOST_TV_UPDATE_PUBKEY }}
           GHOST_TV_UPDATE_PUBKEY_SPARE: ${{ vars.GHOST_TV_UPDATE_PUBKEY_SPARE }}
+          # Unset, the tools list isn't checked and tools don't update; the build is otherwise the same.
+          GHOST_TV_TOOLS_PUBKEY: ${{ vars.GHOST_TV_TOOLS_PUBKEY }}
+          GHOST_TV_TOOLS_PUBKEY_SPARE: ${{ vars.GHOST_TV_TOOLS_PUBKEY_SPARE }}
         run: |
           # As the AppImage job: a release sets no channel; a build without the update keys needs one
           # (and the AppImage job stops a release run that lacks them).

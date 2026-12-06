@@ -53,6 +53,14 @@ export function pinPath(dir: string, p: Pin): string {
   return join(dir, `${p.name}-${p.version}.${basename(new URL(p.url).pathname)}`);
 }
 
+/** The tools the install ships, as `tools\\versions.txt` lists them. */
+export const SHIPPED_TOOLS = ["yt-dlp", "streamlink", "qjs"] as const;
+
+/** `tools\\versions.txt`: one `<tool> <version>` line per shipped tool, from the pins, LF endings. */
+export function toolVersions(pins: readonly Pin[]): string {
+  return SHIPPED_TOOLS.map((name) => `${name} ${pin(pins, name).version}\n`).join("");
+}
+
 const sha256 = (bytes: Uint8Array): string => createHash("sha256").update(bytes).digest("hex");
 
 /** Downloads `p` into `dir` unless it's there; returns its path. Throws on a wrong digest. */

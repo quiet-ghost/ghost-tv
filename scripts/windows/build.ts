@@ -7,7 +7,8 @@
  * Needs the toolchain rust-toolchain.toml pins, Visual Studio's C++ tools (the MSVC linker and the
  * Visual C++ runtime), Node and npm, Bun at the version sidecars/package.json pins, and
  * cargo-about 0.9.3. Builds in GHOST_TV_CHANNEL, GHOST_TV_SENTRY_DSN_APP, GHOST_TV_SENTRY_DSN_WORKER,
- * GHOST_TV_UPDATE_PUBKEY and GHOST_TV_UPDATE_PUBKEY_SPARE when set (a release build without the
+ * GHOST_TV_UPDATE_PUBKEY, GHOST_TV_UPDATE_PUBKEY_SPARE, GHOST_TV_TOOLS_PUBKEY and
+ * GHOST_TV_TOOLS_PUBKEY_SPARE when set (a release build without the
  * update keys needs a channel to compile).
  *
  * Writes to --out (default target/windows/dist):
@@ -18,11 +19,11 @@
  */
 import { execFileSync, type ExecFileSyncOptions } from "node:child_process";
 import { createHash } from "node:crypto";
-import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { importsOf, VC_RUNTIME } from "./pe.ts";
-import { fetchPin, pin, readPins } from "./pins.ts";
+import { fetchPin, pin, readPins, toolVersions } from "./pins.ts";
 
 const root = resolve(import.meta.dirname, "../..");
 
@@ -144,6 +145,8 @@ put(join(root, "LICENSE"), "LICENSE");
 put(notices, "THIRD_PARTY_NOTICES.md");
 put(download("bun-license"), "bun/LICENSE.md");
 put(download("qjs"), "tools/qjs.exe");
+// The shipped tools' versions, from the pins, for comparing a tool update against what shipped.
+writeFileSync(join(stage, "tools", "versions.txt"), toolVersions(pins));
 put(download("qjs-license"), "licenses/quickjs-ng/LICENSE");
 mkdirSync(join(stage, "tools", "yt-dlp"), { recursive: true });
 run(tar, ["-xf", download("yt-dlp"), "-C", join(stage, "tools", "yt-dlp")]);

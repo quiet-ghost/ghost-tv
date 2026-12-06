@@ -13,6 +13,7 @@
 //! tools\yt-dlp\yt-dlp.exe         yt-dlp's onedir build (`_internal\` beside it)
 //! tools\streamlink\bin\streamlink.exe   Streamlink's portable build, without its ffmpeg\
 //! tools\qjs.exe                   QuickJS-NG
+//! tools\versions.txt              the shipped tools' versions, `<tool> <version>` lines
 //! ```
 //!
 //! The tools are where `ghost_sys::tools` looks: `tools\` beside the executable.
@@ -38,6 +39,7 @@ pub const REQUIRED: &[&str] = &[
     "tools/streamlink/bin/streamlink.exe",
     "tools/streamlink/LICENSE.txt",
     "tools/qjs.exe",
+    "tools/versions.txt",
 ];
 
 /// FFmpeg's libraries libmpv loads: one `<name>-<major>.dll` each.
