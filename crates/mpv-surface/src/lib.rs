@@ -27,6 +27,7 @@
 // Allowlisted in scripts/unsafe-allowlist.txt: libmpv, EGL, Vulkan, WGL and D3D11 FFI. Every block says why it holds.
 #![allow(unsafe_code)]
 
+mod cache;
 mod ffi;
 mod gl;
 mod readback;
@@ -41,6 +42,7 @@ mod zero_copy;
 #[cfg(windows)]
 use win::zero_copy;
 
+pub use cache::Buffered;
 use ffi::*;
 use gl::{Context, Gl, Target, cstr, from_cstr};
 use zero_copy::ZeroCopy;
@@ -99,6 +101,8 @@ pub struct Status {
     pub hwdec: String,
     pub dropped_frames: i64,
     pub decoder_dropped_frames: i64,
+    /// What of the file mpv has loaded and can play without waiting.
+    pub buffered: Buffered,
 }
 
 impl Default for Status {
@@ -112,6 +116,7 @@ impl Default for Status {
             hwdec: String::new(),
             dropped_frames: 0,
             decoder_dropped_frames: 0,
+            buffered: Buffered::default(),
         }
     }
 }
@@ -420,6 +425,9 @@ const OBSERVED: &[(&str, c_int)] = &[
     ("eof-reached", MPV_FORMAT_FLAG),
     ("dwidth", MPV_FORMAT_INT64),
     ("dheight", MPV_FORMAT_INT64),
+    // Observed, not polled: mpv sends it at most four times a second while the cache fills or
+    // playback moves, and not at all while both rest.
+    ("demuxer-cache-state", MPV_FORMAT_NODE),
 ];
 
 fn event_loop(shared: &Shared) {
@@ -431,7 +439,10 @@ fn event_loop(shared: &Shared) {
             let mut st = lock(&shared.status);
             match ev.event_id {
                 MPV_EVENT_SHUTDOWN => return,
-                MPV_EVENT_START_FILE => st.phase = Phase::Loading,
+                MPV_EVENT_START_FILE => {
+                    st.phase = Phase::Loading;
+                    st.buffered = Buffered::default();
+                }
                 MPV_EVENT_FILE_LOADED | MPV_EVENT_PLAYBACK_RESTART => {
                     if matches!(st.phase, Phase::Loading | Phase::Buffering) {
                         st.phase = Phase::Playing;
@@ -483,14 +494,16 @@ fn readback_size(element: [u32; 2], video: [u32; 2]) -> [u32; 2] {
 /// Folds one property change into the status; false when the UI needn't redraw for it.
 fn apply_property(st: &mut Status, p: &mpv_event_property) -> bool {
     let name = from_cstr(p.name);
-    // SAFETY: `data` points at a value of `format`, or is null for MPV_FORMAT_NONE.
-    let (f, i, b, s) = unsafe {
+    // SAFETY: `data` points at a value of `format`, or is null for MPV_FORMAT_NONE. A node is
+    // mpv's and stays valid until the event loop's next wait, after this function returns.
+    let (f, i, b, s, n) = unsafe {
         let has = !p.data.is_null();
         (
             (has && p.format == MPV_FORMAT_DOUBLE).then(|| *(p.data as *const f64)),
             (has && p.format == MPV_FORMAT_INT64).then(|| *(p.data as *const i64)),
             (has && p.format == MPV_FORMAT_FLAG).then(|| *(p.data as *const c_int) != 0),
             (has && p.format == MPV_FORMAT_STRING).then(|| from_cstr(*(p.data as *const *const c_char))),
+            (has && p.format == MPV_FORMAT_NODE).then(|| &*(p.data as *const mpv_node)),
         )
     };
     match name.as_str() {
@@ -534,6 +547,13 @@ fn apply_property(st: &mut Status, p: &mpv_event_property) -> bool {
             if b == Some(true) {
                 st.phase = Phase::Ended;
             }
+        }
+        "demuxer-cache-state" => {
+            let buffered = n.map(cache::from_cache_state).unwrap_or_default();
+            let shown = |b: &Buffered| b.steps(st.duration, Buffered::STEPS);
+            let visible = shown(&buffered) != shown(&st.buffered);
+            st.buffered = buffered;
+            return visible;
         }
         _ => return false,
     }

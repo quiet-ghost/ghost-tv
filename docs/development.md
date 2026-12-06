@@ -46,6 +46,11 @@ What works today, in detail.
   `MPV_SURFACE_READBACK=1` forces readback; `MPV_SURFACE_READBACK=0` tries the GPU-only path even
   on Intel. Hardware decode (NVDEC/VA-API, zero-copy into GL on both) and A/V sync are mpv's. Play/pause, seek bar, mute, full screen, keyboard shortcuts. If the embedded
   renderer can't start, videos open in mpv's own window instead.
+- The seek bar shows what's loaded, as YouTube's does: a lighter fill for each range of mpv's
+  demuxer cache (`demuxer-cache-state`'s `seekable-ranges`, observed: mpv sends it at most four
+  times a second while the cache fills, never while it rests), so ranges left by seeking around
+  show apart. The mini-player's bar too; not a live stream's. A change redraws only when a range
+  end moves about a pixel (1/2048 of the length on the page, a point of the mini-player's bar).
 - Stream resolution is the app's own (`apps/desktop/src/resolve.rs`), not mpv's yt-dlp hook: yt-dlp's
   `visionos` client answers in ~1.4 s with URLs usable at once, where its default TV clients add a
   ~5 s `available_at` wait (mpv's hook ignores it and gets 403s). Default clients are the fallback.

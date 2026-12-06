@@ -1292,9 +1292,9 @@ impl App {
             duration: st.duration,
             video_height: st.video_size.map(|[_, h]| h),
             live_behind_s: self.live_behind() as i64,
+            buffered: ghost_player::buffered_bar(&st.buffered, st.duration, if page { None } else { Some(crate::ui::MINI_W) }, self.now.as_ref().is_some_and(|n| n.video.is_live())),
         };
-        let changed = next != self.player_view;
-        self.player_view = next;
+        let changed = std::mem::replace(&mut self.player_view, next) != self.player_view;
         if ended_now && self.play_next() {
             return true;
         }
