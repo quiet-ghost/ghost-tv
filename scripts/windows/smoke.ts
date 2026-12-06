@@ -193,7 +193,8 @@ try {
   console.log(`install folder: ${root}\nStart menu: ${startMenu}`);
 
   step("rights");
-  const who = run("whoami.exe", ["/groups", "/fo", "csv", "/nh"]);
+  // System32's, not Git's coreutils one earlier on PATH.
+  const who = run(join(env("SystemRoot"), "System32", "whoami.exe"), ["/groups", "/fo", "csv", "/nh"]);
   const groups = who.stdout.split(/\r?\n/);
   const label = groups.find((l) => l.includes("S-1-16-")) ?? `(no integrity label; whoami exit ${who.status}: ${who.stderr || who.stdout.slice(0, 200)})`;
   const admins = groups.find((l) => l.includes("S-1-5-32-544")) ?? "(not in Administrators)";
@@ -202,7 +203,8 @@ try {
   const probeKey = String.raw`HKLM\Software\GhostTvSmokeProbe`;
   const keyWritten = run("reg.exe", ["add", probeKey, "/f"]).status === 0;
   if (keyWritten) run("reg.exe", ["delete", probeKey, "/f"]);
-  const probeDir = join(process.env["ProgramData"] ?? String.raw`C:\ProgramData`, "ghost-tv-smoke-probe");
+  // Program Files, not ProgramData: a standard user may create folders in ProgramData.
+  const probeDir = join(env("ProgramFiles"), "ghost-tv-smoke-probe");
   let dirWritten = false;
   try {
     mkdirSync(probeDir);
@@ -212,7 +214,7 @@ try {
     dirWritten = false;
   }
   console.log(`writing ${probeKey}: ${keyWritten ? "allowed" : "refused"}; creating ${probeDir}: ${dirWritten ? "allowed" : "refused"}`);
-  if (args["standard-user"] && (keyWritten || dirWritten)) fail("rights", "this should run with a standard user's rights (as-standard-user.ts), but it could write to HKLM or ProgramData");
+  if (args["standard-user"] && (keyWritten || dirWritten)) fail("rights", "this should run with a standard user's rights (as-standard-user.ts), but it could write to HKLM or Program Files");
   if (args["standard-user"]) summary(`- Ran with a standard user's rights: writing ${probeKey} and creating ${probeDir} were refused`);
   const machineBefore = machineKeys();
   const foldersBefore = machineFolders();
