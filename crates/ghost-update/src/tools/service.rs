@@ -1,5 +1,7 @@
 //! The tools updater's worker thread: a check shortly after launch, then daily; after failures
-//! sooner, backing off to daily ([`schedule::next_check`]); nothing while the setting is off.
+//! sooner, backing off to daily ([`schedule::next_check`]); nothing while the setting is off. A
+//! pointer or list not served yet ([`ToolsError::not_yet`]) is retried the same way, and the
+//! first in a row is reported as [`Event::NotYet`], not as a failure.
 
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant, SystemTime};
@@ -10,11 +12,11 @@ use crate::feed::Transport;
 use crate::http::Client;
 use crate::keys::ToolsKeys;
 use crate::state::{self, Store};
-use crate::tools::{self, Attempts, Context, Outcome, ToolsError, ToolsFolder, schedule};
+use crate::tools::{self, Attempts, Context, Outcome, Source, ToolsError, ToolsFolder, schedule};
 use crate::version::Version;
 
 pub struct Config {
-    pub list_url: String,
+    pub source: Source,
     pub transport: Transport,
     pub keys: ToolsKeys,
     pub folder: ToolsFolder,
@@ -41,6 +43,8 @@ pub enum Event {
     Downloading { tool: Tool, done: u64, total: u64 },
     Checked { manual: bool, at: SystemTime, outcomes: Vec<Outcome> },
     CheckFailed { manual: bool, error: ToolsError },
+    /// The pointer, or the list it names, isn't served yet; checked again soon.
+    NotYet { manual: bool },
 }
 
 pub struct Service {
@@ -52,7 +56,7 @@ impl Service {
     pub fn start(config: Config, wake: impl Fn() + Send + 'static) -> Self {
         let (commands, command_rx) = mpsc::channel();
         let (event_tx, events) = mpsc::channel();
-        let spawned = std::thread::Builder::new().name("ghost-tv tools updater".into()).spawn(move || Worker { config, events: event_tx, wake: Box::new(wake), failures: 0, attempts: Attempts::default() }.run(&command_rx));
+        let spawned = std::thread::Builder::new().name("ghost-tv tools updater".into()).spawn(move || Worker { config, events: event_tx, wake: Box::new(wake), failures: 0, not_yet: false, attempts: Attempts::default() }.run(&command_rx));
         if let Err(e) = spawned {
             eprintln!("ghost-tv: the tools updater's thread didn't start ({e}); yt-dlp and Streamlink stay as they are this run.");
         }
@@ -73,6 +77,8 @@ struct Worker {
     events: Sender<Event>,
     wake: Box<dyn Fn() + Send>,
     failures: u32,
+    /// The last check found nothing served yet.
+    not_yet: bool,
     attempts: Attempts,
 }
 
@@ -135,7 +141,14 @@ impl Worker {
                 }
             }
         };
-        match tools::check(&client, &c.keys, &c.list_url, c.transport, &c.folder, &cx, &mut self.attempts, &mut progress) {
+        let result = tools::check(&client, &c.keys, &c.source, c.transport, &c.folder, &cx, &mut self.attempts, &mut progress);
+        let not_yet_before = std::mem::replace(&mut self.not_yet, matches!(&result, Err(e) if e.not_yet()));
+        match result {
+            Err(error) if error.not_yet() && !not_yet_before => {
+                self.failures = failures_after(self.failures, true);
+                eprintln!("ghost-tv: the tools list isn't served yet ({error}); checking again soon.");
+                self.emit(Event::NotYet { manual });
+            }
             Ok(outcomes) => {
                 self.failures = failures_after(self.failures, outcomes.iter().any(|o| o.result.is_err()));
                 let saved = self.config.store.update(|s| s.last_check = Some(state::now_secs()));

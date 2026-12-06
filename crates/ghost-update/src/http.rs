@@ -85,6 +85,12 @@ impl Client {
         self.fetch_signed(url, Fetch::Feed, Fetch::Signature)
     }
 
+    /// A small file read whole, cut off past `limit` bytes; no cache, so a moved pointer is seen.
+    pub fn fetch_small(&self, url: &str, what: Fetch, limit: u64) -> Result<Vec<u8>, UpdateError> {
+        let mut response = self.get(what, url, FEED_TIMEOUT, None)?;
+        Self::read_limited(what, &mut response, limit)
+    }
+
     /// A small signed file and its `.minisig` beside it (the feed, the tools list), not yet verified.
     pub fn fetch_signed(&self, url: &str, what: Fetch, signature_of: Fetch) -> Result<Signed, UpdateError> {
         let mut cache = self.cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);

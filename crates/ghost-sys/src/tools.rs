@@ -388,7 +388,7 @@ mod tests {
     #[test]
     fn a_debug_build_testing_a_list_keeps_its_tools_apart() {
         let base = if cfg!(windows) { PathBuf::from(r"C:\d").join("ghost-tv") } else { PathBuf::from("/d/ghost-tv") };
-        let env = environment(&[("GHOST_TV_TOOLS_LIST", "http://127.0.0.1:8000/tools.json".to_owned())]);
+        let env = environment(&[("GHOST_TV_TOOLS_LIST", "http://127.0.0.1:8000".to_owned())]);
         let temp = std::env::temp_dir();
         assert_eq!(managed_root_in(&env, &temp, true), Some(base.join("tools-test")));
         assert_eq!(managed_root_in(&env, &temp, false), Some(base.join("tools")), "a release build never reads tools-test");

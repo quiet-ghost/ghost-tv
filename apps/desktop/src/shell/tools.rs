@@ -33,7 +33,7 @@ impl Default for Tools {
 }
 
 pub fn gate() -> Gate {
-    crate::shell::update::decide(Run::of_process(tools_update::LIST_OVERRIDE_VAR), tools_update::LIST_URL)
+    crate::shell::update::decide(Run::of_process(tools_update::LIST_OVERRIDE_VAR), tools_update::POINTER_URL)
 }
 
 /// What the settings row shows, folded from the worker's events. No rune here, so it's tested
@@ -66,6 +66,10 @@ impl Status {
                 Vec::new()
             }
             Event::Downloading { .. } => Vec::new(),
+            Event::NotYet { manual } => {
+                self.checking = false;
+                if *manual { vec!["The yt-dlp and Streamlink list isn't available yet; ghost-tv checks again in a few minutes.".to_owned()] } else { Vec::new() }
+            }
             Event::CheckFailed { manual, error } => {
                 self.checking = false;
                 let message = format!("Couldn't check for yt-dlp and Streamlink updates: {error}. The versions you have still work; ghost-tv tries again later.");
@@ -166,7 +170,8 @@ fn setup(s: &mut Shell, waker: &rune::Waker) {
     let store = ghost_update::state::Store::new(crate::settings::folders().1.join("tools-update.json"));
     t.status.last_check = store.load().last_check();
     let config = Config {
-        list_url: feed,
+        // The gate's address is the pointer for shipped builds, a debug build's test list folder else.
+        source: if transport == Transport::AllowLoopback { tools_update::Source::test(&feed) } else { tools_update::Source::published() },
         transport,
         keys,
         folder: ToolsFolder::new(root),
@@ -315,6 +320,18 @@ mod tests {
         assert!(st.problem.as_deref().is_some_and(|p| p.contains("streamlink")));
         let asked = Event::Checked { manual: true, at: SystemTime::UNIX_EPOCH, outcomes: failed() };
         assert_eq!(st.on(&asked).len(), 1, "asked for: said again");
+    }
+
+    #[test]
+    fn a_list_not_served_yet_is_no_error() {
+        let mut st = Status::default();
+        st.on(&Event::Checking { manual: false });
+        assert!(st.on(&Event::NotYet { manual: false }).is_empty());
+        assert!(!st.checking);
+        assert_eq!(st.problem, None, "the settings row shows no problem");
+        let said = st.on(&Event::NotYet { manual: true });
+        assert!(said.len() == 1 && said[0].contains("checks again"), "{said:?}");
+        assert_eq!(st.problem, None);
     }
 
     #[test]

@@ -1,5 +1,5 @@
-//! The tools updater end to end: signed lists on a loopback server, stub tools in zips, temp
-//! folders. Keys are made per test and never kept; nothing reaches the network.
+//! The tools updater end to end: signed lists on a loopback server laid out as published (the
+//! pointer at `/latest`, each list in `/tools-<sequence>/`), stub tools in zips, temp folders. Keys are made per test and never kept; nothing reaches the network.
 
 // allow-unwrap-in-tests covers only #[test] functions; the helpers here are test code too.
 #![allow(clippy::unwrap_used)]
@@ -17,7 +17,7 @@ use ghost_update::Fetch;
 use ghost_update::http::{Client, Sha256};
 use ghost_update::tools::list::{self, Artifact};
 use ghost_update::tools::service::{Command, Config, Event, Service};
-use ghost_update::tools::{self as t, Attempts, Change, Context, ToolError, ToolsError, ToolsFolder};
+use ghost_update::tools::{self as t, Attempts, Change, Context, PointerError, Source, ToolError, ToolsError, ToolsFolder};
 use ghost_update::{SignatureError, ToolsKeys, Transport, UpdateError, Version};
 
 const TARGET: &str = "linux-x86_64";
@@ -156,8 +156,16 @@ fn real_check(exe: &Path) -> Result<(), String> {
 }
 
 impl World {
-    /// Publishes a signed list naming yt-dlp `version` (`zip` its archive), and returns its JSON.
+    /// Publishes a signed list naming yt-dlp `version` (`zip` its archive) in its own release,
+    /// moves the pointer to it, and returns its JSON.
     fn publish(&self, sequence: u64, version: &str, rollback: bool, zip: &[u8]) -> Vec<u8> {
+        let bytes = self.release(sequence, version, rollback, zip);
+        self.point(&format!("{sequence}\n"));
+        bytes
+    }
+
+    /// The release `tools-<sequence>` alone, the pointer left where it is.
+    fn release(&self, sequence: u64, version: &str, rollback: bool, zip: &[u8]) -> Vec<u8> {
         let path = format!("/yt-dlp-{version}.zip");
         self.server.put(&path, zip.to_vec());
         let list = serde_json::json!({
@@ -167,9 +175,17 @@ impl World {
             } } }
         });
         let bytes = serde_json::to_vec_pretty(&list).unwrap();
-        self.server.put("/tools.json.minisig", sign(&self.key, &bytes));
-        self.server.put("/tools.json", bytes.clone());
+        self.server.put(&format!("/tools-{sequence}/tools.json.minisig"), sign(&self.key, &bytes));
+        self.server.put(&format!("/tools-{sequence}/tools.json"), bytes.clone());
         bytes
+    }
+
+    fn point(&self, body: &str) {
+        self.server.put("/latest", body);
+    }
+
+    fn source(&self) -> Source {
+        Source::test(&self.server.base)
     }
 
     fn check_with(&self, check: &dyn Fn(&Path) -> Result<(), String>) -> Result<Vec<t::Outcome>, ToolsError> {
@@ -179,7 +195,7 @@ impl World {
     /// As one running app does: what failed this run stays known between checks.
     fn check_keeping(&self, check: &dyn Fn(&Path) -> Result<(), String>, attempts: &mut Attempts) -> Result<Vec<t::Outcome>, ToolsError> {
         let cx = Context { target: TARGET, shipped: &shipped, check, passed: &|_| {} };
-        t::check(&self.client, &self.keys, &self.server.url("/tools.json"), Transport::AllowLoopback, &self.folder, &cx, attempts, &mut |_, _, _| {})
+        t::check(&self.client, &self.keys, &self.source(), Transport::AllowLoopback, &self.folder, &cx, attempts, &mut |_, _, _| {})
     }
 
     fn check(&self) -> Result<Vec<t::Outcome>, ToolsError> {
@@ -246,7 +262,7 @@ fn a_signed_list_updates_the_tool_and_it_resolves_to_the_new_version() {
     // The same list again changes nothing and downloads nothing.
     let before = w.server.hits();
     assert_eq!(change(&w.check().unwrap()), &Ok(Change::Nothing { in_use: Some(v("2026.12.01")) }));
-    assert_eq!(w.server.hits() - before, 2, "only the list and its signature");
+    assert_eq!(w.server.hits() - before, 3, "after a restart: the pointer, the list and its signature");
 }
 
 #[test]
@@ -254,15 +270,15 @@ fn the_list_must_be_signed_with_the_built_in_key() {
     let w = world();
     let bytes = w.publish(1, "2026.12.01", false, &tool_zip("yt-dlp_linux", "2026.12.01", 0));
     let stranger = pair();
-    w.server.put("/tools.json.minisig", sign(&stranger, &bytes));
+    w.server.put("/tools-1/tools.json.minisig", sign(&stranger, &bytes));
     assert_eq!(w.check(), Err(ToolsError::Signature(SignatureError::UnknownKey)), "another key");
-    w.server.put("/tools.json.minisig", sign(&w.key, &bytes));
+    w.server.put("/tools-1/tools.json.minisig", sign(&w.key, &bytes));
     let mut tampered = bytes.clone();
     let at = tampered.windows(10).position(|win| win == b"2026.12.01").unwrap();
     tampered[at + 9] = b'9';
-    w.server.put("/tools.json", tampered);
+    w.server.put("/tools-1/tools.json", tampered);
     assert_eq!(w.check(), Err(ToolsError::Signature(SignatureError::Invalid)), "changed after signing");
-    w.server.files.lock().unwrap().remove("/tools.json.minisig");
+    w.server.files.lock().unwrap().remove("/tools-1/tools.json.minisig");
     assert!(matches!(w.check(), Err(ToolsError::Fetch(UpdateError::Status { fetch: Fetch::ToolsListSignature, status: 404 }))), "unsigned");
     assert_eq!(w.ytdlp(), None, "nothing changed");
     let message = ToolsError::Signature(SignatureError::UnknownKey).to_string();
@@ -276,11 +292,18 @@ fn an_older_list_is_refused_after_a_newer_one() {
     let old_sig = sign(&w.key, &old);
     w.publish(6, "2026.12.05", false, &tool_zip("yt-dlp_linux", "2026.12.05", 0));
     assert_eq!(change(&w.check().unwrap()), &Ok(Change::Updated { version: v("2026.12.05") }));
-    // Played back: validly signed, but older.
-    w.server.put("/tools.json", old);
-    w.server.put("/tools.json.minisig", old_sig);
+    // The pointer moved back to an older list, still validly signed in its release.
+    w.point("5\n");
+    let before = w.server.hits();
     assert_eq!(w.check(), Err(ToolsError::Replayed { got: 5, seen: 6 }));
+    assert_eq!(w.server.hits() - before, 1, "refused from the pointer alone");
+    // The pointer moved on, but that release holds the older list.
+    w.point("7\n");
+    w.server.put("/tools-7/tools.json", old);
+    w.server.put("/tools-7/tools.json.minisig", old_sig);
+    assert_eq!(w.check(), Err(ToolsError::Mismatch { pointer: 7, list: 5 }));
     assert!(w.ytdlp().unwrap().to_string_lossy().contains("2026.12.05"));
+    assert_eq!(w.folder.sequence(), 6);
 }
 
 #[test]
@@ -366,7 +389,7 @@ fn a_version_that_fails_its_start_up_check_is_not_used_or_tried_again() {
     assert!(copies(&w, "2026.12.05").is_empty());
     let before = w.server.hits();
     w.check_with(&real_check).unwrap();
-    assert_eq!(w.server.hits() - before, 2, "not downloaded again");
+    assert_eq!(w.server.hits() - before, 3, "not downloaded again: the pointer, the list and its signature");
     let message = format!("Couldn't update yt-dlp to 2026.12.05: {}", change(&outcomes).as_ref().unwrap_err().1);
     assert!(message.contains("didn't start"), "{message}");
 }
@@ -376,8 +399,7 @@ fn a_rollback_list_moves_users_back_and_a_later_list_moves_them_on() {
     let w = world();
     w.publish(1, "2026.12.01", false, &tool_zip("yt-dlp_linux", "2026.12.01", 0));
     w.check().unwrap();
-    let bad = w.publish(2, "2026.12.05", false, &tool_zip("yt-dlp_linux", "2026.12.05", 0));
-    let bad_sig = sign(&w.key, &bad);
+    w.publish(2, "2026.12.05", false, &tool_zip("yt-dlp_linux", "2026.12.05", 0));
     w.check().unwrap();
     assert!(w.ytdlp().unwrap().to_string_lossy().contains("2026.12.05"));
     // 2026.12.05 turns out bad: CI holds yt-dlp at 2026.12.01 with a newer list.
@@ -385,9 +407,8 @@ fn a_rollback_list_moves_users_back_and_a_later_list_moves_them_on() {
     assert_eq!(change(&w.check().unwrap()), &Ok(Change::RolledBack { version: v("2026.12.01") }));
     assert!(w.ytdlp().unwrap().to_string_lossy().contains("2026.12.01"));
     assert_eq!(managed::read_pointer(w.folder.root(), Tool::YtDlp).previous, None, "no falling back onto the bad one");
-    // The bad list can't be played back to undo it.
-    w.server.put("/tools.json", bad);
-    w.server.put("/tools.json.minisig", bad_sig);
+    // The bad list can't be played back to undo it, though its release is still there.
+    w.point("2\n");
     assert_eq!(w.check(), Err(ToolsError::Replayed { got: 2, seen: 3 }));
     // Even below the shipped version, then back to the shipped one.
     w.publish(4, "2026.11.01", true, &tool_zip("yt-dlp_linux", "2026.11.01", 0));
@@ -456,7 +477,7 @@ fn turned_off_it_checks_nothing_and_turned_on_it_checks() {
     w.publish(1, "2026.12.01", false, &tool_zip("yt-dlp_linux", "2026.12.01", 0));
     let store = ghost_update::state::Store::new(w.folder.root().parent().unwrap().join("tools-update.json"));
     let config = Config {
-        list_url: w.server.url("/tools.json"),
+        source: w.source(),
         transport: Transport::AllowLoopback,
         keys: w.keys.clone(),
         folder: w.folder.clone(),
@@ -498,12 +519,12 @@ fn a_broken_entry_is_downloaded_once_per_list() {
         let outcomes = w.check_keeping(&accept, &mut attempts).unwrap();
         assert!(matches!(change(&outcomes), Err((_, ToolError::Update(UpdateError::Hash)))), "{outcomes:?}");
     }
-    assert_eq!(w.server.hits() - before, 3 * 2 + 1, "the list and its signature each time, the archive once");
+    assert_eq!(w.server.hits() - before, 3 + 1 + 1 + 1, "the pointer each time; the list, its signature and the archive once");
     // A new list (here the same entry, signed again) gets one more try.
     w.publish(2, "2026.12.01", false, &zip);
     let before = w.server.hits();
     w.check_keeping(&accept, &mut attempts).unwrap();
-    assert_eq!(w.server.hits() - before, 3);
+    assert_eq!(w.server.hits() - before, 4);
 }
 
 #[cfg(unix)]
@@ -558,9 +579,9 @@ fn sequences_are_kept_per_epoch_and_bounded() {
     w.check().unwrap();
     let kept = std::fs::read_to_string(w.folder.root().join(format!(".sequence-{}", list::SEQUENCE_EPOCH))).unwrap();
     assert_eq!(kept.trim(), "sequence 1796472000");
-    // Signed with milliseconds by mistake: refused, so it can't freeze this install.
+    // Signed with milliseconds by mistake: refused at the pointer, so it can't freeze this install.
     w.publish(1_796_472_000_000, "2026.12.05", false, &tool_zip("yt-dlp_linux", "2026.12.05", 0));
-    assert!(matches!(w.check(), Err(ToolsError::List(list::ListError::Sequence(_)))));
+    assert_eq!(w.check(), Err(ToolsError::Pointer(PointerError::TooHigh)));
     assert_eq!(w.folder.sequence(), 1_796_472_000);
 }
 
@@ -570,7 +591,7 @@ fn a_new_version_is_usable_by_the_next_play_without_running_anything() {
     w.publish(1, "2026.12.01", false, &tool_zip("yt-dlp_linux", "2026.12.01", 0));
     let passed = Mutex::new(Vec::new());
     let cx = Context { target: TARGET, shipped: &shipped, check: &accept, passed: &|exe| passed.lock().unwrap().push(exe.to_path_buf()) };
-    t::check(&w.client, &w.keys, &w.server.url("/tools.json"), Transport::AllowLoopback, &w.folder, &cx, &mut Attempts::default(), &mut |_, _, _| {}).unwrap();
+    t::check(&w.client, &w.keys, &w.source(), Transport::AllowLoopback, &w.folder, &cx, &mut Attempts::default(), &mut |_, _, _| {}).unwrap();
     let exe = copy(&w, "2026.12.01").join("yt-dlp_linux");
     assert_eq!(*passed.lock().unwrap(), vec![exe.clone()], "the checked program, at its final path");
     assert_eq!(managed::pick(w.folder.root(), Tool::YtDlp, shipped(Tool::YtDlp).as_ref(), &Quiet, Mode::Cached), Some(exe));
@@ -582,7 +603,7 @@ fn a_list_signed_with_another_key_is_refused() {
     let bytes = w.publish(1, "2026.12.01", false, &tool_zip("yt-dlp_linux", "2026.12.01", 0));
     // As if signed with the app update key: a key the tools keys don't hold.
     let update = pair();
-    w.server.put("/tools.json.minisig", sign(&update, &bytes));
+    w.server.put("/tools-1/tools.json.minisig", sign(&update, &bytes));
     assert_eq!(w.check(), Err(ToolsError::Signature(SignatureError::UnknownKey)));
 }
 
@@ -616,4 +637,114 @@ fn a_re_published_archive_of_a_version_in_use_goes_in_beside_it() {
     w.publish(3, "2026.12.05", false, &tool_zip("yt-dlp_linux", "2026.12.05", 0));
     w.check().unwrap();
     assert!(!held_dir.exists(), "removed once released and no longer current or previous");
+}
+
+#[test]
+fn the_pointer_is_read_strictly() {
+    let w = world();
+    w.release(1, "2026.12.01", false, &tool_zip("yt-dlp_linux", "2026.12.01", 0));
+    for (body, error) in [
+        ("garbage\n", PointerError::NotDigits),
+        ("-1\n", PointerError::NotDigits),
+        (" 1\n", PointerError::NotDigits),
+        ("1\r\n", PointerError::NotDigits),
+        ("\u{feff}1\n", PointerError::NotDigits),
+        ("1\nmore\n", PointerError::NotDigits),
+        ("", PointerError::Empty),
+        ("0\n", PointerError::LeadingZero),
+        ("100000000001\n", PointerError::TooHigh),
+    ] {
+        w.point(body);
+        assert_eq!(w.check(), Err(ToolsError::Pointer(error)), "{body:?}");
+    }
+    w.point(&format!("{}\n", "1".repeat(64)));
+    assert!(matches!(w.check(), Err(ToolsError::Fetch(UpdateError::TooLarge { fetch: Fetch::ToolsPointer, .. }))), "read no further than a pointer can be");
+    assert_eq!(w.ytdlp(), None);
+    assert_eq!(w.folder.sequence(), 0);
+    w.point("1\n");
+    assert_eq!(change(&w.check().unwrap()), &Ok(Change::Updated { version: v("2026.12.01") }));
+}
+
+#[test]
+fn the_same_pointer_fetches_nothing_new() {
+    let w = world();
+    let zip = tool_zip("yt-dlp_linux", "2026.12.01", 0);
+    w.publish(1, "2026.12.01", false, &zip);
+    let mut attempts = Attempts::default();
+    w.check_keeping(&accept, &mut attempts).unwrap();
+    let before = w.server.hits();
+    assert_eq!(change(&w.check_keeping(&accept, &mut attempts).unwrap()), &Ok(Change::Nothing { in_use: Some(v("2026.12.01")) }));
+    assert_eq!(w.server.hits() - before, 1, "only the pointer");
+    // A stale pointer (frozen, or not yet moved): a newer release nobody points at isn't taken.
+    w.release(2, "2026.12.05", false, &tool_zip("yt-dlp_linux", "2026.12.05", 0));
+    w.check_keeping(&accept, &mut attempts).unwrap();
+    assert!(w.ytdlp().unwrap().to_string_lossy().contains("2026.12.01"));
+    w.point("2\n");
+    assert_eq!(change(&w.check_keeping(&accept, &mut attempts).unwrap()), &Ok(Change::Updated { version: v("2026.12.05") }));
+}
+
+#[test]
+fn a_failed_download_is_retried_while_the_pointer_stays() {
+    let w = world();
+    let zip = tool_zip("yt-dlp_linux", "2026.12.01", 0);
+    w.publish(1, "2026.12.01", false, &zip);
+    w.server.lie.lock().unwrap().insert("/yt-dlp-2026.12.01.zip".into(), zip[..zip.len() / 2].to_vec());
+    let mut attempts = Attempts::default();
+    assert!(change(&w.check_keeping(&accept, &mut attempts).unwrap()).is_err());
+    w.server.lie.lock().unwrap().clear();
+    // A restart forgets this run's failures; the list is fetched again and the download retried.
+    let mut restarted = Attempts::default();
+    assert_eq!(change(&w.check_keeping(&accept, &mut restarted).unwrap()), &Ok(Change::Updated { version: v("2026.12.01") }));
+}
+
+#[test]
+fn a_pointer_ahead_of_its_release_is_not_yet_an_error() {
+    let w = world();
+    w.point("3\n");
+    let error = w.check().unwrap_err();
+    assert!(matches!(error, ToolsError::Fetch(UpdateError::Status { fetch: Fetch::ToolsList, status: 404 })), "{error:?}");
+    assert!(error.not_yet(), "retried soon, not shown");
+    w.server.files.lock().unwrap().remove("/latest");
+    let error = w.check().unwrap_err();
+    assert!(error.not_yet(), "no pointer yet either: {error:?}");
+    assert!(!ToolsError::Mismatch { pointer: 3, list: 2 }.not_yet());
+    assert!(!ToolsError::Fetch(UpdateError::Status { fetch: Fetch::ToolsList, status: 500 }).not_yet());
+    // The release appears.
+    w.release(3, "2026.12.01", false, &tool_zip("yt-dlp_linux", "2026.12.01", 0));
+    w.point("3\n");
+    assert_eq!(change(&w.check().unwrap()), &Ok(Change::Updated { version: v("2026.12.01") }));
+}
+
+#[test]
+fn the_service_says_not_yet_once_then_fails() {
+    let w = world();
+    w.point("3\n");
+    let store = ghost_update::state::Store::new(w.folder.root().parent().unwrap().join("tools-update.json"));
+    let config = Config {
+        source: w.source(),
+        transport: Transport::AllowLoopback,
+        keys: w.keys.clone(),
+        folder: w.folder.clone(),
+        target: TARGET.into(),
+        running: Version::parse("0.1.0").unwrap(),
+        store,
+        enabled: true,
+        first_check: Duration::from_secs(3600),
+        interval: Duration::from_secs(3600),
+        retry: Duration::from_secs(3600),
+    };
+    let service = Service::start(config, || {});
+    let mut seen = Vec::new();
+    for _ in 0..3 {
+        service.send(Command::Check { manual: false });
+        for _ in 0..100 {
+            std::thread::sleep(Duration::from_millis(20));
+            let events = service.events();
+            if let Some(last) = events.into_iter().find(|e| !matches!(e, Event::Checking { .. })) {
+                seen.push(last);
+                break;
+            }
+        }
+    }
+    assert!(matches!(seen[..], [Event::NotYet { manual: false }, Event::CheckFailed { .. }, Event::CheckFailed { .. }]), "{seen:?}");
 }
