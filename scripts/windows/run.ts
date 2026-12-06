@@ -54,8 +54,8 @@ export function requireThrowawayMachine(check: string): void {
   fail(check, `this changes this Windows account's ghost-tv install, settings and sign-ins. It runs in CI (CI=true); on a machine you can throw away, add ${THROWAWAY}. Nothing was changed.`);
 }
 
-/** A line in the job's summary, when there is one. */
+/** A line in the job's summary, when there is one (GHOST_TV_SUMMARY under as-standard-user.ts). */
 export function summary(line: string): void {
-  const file = process.env["GITHUB_STEP_SUMMARY"];
+  const file = process.env["GHOST_TV_SUMMARY"] ?? process.env["GITHUB_STEP_SUMMARY"];
   if (file !== undefined && file !== "") appendFileSync(file, `${line}\n`);
 }

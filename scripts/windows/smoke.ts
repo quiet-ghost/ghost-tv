@@ -193,10 +193,13 @@ try {
   console.log(`install folder: ${root}\nStart menu: ${startMenu}`);
 
   step("rights");
-  const groups = run("whoami.exe", ["/groups"]).stdout;
-  const high = groups.includes("S-1-16-12288");
-  console.log(`integrity: ${high ? "high (administrator)" : groups.includes("S-1-16-8192") ? "medium (standard user)" : "other"}`);
-  if (args["standard-user"] && high) fail("rights", "this should run with a standard user's rights (as-standard-user.ts) but has an administrator's");
+  const groups = run("whoami.exe", ["/groups"]).stdout.split(/\r?\n/);
+  const label = groups.find((l) => l.includes("S-1-16-")) ?? "(no integrity label)";
+  const admins = groups.find((l) => l.includes("S-1-5-32-544")) ?? "(not in Administrators)";
+  console.log(`integrity: ${label.replace(/\s+/g, " ").trim()}\nAdministrators: ${admins.replace(/\s+/g, " ").trim()}`);
+  const high = label.includes("S-1-16-12288") || label.includes("S-1-16-16384");
+  const limited = label.includes("S-1-16-8192") || /deny only/i.test(admins) || !admins.includes("S-1-5-32-544");
+  if (args["standard-user"] && (high || !limited)) fail("rights", "this should run with a standard user's rights (as-standard-user.ts) but has an administrator's");
   if (args["standard-user"]) summary("- Ran with a standard user's rights (medium integrity, Administrators deny-only): any write outside the account fails");
   const machineBefore = machineKeys();
   const foldersBefore = machineFolders();

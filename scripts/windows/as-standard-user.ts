@@ -9,12 +9,14 @@
  *   The command gets PATH and the variables named in KEEP from here; runas starts it with the
  *   account's own environment otherwise.
  */
-import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fail, run } from "./run.ts";
 
-const KEEP = ["PATH", "CI", "GITHUB_STEP_SUMMARY", "GITHUB_ACTIONS", "RUNNER_TEMP", "NODE_OPTIONS"];
+// Not GITHUB_STEP_SUMMARY: a standard user may not write the runner's file. The command's summary
+// lines go to GHOST_TV_SUMMARY, copied there afterwards.
+const KEEP = ["PATH", "CI", "GITHUB_ACTIONS", "NODE_OPTIONS"];
 
 if (process.platform !== "win32") fail("standard user", "this runs on Windows");
 const at = process.argv.indexOf("--");
@@ -31,7 +33,11 @@ const dir = mkdtempSync(join(tmpdir(), "ghost-tv-standard-user-"));
 const log = join(dir, "output.log");
 const code = join(dir, "exit-code.txt");
 const script = join(dir, "run.cmd");
-const env = KEEP.filter((name) => process.env[name] !== undefined).map((name) => `set "${name}=${(process.env[name] ?? "").replaceAll('"', "")}"`);
+const summaryLines = join(dir, "summary.md");
+const env = [
+  ...KEEP.filter((name) => process.env[name] !== undefined).map((name) => `set "${name}=${(process.env[name] ?? "").replaceAll('"', "")}"`),
+  `set "GHOST_TV_SUMMARY=${summaryLines}"`,
+];
 writeFileSync(
   script,
   [
@@ -55,5 +61,7 @@ while (!existsSync(code)) {
 // The exit code is written once the output is complete.
 await new Promise((done) => setTimeout(done, 500));
 console.log(existsSync(log) ? readFileSync(log, "utf8") : "(no output)");
+const jobSummary = process.env["GITHUB_STEP_SUMMARY"];
+if (jobSummary !== undefined && jobSummary !== "" && existsSync(summaryLines)) appendFileSync(jobSummary, readFileSync(summaryLines, "utf8"));
 const status = Number.parseInt(readFileSync(code, "utf8").trim(), 10);
 process.exit(Number.isNaN(status) ? 1 : status);
