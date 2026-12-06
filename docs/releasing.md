@@ -552,12 +552,24 @@ Tools › Run workflow), in four jobs:
    Debian's glibc and bash for yt-dlp's onedir build and Streamlink's tree, which brings its own
    Python), run as `nobody` with no capabilities and `no-new-privileges`, a read-only root and a
    private `/tmp`, its own process namespace (the runner's processes, and so its runtime token,
-   aren't visible), no Docker socket, and none of the runner's variables. The inputs and the
-   scripts are mounted read-only; the only thing that leaves it is `/out/results.json`, which the
-   runner reads as untrusted data (`scripts/tools/smoke-result.ts`: anything malformed is
-   broken). The network stays on. Before the run, `scripts/tools/isolation-probe.sh` checks all
-   this from inside the container and prints it in the summary. The job itself has no token
-   (`permissions: {}`), no stored credentials and no dependency cache.
+   aren't visible), no Docker socket, and none of the runner's variables, with an init process
+   (`--init`) and a name unique to the run. The inputs and the scripts are mounted read-only; the
+   only thing that leaves it is `results.json` in a folder of its own (whose parent it can't
+   write), which the runner opens without following links or blocking, reads only if it is a
+   regular file of at most 1 MiB, and parses as untrusted data (`scripts/tools/smoke-result.ts`:
+   anything else is broken, said in fixed words, with nothing of the file quoted). Everything a
+   container prints goes to the log between `::stop-commands::` markers whose token only the
+   runner knows, so none of it is taken as a workflow command, and table cells lose every control
+   character. The network stays on, as a bridge network of its own
+   (`scripts/tools/smoke-network.sh`): `iptables` rules drop its traffic to the cloud's metadata
+   address (169.254.169.254), to the Azure host address (168.63.129.16, except DNS) and to the
+   runner itself. Before the run, `scripts/tools/isolation-probe.sh` asserts all this from inside
+   the container (the exact set of mounts, only `/out` and the private `/tmp` writable, those
+   addresses unreachable, the internet reachable) and prints it in the summary. A run that
+   outlasts 35 minutes is stopped (`timeout -k`), a later step kills the containers whatever
+   happened, and the result step still reads what was written. Each tool is killed outright
+   (SIGKILL) at its own timeout. The job itself has no token (`permissions: {}`), no stored
+   credentials and no dependency cache.
 
    The checks (`scripts/tools/smoke.ts`), on the Linux builds: `yt-dlp -J` on each video in the
    config through the fast `visionos` client and through the default clients with the pinned
@@ -572,9 +584,10 @@ Tools › Run workflow), in four jobs:
    for Streamlink and nothing broken, **broken** if anything is (the job fails), else
    **inconclusive**: nothing is published and the run doesn't fail; the next run tries again.
    Results are written after each check, so a run cut short still shows what it found. **When
-   it stalls:** an inconclusive publishing run fails with an error once the newest release not
-   yet listed has been out longer than `stall_hours` (48 by default, in `tools.config.json`), so
-   the owner hears that updates have stopped; a dry run only warns.
+   it stalls:** an inconclusive publishing run that had a new list to publish fails with an error
+   once a release not yet listed has been listable (past its `min_age_hours`; a held tool never
+   counts) for longer than `stall_hours` (48 by default, in `tools.config.json`), so the owner
+   hears that updates have stopped; a dry run only warns.
 
    **The smoke test checks that a build works; it is not a security control.** A malicious build
    could fake a pass. The security controls are the upstream signature and digest checks, the
@@ -615,7 +628,9 @@ Tools › Run workflow), in four jobs:
    3. **Old releases** (`scripts/tools/prune.sh`), only with a verified previous list: the
       published `tools-*` releases verify listed to delete, with their tags, and drafts of
       `tools-*` releases not kept. Kept: the new list's release, the previous list's, and every
-      release either list points into.Pull requests that change `scripts/tools/` or the workflow run it as a dry run.
+      release either list points into.
+
+Pull requests that change `scripts/tools/` or the workflow run it as a dry run.
 
 **The releases and the pointer.** Each published list is a release `tools-<sequence>`: a
 prerelease, never latest, holding `tools.json`, its signature and the repacks it introduced, and
@@ -650,7 +665,7 @@ for a few minutes after a publish, a pointer ahead of what GitHub serves (the ap
 minutes without showing an error the first time).
 
 **Rolling back a tool** is a new list with a higher sequence, never moving the pointer back
-(installs refuse an older sequence): set `hold` (below) and let the next run publish, or run the
+(installs ignore a pointer below the list they took): set `hold` (below) and let the next run publish, or run the
 workflow by hand.
 
 **Protecting `tools-list`:** the repository's ruleset covers only the default branch, so it doesn't
@@ -658,9 +673,12 @@ apply to `tools-list` and doesn't block the workflow. A ruleset on `tools-list` 
 deletions** and **Block force pushes** is safe to add: the workflow only fast-forwards. Don't use
 **Restrict updates** or **Require a pull request**: they block the workflow's own push. The
 pointer needs no more than that: it isn't trusted. Someone who can push to it, without the tools
-key, can point it at an older sequence (refused as a replay), at one that doesn't exist (an error,
-retried with backoff) or leave it where it is (installs keep their versions); never move an
-install to an older version or to anything unsigned.
+key, can point it at an older sequence (ignored by installs that took a newer one), at one that
+doesn't exist (an error, retried with backoff) or leave it where it is (installs keep their
+versions); never to anything unsigned, and never below the list an install accepted. An install
+that never took the current list (a fresh one, or one that was offline) can be pointed at the
+previous one, which is signed and still kept, and may carry a `"rollback": true` entry; only
+the two kept lists are there to choose from.
 
 **Turning it on** (nothing is published until then), in this order:
 
@@ -677,14 +695,22 @@ install to an older version or to anything unsigned.
    push there can change this workflow and so use the tools key.
 4. Turn on **immutable releases**: Settings › General › Releases › "Enable release immutability".
    It applies to releases published from then on (app and tools alike); both workflows publish a
-   complete draft, so neither changes a release afterwards.
+   complete draft. One consequence for the app's release workflow: its `publish` job can't be
+   re-run once the release is published (it uploads with `--clobber`, which an immutable release
+   refuses); `site` and `sentry` can be re-run on their own.
 5. Repository variable **`GHOST_TV_TOOLS_PUBLISH`** = `true` (anything else, or unset, keeps
    every run a dry run).
 6. Run Actions › Tools › Run workflow on master once. Check the run's summary (the release
    `tools-<sequence>` published, immutable, the pointer moved), the Releases page (a prerelease,
    not latest), and `https://raw.githubusercontent.com/quiet-ghost/ghost-tv/tools-list/latest`.
+   **The first run may need `smoke: skip`:** when YouTube blocks the runner, every smoke run is
+   inconclusive and nothing is ever published. Skipping it once is acceptable after checking the
+   run's verify job: the builds are verified against their projects' signatures and digests
+   either way (the smoke test isn't a security control), the minimum age still applies, and the
+   next scheduled runs smoke-test what follows.
 7. Optionally, a ruleset for `tools-list` (Settings › Rules › New branch ruleset, target
    `tools-list`): Restrict deletions, Block force pushes; nothing else (above).
+
 **What a leaked key allows:** the tools key signs only the tools list, and the app takes from a
 list only yt-dlp from `github.com/yt-dlp/yt-dlp`'s releases and Streamlink from this repository's
 `tools-<sequence>` releases. A leaked tools key lets someone move installs to any yt-dlp release that exists
@@ -945,11 +971,11 @@ exists, on a Windows 10 and a Windows 11 machine:
 
 ## CI cost
 
-The repository is private, so Actions minutes count (Linux 1×, Windows 2×).
+The repository is public, so GitHub-hosted runners cost no Actions minutes. The times below are
+what each run takes on them, for planning and for the repository's 10 GB cache, not a bill.
 
-- **Release PR** and **PR title**: about a minute each per run (GitHub rounds each job up to a
-  minute).
-- **Release**, Linux only: about 27 billed minutes a run (measured 2026-12-02 on a dry run and a
+- **Release PR** and **PR title**: under a minute each per run.
+- **Release**, Linux only: about 27 runner minutes a run (measured 2026-12-02 on a dry run and a
   test tag): the build job takes 21–23 minutes, 15 of them the app's release build in the
   container (no Rust cache, to keep the repository's 10 GB cache for CI); the two smoke jobs about a
   minute each; the feed and release under a minute. The runtime comes from runtime.yml's cache; a
