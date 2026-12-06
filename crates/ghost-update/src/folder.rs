@@ -24,6 +24,13 @@ const MAX_UNPACKED_BYTES: u64 = 4 << 30;
 /// Far above the install's ~2,100 files: an archive of millions of tiny entries is refused too.
 const MAX_ENTRIES: usize = 100_000;
 
+/// The updater's working entries beside the install folder, `.<folder>.<name>`: the staged update,
+/// downloads, the trial marker and the note for the next start.
+pub const BESIDE: [&str; 4] = ["staged", "updates", "update.json", "update-note.json"];
+/// And those named `.<folder>.<name>-<pid>`: the previous version set aside, a failed update's
+/// folder, the writability probe.
+pub const BESIDE_PID: [&str; 3] = ["old", "failed", "probe"];
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Folder {
     root: PathBuf,
@@ -84,20 +91,20 @@ impl Folder {
     }
 
     pub fn staged(&self) -> PathBuf {
-        self.beside("staged")
+        self.beside(BESIDE[0])
     }
 
     /// Downloads, the helper's exe copy and its `apply.log`.
     pub fn updates(&self) -> PathBuf {
-        self.beside("updates")
+        self.beside(BESIDE[1])
     }
 
     pub fn marker(&self) -> PathBuf {
-        self.beside("update.json")
+        self.beside(BESIDE[2])
     }
 
     pub fn note(&self) -> PathBuf {
-        self.beside("update-note.json")
+        self.beside(BESIDE[3])
     }
 
     fn aside(&self, what: &str, pid: u32) -> PathBuf {
@@ -106,7 +113,7 @@ impl Folder {
 
     /// Where the update unpacks.
     pub fn writable(&self) -> Result<(), UpdateError> {
-        let probe = self.beside(&format!("probe-{}", std::process::id()));
+        let probe = self.aside(BESIDE_PID[2], std::process::id());
         std::fs::create_dir(&probe).map_err(|e| UpdateError::io("create", &probe, &e))?;
         std::fs::remove_dir(&probe).map_err(|e| UpdateError::io("remove", &probe, &e))
     }
@@ -174,14 +181,14 @@ impl Folder {
     }
 
     pub fn apply(&self, from: &Version, to: &Version, pid: u32, tries: Tries) -> Result<(), UpdateError> {
-        let old = self.aside("old", pid);
+        let old = self.aside(BESIDE_PID[0], pid);
         self.swap_in(&self.staged(), &old, tries)?;
         let m = Marker { from: from.to_string(), to: to.to_string(), previous: old, stage: Stage::Applied };
         marker::write(&self.marker(), &m)
     }
 
     pub fn roll_back(&self, previous: &Path, bad: &Version, pid: u32, tries: Tries) -> Result<(), UpdateError> {
-        let failed = self.aside("failed", pid);
+        let failed = self.aside(BESIDE_PID[1], pid);
         self.swap_in(previous, &failed, tries)?;
         marker::remove(&self.marker()).ok();
         marker::write(&self.note(), &Note::RolledBack { bad: bad.to_string() })

@@ -217,7 +217,8 @@ fn uninstall(say: &Say, exe: &Path) -> Exit {
         std::env::set_current_dir(parent).ok();
     }
     let moved = if paths::within(exe, &root) {
-        let away = place::beside(&root, &format!("uninstaller-{}-0.exe", std::process::id()));
+        let (name, suffix) = place::UNINSTALLER_COPY;
+        let away = place::beside(&root, &format!("{name}{}-0{suffix}", std::process::id()));
         match std::fs::rename(exe, &away) {
             Ok(()) => Some(away),
             Err(e) => return say.fail(&format!("The uninstaller couldn't move itself out of {} ({e}). Nothing was removed.", root.display()), Exit::Failed),

@@ -27,10 +27,11 @@ pub struct Removed {
 }
 
 /// Moves `root` aside, so the install is gone at once or not at all, then deletes it and the
-/// working folders the updater and the setup keep beside it (`.<folder>.*`), except `keep` (the
-/// running uninstaller, moved there). `Err` when `root` couldn't be moved: nothing was removed.
+/// working entries the updater and the setup make beside it ([`place::working`]: those names only),
+/// except `keep` (the running uninstaller, moved there). `Err` when `root` couldn't be moved:
+/// nothing was removed.
 pub fn install(root: &Path, keep: Option<&Path>) -> Result<Removed, String> {
-    let going = beside(root, &format!("uninstall-{}-0", std::process::id()));
+    let going = beside(root, &format!("{}{}-0", place::SETUP_BESIDE[2], std::process::id()));
     let mut tries = 0;
     while let Err(e) = std::fs::rename(root, &going) {
         tries += 1;
@@ -46,11 +47,11 @@ pub fn install(root: &Path, keep: Option<&Path>) -> Result<Removed, String> {
     };
     let result = remove_retrying(&going);
     note(&mut done, root.to_path_buf(), result);
-    let prefix = format!(".{}.", root.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned()));
-    if let (Some(parent), true) = (root.parent(), prefix.len() > 2) {
+    let folder = root.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+    if let (Some(parent), false) = (root.parent(), folder.is_empty()) {
         let siblings: Vec<PathBuf> = std::fs::read_dir(parent).into_iter().flatten().flatten().map(|e| e.path()).collect();
         for path in siblings {
-            let ours = path.file_name().is_some_and(|n| n.to_string_lossy().starts_with(&prefix));
+            let ours = path.file_name().and_then(|n| n.to_str()).is_some_and(|n| place::working(&folder, n));
             if ours && keep.is_none_or(|k| !paths::same(k, &path)) && path != going {
                 let result = remove_retrying(&path);
                 note(&mut done, path, result);
@@ -130,14 +131,21 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = installed(dir.path());
         let programs = root.parent().unwrap().to_path_buf();
-        for name in [".ghost-tv.staged", ".ghost-tv.updates", ".ghost-tv.old-12"] {
+        let folders = [".ghost-tv.staged", ".ghost-tv.updates", ".ghost-tv.old-12", ".ghost-tv.failed-13", ".ghost-tv.probe-14", ".ghost-tv.setup-15-0", ".ghost-tv.setup-old-16-2"];
+        for name in folders {
             std::fs::create_dir_all(programs.join(name)).unwrap();
         }
-        std::fs::write(programs.join(".ghost-tv.update.json"), "{}").unwrap();
-        let me = programs.join(".ghost-tv.uninstaller-1.exe");
+        for name in [".ghost-tv.update.json", ".ghost-tv.update-note.json", ".ghost-tv.uninstaller-17-0.exe"] {
+            std::fs::write(programs.join(name), "{}").unwrap();
+        }
+        let me = programs.join(".ghost-tv.uninstaller-1-0.exe");
         std::fs::write(&me, "running").unwrap();
         std::fs::create_dir_all(programs.join("other-app")).unwrap();
         std::fs::create_dir_all(programs.join("ghost-tv-old-backup")).unwrap();
+        // A user's files that merely start like the working entries.
+        for name in [".ghost-tv.mine.txt", ".ghost-tv.old-backup", ".ghost-tv.setup-notes", ".ghost-tv.uninstaller-1-0.exe.txt", ".ghost-tv.staged.bak"] {
+            std::fs::write(programs.join(name), "mine").unwrap();
+        }
         let data = dir.path().join("Local").join("ghost-tv");
         std::fs::create_dir_all(&data).unwrap();
 
@@ -145,8 +153,23 @@ mod tests {
         assert!(done.left.is_empty(), "{:?}", done.left);
         let mut left: Vec<_> = std::fs::read_dir(&programs).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
         left.sort();
-        assert_eq!(left, [".ghost-tv.uninstaller-1.exe", "ghost-tv-old-backup", "other-app"]);
+        let kept = [".ghost-tv.mine.txt", ".ghost-tv.old-backup", ".ghost-tv.setup-notes", ".ghost-tv.staged.bak", ".ghost-tv.uninstaller-1-0.exe", ".ghost-tv.uninstaller-1-0.exe.txt", "ghost-tv-old-backup", "other-app"];
+        assert_eq!(left, kept);
         assert!(data.is_dir(), "user data stays");
+    }
+
+    #[test]
+    fn a_custom_folder_keeps_the_files_beside_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("Media");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join(product::MARKER), product::marker_text()).unwrap();
+        std::fs::write(dir.path().join(".Media.notes.txt"), "mine").unwrap();
+        std::fs::create_dir_all(dir.path().join(".Media.staged")).unwrap();
+        let done = install(&root, None).unwrap();
+        assert!(done.left.is_empty(), "{:?}", done.left);
+        assert!(dir.path().join(".Media.notes.txt").is_file(), "a user's file beside the install stays");
+        assert!(!dir.path().join(".Media.staged").exists() && !root.exists());
     }
 
     #[test]

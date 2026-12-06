@@ -31,10 +31,31 @@ impl std::fmt::Display for PlaceError {
     }
 }
 
+/// The setup's working folders beside the install, `.<folder>.<what><pid>-<n>`: its staging
+/// folder, the previous version set aside, and an uninstall's folder on its way out.
+pub const SETUP_BESIDE: [&str; 3] = ["setup-", "setup-old-", "uninstall-"];
+/// The uninstaller's moved copy beside the install, `.<folder>.uninstaller-<pid>-<n>.exe`.
+pub const UNINSTALLER_COPY: (&str, &str) = ("uninstaller-", ".exe");
+
 /// `<parent>\.<folder>.<what>`, where the updater keeps its folders too.
 pub fn beside(root: &Path, what: &str) -> PathBuf {
     let name = root.file_name().map_or_else(|| "ghost-tv".to_owned(), |n| n.to_string_lossy().into_owned());
     root.parent().unwrap_or(root).join(format!(".{name}.{what}"))
+}
+
+/// Whether `entry`, a name beside the install folder `folder`, is one of the working entries the
+/// setup or the updater make there ([`SETUP_BESIDE`], [`UNINSTALLER_COPY`],
+/// `ghost_update::folder::BESIDE` and `BESIDE_PID`). Only these are ever removed beside it: a
+/// user's `.<folder>.notes.txt` isn't one.
+pub fn working(folder: &str, entry: &str) -> bool {
+    let Some(what) = entry.strip_prefix('.').and_then(|e| e.strip_prefix(folder)).and_then(|e| e.strip_prefix('.')) else {
+        return false;
+    };
+    let pid = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) && s.parse::<u32>().is_ok_and(|p| p != 0);
+    ghost_update::folder::BESIDE.contains(&what)
+        || ghost_update::folder::BESIDE_PID.iter().any(|name| what.strip_prefix(name).and_then(|w| w.strip_prefix('-')).is_some_and(pid))
+        || SETUP_BESIDE.iter().any(|prefix| ghost_sys::leftover_pid(what, prefix, "").is_some())
+        || ghost_sys::leftover_pid(what, UNINSTALLER_COPY.0, UNINSTALLER_COPY.1).is_some()
 }
 
 /// What [`install`] did, for the log.
@@ -89,7 +110,7 @@ pub fn install(zip: impl Read + Seek, root: &Path) -> Result<Placed, PlaceError>
     std::fs::create_dir_all(parent).map_err(|e| PlaceError::Unchanged(format!("couldn't create {} ({e})", parent.display())))?;
     let mut placed = Placed::default();
     placed.leftovers.extend(stale(root, Stale::Setup));
-    let staging = beside(root, &format!("setup-{pid}-0"));
+    let staging = beside(root, &format!("{}{pid}-0", SETUP_BESIDE[0]));
     remove(&staging).map_err(|e| PlaceError::Unchanged(format!("couldn't clear {} ({e})", staging.display())))?;
     let unpacked = ghost_update::folder::extract_from(zip, &staging).map_err(|e| e.to_string()).and_then(|()| {
         if !staging.join(EXE).is_file() {
@@ -106,7 +127,7 @@ pub fn install(zip: impl Read + Seek, root: &Path) -> Result<Placed, PlaceError>
     }
     let existing = std::fs::symlink_metadata(root).is_ok();
     if existing && product::is_install(root) {
-        let aside = beside(root, &format!("setup-old-{pid}-0"));
+        let aside = beside(root, &format!("{}{pid}-0", SETUP_BESIDE[1]));
         if let Err(e) = Folder::new(root.to_path_buf()).swap_in(&staging, &aside, SWAP) {
             remove(&staging).ok();
             let installed = root.join(EXE).is_file();
@@ -157,11 +178,11 @@ pub fn stale(root: &Path, kind: Stale) -> Vec<PathBuf> {
     let Some(parent) = root.parent() else { return Vec::new() };
     let name = root.file_name().map_or_else(|| product::FOLDER.to_owned(), |n| n.to_string_lossy().into_owned());
     let failed = match kind {
-        Stale::Setup => ["setup-", "setup-old-", "uninstall-"]
+        Stale::Setup => SETUP_BESIDE
             .iter()
             .flat_map(|what| ghost_sys::remove_leftover_dirs(parent, &format!(".{name}.{what}")))
             .collect::<Vec<_>>(),
-        Stale::Uninstaller => ghost_sys::remove_leftovers(parent, &format!(".{name}.uninstaller-"), ".exe"),
+        Stale::Uninstaller => ghost_sys::remove_leftovers(parent, &format!(".{name}.{}", UNINSTALLER_COPY.0), UNINSTALLER_COPY.1),
     };
     failed.into_iter().map(|(path, _)| path).collect()
 }
@@ -310,5 +331,35 @@ mod tests {
         let root = Path::new("/x/Programs/ghost-tv");
         assert_eq!(beside(root, "setup-7"), Path::new("/x/Programs/.ghost-tv.setup-7"));
         assert_eq!(beside(root, "staged"), Folder::new(root.to_path_buf()).staged(), "the updater's names");
+    }
+
+    #[test]
+    fn only_the_working_names_are_ours() {
+        let folder = Folder::new(PathBuf::from("/x/Programs/ghost-tv"));
+        for path in [folder.staged(), folder.updates(), folder.marker(), folder.note()] {
+            assert!(working("ghost-tv", &path.file_name().unwrap().to_string_lossy()), "{}", path.display());
+        }
+        for name in [".ghost-tv.old-1", ".ghost-tv.failed-22", ".ghost-tv.probe-3", ".ghost-tv.setup-4-0", ".ghost-tv.setup-old-5-1", ".ghost-tv.uninstall-6-0", ".ghost-tv.uninstaller-7-0.exe"] {
+            assert!(working("ghost-tv", name), "{name}");
+        }
+        assert!(working("Media", ".Media.staged"), "named after a custom folder");
+        let mine = [
+            ".ghost-tv.mine.txt",
+            ".ghost-tv.old-",
+            ".ghost-tv.old-0",
+            ".ghost-tv.old-1x",
+            ".ghost-tv.setup-4",
+            ".ghost-tv.setup-4-0.zip",
+            ".ghost-tv.uninstaller-7-0",
+            ".ghost-tv.staged.bak",
+            ".ghost-tv.staged",
+            "ghost-tv.staged",
+            ".ghost-tvx.staged",
+        ];
+        for name in mine.iter().filter(|n| **n != ".ghost-tv.staged") {
+            assert!(!working("ghost-tv", name), "{name}");
+        }
+        assert!(!working("Media", ".Media.notes.txt"));
+        assert!(!working("Media", ".ghost-tv.staged"), "another folder's");
     }
 }

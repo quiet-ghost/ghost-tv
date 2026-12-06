@@ -158,8 +158,9 @@ fn remove_leftovers_with(dir: &Path, prefix: &str, suffix: &str, kind: Leftover,
     failed
 }
 
-/// The pid in `<prefix><pid>-<n><suffix>`; `None` for any other name.
-fn leftover_pid(name: &str, prefix: &str, suffix: &str) -> Option<u32> {
+/// The pid in `<prefix><pid>-<n><suffix>`, as [`remove_leftovers`] names its files; `None` for any
+/// other name.
+pub fn leftover_pid(name: &str, prefix: &str, suffix: &str) -> Option<u32> {
     let (pid, n) = name.strip_prefix(prefix)?.strip_suffix(suffix)?.split_once('-')?;
     let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
     if !digits(pid) || !digits(n) {
