@@ -195,7 +195,7 @@ console.log(`wrote: ${written(box).join(" ") || "nothing"}`);
 step("started from a console window, it outlives the window");
 // A process attached to a console is ended when the console closes (CTRL_CLOSE_EVENT): ghost-tv
 // attaches only to print --version. PowerShell in a window of its own starts it as a person would;
-// then the window is closed as its close button does (WM_CLOSE).
+// then the window is closed as its close button does (WM_CLOSE), or, with no window, Ctrl+C is sent.
 {
   const consoleBox = newBox();
   const pidFile = join(consoleBox.dir, "console-pid.txt");
@@ -232,9 +232,29 @@ if ($window -eq [IntPtr]::Zero) { 'no window' } else { [void][GhostTv.Win]::Post
     if (!appAlive) fail("console", "ghost-tv ended when the console window it was started from closed");
     console.log(`console window closed (PowerShell ${shellPid} ended); ghost-tv ${appPid} still running 5 s later`);
   } else {
+    // No window in this session (a CI runner's): Ctrl+C to the console instead, which reaches every
+    // process attached to it the same way. The sender detaches from its own console and ignores it.
+    powershell(`
+Add-Type -Namespace GhostTv -Name Con -MemberDefinition @'
+[DllImport("kernel32.dll")] public static extern bool FreeConsole();
+[DllImport("kernel32.dll", SetLastError = true)] public static extern bool AttachConsole(uint pid);
+[DllImport("kernel32.dll")] public static extern bool SetConsoleCtrlHandler(IntPtr handler, bool add);
+[DllImport("kernel32.dll", SetLastError = true)] public static extern bool GenerateConsoleCtrlEvent(uint ctrl, uint group);
+'@
+[void][GhostTv.Con]::FreeConsole()
+if (-not [GhostTv.Con]::AttachConsole(${shellPid})) { throw "AttachConsole: $([Runtime.InteropServices.Marshal]::GetLastWin32Error())" }
+[void][GhostTv.Con]::SetConsoleCtrlHandler([IntPtr]::Zero, $true)
+if (-not [GhostTv.Con]::GenerateConsoleCtrlEvent(0, 0)) { throw "GenerateConsoleCtrlEvent: $([Runtime.InteropServices.Marshal]::GetLastWin32Error())" }
+Start-Sleep -Seconds 1
+[void][GhostTv.Con]::FreeConsole()`);
+    await new Promise((done) => setTimeout(done, 5000));
+    const shellGone = !alive(shellPid);
+    const appAlive = alive(appPid);
     run("taskkill.exe", ["/PID", appPid, "/T", "/F"]);
     run("taskkill.exe", ["/PID", shellPid, "/T", "/F"]);
-    console.log("note: the console window has no window handle in this session, so closing it wasn't tested");
+    if (!shellGone) fail("console", "Ctrl+C in the console didn't end its PowerShell, so this proves nothing");
+    if (!appAlive) fail("console", "ghost-tv ended on a Ctrl+C in the console it was started from");
+    console.log(`no console window in this session; Ctrl+C in the console ended PowerShell ${shellPid}; ghost-tv ${appPid} still running 5 s later`);
   }
 }
 
