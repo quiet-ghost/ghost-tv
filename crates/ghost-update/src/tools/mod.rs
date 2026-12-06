@@ -63,7 +63,7 @@ impl fmt::Display for ToolError {
         match self {
             ToolError::Update(e) => write!(f, "{e}"),
             ToolError::SelfCheck(why) => write!(f, "the new version didn't start ({why}), so it wasn't used"),
-            ToolError::InUse => write!(f, "an unfinished copy of it is still in use; ghost-tv tries again after a restart"),
+            ToolError::InUse => write!(f, "an incomplete copy of it from an earlier try is held by a running ghost-tv; it's replaced once every ghost-tv has been closed"),
         }
     }
 }
@@ -201,7 +201,7 @@ pub fn apply(folder: &ToolsFolder, list: &List, cx: &Context, attempts: &mut Att
             None => in_use(),
             Some(artifact) => {
                 let failed = managed::has_failed(folder.root(), tool, &entry.version, &artifact.sha256);
-                match plan::plan(&entry.version, entry.rollback, shipped.as_ref(), &pointer, failed) {
+                match plan::plan(&entry.version, &artifact.sha256, entry.rollback, shipped.as_ref(), &pointer, failed) {
                     Plan::Keep => in_use(),
                     Plan::UseShipped => folder.set_pointer(&lock, tool, &managed::Pointer::default()).map(|()| Change::Shipped).map_err(|e| (entry.version.clone(), e.into())),
                     Plan::Install { version, pinned } => {
@@ -219,7 +219,7 @@ pub fn apply(folder: &ToolsFolder, list: &List, cx: &Context, attempts: &mut Att
                             }
                             let result = installed
                                 .and_then(|installed| {
-                                    folder.set_pointer(&lock, tool, &plan::moved_to(&pointer, &version, pinned)).map_err(ToolError::from)?;
+                                    folder.set_pointer(&lock, tool, &plan::moved_to(&pointer, &installed.slot, pinned)).map_err(ToolError::from)?;
                                     if installed.checked {
                                         (cx.passed)(&installed.exe);
                                     }

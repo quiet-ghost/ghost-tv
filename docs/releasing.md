@@ -355,7 +355,9 @@ assets of a fixed **prerelease** tagged `tools` that the Tools workflow updates 
   `<tool> <version>` per line. An AppImage without the file falls back to the `pins.txt` the app
   was built with; no shipped copy found, or a Windows install without the file, means no shipped
   version, so any listed version counts as newer.
-- It goes to `tools/<tool>/<version>/` under the data folder: downloaded to `tools/.tmp/`, unpacked
+- It goes to `tools/<tool>/<version>_<id>/` under the data folder (`<id>`: the first 12 hex digits
+  of the archive's SHA-256, so an archive re-published for the same version goes in beside a copy a
+  running ghost-tv holds, and the pointer, `current <version> <id>`, switches to it): downloaded to `tools/.tmp/`, unpacked
   there defensively (no paths out of the folder, no absolute paths, drive letters or backslashes,
   no device files, no names the app keeps there (`.ghost-tv-tool`, `.lock`), for Windows no
   reserved device names or names ending in a dot or space, links only on Linux and only
@@ -376,12 +378,16 @@ assets of a fixed **prerelease** tagged `tools` that the Tools workflow updates 
   folder isn't writable by other users; a folder put there by hand is ignored. That guards
   against accidents and other users, not against a program running as you, which could change
   what you run anyway.
-- **Start-up checks never run on the UI thread.** A lookup from the UI thread uses only checks
-  already done in this run: the app checks the managed versions on a thread at start-up, and the
+- **Start-up checks never run on the UI thread or for a play.** Lookups for a play (yt-dlp per
+  video, Streamlink per stream) use only checks already done in this run: the app checks the managed versions on a thread at start-up, and the
   updater checks a new one before putting it in place. Until a version's check has passed, a play
-  uses the version before it, or the shipped copy. A version whose check fails (twice) is recorded
-  with its archive's SHA-256 and skipped for **a week**, then tried again; it is reported once, and
-  not shown as in use. A rollback to a version that failed here goes to the shipped copy.
+  uses the version before it, or the shipped copy. A version whose check fails (a non-zero exit tried twice; a timeout once) is recorded
+  with its archive's SHA-256 and skipped for **a week** (a record dated more than a day ahead, from
+  a wrong clock, is ignored), then tried again; it is reported once, and not shown as in use. A rollback to a version that failed here goes to the shipped copy.
+- **What retrying costs:** a version that keeps failing its start-up check is tried again once a
+  week; a download that keeps failing its size or hash check is tried again at most about once a
+  day (once per list, with the backoff after failures reaching daily). A check is tried twice only
+  after a non-zero exit, never after a timeout.
 - Turning the setting off stops updating; versions already downloaded stay in use (they were
   verified and are newer than the shipped ones). An app update that ships a newer version than
   the managed one makes the shipped one win.
@@ -582,8 +588,8 @@ Once, in the repository's settings on GitHub:
    | --- | --- |
    | `GHOST_TV_UPDATE_PUBKEY` | the current public key, the `RW…` line of `ghost-tv-update.pub` |
    | `GHOST_TV_UPDATE_PUBKEY_SPARE` | the spare's public key, the `RW…` line of `ghost-tv-update-spare.pub` |
-   | `GHOST_TV_TOOLS_PUBKEY` | the tools list's current public key, the `RW…` line of `ghost-tv-tools.pub` ([Tools list keys](#tools-list-keys)); without it a release builds with yt-dlp and Streamlink updates off, and the workflow warns |
-   | `GHOST_TV_TOOLS_PUBKEY_SPARE` | the tools list's spare public key, from `ghost-tv-tools-spare.pub` |
+   | `GHOST_TV_TOOLS_PUBKEY` | the tools list's current public key, the `RW…` line of `ghost-tv-tools.pub` ([Tools list keys](#tools-list-keys)); a release run stops without it (as without the update keys), since a release built without it would never update yt-dlp and Streamlink |
+   | `GHOST_TV_TOOLS_PUBKEY_SPARE` | the tools list's spare public key, from `ghost-tv-tools-spare.pub`; a release run stops without it too |
    | `GHOST_TV_SENTRY_DSN_APP` | the DSN of the Sentry project `ghost-tv-app` (DEV-854) |
    | `GHOST_TV_SENTRY_DSN_WORKER` | the DSN of `ghost-tv-worker` |
    | `SENTRY_ORG` | the Sentry organization's slug |

@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use ghost_sys::managed::{self, Host, Mode, ToolVersion};
+use ghost_sys::managed::{self, Host, Mode, Slot, ToolVersion};
 use ghost_sys::tools::Tool;
 use ghost_update::Fetch;
 use ghost_update::http::{Client, Sha256};
@@ -204,6 +204,21 @@ impl Host for Quiet {
     fn report(&self, _: String) {}
 }
 
+/// The folders holding copies of yt-dlp `version`, any archive.
+fn copies(w: &World, version: &str) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(w.folder.root().join("yt-dlp")) else { return Vec::new() };
+    let mut found: Vec<PathBuf> = entries.flatten().map(|e| e.path()).filter(|p| p.is_dir() && p.file_name().is_some_and(|n| n.to_string_lossy().starts_with(&format!("{version}_")))).collect();
+    found.sort();
+    found
+}
+
+/// The one folder holding yt-dlp `version`.
+fn copy(w: &World, version: &str) -> PathBuf {
+    let found = copies(w, version);
+    assert_eq!(found.len(), 1, "{found:?}");
+    found[0].clone()
+}
+
 fn change(outcomes: &[t::Outcome]) -> &Result<Change, (ToolVersion, ToolError)> {
     &outcomes.iter().find(|o| o.tool == Tool::YtDlp).unwrap().result
 }
@@ -217,7 +232,9 @@ fn a_signed_list_updates_the_tool_and_it_resolves_to_the_new_version() {
     let outcomes = w.check_with(&real_check).unwrap();
     assert_eq!(change(&outcomes), &Ok(Change::Updated { version: v("2026.12.01") }));
     let exe = w.ytdlp().unwrap();
-    assert!(exe.ends_with("yt-dlp/2026.12.01/yt-dlp_linux"), "{}", exe.display());
+    assert_eq!(exe, copy(&w, "2026.12.01").join("yt-dlp_linux"));
+    let name = exe.parent().unwrap().file_name().unwrap().to_string_lossy().into_owned();
+    assert_eq!(name, format!("2026.12.01_{}", &Sha256::of(&tool_zip("yt-dlp_linux", "2026.12.01", 0))[..12]), "named by version and archive");
     let out = std::process::Command::new(&exe).output().unwrap();
     assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "2026.12.01");
     {
@@ -283,7 +300,7 @@ fn a_download_that_is_too_large_or_wrong_is_discarded() {
     let outcomes = w.check().unwrap();
     assert!(matches!(change(&outcomes), Err((_, ToolError::Update(UpdateError::Hash)))), "{outcomes:?}");
     assert_eq!(w.ytdlp(), None, "the shipped copy still runs");
-    assert!(!w.folder.root().join("yt-dlp/2026.12.01").exists());
+    assert!(copies(&w, "2026.12.01").is_empty());
     let message = change(&outcomes).as_ref().unwrap_err().1.to_string();
     assert!(message.contains("SHA-256"), "{message}");
 }
@@ -304,7 +321,7 @@ fn an_interrupted_download_or_unpack_leaves_the_previous_version_in_use() {
     let half = w.folder.root().join(".tmp").join("yt-dlp-1-1");
     std::fs::create_dir_all(half.join("_internal")).unwrap();
     std::fs::write(half.join("yt-dlp_linux"), "half").unwrap();
-    let unmarked = w.folder.root().join("yt-dlp").join("2026.12.05");
+    let unmarked = w.folder.root().join("yt-dlp").join(Slot::new(&v("2026.12.05"), &Sha256::of(&zip)).dir_name());
     std::fs::create_dir_all(&unmarked).unwrap();
     std::fs::write(unmarked.join("yt-dlp_linux"), "half").unwrap();
     assert_eq!(w.ytdlp(), Some(previous));
@@ -346,7 +363,7 @@ fn a_version_that_fails_its_start_up_check_is_not_used_or_tried_again() {
     let outcomes = w.check_with(&real_check).unwrap();
     assert!(matches!(change(&outcomes), Err((version, ToolError::SelfCheck(_))) if *version == v("2026.12.05")), "{outcomes:?}");
     assert!(w.ytdlp().unwrap().to_string_lossy().contains("2026.12.01"), "the previous one");
-    assert!(!w.folder.root().join("yt-dlp/2026.12.05").exists());
+    assert!(copies(&w, "2026.12.05").is_empty());
     let before = w.server.hits();
     w.check_with(&real_check).unwrap();
     assert_eq!(w.server.hits() - before, 2, "not downloaded again");
@@ -393,7 +410,7 @@ fn a_version_in_use_is_kept_until_released() {
         w.check().unwrap();
     }
     // A play (here or in another ghost-tv) runs 2026.12.01, now the previous version.
-    let oldest = w.folder.root().join("yt-dlp/2026.12.01");
+    let oldest = copy(&w, "2026.12.01");
     let held = managed::hold_shared(&oldest).unwrap();
     w.publish(3, "2026.12.09", false, &tool_zip("yt-dlp_linux", "2026.12.09", 0));
     w.check().unwrap();
@@ -402,10 +419,10 @@ fn a_version_in_use_is_kept_until_released() {
     w.publish(4, "2026.12.10", false, &tool_zip("yt-dlp_linux", "2026.12.10", 0));
     w.check().unwrap();
     assert!(!oldest.exists(), "removed once free");
-    let left: Vec<String> = std::fs::read_dir(w.folder.root().join("yt-dlp")).unwrap().flatten().filter(|e| e.path().is_dir()).map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+    let left: Vec<PathBuf> = std::fs::read_dir(w.folder.root().join("yt-dlp")).unwrap().flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
     let mut left = left;
     left.sort();
-    assert_eq!(left, ["2026.12.09", "2026.12.10"], "current and previous");
+    assert_eq!(left, [copy(&w, "2026.12.09"), copy(&w, "2026.12.10")], "current and previous");
 }
 
 #[test]
@@ -554,7 +571,7 @@ fn a_new_version_is_usable_by_the_next_play_without_running_anything() {
     let passed = Mutex::new(Vec::new());
     let cx = Context { target: TARGET, shipped: &shipped, check: &accept, passed: &|exe| passed.lock().unwrap().push(exe.to_path_buf()) };
     t::check(&w.client, &w.keys, &w.server.url("/tools.json"), Transport::AllowLoopback, &w.folder, &cx, &mut Attempts::default(), &mut |_, _, _| {}).unwrap();
-    let exe = w.folder.root().join("yt-dlp/2026.12.01/yt-dlp_linux");
+    let exe = copy(&w, "2026.12.01").join("yt-dlp_linux");
     assert_eq!(*passed.lock().unwrap(), vec![exe.clone()], "the checked program, at its final path");
     assert_eq!(managed::pick(w.folder.root(), Tool::YtDlp, shipped(Tool::YtDlp).as_ref(), &Quiet, Mode::Cached), Some(exe));
 }
@@ -567,4 +584,36 @@ fn a_list_signed_with_another_key_is_refused() {
     let update = pair();
     w.server.put("/tools.json.minisig", sign(&update, &bytes));
     assert_eq!(w.check(), Err(ToolsError::Signature(SignatureError::UnknownKey)));
+}
+
+#[test]
+fn a_re_published_archive_of_a_version_in_use_goes_in_beside_it() {
+    let w = world();
+    let first = tool_zip("yt-dlp_linux", "2026.12.01", 0);
+    w.publish(1, "2026.12.01", false, &first);
+    w.check().unwrap();
+    // A play holds it, as `pick` does.
+    let held_dir = copy(&w, "2026.12.01");
+    let held = managed::hold_shared(&held_dir).unwrap();
+    // The same version, rebuilt: another archive.
+    let second = {
+        let mut out = std::io::Cursor::new(Vec::new());
+        let mut z = zip::ZipWriter::new(&mut out);
+        z.start_file("yt-dlp_linux", zip::write::SimpleFileOptions::default().unix_permissions(0o755)).unwrap();
+        z.write_all(b"#!/bin/sh\necho 2026.12.01 rebuilt\n").unwrap();
+        z.finish().unwrap();
+        out.into_inner()
+    };
+    w.publish(2, "2026.12.01", false, &second);
+    assert_eq!(change(&w.check().unwrap()), &Ok(Change::Updated { version: v("2026.12.01") }), "installed while the other is held");
+    let both = copies(&w, "2026.12.01");
+    assert_eq!(both.len(), 2, "side by side: {both:?}");
+    let pointer = managed::read_pointer(w.folder.root(), Tool::YtDlp);
+    assert!(pointer.current.as_ref().is_some_and(|s| s.is(&Sha256::of(&second))), "switched to the new archive");
+    assert!(w.ytdlp().unwrap().starts_with(w.folder.root().join("yt-dlp").join(Slot::new(&v("2026.12.01"), &Sha256::of(&second)).dir_name())));
+    assert!(held_dir.exists(), "the held copy stays");
+    drop(held);
+    w.publish(3, "2026.12.05", false, &tool_zip("yt-dlp_linux", "2026.12.05", 0));
+    w.check().unwrap();
+    assert!(!held_dir.exists(), "removed once released and no longer current or previous");
 }

@@ -33,14 +33,15 @@ pub const LIMITS: Limits = Limits { files: 20_000, bytes: 1 << 30, file_bytes: 5
 /// Names the app writes into a version's folder itself.
 const RESERVED: [&str; 2] = [ghost_sys::managed::MARKER, ghost_sys::managed::LOCK];
 
-/// A path part Windows treats as a device (`NUL`, `com1.txt`), or trims (`a.`, `a `).
+/// A path part Windows treats as a device (`NUL`, `com1.txt`, `COM¹`), or trims (`a.`, `a `).
 fn windows_reserved(part: &str) -> bool {
     if part.ends_with('.') || part.ends_with(' ') {
         return true;
     }
     let stem = part.split('.').next().unwrap_or_default().trim_end().to_ascii_uppercase();
+    let numbered = stem.strip_prefix("COM").or_else(|| stem.strip_prefix("LPT"));
     matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$")
-        || ((stem.starts_with("COM") || stem.starts_with("LPT")) && stem.len() == 4 && stem.as_bytes().get(3).is_some_and(u8::is_ascii_digit))
+        || numbered.is_some_and(|n| matches!(n, "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"))
 }
 
 const S_IFMT: u32 = 0o170_000;
@@ -351,11 +352,11 @@ pub(crate) mod tests {
     #[test]
     fn names_windows_cannot_hold_are_refused_for_windows() {
         let windows = Limits { windows_names: true, ..LIMITS };
-        for name in ["NUL", "nul.txt", "a/CON", "COM1", "lpt9.dll", "aux.tar.gz", "a.", "b /c", "conin$"] {
+        for name in ["NUL", "nul.txt", "a/CON", "COM1", "lpt9.dll", "aux.tar.gz", "a.", "b /c", "conin$", "COM¹", "com².txt", "LPT³", "lpt¹.dll"] {
             let (_dir, result) = try_unpack(&[Item::Exec("x.exe", b"MZ"), Item::File(name, b"1")], "x.exe", windows);
             assert!(matches!(&result, Err(UpdateError::Archive { detail }) if detail.contains("Windows")), "{name}: {result:?}");
         }
-        for name in ["console.txt", "COM10", "nullable", "com.txt", "a.b"] {
+        for name in ["console.txt", "COM10", "nullable", "com.txt", "a.b", "COM⁴", "COM0"] {
             let (_dir, result) = try_unpack(&[Item::Exec("x.exe", b"MZ"), Item::File(name, b"1")], "x.exe", windows);
             assert!(result.is_ok(), "{name}: {result:?}");
         }

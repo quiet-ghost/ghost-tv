@@ -126,18 +126,16 @@ jobs:
           TOOLS_PUBKEY: ${{ vars.GHOST_TV_TOOLS_PUBKEY }}
           TOOLS_PUBKEY_SPARE: ${{ vars.GHOST_TV_TOOLS_PUBKEY_SPARE }}
         run: |
-          # Without the tools list keys the app runs, with yt-dlp and Streamlink updates off.
-          if [ -z "$TOOLS_PUBKEY" ] || [ -z "$TOOLS_PUBKEY_SPARE" ]; then
-            echo "::warning::GHOST_TV_TOOLS_PUBKEY or GHOST_TV_TOOLS_PUBKEY_SPARE isn't set: this build won't update yt-dlp and Streamlink (docs/releasing.md, \"The tools list\")."
-          fi
           missing=
           [ -n "$DSN_APP" ] || missing="$missing GHOST_TV_SENTRY_DSN_APP"
           [ -n "$DSN_WORKER" ] || missing="$missing GHOST_TV_SENTRY_DSN_WORKER"
           [ -n "$PUBKEY" ] || missing="$missing GHOST_TV_UPDATE_PUBKEY"
           [ -n "$PUBKEY_SPARE" ] || missing="$missing GHOST_TV_UPDATE_PUBKEY_SPARE"
+          [ -n "$TOOLS_PUBKEY" ] || missing="$missing GHOST_TV_TOOLS_PUBKEY"
+          [ -n "$TOOLS_PUBKEY_SPARE" ] || missing="$missing GHOST_TV_TOOLS_PUBKEY_SPARE"
           if [ -n "$missing" ]; then
             if [ "$KIND" = release ]; then
-              echo "::error::Repository variables missing:$missing. A release built without them can't report crashes or check its updates. Add them (docs/releasing.md, \"What the owner sets up\") and run the release workflow again on the tag."
+              echo "::error::Repository variables missing:$missing. A release built without them can't report crashes, check its updates or update yt-dlp and Streamlink. Add them (docs/releasing.md, \"What the owner sets up\") and run the release workflow again on the tag."
               exit 1
             fi
             echo "::warning::Repository variables missing:$missing (fine for a $KIND run: this build has none built in)."

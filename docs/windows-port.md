@@ -57,7 +57,7 @@ would, and killed only if it has none; the caller's deadline follows up as on Li
 variable (`GHOST_TV_YTDLP`, `GHOST_TV_STREAMLINK`, `GHOST_TV_QJS`), an updated yt-dlp or
 Streamlink in the managed folder (`%LOCALAPPDATA%\ghost-tv\tools`), `tools\` next to the
 executable, then `PATH`, with `.exe` names. The tools updater writes the managed folder
-(`tools\<tool>\<version>\`, chosen by its `current` pointer and verified by a marker file; a
+(`tools\<tool>\<version>_<id>\`, `<id>` the start of its archive's SHA-256, chosen by its `current` pointer and verified by a marker file; a
 loose `yt-dlp.exe` dropped there is never used); it is skipped when its base isn't the user's own
 (no `LOCALAPPDATA` or `USERPROFILE`, so it would be in the temp folder, or a relative path), and so
 are relative `PATH` entries. An updated version is used only when it is newer than the one in
