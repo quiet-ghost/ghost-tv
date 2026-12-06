@@ -442,7 +442,8 @@ The workflow has a skipped placeholder job, `windows`. When the Windows app buil
   tools' Windows builds: yt-dlp's `yt-dlp_win.zip`, Streamlink's portable zip without `ffmpeg\`,
   `qjs.exe`, and the compiled worker: `npm ci && npm run build:exe` with the Bun that
   `sidecars/package.json` pins on `PATH` makes `sidecars/youtube-worker/build/ghost-tv-youtube-worker.exe`
-  (about 117 MiB; no Node needed), which goes beside `ghost-tv.exe`. CI's Windows job already
+  (about 117 MiB; no Node needed; its Bun runtime checked against a pin, below), which goes beside
+  `ghost-tv.exe`. CI's Windows job already
   builds it and runs `node sidecars/youtube-worker/exe-smoke.ts <exe>` on it. Ship Bun's
   `LICENSE.md` from that version's tag (`bun-v<version>` in oven-sh/bun) beside it as
   `bun/LICENSE.md`: `licenses/notices.md` names it, for the LGPL code Bun links;
@@ -452,6 +453,69 @@ The workflow has a skipped placeholder job, `windows`. When the Windows app buil
   installer and the zip and list them in `SHA256SUMS`; in `sentry`: upload the PDBs; in `smoke`: add a `windows-latest` leg;
 - the site's hero line already says "for Linux and Windows"; until Windows ships, `site.js` should
   name only the platforms `release.json` lists.
+
+### The Bun in the worker and the Bun that builds it
+
+The compiled worker carries the runtime of the Bun `sidecars/package.json` pins (`packageManager`),
+from the npm package `@oven/bun-<target>` at that version. `build-exe.ts` checks two Bun
+executables against `sidecars/youtube-worker/bun-runtime-pins.txt`, and nothing is built (and nothing
+is left at the output path) unless both match:
+
+- **The runtime built in.** It downloads the tarball itself, checks it and hands the executable in it
+  to Bun (docs/windows-port.md, "The compiled YouTube worker"). A `runtime` line is
+  `runtime <target> <version> <integrity> <exe-sha256>`: npm's `dist.integrity` of the tarball, and
+  the SHA-256 of `package/bin/bun.exe` (`bun` on Linux) in it.
+- **The Bun that runs the build.** It bundles the worker's code into the executable, so it must be an
+  official build of that version. build-exe.ts finds the `bun` on `PATH`, follows symlinks to the
+  file (a version manager's shim, like mise's, is asked where Bun is), hashes it, and runs that same
+  file for the build. A `host` line is `host <zip> <version> <exe-sha256>`: the SHA-256 of the
+  `bun` (`bun.exe`) in that zip of Bun's GitHub release. Pinned: `bun-linux-x64`,
+  `bun-linux-x64-baseline`, `bun-linux-aarch64`, `bun-windows-x64`, `bun-windows-x64-baseline`;
+  a platform without one (macOS) is refused. The build prints the path and hash of the Bun it used.
+
+The build refuses a Bun version the pins don't name, so they change in the same pull request.
+
+To bump Bun to `X.Y.Z`: for each `runtime` target (`bun-windows-x64-baseline`,
+`bun-linux-x64-baseline`), in an empty folder:
+
+```sh
+v=X.Y.Z t=bun-windows-x64-baseline exe=bun.exe   # exe=bun for a Linux target
+npm view "@oven/$t@$v" dist.integrity                       # the integrity npm records
+curl -fsSLO "https://registry.npmjs.org/@oven/$t/-/$t-$v.tgz"
+echo "sha512-$(openssl dgst -sha512 -binary "$t-$v.tgz" | base64 -w0)"   # must equal it
+mkdir npm && tar -xzf "$t-$v.tgz" -C npm && sha256sum "npm/package/bin/$exe"
+# The same runtime from Bun's GitHub release, published apart from npm:
+curl -fsSLO "https://github.com/oven-sh/bun/releases/download/bun-v$v/$t.zip"
+curl -fsSLO "https://github.com/oven-sh/bun/releases/download/bun-v$v/SHASUMS256.txt"
+grep " $t.zip\$" SHASUMS256.txt | sha256sum -c -
+unzip -q "$t.zip" && sha256sum "$t/$exe"                    # must equal the npm one
+```
+
+and for each `host` zip, in another empty folder:
+
+```sh
+v=X.Y.Z
+curl -fsSLO "https://github.com/oven-sh/bun/releases/download/bun-v$v/SHASUMS256.txt"
+for z in bun-linux-x64 bun-linux-x64-baseline bun-linux-aarch64 bun-windows-x64 bun-windows-x64-baseline; do
+  curl -fsSLO "https://github.com/oven-sh/bun/releases/download/bun-v$v/$z.zip"
+  grep " $z.zip\$" SHASUMS256.txt | sha256sum -c - && unzip -q "$z.zip" && sha256sum "$z"/bun*
+done
+```
+
+Also compare each zip's digest with the one the release page shows for that asset. Only when npm's
+integrity, the tarball, `SHASUMS256.txt` and the executables all agree, write the lines, change
+`packageManager`, `setup-bun`'s `bun-version` in the workflows and the Bun you build with, and run
+`npm run build:exe` and `node sidecars/youtube-worker/exe-smoke.ts` on its output. Bun signs
+`SHASUMS256.txt` (`SHASUMS256.txt.asc`, key `F3DCC08A8572C0749B3E18888EAB4D40A7B22B59` for 1.4.5),
+but that key isn't on keys.openpgp.org or keyserver.ubuntu.com, so the signature isn't checked:
+with the key from a source you trust, `gpg --verify SHASUMS256.txt.asc` too.
+
+**What isn't checked.** `oven-sh/setup-bun@v2` (by tag, like every action here) downloads Bun's
+GitHub release zip, or restores it from an Actions cache, and checks nothing itself; build-exe.ts's
+host check is what catches a different Bun. Before that check, nothing of Bun's runs unless `bun` on
+`PATH` is a shim, which is then run once to ask where Bun is (the file it names is what's hashed
+and run). Node, npm and the npm packages bundled into the worker are trusted as `package-lock.json`
+pins them, as for the Linux build.
 
 ## Checking the updater by hand
 

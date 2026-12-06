@@ -27,6 +27,7 @@
 // Allowlisted in scripts/unsafe-allowlist.txt: libmpv, EGL, Vulkan, WGL and D3D11 FFI. Every block says why it holds.
 #![allow(unsafe_code)]
 
+mod cache;
 mod ffi;
 mod gl;
 mod readback;
@@ -41,6 +42,7 @@ mod zero_copy;
 #[cfg(windows)]
 use win::zero_copy;
 
+pub use cache::Buffered;
 use ffi::*;
 use gl::{Context, Gl, Target, cstr, from_cstr};
 use zero_copy::ZeroCopy;
@@ -113,6 +115,8 @@ pub struct Status {
     pub hwdec: String,
     pub dropped_frames: i64,
     pub decoder_dropped_frames: i64,
+    /// What of the file mpv has loaded and can play without waiting.
+    pub buffered: Buffered,
 }
 
 impl Default for Status {
@@ -126,6 +130,7 @@ impl Default for Status {
             hwdec: String::new(),
             dropped_frames: 0,
             decoder_dropped_frames: 0,
+            buffered: Buffered::default(),
         }
     }
 }
@@ -434,6 +439,9 @@ const OBSERVED: &[(&str, c_int)] = &[
     ("eof-reached", MPV_FORMAT_FLAG),
     ("dwidth", MPV_FORMAT_INT64),
     ("dheight", MPV_FORMAT_INT64),
+    // Observed, not polled: mpv sends it about four times a second while the cache fills, and
+    // stops once the cache is idle and playback is paused.
+    ("demuxer-cache-state", MPV_FORMAT_NODE),
 ];
 
 fn event_loop(shared: &Shared) {
@@ -445,7 +453,10 @@ fn event_loop(shared: &Shared) {
             let mut st = lock(&shared.status);
             match ev.event_id {
                 MPV_EVENT_SHUTDOWN => return,
-                MPV_EVENT_START_FILE => st.phase = Phase::Loading,
+                MPV_EVENT_START_FILE => {
+                    st.phase = Phase::Loading;
+                    st.buffered = Buffered::default();
+                }
                 MPV_EVENT_FILE_LOADED | MPV_EVENT_PLAYBACK_RESTART => {
                     if matches!(st.phase, Phase::Loading | Phase::Buffering) {
                         st.phase = Phase::Playing;
@@ -497,14 +508,16 @@ fn readback_size(element: [u32; 2], video: [u32; 2]) -> [u32; 2] {
 /// Folds one property change into the status; false when the UI needn't redraw for it.
 fn apply_property(st: &mut Status, p: &mpv_event_property) -> bool {
     let name = from_cstr(p.name);
-    // SAFETY: `data` points at a value of `format`, or is null for MPV_FORMAT_NONE.
-    let (f, i, b, s) = unsafe {
+    // SAFETY: `data` points at a value of `format`, or is null for MPV_FORMAT_NONE. A node is
+    // mpv's and stays valid until the event loop's next wait, after this function returns.
+    let (f, i, b, s, n) = unsafe {
         let has = !p.data.is_null();
         (
             (has && p.format == MPV_FORMAT_DOUBLE).then(|| *(p.data as *const f64)),
             (has && p.format == MPV_FORMAT_INT64).then(|| *(p.data as *const i64)),
             (has && p.format == MPV_FORMAT_FLAG).then(|| *(p.data as *const c_int) != 0),
             (has && p.format == MPV_FORMAT_STRING).then(|| from_cstr(*(p.data as *const *const c_char))),
+            (has && p.format == MPV_FORMAT_NODE).then(|| &*(p.data as *const mpv_node)),
         )
     };
     match name.as_str() {
@@ -548,6 +561,13 @@ fn apply_property(st: &mut Status, p: &mpv_event_property) -> bool {
             if b == Some(true) {
                 st.phase = Phase::Ended;
             }
+        }
+        "demuxer-cache-state" => {
+            let buffered = n.map(cache::from_cache_state).unwrap_or_default();
+            let shown = |b: &Buffered| b.steps(st.duration, Buffered::STEPS);
+            let visible = shown(&buffered) != shown(&st.buffered);
+            st.buffered = buffered;
+            return visible;
         }
         _ => return false,
     }
@@ -964,6 +984,53 @@ mod tests {
     }
 
     use super::{Glance, paced_frame_shows};
+
+    mod cache_state {
+        use crate::cache::tests::state;
+        use crate::ffi::{MPV_FORMAT_NODE, MPV_FORMAT_NONE, mpv_event_property, mpv_node};
+        use crate::{Buffered, Status, apply_property};
+
+        fn event(node: Option<&mpv_node>) -> mpv_event_property {
+            let (format, data) = match node {
+                Some(n) => (MPV_FORMAT_NODE, std::ptr::from_ref(n).cast_mut().cast()),
+                None => (MPV_FORMAT_NONE, std::ptr::null_mut()),
+            };
+            mpv_event_property { name: c"demuxer-cache-state".as_ptr(), format, data }
+        }
+
+        fn apply(st: &mut Status, ranges: &[[f64; 2]]) -> bool {
+            apply_property(st, &event(Some(&state(ranges))))
+        }
+
+        #[test]
+        fn cache_changes_wake_the_ui_only_when_the_bar_would_change() {
+            // 2048 s long: a step of the bar is a second.
+            let mut st = Status { duration: Some(2048.0), ..Status::default() };
+            assert!(apply(&mut st, &[[0.0, 100.2]]), "the first ranges");
+            assert_eq!(st.buffered.ranges(), &[[0.0, 100.2]]);
+            assert!(!apply(&mut st, &[[0.0, 100.4]]), "under a step");
+            assert_eq!(st.buffered.ranges(), &[[0.0, 100.4]], "still kept");
+            assert!(apply(&mut st, &[[0.0, 100.4], [500.0, 520.0]]), "a range after a seek");
+        }
+
+        #[test]
+        fn without_a_length_ranges_are_kept_but_nothing_shows() {
+            let mut st = Status::default();
+            assert!(!apply(&mut st, &[[0.0, 10.0]]));
+            assert_eq!(st.buffered.ranges(), &[[0.0, 10.0]]);
+            assert!(!apply_property(&mut st, &event(None)), "cleared, but nothing was showing");
+            assert!(st.buffered.is_empty());
+        }
+
+        #[test]
+        fn an_unavailable_property_clears_the_ranges() {
+            let mut st = Status { duration: Some(100.0), ..Status::default() };
+            apply(&mut st, &[[0.0, 50.0]]);
+            assert!(apply_property(&mut st, &event(None)), "ranges were showing");
+            assert_eq!(st.buffered, Buffered::default());
+            assert!(!apply_property(&mut st, &event(None)), "nothing left to clear");
+        }
+    }
 
     #[test]
     fn a_moving_clip_shows_a_picture_that_changes_and_doesnt_go_black() {

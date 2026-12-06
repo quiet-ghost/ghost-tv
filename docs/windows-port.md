@@ -121,14 +121,27 @@ version `sidecars/package.json` pins (`packageManager`), the one source of that 
 cross-compiles, so it builds on Linux too (`-- --target bun-linux-x64-baseline` makes a Linux one
 to try; Linux still ships Node and `dist/`).
 
-**The runtime Bun downloads.** For another target, `bun build --compile` fetches
-`@oven/bun-<target>` from registry.npmjs.org over HTTPS and caches it under its install cache.
-Bun 1.4.5 checks no checksum or npm integrity on it (`download_to_path` in
-`src/standalone_graph/StandaloneModuleGraph.rs`), reuses whatever its cache holds under that name,
-and takes `BUN_COMPILE_TARGET_TARBALL_URL` as the address when it's set. What we could pin: the
-tarball's npm `dist.integrity` (for 1.4.5's `bun-windows-x64-baseline`,
-`sha512-/U3Dc74uGqE6EUqef7mPtg9KwJs7iJH4JHRMfIZIn18MrJh6Xz4gVvWDXRvzCL2j8wPlTnJVyrO4n7Qq4uM7TQ==`),
-fetched and checked by build-exe.ts, then handed to Bun with `--compile-executable-path`. Not done yet.
+**The runtime built in.** Left to itself, `bun build --compile` for another platform fetches
+`@oven/bun-<target>` from registry.npmjs.org and checks no checksum or npm integrity on it; it
+reuses any file of that runtime's name (`bun-windows-x64-baseline-v1.4.5`) in the working folder
+or its install cache, and downloads from `BUN_COMPILE_TARGET_TARBALL_URL` when that's set
+(`download_to_path`, `target_executable` in Bun 1.4.5's `src/standalone_graph/StandaloneModuleGraph.rs`,
+`to_npm_registry_url` and `exe_path` in `src/options_types/compile_target.rs`). So build-exe.ts
+fetches that tarball itself into `build/bun-runtime/`, checks it against
+`sidecars/youtube-worker/bun-runtime-pins.txt` (npm's `dist.integrity`, and the SHA-256 of the
+runtime executable in it) on every build, the cached copy too, and passes the executable it took
+out to `bun build --compile-executable-path`. Given that path, Bun takes the file as it is: no
+download, cache or working-folder lookup (`target_executable`). The child's environment has no
+`BUN_COMPILE_TARGET_TARBALL_URL`. Every target build-exe.ts builds is checked: the shipped
+`bun-windows-x64-baseline` and `bun-linux-x64-baseline` (to try locally and for exe-smoke.ts's
+crash fixture off Windows); any other target is refused until it has a pin. A mismatch or a failed
+download stops the build with what was expected and found, nothing is built, and nothing is left at
+the output path. A cached tarball that isn't the pinned package is discarded and downloaded again;
+one that is, but whose executable doesn't match, means the pin is wrong: the build stops and the
+cache stays. With the cached tarball, builds work offline. The Bun that runs the build is checked
+too, against the `host` pins of the same file (docs/releasing.md, "Windows").
+The output is byte for byte what Bun's own download made (same hash at the same `--outfile`;
+a Linux build embeds its output path). Bumping Bun: docs/releasing.md, "Windows".
 
 **Where the app looks.** A Windows release build runs `ghost-tv-youtube-worker.exe` from beside its
 own executable, directly (no `node`), through `ghost_sys::spawn_helper`, in that folder. There is

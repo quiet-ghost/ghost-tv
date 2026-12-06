@@ -2,7 +2,7 @@
 
 use crate::{Opened, PlayError, Playback, Source, Stream};
 use media_core::Video;
-use mpv_surface::Phase;
+use mpv_surface::{Buffered, Phase};
 use std::convert::Infallible;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -111,6 +111,21 @@ pub struct PlayerView {
     pub duration: Option<f64>,
     pub video_height: Option<u32>,
     pub live_behind_s: i64,
+    /// What's loaded, as `[from, to]` fractions of the seek bar, rounded to what the bar shows;
+    /// empty for a live stream.
+    pub buffered: Vec<[f32; 2]>,
+}
+
+/// The buffered ranges as fractions of a seek bar `width` points wide (`None`: as fine as
+/// [`Buffered::STEPS`]), each end rounded to a point, so they change only when the bar would.
+/// Empty for a live stream: its bar spans the rewind window, not what's loaded.
+pub fn buffered_bar(buffered: &Buffered, duration: Option<f64>, width: Option<f32>, live: bool) -> Vec<[f32; 2]> {
+    if live {
+        return Vec::new();
+    }
+    let steps = width.map_or(Buffered::STEPS, |w| w.round().clamp(1.0, Buffered::STEPS as f32) as u32);
+    let n = steps as f32;
+    buffered.steps(duration, steps).into_iter().map(|[from, to]| [from as f32 / n, to as f32 / n]).collect()
 }
 
 #[cfg(test)]
@@ -159,6 +174,20 @@ mod tests {
         assert!(matches!(next, Start::Waiting { resume: Some(_), .. }) && done.changed && done.wake.is_some(), "accepted in a minute: wake then");
         let (next, done) = resolving().advance(Some(&Fixed(Ok(stream(None)))), &video(), Some(720), None);
         assert!(matches!(next, Start::Started { .. }) && done.changed && done.wake.is_none(), "accepted now: plays at once");
+    }
+
+    #[test]
+    fn the_bar_shows_buffered_ranges_to_a_point_and_none_for_a_live_stream() {
+        let b = Buffered::new([[0.0, 45.2], [90.0, 200.0]]);
+        assert_eq!(buffered_bar(&b, Some(180.0), Some(360.0), false), vec![[0.0, 0.25], [0.5, 1.0]], "a point of a 360 pt bar, clipped at its end");
+        assert_eq!(buffered_bar(&b, Some(180.0), Some(360.0), true), Vec::<[f32; 2]>::new(), "live");
+        assert_eq!(buffered_bar(&b, None, None, false), Vec::<[f32; 2]>::new(), "no length yet");
+        assert_eq!(buffered_bar(&Buffered::new([[0.0, 180.0]]), Some(180.0), None, false), vec![[0.0, 1.0]], "the whole bar, page steps");
+        assert_eq!(
+            buffered_bar(&Buffered::new([[0.0, 45.2]]), Some(180.0), Some(360.0), false),
+            buffered_bar(&Buffered::new([[0.0, 45.1]]), Some(180.0), Some(360.0), false),
+            "under a point: unchanged, so no redraw"
+        );
     }
 
     #[test]
