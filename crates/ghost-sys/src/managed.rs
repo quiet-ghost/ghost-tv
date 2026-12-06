@@ -528,6 +528,11 @@ impl Checks {
         result
     }
 
+    /// Whether a check of a program under `dir` is running now. Reads only memory.
+    pub fn running_under(&self, dir: &Path) -> bool {
+        self.states().iter().any(|(p, s)| matches!(s, CheckState::Running) && p.starts_with(dir))
+    }
+
     /// A result found elsewhere: the updater checks a version before putting it in place.
     pub fn record(&self, exe: &Path, result: Result<(), String>) {
         let mut states = self.states();
@@ -557,6 +562,12 @@ static CHECKS: Checks = Checks::new(self_check_twice);
 static HELD: Mutex<Vec<(PathBuf, File)>> = Mutex::new(Vec::new());
 static REPORTS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 static REPORTED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// Whether this process is running a start-up check of a program under `dir`. Reads only memory,
+/// so the UI thread may ask.
+pub fn checking_under(dir: &Path) -> bool {
+    CHECKS.running_under(dir)
+}
 
 /// Notes that `exe` passed its start-up check in this process (the updater ran it before putting
 /// the version in place), so the next play can use it without running anything.
@@ -853,7 +864,10 @@ pub(crate) mod tests {
         let started = Instant::now();
         assert_eq!(checks.known(&exe), None, "still running: the reader passes it over");
         assert!(started.elapsed() < Duration::from_millis(100), "and doesn't wait for it");
+        assert!(checks.running_under(Path::new("/x")), "running, as the UI thread can tell");
+        assert!(!checks.running_under(Path::new("/y")));
         assert_eq!(first.join().expect("first"), Ok(()));
+        assert!(!checks.running_under(Path::new("/x")), "finished");
         assert_eq!(second.join().expect("second"), Ok(()), "the second caller waits for the first one's result");
         assert_eq!(RUNS.load(AtomicOrdering::SeqCst), 1, "one run for both");
         assert_eq!(checks.known(&exe), Some(Ok(())));

@@ -95,6 +95,19 @@ impl Tool {
         matches!(self, Tool::YtDlp | Tool::Streamlink)
     }
 
+    /// A start-up check of one of its managed versions is running in this process (the first
+    /// seconds after start, while [`Tool::find`] passes the version over). Reads only the
+    /// environment and memory, so the UI thread may ask.
+    pub fn being_checked(self) -> bool {
+        self.managed() && managed_root().is_some_and(|root| managed::checking_under(&root.join(self.name())))
+    }
+
+    /// What to say when [`Tool::find`] finds none: `label` names it ("yt-dlp", "Streamlink"),
+    /// `cannot` says what won't work ("videos can't play").
+    pub fn missing(self, label: &str, cannot: &str) -> String {
+        missing_text(label, cannot, self.being_checked(), &self.how_to_get())
+    }
+
     /// What to tell someone who doesn't have it, after saying what won't work.
     pub fn how_to_get(self) -> String {
         if cfg!(windows) {
@@ -179,6 +192,16 @@ impl Probe {
     pub fn on_path(&self, name: &str, is_file: impl Fn(&Path) -> bool) -> Option<PathBuf> {
         let file = format!("{name}{}", self.suffix);
         std::env::split_paths(self.path.as_ref()?).filter(|dir| dir.is_absolute()).map(|dir| dir.join(&file)).find(|p| is_file(p))
+    }
+}
+
+/// [`Tool::missing`]'s words: while an updated copy's check runs, that it will be ready in a
+/// moment rather than that it isn't installed.
+fn missing_text(label: &str, cannot: &str, checking: bool, how_to_get: &str) -> String {
+    if checking {
+        format!("The updated {label} is still being checked, so {cannot} yet. Try again in a moment.")
+    } else {
+        format!("{label} isn't installed, so {cannot}. {how_to_get}")
     }
 }
 
@@ -339,6 +362,13 @@ mod tests {
         let own = environment(&[("GHOST_TV_APPDIR", appdir), ("GHOST_TV_YTDLP", "/home/a/yt-dlp".into())]);
         let probe = Probe { managed: Some(root), ..Probe::from_env(Tool::YtDlp, &own) };
         assert_eq!(Tool::YtDlp.find_in(&probe, |_| false, &Accept, Mode::Cached, || None), Some(PathBuf::from("/home/a/yt-dlp")), "a copy of the person's own still wins");
+    }
+
+    #[test]
+    fn while_an_updated_copy_is_checked_it_says_so() {
+        assert_eq!(missing_text("yt-dlp", "videos can't play", true, "Install it."), "The updated yt-dlp is still being checked, so videos can't play yet. Try again in a moment.");
+        assert_eq!(missing_text("yt-dlp", "videos can't play", false, "Install it."), "yt-dlp isn't installed, so videos can't play. Install it.");
+        assert!(!Tool::Qjs.being_checked(), "QuickJS-NG is never managed");
     }
 
     #[test]

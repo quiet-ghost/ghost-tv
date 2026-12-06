@@ -259,7 +259,27 @@ impl Lookup {
 }
 
 fn missing() -> String {
-    format!("yt-dlp isn't installed, so videos can't play. {}", Tool::YtDlp.how_to_get())
+    Tool::YtDlp.missing("yt-dlp", "videos can't play")
+}
+
+/// How often the UI thread looks again for a yt-dlp that wasn't there: a lookup reads files.
+const RECHECK_EVERY: Duration = Duration::from_secs(5);
+
+/// Spaces out looking again for a missing yt-dlp.
+#[derive(Debug, Default)]
+struct Recheck {
+    last: Option<Instant>,
+}
+
+impl Recheck {
+    /// Whether to look now; if so, counts this look.
+    fn due(&mut self, now: Instant, every: Duration) -> bool {
+        if self.last.is_some_and(|t| now.saturating_duration_since(t) < every) {
+            return false;
+        }
+        self.last = Some(now);
+        true
+    }
 }
 
 /// Finds yt-dlp for this request, then resolves.
@@ -412,6 +432,7 @@ pub struct Resolver {
     lookup: Lookup,
     /// yt-dlp was found at start; without it every request fails with a message saying so.
     available: bool,
+    recheck: Recheck,
     args: Arc<Vec<String>>,
     waker: Waker,
     queue: Arc<Queue>,
@@ -463,6 +484,7 @@ impl Resolver {
         Self {
             lookup,
             available,
+            recheck: Recheck::default(),
             args,
             waker,
             queue,
@@ -477,9 +499,10 @@ impl Resolver {
         }
     }
 
-    /// Whether there's a yt-dlp to run, looked for again while there wasn't one.
+    /// Whether there's a yt-dlp to run, looked for again (at most every [`RECHECK_EVERY`]) while
+    /// there wasn't one.
     fn is_available(&mut self) -> bool {
-        if !self.available {
+        if !self.available && self.recheck.due(Instant::now(), RECHECK_EVERY) {
             self.available = (self.lookup.present)().is_some();
         }
         self.available
@@ -739,6 +762,19 @@ mod tests {
     }
 
     #[test]
+    fn a_missing_yt_dlp_is_looked_for_at_most_every_few_seconds() {
+        let mut recheck = Recheck::default();
+        let start = Instant::now();
+        let every = Duration::from_secs(5);
+        assert!(recheck.due(start, every), "the first time");
+        assert!(!recheck.due(start + Duration::from_millis(16), every), "not on the next frame");
+        assert!(!recheck.due(start + Duration::from_millis(4999), every));
+        assert!(recheck.due(start + every, every), "after the gap");
+        assert!(!recheck.due(start + every + Duration::from_secs(1), every), "counted from the last look");
+        assert!(recheck.due(start + every * 2, every));
+    }
+
+    #[test]
     fn without_yt_dlp_a_request_says_so() {
         let lookup = Lookup { present: || None, per_request: || None };
         let mut r = Resolver::new(lookup, Vec::new(), Arc::new(|| {}), crate::Reports::NONE);
@@ -768,6 +804,8 @@ mod tests {
         std::fs::write(&path, "#!/bin/sh\necho 'ERROR: [youtube] x: ran late' >&2\nexit 1\n").unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
         *LATE.lock().unwrap() = Some(path);
+        // A few seconds later.
+        r.recheck = Recheck::default();
         r.want_now("eeeeeeeeeee");
         assert!(failure_of(&mut r, "eeeeeeeeeee").contains("ran late"), "found on the next request");
         std::fs::remove_dir_all(&dir).ok();

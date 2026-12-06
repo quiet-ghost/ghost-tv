@@ -3,7 +3,8 @@
 //! `tools-<sequence>`, signed with the tools list's own key, then moves a small unsigned pointer
 //! ([`POINTER_URL`]) to that sequence. The app reads the pointer, fetches that list, verifies it
 //! with [`ToolsKeys`] (never the update feed's keys) and requires its sequence to be the
-//! pointer's; it refuses a list older than one it already took, downloads each newer tool over HTTPS from its fixed prefix
+//! pointer's; a pointer below the sequence already taken is nothing new, and a list older than it
+//! is refused. It downloads each newer tool over HTTPS from its fixed prefix
 //! ([`list::allowed_prefix`]), checks its size and SHA-256, unpacks it defensively, runs
 //! `--version`, and only then points the tool at it. `ghost_sys::tools` picks the version when a
 //! play starts, so a play never switches mid-way. Format and policy: docs/releasing.md, "The tools
@@ -119,7 +120,7 @@ pub enum ToolsError {
     Keys(KeyError),
     List(ListError),
     Pointer(PointerError),
-    /// The pointer, or a list, older than one already taken: an old signed list played back.
+    /// A signed list older than one already taken: an old list played back.
     Replayed { got: u64, seen: u64 },
     /// The list in the release the pointer names carries another sequence.
     Mismatch { pointer: u64, list: u64 },
@@ -192,8 +193,10 @@ impl Context<'_> {
 
 /// What one run remembers between checks: the list verified last, applied again while the pointer
 /// still names it (so a failed download is retried without fetching the list again), and the
-/// downloads that failed, so a broken list entry costs one download, not one per check. Failures
-/// are forgotten when the list's sequence changes: a new list gets a new try.
+/// archives that failed in a way that would repeat ([`repeats`]), so a broken list entry costs one
+/// download, not one per check. Those are forgotten when the list's sequence changes: a new list
+/// gets a new try. Anything else (the network, a server error, the disk) is retried on the next
+/// check, which the worker's backoff spaces out.
 #[derive(Debug, Default)]
 pub struct Attempts {
     sequence: Option<u64>,
@@ -214,9 +217,16 @@ impl Attempts {
     }
 }
 
-/// Reads the pointer; a sequence below the last one taken is refused, the same one re-applies the
-/// list verified earlier this run (fetched again only after a restart), and a newer one fetches
-/// that sequence's list, verifies it and requires it to carry that sequence. Then [`apply`]s it.
+/// Whether `error` would happen again with the same archive: its bytes are wrong (hash, size past
+/// the signed one, an archive the unpacker refuses) or its program doesn't start.
+pub fn repeats(error: &ToolError) -> bool {
+    matches!(error, ToolError::SelfCheck(_) | ToolError::Update(UpdateError::Hash | UpdateError::TooLarge { .. } | UpdateError::Archive { .. }))
+}
+
+/// Reads the pointer. A newer sequence than the last one taken fetches that sequence's list,
+/// verifies it and requires it to carry that sequence; the same one, or a lower one (a stale cache,
+/// or the branch moved back: nothing to act on), re-applies the list verified earlier this run
+/// (fetched again after a restart only when the pointer names the one taken). Then [`apply`]s it.
 #[allow(clippy::too_many_arguments)]
 pub fn check(
     client: &Client,
@@ -232,7 +242,11 @@ pub fn check(
     let sequence = pointer::parse(&body).map_err(ToolsError::Pointer)?;
     let seen = folder.sequence();
     if sequence < seen {
-        return Err(ToolsError::Replayed { got: sequence, seen });
+        eprintln!("ghost-tv: the tools list pointer names sequence {sequence}, older than {seen} already taken here (a stale cache, or it moved back); nothing new.");
+        return match attempts.list.take().filter(|l| l.sequence == seen) {
+            Some(list) => apply_kept(client, folder, list, cx, attempts, progress),
+            None => Ok(Vec::new()),
+        };
     }
     let list = match attempts.list.take().filter(|l| l.sequence == sequence && sequence == seen) {
         Some(list) => list,
@@ -246,6 +260,11 @@ pub fn check(
             list
         }
     };
+    apply_kept(client, folder, list, cx, attempts, progress)
+}
+
+/// [`apply`]s a verified list over HTTPS downloads and keeps it for the next check.
+fn apply_kept(client: &Client, folder: &ToolsFolder, list: List, cx: &Context, attempts: &mut Attempts, progress: &mut dyn FnMut(Tool, u64, u64)) -> Result<Vec<Outcome>, ToolsError> {
     let mut fetch = |tool: Tool, artifact: &Artifact, dest: &Path| {
         let target = Target { url: artifact.url.clone(), size: artifact.size, sha256: artifact.sha256.clone(), rollout_percent: 100, required: false };
         client.download_as(Fetch::Tool, &target, dest, &mut |done, total| progress(tool, done, total))
@@ -301,7 +320,9 @@ pub fn apply(folder: &ToolsFolder, list: &List, cx: &Context, attempts: &mut Att
                                     Ok(())
                                 })
                                 .map(|()| if pinned { Change::RolledBack { version: version.clone() } } else { Change::Updated { version: version.clone() } });
-                            if let Err(e) = &result {
+                            if let Err(e) = &result
+                                && repeats(e)
+                            {
                                 attempts.failed.push((key, e.clone()));
                             }
                             result.map_err(|e| (version, e))
