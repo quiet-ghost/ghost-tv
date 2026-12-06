@@ -495,7 +495,8 @@ Tools › Run workflow), in three jobs:
 3. **publish**, only on master with `GHOST_TV_TOOLS_PUBLISH` set to `true` and the smoke test
    passed (or skipped by hand), checks nothing out. It first checks the artifact against
    verify's outputs (job outputs can't be changed by a later job; an artifact could): the list's
-   SHA-256, every repack's, and that the list names exactly the files verify checked. Then it
+   SHA-256, every repack's, and that the list names exactly the files verify checked (the
+   `artifact` job runs the same check on every run, so a dry run shows it too). Then it
    signs with the tools list key from the `tools` environment (only on `refs/heads/master`),
    checks the signature against `GHOST_TV_TOOLS_PUBKEY`, creates the `tools` prerelease once if
    needed (never "latest"), uploads the repacks it doesn't have yet, then `tools.json.minisig` and

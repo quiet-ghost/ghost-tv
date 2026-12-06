@@ -10,6 +10,7 @@
 # - publish: signs with the tools list key and updates the `tools` prerelease that installed apps
 #   read, only on master, when the repository variable GHOST_TV_TOOLS_PUBLISH is `true`, the
 #   `tools` environment has the signing secret, and the smoke test passed (or was skipped by hand).
+#   It first checks every file against verify's hashes, as the `artifact` job does on every run.
 #
 # Until publishing is turned on every run is a dry run: the list is signed with a throwaway key
 # and kept as the run's artifact. Pull requests that change the workflow or scripts/tools/ always
@@ -186,11 +187,44 @@ jobs:
             --yt-dlp "$RUNNER_TEMP/new/yt-dlp/yt-dlp_linux" --streamlink "$RUNNER_TEMP/new/streamlink/AppRun" \
             --baseline-yt-dlp "$RUNNER_TEMP/baseline/yt-dlp/yt-dlp_linux" --baseline-streamlink "$RUNNER_TEMP/baseline/streamlink/AppRun"
 
+  artifact:
+    name: Check the artifact against verify's hashes
+    needs: [verify, smoke]
+    if: ${{ !cancelled() && needs.verify.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    # What publish checks before signing, on every run, so a dry run shows it too.
+    permissions: {}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: tools
+          path: out
+      - name: The artifact is what verify made
+        env:
+          LIST_SHA256: ${{ needs.verify.outputs.list_sha256 }}
+          TARGETS: ${{ needs.verify.outputs.targets }}
+          ASSETS: ${{ needs.verify.outputs.assets }}
+        run: |
+          # Job outputs can't be changed by a later job; the artifact could be.
+          fail() { echo "::error::$*. Nothing was published."; exit 1; }
+          [ "$(sha256sum out/tools.json | cut -d' ' -f1)" = "$LIST_SHA256" ] || fail "tools.json isn't the list verify wrote"
+          for pair in $ASSETS; do
+            name=${pair%%=*} sha=${pair#*=}
+            [ "$(sha256sum "out/$name" | cut -d' ' -f1)" = "$sha" ] || fail "$name isn't the file verify wrote"
+          done
+          named=$(jq -r '[.tools[].targets[].sha256] | sort | join(" ")' out/tools.json)
+          [ "$named" = "$TARGETS" ] || fail "the list names other files than verify checked"
+          for zip in out/streamlink-*.zip; do
+            grep -qw "$(basename "$zip")=$(sha256sum "$zip" | cut -d' ' -f1)" <<< "$ASSETS" || fail "$(basename "$zip") isn't one verify made"
+          done
+          echo "Every file matches verify's SHA-256s: tools.json $LIST_SHA256; $ASSETS" | tee -a "$GITHUB_STEP_SUMMARY"
+
   publish:
     name: Sign and publish
-    needs: [verify, smoke]
+    needs: [verify, smoke, artifact]
     if: >-
-      !cancelled() && needs.verify.result == 'success'
+      !cancelled() && needs.verify.result == 'success' && needs.artifact.result == 'success'
       && needs.verify.outputs.publish == 'true' && needs.verify.outputs.changed == 'true'
       && ((needs.smoke.result == 'success' && needs.smoke.outputs.result == 'pass')
           || (needs.smoke.result == 'skipped' && github.event_name == 'workflow_dispatch' && inputs.smoke == 'skip'))
