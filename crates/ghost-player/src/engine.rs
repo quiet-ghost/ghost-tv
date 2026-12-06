@@ -21,6 +21,37 @@ enum Queued {
 /// (`--force-seekable=yes --hr-seek=yes`).
 const PIPE_OPTIONS: &str = "cache=yes,force-seekable=yes,hr-seek=yes,hr-seek-framedrop=yes";
 
+/// How mpv fetches a stream's URLs, as (property, value): in ranges of the stream's
+/// `request_size` through FFmpeg's http (the bundled libmpv) or mpv's libcurl backend (a system
+/// libmpv built with it), or open-ended for `None` and anything else. Both are set on every load,
+/// since they outlast it.
+fn fetch_options(stream: Option<&Stream>) -> [(&'static str, String); 2] {
+    let size = stream.and_then(|s| s.request_size);
+    [("stream-lavf-o", stream.map_or_else(String::new, Stream::lavf_options)), ("curl-max-request-size", size.unwrap_or(0).to_string())]
+}
+
+fn set_fetch_options(player: &Player, stream: Option<&Stream>) {
+    for (name, value) in fetch_options(stream) {
+        // A libmpv without libcurl has no `curl-*` options; FFmpeg's http then does the fetching.
+        if let Err(e) = player.set_property(name, &value)
+            && name == "stream-lavf-o"
+        {
+            eprintln!("ghost-tv: {e}");
+        }
+    }
+}
+
+/// True for an FFmpeg release older than 8.1, whose http has no `request_size` (it ignores the
+/// option). Development builds' versions (`N-…`, `git-…`) count as new enough.
+fn lacks_request_size(ffmpeg_version: &str) -> bool {
+    let mut parts = ffmpeg_version.trim_start_matches('n').split(['.', '-']).map(str::parse::<u32>);
+    match (parts.next(), parts.next()) {
+        (Some(Ok(major)), Some(Ok(minor))) => (major, minor) < (8, 1),
+        (Some(Ok(major)), _) => major < 8,
+        _ => false,
+    }
+}
+
 enum Engine {
     Starting { rx: mpsc::Receiver<Result<Player, String>>, queued: Option<Queued> },
     Embedded(Player),
@@ -71,7 +102,13 @@ impl Playback {
         let Ok(result) = rx.try_recv() else { return false };
         let queued = queued.take();
         self.engine = match result {
-            Ok(player) => Engine::Embedded(player),
+            Ok(player) => {
+                let curl = player.property("curl-enabled").as_deref() == Some("yes");
+                if let Some(version) = player.property("ffmpeg-version").filter(|v| !curl && lacks_request_size(v)) {
+                    eprintln!("ghost-tv: FFmpeg {version} fetches each video in one request (ranges need 8.1); YouTube videos may pause to buffer.");
+                }
+                Engine::Embedded(player)
+            }
             Err(reason) => {
                 eprintln!("ghost-tv: embedded playback is unavailable ({reason}); videos open in mpv's window.");
                 Engine::External { reason }
@@ -93,6 +130,7 @@ impl Playback {
             Engine::Starting { queued, .. } => *queued = Some(Queued::Pipe(pipe)),
             Engine::Embedded(player) => {
                 player.set_property("demuxer-lavf-o", "").ok();
+                set_fetch_options(player, None);
                 player.command(&["change-list", "http-header-fields", "clr", ""]).ok();
                 player.set_property("pause", "no").ok();
                 if let Err(e) = player.load_pipe(pipe, PIPE_OPTIONS) {
@@ -131,6 +169,7 @@ impl Playback {
         if let Engine::Embedded(player) = &self.engine {
             let opt = live_index.map_or(String::new(), |i| format!("live_start_index={i}"));
             player.set_property("demuxer-lavf-o", &opt).ok();
+            set_fetch_options(player, Some(stream));
         }
         match &mut self.engine {
             Engine::Starting { queued, .. } => *queued = Some(Queued::Stream(stream.clone(), start)),
@@ -204,6 +243,10 @@ impl Playback {
         for header in &stream.headers {
             cmd.arg(format!("--http-header-fields-append={header}"));
         }
+        let lavf = stream.lavf_options();
+        if !lavf.is_empty() {
+            cmd.arg(format!("--stream-lavf-o={lavf}"));
+        }
         if let Some(ua) = &stream.user_agent {
             cmd.arg(format!("--user-agent={ua}"));
         }
@@ -217,6 +260,33 @@ impl Playback {
             .spawn();
         if let Err(e) = spawned {
             eprintln!("ghost-tv: couldn't open mpv ({e}). Install mpv to play videos.");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn stream(request_size: Option<u64>) -> Stream {
+        Stream { video: "https://v".into(), audio: Some("https://a".into()), user_agent: None, headers: vec![], available_at: None, height: 1080, request_size }
+    }
+
+    #[test]
+    fn fetch_options_ask_for_ranges_and_clear_them_for_everything_else() {
+        assert_eq!(fetch_options(Some(&stream(Some(10 << 20)))), [("stream-lavf-o", "request_size=10485760".into()), ("curl-max-request-size", "10485760".into())]);
+        let open_ended = [("stream-lavf-o", String::new()), ("curl-max-request-size", "0".into())];
+        assert_eq!(fetch_options(Some(&stream(None))), open_ended, "HLS and live streams");
+        assert_eq!(fetch_options(None), open_ended, "a relay's pipe");
+    }
+
+    #[test]
+    fn ffmpeg_releases_before_8_1_lack_request_size() {
+        for old in ["n8.0", "8.0.1", "7.1.2", "n6.1-3", "4.4"] {
+            assert!(lacks_request_size(old), "{old}");
+        }
+        for new in ["n8.1", "8.1.1", "9.0.3", "n9.1", "10", "N-121234-gabcdef", "git-2026-11-01", ""] {
+            assert!(!lacks_request_size(new), "{new}");
         }
     }
 }

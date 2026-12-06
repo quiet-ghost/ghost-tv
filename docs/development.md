@@ -54,6 +54,15 @@ What works today, in detail.
 - Stream resolution is the app's own (`apps/desktop/src/resolve.rs`), not mpv's yt-dlp hook: yt-dlp's
   `visionos` client answers in ~1.4 s with URLs usable at once, where its default TV clients add a
   ~5 s `available_at` wait (mpv's hook ignores it and gets 403s). Default clients are the fallback.
+- Streams reach mpv as one URL, or an `edl://` joining separate video and audio
+  (`crates/ghost-player/src/stream.rs`). YouTube sends a request for the rest of a file at about
+  playback speed, so mpv's buffer never got ahead and playback kept pausing; it sends ranges of
+  yt-dlp's `http_chunk_size` (10 MiB) at full speed. So mpv fetches each URL in ranges of that size,
+  as its own yt-dlp hook does: `stream-lavf-o=request_size=…` for FFmpeg's http (the bundled
+  libmpv; FFmpeg 8.1 or newer, older ones ignore it) and `curl-max-request-size` for a system libmpv
+  that fetches with libcurl. Every other load clears both. `GHOST_TV_MPV_LOG=all=info scripts/dev`
+  shows mpv's cache lines; adding `ffmpeg=debug` (bundled) or `curl=trace` (system libmpv) shows each
+  request's `Range`.
 - Fast starts: resting the pointer on a card for 800 ms resolves it in the background. Measured
   click → playing: ~1.1 s after a hover, ~2.3 s without, ~1.8 s for a live stream. Background
   lookups start at least 3 s apart, so skimming a grid doesn't look like a bot to YouTube.
