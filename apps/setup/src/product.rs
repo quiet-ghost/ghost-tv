@@ -42,10 +42,18 @@ pub fn marker_listing(root: &Path) -> std::io::Result<String> {
     Ok(format!("{APP_ID}\n{}\n", names.join("\n")))
 }
 
+/// Far above a listing's few hundred bytes; a bigger file isn't a marker.
+const MAX_MARKER_BYTES: u64 = 1 << 20;
+
 /// The entries `root`'s marker lists (empty for a marker without a listing); `None` when `root`
-/// isn't a ghost-tv install.
+/// isn't a ghost-tv install (no marker, another app's, or one over [`MAX_MARKER_BYTES`]).
 fn listed(root: &Path) -> Option<Vec<String>> {
-    let text = std::fs::read_to_string(root.join(MARKER)).ok()?;
+    use std::io::Read as _;
+    let mut text = String::new();
+    std::fs::File::open(root.join(MARKER)).ok()?.take(MAX_MARKER_BYTES + 1).read_to_string(&mut text).ok()?;
+    if text.len() as u64 > MAX_MARKER_BYTES {
+        return None;
+    }
     let mut lines = text.lines().map(str::trim);
     if lines.next() != Some(APP_ID) {
         return None;
@@ -61,16 +69,22 @@ pub fn is_install(root: &Path) -> bool {
 /// The top-level entries in the install at `root` that aren't ghost-tv's: not in its marker's
 /// listing (or, for a marker without one, not in the current layout, `layout::is_packed`). Names are
 /// compared as Windows does, ignoring case. The app leaves nothing of its own at the top while it
-/// runs (Streamlink's `__pycache__` is under `tools\`). Sorted; empty when `root` isn't an install
-/// or can't be read.
-pub fn foreign(root: &Path) -> Vec<String> {
-    let Some(listed) = listed(root) else { return Vec::new() };
+/// runs (Streamlink's `__pycache__` is under `tools\`). Sorted; empty when `root` isn't an install.
+/// `Err` when the folder can't be listed: nothing can be said to be ghost-tv's then.
+pub fn foreign(root: &Path) -> Result<Vec<String>, String> {
+    let Some(listed) = listed(root) else { return Ok(Vec::new()) };
     let listed: Vec<String> = listed.iter().map(|n| n.to_lowercase()).collect();
     let ours = |name: &str| if listed.is_empty() { crate::layout::is_packed(name) } else { listed.contains(&name.to_lowercase()) };
-    let mut foreign: Vec<String> =
-        std::fs::read_dir(root).into_iter().flatten().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| !ours(n)).collect();
+    let unreadable = |e: std::io::Error| format!("{} can't be listed ({e})", root.display());
+    let mut foreign = Vec::new();
+    for entry in std::fs::read_dir(root).map_err(unreadable)? {
+        let name = entry.map_err(unreadable)?.file_name().to_string_lossy().into_owned();
+        if !ours(&name) {
+            foreign.push(name);
+        }
+    }
     foreign.sort();
-    foreign
+    Ok(foreign)
 }
 
 /// `names` for a message: the first few, then how many more.
@@ -238,9 +252,9 @@ mod tests {
         assert!(text.lines().any(|l| l == "tools") && text.lines().any(|l| l == EXE));
         std::fs::write(dir.path().join(MARKER), &text).unwrap();
         assert!(is_install(dir.path()));
-        assert_eq!(foreign(dir.path()), Vec::<String>::new(), "only ghost-tv's files");
+        assert_eq!(foreign(dir.path()).unwrap(), Vec::<String>::new(), "only ghost-tv's files");
         std::fs::create_dir_all(dir.path().join("tools").join("streamlink").join("pkgs").join("__pycache__")).unwrap();
-        assert_eq!(foreign(dir.path()), Vec::<String>::new(), "written below a listed folder");
+        assert_eq!(foreign(dir.path()).unwrap(), Vec::<String>::new(), "written below a listed folder");
     }
 
     #[test]
@@ -252,10 +266,10 @@ mod tests {
         std::fs::write(dir.path().join("Photos").join("kid.jpg"), "x").unwrap();
         std::fs::write(dir.path().join("notes.txt"), "x").unwrap();
         std::fs::write(dir.path().join("GHOST-TV.EXE.bak"), "x").unwrap();
-        assert_eq!(foreign(dir.path()), ["GHOST-TV.EXE.bak", "Photos", "notes.txt"]);
+        assert_eq!(foreign(dir.path()).unwrap(), ["GHOST-TV.EXE.bak", "Photos", "notes.txt"]);
         std::fs::remove_file(dir.path().join("GHOST-TV.EXE.bak")).unwrap();
         std::fs::rename(dir.path().join(EXE), dir.path().join("GHOST-TV.EXE")).unwrap();
-        assert_eq!(foreign(dir.path()), ["Photos", "notes.txt"], "names ignore case");
+        assert_eq!(foreign(dir.path()).unwrap(), ["Photos", "notes.txt"], "names ignore case");
     }
 
     #[test]
@@ -264,10 +278,36 @@ mod tests {
         crate::layout::complete(dir.path());
         std::fs::write(dir.path().join("vcruntime140.dll"), "x").unwrap();
         assert!(is_install(dir.path()));
-        assert_eq!(foreign(dir.path()), Vec::<String>::new());
+        assert_eq!(foreign(dir.path()).unwrap(), Vec::<String>::new());
         std::fs::write(dir.path().join("kid.jpg"), "x").unwrap();
         std::fs::write(dir.path().join("avcodec-62.dll.old"), "x").unwrap();
-        assert_eq!(foreign(dir.path()), ["avcodec-62.dll.old", "kid.jpg"]);
+        assert_eq!(foreign(dir.path()).unwrap(), ["avcodec-62.dll.old", "kid.jpg"]);
+    }
+
+    #[test]
+    fn a_marker_over_a_mebibyte_isnt_one() {
+        let dir = tempfile::tempdir().unwrap();
+        crate::layout::complete(dir.path());
+        let mut text = marker_listing(dir.path()).unwrap();
+        text.push_str(&"x".repeat(1 << 20));
+        std::fs::write(dir.path().join(MARKER), text).unwrap();
+        assert!(!is_install(dir.path()), "so nothing is replaced or deleted");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_that_cant_be_listed_is_refused() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        crate::layout::complete(dir.path());
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o300)).unwrap();
+        let listing = std::fs::read_dir(dir.path()).is_ok();
+        let result = foreign(dir.path());
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        if listing {
+            return; // root can list anything: nothing to show here
+        }
+        assert!(result.unwrap_err().contains("can't be listed"));
     }
 
     #[test]

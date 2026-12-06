@@ -111,9 +111,10 @@ pub fn problems(root: &Path) -> Vec<String> {
     if all.iter().any(|f| f == MARKER) && !crate::product::is_install(root) {
         problems.push(format!("{MARKER} doesn't name {}", crate::product::APP_ID));
     }
-    let unlisted = crate::product::foreign(root);
-    if !unlisted.is_empty() {
-        problems.push(format!("{MARKER} doesn't list {} (run ghost-tv-pack mark last)", unlisted.join(", ")));
+    match crate::product::foreign(root) {
+        Ok(unlisted) if !unlisted.is_empty() => problems.push(format!("{MARKER} doesn't list {} (run ghost-tv-pack mark last)", unlisted.join(", "))),
+        Ok(_) => {}
+        Err(e) => problems.push(e),
     }
     problems.extend(all.iter().filter_map(|f| forbidden(f).map(|why| format!("{f} is in the folder: {why}"))));
     problems

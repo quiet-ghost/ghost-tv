@@ -182,10 +182,11 @@ fn launch(say: &Say, root: &Path) {
 /// or the user chose to remove the others too; else the exit to return. A silent run refuses; a
 /// question defaults to No. `doing` is "Installing" or "Uninstalling".
 fn foreign_allowed(say: &Say, root: &Path, doing: &str) -> Option<Exit> {
-    let foreign = product::foreign(root);
-    if foreign.is_empty() {
-        return None;
-    }
+    let foreign = match product::foreign(root) {
+        Ok(foreign) if foreign.is_empty() => return None,
+        Ok(foreign) => foreign,
+        Err(why) => return Some(say.fail(&format!("{doing} stopped: {why}, so it can't tell whether everything in it is ghost-tv's. Nothing was changed."), Exit::Failed)),
+    };
     let named = product::some_of(&foreign);
     if say.args.silent {
         say.log(&format!(
