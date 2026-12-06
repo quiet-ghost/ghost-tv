@@ -178,6 +178,7 @@ jobs:
           scripts/appimage/fetch.sh "$RUNNER_TEMP/qjs" qjs
           qjs=$(ls "$RUNNER_TEMP"/qjs/qjs-*) && chmod +x "$qjs"
           for build in new baseline; do
+            mkdir -p "$RUNNER_TEMP/$build"
             unzip -q "smoke/$build/yt-dlp.zip" -d "$RUNNER_TEMP/$build/yt-dlp"
             unzip -q "smoke/$build/streamlink.zip" -d "$RUNNER_TEMP/$build/streamlink"
           done
