@@ -168,8 +168,8 @@ jobs:
           "$runtime/bin/ffmpeg" -hide_banner -loglevel error -filter_complex "testsrc2=size=640x360:rate=30:duration=2[v];sine=frequency=440:duration=2[a]" \
             -map "[v]" -map "[a]" -c:v mpeg4 -q:v 5 -c:a aac "$RUNNER_TEMP/clip.mkv"
           export LD_LIBRARY_PATH="$PWD/target/appimage/AppDir/usr/lib"
-          ldd target/player-check/debug/examples/headless_player | grep -E 'libmpv|libav'
-          if ldd target/player-check/debug/examples/headless_player | grep -E 'libmpv|libav' | grep -v "$LD_LIBRARY_PATH"; then
+          ldd target/player-check/debug/examples/headless_player | grep -E 'libmpv|libav|libsw'
+          if ldd target/player-check/debug/examples/headless_player | grep -E 'libmpv|libav|libsw' | grep -v "$LD_LIBRARY_PATH"; then
             echo "::error::the check loaded libmpv or FFmpeg from outside the AppImage"; exit 1
           fi
           # Three tries: llvmpipe on a cold shader cache sometimes renders black (docs/development.md).

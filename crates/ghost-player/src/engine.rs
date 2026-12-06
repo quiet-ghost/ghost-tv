@@ -225,18 +225,17 @@ impl Playback {
 
 #[cfg(test)]
 mod tests {
-    use mpv_surface::{LUA_OFF, skipped_without_lua};
+    use mpv_surface::{MPV_ERROR_OPTION_NOT_FOUND, SCRIPT_ONLY, skipped_without_lua};
 
-    /// The bundled libmpv has no Lua: an option of a Lua script that the app sets must be one the
-    /// player may skip there, or no video would ever play in a packaged build.
+    /// The bundled libmpv has no Lua: an option that exists only with a script backend (ytdl,
+    /// ytdl-format, osc, ...) that the app sets must be one the player may skip there, so adding
+    /// one fails here rather than only in the packaged builds' checks.
     #[test]
-    fn lua_script_options_are_only_turned_off() {
-        const OPTION_NOT_FOUND: i32 = -5;
-        for (k, v) in &super::mpv_options().options {
-            if LUA_OFF.iter().any(|(name, _)| name == k) {
-                assert!(skipped_without_lua(k, v, OPTION_NOT_FOUND), "{k}={v} would stop the player on a libmpv without Lua");
-            }
+    fn script_only_options_are_only_turned_off() {
+        let options = super::mpv_options().options;
+        for (k, v) in options.iter().filter(|(k, _)| SCRIPT_ONLY.contains(&k.as_str())) {
+            assert!(skipped_without_lua(k, v, MPV_ERROR_OPTION_NOT_FOUND), "{k}={v} would stop the player on a libmpv without Lua");
         }
-        assert!(super::mpv_options().options.iter().any(|(k, v)| k == "ytdl" && v == "no"), "ghost-tv resolves streams itself");
+        assert!(options.iter().any(|(k, v)| k == "ytdl" && v == "no"), "ghost-tv resolves streams itself");
     }
 }
