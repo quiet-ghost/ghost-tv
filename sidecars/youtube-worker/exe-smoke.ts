@@ -237,7 +237,12 @@ const failure = await (async () => {
   }
 })();
 sentry.close();
-rmSync(scratch, { recursive: true, force: true });
+// On Windows a program that has only just exited can still hold a file here for a moment.
+try {
+  rmSync(scratch, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+} catch (error) {
+  console.warn(`exe-smoke: couldn't delete ${scratch} (${String(error)}); the result below stands.`);
+}
 if (failure !== null) {
   console.error(`exe-smoke: ${failure}`);
   process.exitCode = 1;
