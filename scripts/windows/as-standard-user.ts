@@ -1,28 +1,25 @@
 /**
  * Runs a command as this Windows account with a standard user's rights (`runas /trustlevel:0x20000`,
- * "Basic User": the Administrators group is deny-only, though the integrity label stays as it was),
- * waits for it,
- * prints its output and exits with its exit code. On a CI runner, whose account is an administrator,
- * that makes any write outside the account's own folders and keys fail, where it would otherwise
- * succeed unseen.
+ * "Basic User": the Administrators group is deny-only; the integrity label stays as it was), waits
+ * for it, streams its output as it runs and exits with its exit code. On a CI runner, whose account
+ * is an administrator, that makes writes to places only an administrator may write (HKLM\Software,
+ * Program Files) fail, for the command and everything it starts, where they would otherwise succeed
+ * unseen.
  *
  * Usage: node scripts/windows/as-standard-user.ts -- <program> [args...]
  *   The command gets PATH and the variables named in KEEP from here; runas starts it with the
- *   account's own environment otherwise.
+ *   account's own environment otherwise. It gets 50 minutes.
  */
-import { appendFileSync, existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, closeSync, existsSync, mkdtempSync, openSync, readFileSync, readSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { fail, run } from "./run.ts";
+import { fail, run, runCheck } from "./run.ts";
 
 // Not GITHUB_STEP_SUMMARY: a standard user may not write the runner's file. The command's summary
 // lines go to GHOST_TV_SUMMARY, copied there afterwards.
 const KEEP = ["PATH", "CI", "GITHUB_ACTIONS", "NODE_OPTIONS"];
-
-if (process.platform !== "win32") fail("standard user", "this runs on Windows");
-const at = process.argv.indexOf("--");
-const command = at === -1 ? [] : process.argv.slice(at + 1);
-if (command.length === 0) fail("standard user", "usage: node scripts/windows/as-standard-user.ts -- <program> [args...]");
+/** Inside the job's 60 minutes, so a run that hangs is reported here, with its output. */
+const DEADLINE_MS = 50 * 60 * 1000;
 
 /** `text` quoted for cmd: in double quotes; a `"` or `%` in it would be read as cmd syntax. */
 function quoted(text: string): string {
@@ -30,39 +27,59 @@ function quoted(text: string): string {
   return `"${text}"`;
 }
 
-const dir = mkdtempSync(join(tmpdir(), "ghost-tv-standard-user-"));
-const log = join(dir, "output.log");
-const code = join(dir, "exit-code.txt");
-const script = join(dir, "run.cmd");
-const summaryLines = join(dir, "summary.md");
-const env = [
-  ...KEEP.filter((name) => process.env[name] !== undefined).map((name) => `set "${name}=${(process.env[name] ?? "").replaceAll('"', "")}"`),
-  `set "GHOST_TV_SUMMARY=${summaryLines}"`,
-];
-writeFileSync(
-  script,
-  [
-    "@echo off",
-    ...env,
-    `cd /d ${quoted(process.cwd())}`,
-    `${command.map(quoted).join(" ")} > ${quoted(log)} 2>&1`,
-    `echo %ERRORLEVEL% > ${quoted(code)}`,
-    "",
-  ].join("\r\n"),
-);
-console.log(run("runas.exe", ["/showtrustlevels"]).stdout);
-const started = run("runas.exe", ["/trustlevel:0x20000", `cmd.exe /d /c ${script}`]);
-console.log(`runas -> exit ${started.status}: ${started.stdout} ${started.stderr}`);
-if (started.status !== 0) fail("standard user", "runas couldn't start the command with a standard user's rights");
-const deadline = Date.now() + 60 * 60 * 1000;
-while (!existsSync(code)) {
-  if (Date.now() > deadline) fail("standard user", "the command didn't finish within an hour");
-  await new Promise((done) => setTimeout(done, 2000));
+/** A `set "NAME=value"` line; a value with `%`, `"` or a line break can't pass through cmd as given. */
+function setLine(name: string, value: string): string {
+  if (/["%\r\n]/.test(value)) fail("standard user", `%${name}% has a character cmd would read as syntax; it can't be passed on`);
+  return `set "${name}=${value}"`;
 }
-// The exit code is written once the output is complete.
-await new Promise((done) => setTimeout(done, 500));
-console.log(existsSync(log) ? readFileSync(log, "utf8") : "(no output)");
-const jobSummary = process.env["GITHUB_STEP_SUMMARY"];
-if (jobSummary !== undefined && jobSummary !== "" && existsSync(summaryLines)) appendFileSync(jobSummary, readFileSync(summaryLines, "utf8"));
-const status = Number.parseInt(readFileSync(code, "utf8").trim(), 10);
-process.exit(Number.isNaN(status) ? 1 : status);
+
+/** Prints what `file` gained since `from`; returns where it ends now. */
+function stream(file: string, from: number): number {
+  if (!existsSync(file)) return from;
+  const size = statSync(file).size;
+  if (size <= from) return from;
+  const fd = openSync(file, "r");
+  try {
+    const chunk = Buffer.alloc(size - from);
+    readSync(fd, chunk, 0, chunk.length, from);
+    process.stdout.write(chunk);
+  } finally {
+    closeSync(fd);
+  }
+  return size;
+}
+
+await runCheck(async () => {
+  if (process.platform !== "win32") fail("standard user", "this runs on Windows");
+  const at = process.argv.indexOf("--");
+  const command = at === -1 ? [] : process.argv.slice(at + 1);
+  if (command.length === 0) fail("standard user", "usage: node scripts/windows/as-standard-user.ts -- <program> [args...]");
+
+  const dir = mkdtempSync(join(tmpdir(), "ghost-tv-standard-user-"));
+  const log = join(dir, "output.log");
+  const code = join(dir, "exit-code.txt");
+  const script = join(dir, "run.cmd");
+  const summaryLines = join(dir, "summary.md");
+  const env = [...KEEP.flatMap((name) => (process.env[name] === undefined ? [] : [setLine(name, process.env[name] ?? "")])), setLine("GHOST_TV_SUMMARY", summaryLines)];
+  writeFileSync(
+    script,
+    ["@echo off", ...env, `cd /d ${quoted(process.cwd())}`, `${command.map(quoted).join(" ")} > ${quoted(log)} 2>&1`, `echo %ERRORLEVEL% > ${quoted(code)}`, ""].join("\r\n"),
+  );
+  const started = run("runas.exe", ["/trustlevel:0x20000", `cmd.exe /d /c ${script}`]);
+  console.log(`runas -> exit ${started.status}: ${started.stdout} ${started.stderr}`);
+  if (started.status !== 0) fail("standard user", "runas couldn't start the command with a standard user's rights");
+  const deadline = Date.now() + DEADLINE_MS;
+  let shown = 0;
+  while (!existsSync(code)) {
+    shown = stream(log, shown);
+    if (Date.now() > deadline) fail("standard user", "the command didn't finish within 50 minutes (its output so far is above)");
+    await new Promise<void>((done) => setTimeout(() => done(), 2000));
+  }
+  // The exit code is written once the output is complete.
+  await new Promise<void>((done) => setTimeout(() => done(), 500));
+  stream(log, shown);
+  const jobSummary = process.env["GITHUB_STEP_SUMMARY"];
+  if (jobSummary !== undefined && jobSummary !== "" && existsSync(summaryLines)) appendFileSync(jobSummary, readFileSync(summaryLines, "utf8"));
+  const status = Number.parseInt(readFileSync(code, "utf8").trim(), 10);
+  if (status !== 0) fail("standard user", `the command exited ${Number.isNaN(status) ? "with no code" : status}`);
+});

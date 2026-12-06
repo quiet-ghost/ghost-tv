@@ -33,9 +33,23 @@ export function powershell(script: string): string {
   }
 }
 
+/** A check that failed: thrown by [`fail`], so cleanups in `finally` blocks run. */
+export class CheckFailure extends Error {}
+
 export function fail(check: string, message: string): never {
   console.error(`::error::${check}: ${message}`);
-  process.exit(1);
+  throw new CheckFailure(`${check}: ${message}`);
+}
+
+/** Runs a script's checks; the one place it exits: 1 when a check failed (after every `finally`
+ * inside `body` has run). Other errors propagate as they are. */
+export async function runCheck(body: () => Promise<void>): Promise<void> {
+  try {
+    await body();
+  } catch (error) {
+    if (error instanceof CheckFailure) process.exit(1);
+    throw error;
+  }
 }
 
 export function step(what: string): void {

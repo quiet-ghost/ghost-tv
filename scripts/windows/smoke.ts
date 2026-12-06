@@ -16,7 +16,27 @@ import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFile
 import { tmpdir } from "node:os";
 import { basename, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
-import { THROWAWAY, fail, powershell, requireThrowawayMachine, run, step, summary } from "./run.ts";
+import { THROWAWAY, fail, powershell, requireThrowawayMachine, run, runCheck, step, summary } from "./run.ts";
+
+const env = (name: string): string => process.env[name] ?? fail("smoke", `%${name}% isn't set`);
+
+/** Every file under `dir`, relative with `/`, sorted. */
+function files(dir: string, prefix = ""): string[] {
+  return readdirSync(dir, { withFileTypes: true })
+    .flatMap((e) => (e.isDirectory() ? files(join(dir, e.name), `${prefix}${e.name}/`) : [`${prefix}${e.name}`]))
+    .toSorted();
+}
+
+/** What's in `a` and not in `b`. */
+const missingFrom = (a: readonly string[], b: readonly string[]): string => a.filter((f) => !b.includes(f)).join(", ");
+const sleep = (ms: number): Promise<void> => new Promise<void>((done) => setTimeout(() => done(), ms));
+const machineKeys = (): string => ["HKLM\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall", "HKLM\\Software\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall"].map((k) => run("reg.exe", ["query", k]).stdout).join("\n");
+const machineFolders = (): string[] =>
+  [env("ProgramFiles"), process.env["ProgramFiles(x86)"] ?? "", process.env["ProgramData"] ?? ""].filter((d) => d !== "" && existsSync(d)).flatMap((d) => readdirSync(d).filter((n) => /ghost/i.test(n)).map((n) => join(d, n)));
+
+// Everything runs inside runCheck: a failed check throws, every cleanup runs, then it exits once.
+// (Not indented: the C# and PowerShell below are literal blocks whose closing '@ must start a line.)
+await runCheck(async () => {
 
 if (process.platform !== "win32") fail("smoke", "this checks the Windows install and runs on Windows");
 requireThrowawayMachine("smoke");
@@ -36,7 +56,6 @@ const zip = resolve(args.zip ?? fail("smoke", "--zip <update zip> is required"))
 const pack = resolve(args.pack ?? fail("smoke", "--pack <ghost-tv-pack.exe> is required"));
 const repo = resolve(import.meta.dirname, "../..");
 
-const env = (name: string): string => process.env[name] ?? fail("smoke", `%${name}% isn't set`);
 const local = env("LOCALAPPDATA");
 const roaming = env("APPDATA");
 const profile = env("USERPROFILE");
@@ -68,18 +87,9 @@ function entry(): Map<string, string> | null {
   return values;
 }
 
-/** Every file under `dir`, relative with `/`, sorted. */
-function files(dir: string, prefix = ""): string[] {
-  return readdirSync(dir, { withFileTypes: true })
-    .flatMap((e) => (e.isDirectory() ? files(join(dir, e.name), `${prefix}${e.name}/`) : [`${prefix}${e.name}`]))
-    .toSorted();
-}
 
-/** What's in `a` and not in `b`. */
-const missingFrom = (a: readonly string[], b: readonly string[]): string => a.filter((f) => !b.includes(f)).join(", ");
 /** What sits beside the install folder (the updater's and the setup's working folders). */
 const beside = (): string[] => (existsSync(programs) ? readdirSync(programs).filter((n) => n.startsWith(".ghost-tv.")) : []);
-const sleep = (ms: number): Promise<void> => new Promise<void>((done) => setTimeout(() => done(), ms));
 
 // Generic credentials as the app writes them (CRED_TYPE_GENERIC, this user, this PC).
 const CRED = `
@@ -106,7 +116,12 @@ public static class Cred {
   public static void Delete(string target) { CredDeleteW(target, 1, 0); }
   public static string List(string filter) {
     int count; IntPtr list; var names = new List<string>();
-    if (!CredEnumerateW(filter, 0, out count, out list)) return "";
+    if (!CredEnumerateW(filter, 0, out count, out list)) {
+      var error = Marshal.GetLastWin32Error();
+      // ERROR_NOT_FOUND: no entry matches. Anything else can't say there are none.
+      if (error == 1168) return "";
+      throw new Exception("CredEnumerateW " + filter + ": " + error);
+    }
     for (int i = 0; i < count; i++) {
       var p = Marshal.ReadIntPtr(list, i * IntPtr.Size);
       names.Add(((CREDENTIAL)Marshal.PtrToStructure(p, typeof(CREDENTIAL))).TargetName);
@@ -178,19 +193,24 @@ function checkResources(exe: string): void {
 
 const startMenu = powershell("[Environment]::GetFolderPath('Programs')");
 const shortcut = join(startMenu, "ghost-tv.lnk");
-const machineKeys = (): string => ["HKLM\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall", "HKLM\\Software\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall"].map((k) => run("reg.exe", ["query", k]).stdout).join("\n");
-const machineFolders = (): string[] =>
-  [env("ProgramFiles"), process.env["ProgramFiles(x86)"] ?? "", process.env["ProgramData"] ?? ""].filter((d) => d !== "" && existsSync(d)).flatMap((d) => readdirSync(d).filter((n) => /ghost/i.test(n)).map((n) => join(d, n)));
 const testCredentials = ["ghost-tv.youtube-session", "ghost-tv.youtube-session.part-a1", "ghost-tv.youtube-session.part-b2", "ghost-tv.twitch-session", "ghost-tv.twitch-web-session"];
 const other = "ghost-tv.smoke-not-ours";
 
+// Before anything is written: the account must have no ghost-tv install, data or sign-ins.
+step("a clean account, on a machine that can be thrown away");
+if (existsSync(root) || entry() !== null) fail("clean", `ghost-tv is already installed for this account (${root}); nothing was changed`);
+if (data.some((d) => existsSync(d))) fail("clean", `ghost-tv's data is here (${data.filter((d) => existsSync(d)).join(", ")}); nothing was changed`);
+const existing = ghostCredentials();
+if (existing.length > 0) fail("clean", `Credential Manager has ghost-tv entries (${existing.join(", ")}); nothing was changed`);
+console.log(`install folder: ${root}\nStart menu: ${startMenu}`);
+/** The Credential Manager entries this run wrote: the only ones it deletes when it ends. */
+const wrote = new Set<string>();
+const writeCredential = (name: string): void => {
+  wrote.add(name);
+  credentials(`[Cred]::Write('${name}')`);
+};
+
 try {
-  step("a clean account, on a machine that can be thrown away");
-  if (existsSync(root) || entry() !== null) fail("clean", `ghost-tv is already installed for this account (${root}); nothing was changed`);
-  if (data.some((d) => existsSync(d))) fail("clean", `ghost-tv's data is here (${data.filter((d) => existsSync(d)).join(", ")}); nothing was changed`);
-  const existing = ghostCredentials();
-  if (existing.length > 0) fail("clean", `Credential Manager has ghost-tv entries (${existing.join(", ")}); nothing was changed`);
-  console.log(`install folder: ${root}\nStart menu: ${startMenu}`);
 
   step("rights");
   // System32's, not Git's coreutils one earlier on PATH.
@@ -199,6 +219,8 @@ try {
   const label = groups.find((l) => l.includes("S-1-16-")) ?? `(no integrity label; whoami exit ${who.status}: ${who.stderr || who.stdout.slice(0, 200)})`;
   const admins = groups.find((l) => l.includes("S-1-5-32-544")) ?? "(not in Administrators)";
   console.log(`integrity: ${label}\nAdministrators: ${admins}`);
+  const privileges = run(join(env("SystemRoot"), "System32", "whoami.exe"), ["/priv", "/fo", "csv", "/nh"]).stdout.split(/\r?\n/).filter((l) => l !== "").map((l) => l.split(",")[0]?.replaceAll('"', "") ?? "");
+  console.log(`privileges: ${privileges.join(" ")}`);
   // The proof: what only an administrator may write is refused. Both are removed again if it wasn't.
   const probeKey = String.raw`HKLM\Software\GhostTvSmokeProbe`;
   const keyWritten = run("reg.exe", ["add", probeKey, "/f"]).status === 0;
@@ -330,6 +352,24 @@ try {
   }
   if (existsSync(join(root, "tools", "streamlink", "ffmpeg"))) fail("tools", "Streamlink's ffmpeg folder was shipped");
 
+  step("Streamlink's Python loads its TLS library and runtime from the install");
+  const python = join(root, "tools", "streamlink", "Python", "python.exe");
+  const tls = spawn(python, ["-c", "import ssl, sys, time; print(ssl.OPENSSL_VERSION, flush=True); time.sleep(10)"], { stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
+  let tlsOut = "";
+  tls.stdout.on("data", (chunk: Buffer) => (tlsOut += chunk.toString()));
+  tls.stderr.on("data", (chunk: Buffer) => (tlsOut += chunk.toString()));
+  await sleep(5000);
+  const tlsModules = tls.exitCode === null ? powershell(`(Get-Process -Id ${tls.pid}).Modules | Where-Object { $_.ModuleName -match '^(vcruntime140|libcrypto-3|libssl-3)' } | ForEach-Object { $_.FileName }`) : "";
+  run("taskkill.exe", ["/PID", String(tls.pid), "/T", "/F"]);
+  console.log(`${tlsOut.trim()}\n${tlsModules}`);
+  const loaded = tlsModules.split(/\r?\n/).filter((l) => l !== "");
+  for (const module of ["vcruntime140.dll", "libcrypto-3.dll"]) {
+    const at = loaded.find((l) => l.toLowerCase().endsWith(`\\${module}`));
+    if (at === undefined) fail("tls", `Streamlink's Python didn't load ${module} (${tlsOut.trim() || "no output"})`);
+    if (!at.toLowerCase().startsWith(`${root.toLowerCase()}\\`)) fail("tls", `Streamlink's Python loaded ${module} from ${at}, outside the install`);
+  }
+  summary(`- Streamlink's Python: ${loaded.map((l) => l.slice(root.length + 1)).join(", ")} (from the install)`);
+
   step("tools\\versions.txt names the shipped tools' versions, and they agree with the tools");
   const listed = readFileSync(join(root, "tools", "versions.txt"), "utf8");
   if (listed.includes("\r")) fail("versions", "tools\\versions.txt has CR line endings; it must be LF");
@@ -432,8 +472,7 @@ public static class Mpv {
   summary("- With `ghost-tv.exe` or a tool running from the install: setup and uninstaller exit 3, install untouched");
 
   step("uninstall through its dialogs, unattended (--test-dialogs): nothing left in Programs");
-  for (const name of testCredentials) credentials(`[Cred]::Write('${name}')`);
-  credentials(`[Cred]::Write('${other}')`);
+  for (const name of [...testCredentials, other]) writeCredential(name);
   if (!testCredentials.every(stored)) fail("credentials", "the test entries weren't stored in Credential Manager");
   if (setupRun(join(root, "ghost-tv-uninstall.exe"), ["--test-dialogs", "4"]) !== 0) fail("uninstall", "the uninstall through its dialogs failed");
   const gone = (): string[] => [existsSync(root) ? root : "", entry() !== null ? KEY : "", existsSync(shortcut) ? shortcut : ""].filter((x) => x !== "");
@@ -467,10 +506,11 @@ public static class Mpv {
   console.log("HKLM's uninstall keys and Program Files / ProgramData unchanged");
   console.log("\nsmoke: all checks passed");
 } finally {
-  // Never leave the test's Credential Manager entries behind, whatever failed.
+  // Never leave this run's Credential Manager entries behind, whatever failed; never any other.
   try {
-    credentials([...testCredentials, other].map((name) => `[Cred]::Delete('${name}')`).join("\n"));
+    if (wrote.size > 0) credentials([...wrote].map((name) => `[Cred]::Delete('${name}')`).join("\n"));
   } catch (error) {
     console.error(`couldn't delete the test's Credential Manager entries: ${error instanceof Error ? error.message : String(error)}`);
   }
 }
+});
