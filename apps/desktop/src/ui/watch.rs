@@ -122,7 +122,12 @@ fn seek_bar(s: &App, live: bool, on_dark: bool, k: &Kit) -> El {
         }
     };
     let track = if on_dark { Color::WHITE.alpha(0.25) } else { k.c.layer_03 };
+    let loaded = if on_dark { Color::WHITE.alpha(0.45) } else { k.c.text_faint };
     let played = Ink::of(k).fill;
+    let mut track_el = el().key("seek-track").w_full().h(4.0).mt(6.0).radius(2.0).fill(track);
+    if !live && !v.buffered.is_empty() {
+        track_el = track_el.child(buffered(&v.buffered, loaded).key("seek-buffered").clip_rounded(2.0));
+    }
     el().key("seek")
         .w_full()
         .h(16.0)
@@ -150,7 +155,7 @@ fn seek_bar(s: &App, live: bool, on_dark: bool, k: &Kit) -> El {
             s.player_view.time_tenths = (target * 10.0) as i64;
         })
         .child(
-            el().key("seek-track").w_full().h(4.0).mt(6.0).radius(2.0).fill(track).child(
+            track_el.child(
                 el().key("seek-fill").w_frac(progress).h(4.0).radius(2.0).fill(played).child(
                     // The handle, at the played end while the pointer is over the bar.
                     el().key("seek-handle")
@@ -162,6 +167,18 @@ fn seek_bar(s: &App, live: bool, on_dark: bool, k: &Kit) -> El {
                 ),
             ),
         )
+}
+
+/// What's loaded (`PlayerView::buffered`), filled over the whole of a progress bar's track and
+/// under its played part: a gap, then a range, for each range.
+pub(super) fn buffered(ranges: &[[f32; 2]], fill: Color) -> El {
+    let mut at = 0.0;
+    let mut layer = row().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0));
+    for &[from, to] in ranges {
+        layer = layer.child(el().w_frac(from - at).h_full()).child(el().w_frac(to - from).h_full().fill(fill));
+        at = to;
+    }
+    layer
 }
 
 fn quality_menu(s: &App, k: &'static Kit, on_dark: bool, layer: &mut Vec<El>) -> El {

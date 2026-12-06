@@ -69,6 +69,35 @@ pub const MPV_FORMAT_STRING: c_int = 1;
 pub const MPV_FORMAT_FLAG: c_int = 3;
 pub const MPV_FORMAT_INT64: c_int = 4;
 pub const MPV_FORMAT_DOUBLE: c_int = 5;
+pub const MPV_FORMAT_NODE: c_int = 6;
+pub const MPV_FORMAT_NODE_ARRAY: c_int = 7;
+pub const MPV_FORMAT_NODE_MAP: c_int = 8;
+
+/// `mpv_node` (client.h): a value of `format`, the matching union member set.
+#[repr(C)]
+pub struct mpv_node {
+    pub u: mpv_node_u,
+    pub format: c_int,
+}
+
+#[repr(C)]
+pub union mpv_node_u {
+    pub string: *mut c_char,
+    pub flag: c_int,
+    pub int64: i64,
+    pub double_: f64,
+    /// `MPV_FORMAT_NODE_ARRAY` and `MPV_FORMAT_NODE_MAP`.
+    pub list: *mut mpv_node_list,
+    pub ba: *mut c_void,
+}
+
+/// `mpv_node_list` (client.h): `num` values, and for a map as many keys.
+#[repr(C)]
+pub struct mpv_node_list {
+    pub num: c_int,
+    pub values: *mut mpv_node,
+    pub keys: *mut *mut c_char,
+}
 
 pub const MPV_EVENT_SHUTDOWN: c_int = 1;
 pub const MPV_EVENT_START_FILE: c_int = 6;

@@ -22,6 +22,9 @@ fn sequence_file() -> String {
     format!(".sequence-{}", crate::tools::list::SEQUENCE_EPOCH)
 }
 const TMP: &str = ".tmp";
+/// [`ToolsFolder::lock`]'s tries and the wait between them: at most 9 × 20 ms.
+const LOCK_TRIES: u32 = 10;
+const LOCK_GAP: std::time::Duration = std::time::Duration::from_millis(20);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ToolsFolder {
@@ -63,15 +66,28 @@ impl ToolsFolder {
     }
 
     /// `None` while another ghost-tv is updating.
+    ///
+    /// Tried a few times over at most about 0.2 s first: a process this one forks (a tool, a
+    /// player) inherits every open descriptor, this lock's included, until it execs, when
+    /// close-on-exec (std opens every file with it) drops it. Another ghost-tv updating holds it
+    /// for the whole update, so it still gives `None` within that bound.
     pub fn lock(&self) -> Result<Option<UpdateLock>, UpdateError> {
+        self.lock_within(LOCK_TRIES, LOCK_GAP)
+    }
+
+    fn lock_within(&self, tries: u32, gap: std::time::Duration) -> Result<Option<UpdateLock>, UpdateError> {
         make_private_dirs(&self.root)?;
         let path = self.root.join(UPDATE_LOCK);
         let file = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&path).map_err(|e| UpdateError::io("open", &path, &e))?;
-        match file.try_lock() {
-            Ok(()) => Ok(Some(UpdateLock { _file: file })),
-            Err(std::fs::TryLockError::WouldBlock) => Ok(None),
-            Err(std::fs::TryLockError::Error(e)) => Err(UpdateError::io("lock", &path, &e)),
+        for attempt in 1..=tries.max(1) {
+            match file.try_lock() {
+                Ok(()) => return Ok(Some(UpdateLock { _file: file })),
+                Err(std::fs::TryLockError::WouldBlock) if attempt < tries => std::thread::sleep(gap),
+                Err(std::fs::TryLockError::WouldBlock) => return Ok(None),
+                Err(std::fs::TryLockError::Error(e)) => return Err(UpdateError::io("lock", &path, &e)),
+            }
         }
+        Ok(None)
     }
 
     /// The highest list sequence accepted here, by any ghost-tv.
@@ -221,5 +237,64 @@ fn sha256_of(path: &Path) -> Result<String, UpdateError> {
             return Ok(hasher.hex());
         }
         hasher.update(buf.get(..n).unwrap_or_default());
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    fn folder() -> (tempfile::TempDir, ToolsFolder) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let folder = ToolsFolder::new(dir.path().join("tools"));
+        (dir, folder)
+    }
+
+    /// Takes the lock through a descriptor of its own, as another process (or a forked child
+    /// still holding an inherited one) would.
+    fn hold(folder: &ToolsFolder) -> File {
+        let file = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(folder.root().join(UPDATE_LOCK)).expect("open");
+        file.try_lock().expect("lock");
+        file
+    }
+
+    #[test]
+    fn a_lock_released_within_the_retry_window_is_taken() {
+        let (_dir, folder) = folder();
+        folder.lock().expect("lock").expect("free");
+        let held = hold(&folder);
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            drop(held);
+        });
+        let started = Instant::now();
+        assert!(folder.lock().expect("lock").is_some(), "a child's inherited descriptor goes when it execs");
+        assert!(started.elapsed() < Duration::from_millis(500));
+        release.join().expect("release");
+    }
+
+    #[test]
+    fn a_lock_held_throughout_is_busy_within_the_bound() {
+        let (_dir, folder) = folder();
+        folder.lock().expect("lock").expect("free");
+        let _held = hold(&folder);
+        let started = Instant::now();
+        assert!(folder.lock().expect("lock").is_none(), "another ghost-tv is updating");
+        let waited = started.elapsed();
+        assert!(waited >= LOCK_GAP * (LOCK_TRIES - 1), "it tried for the whole window: {waited:?}");
+        assert!(waited < Duration::from_millis(900), "and gave up well under a second: {waited:?}");
+        assert!(folder.lock_within(1, Duration::ZERO).expect("lock").is_none(), "one try, no wait");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_lock_file_is_closed_on_exec() {
+        use std::os::fd::AsRawFd as _;
+        let (_dir, folder) = folder();
+        let lock = folder.lock().expect("lock").expect("free");
+        let fdinfo = std::fs::read_to_string(format!("/proc/self/fdinfo/{}", lock._file.as_raw_fd())).expect("fdinfo");
+        let flags = fdinfo.lines().find_map(|l| l.strip_prefix("flags:")).map(str::trim).expect("flags");
+        let flags = u32::from_str_radix(flags, 8).expect("octal");
+        assert_ne!(flags & 0o2_000_000, 0, "O_CLOEXEC: a child keeps it only until it execs (flags {flags:o})");
     }
 }
