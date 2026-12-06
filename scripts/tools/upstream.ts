@@ -12,7 +12,9 @@
  *
  * Releases must be published, not prereleases, and immutable, and at least `min_age_hours` old
  * (unless `--waive-min-age`); a younger one is skipped this run, and the version the published
- * list names (else the pinned one) is listed again. Writes `<out>/upstream.json`.
+ * list names (else the pinned one) is listed again. Writes `<out>/upstream.json`, with
+ * `pending_hours`: how long the newest release the published list doesn't name has been out (0
+ * when it names the newest), for the smoke test's stall warning.
  *
  * Usage: node scripts/tools/upstream.ts --config scripts/tools/tools.config.json --out <dir>
  *          [--previous <verified published tools.json>] [--waive-min-age]
@@ -76,12 +78,15 @@ const previous = values.previous !== undefined && existsSync(values.previous) ? 
 const pins = readFileSync(join(here, "../appimage/pins.txt"), "utf8");
 const pinned = (name: string) => pins.split("\n").find((l) => l.startsWith(`${name} `))?.split(" ")[1];
 const notes: string[] = [];
+const pending: number[] = [];
 
 /** The tag to list: the hold, else the latest if old enough, else what is listed now. */
 function choose(tool: "yt-dlp" | "streamlink", latest: () => readonly Release[]): string | undefined {
   const held = config.hold[tool];
   const releases = held === undefined ? latest() : [];
   const hours = Math.min(...releases.map((r) => ageHours(r, Date.now())));
+  const newest = releases[0];
+  if (newest !== undefined && newest.tag_name !== previous?.tools[tool]?.version) pending.push(hours);
   const minimum = config.min_age_hours[tool];
   return chooseTag(held, hours, minimum, values["waive-min-age"] === true, () => {
     const stays = previous?.tools[tool]?.version ?? pinned(tool) ?? fail(`no version to keep listing for ${tool}`);
@@ -132,6 +137,7 @@ for (const [target, rel] of [["linux-x86_64", slLinux], ["windows-x86_64", slWin
 }
 
 const upstream = {
+  pending_hours: Math.max(0, ...pending),
   "yt-dlp": { version: yt.tag_name, rollback: config.hold["yt-dlp"] !== undefined, source: yt.html_url, files: ytFiles },
   streamlink: { version: slLinux.tag_name, rollback: config.hold.streamlink !== undefined, source: slLinux.html_url, files: slFiles },
 };

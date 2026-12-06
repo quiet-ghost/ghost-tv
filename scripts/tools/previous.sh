@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # Fetches the published tools list and its signature into <dir> and verifies them with the tools
 # list's public keys (PUBKEY, PUBKEY_SPARE). Writes <dir>/state: `none` (no list published yet:
-# no `tools` release, or no tools.json on it), `verified`, or `unverified`. A publishing run
-# (PUBLISHING=true) stops on anything it can't verify; a dry run warns and goes on as if there
-# were no list. Any other failure to fetch stops the run: an outage isn't "no list".
+# no `tools` release, or no tools.json on it), `verified`, or `unverified`. A list whose signature
+# doesn't verify, or without the public key to check it, stops a publishing run (PUBLISHING=true);
+# a dry run warns and goes on as if there were no list. A list without a signature stops any run,
+# as does any other failure to fetch: an outage isn't "no list".
 #
 # Usage: PUBKEY=… PUBKEY_SPARE=… PUBLISHING=true|false GH_REPO=<owner/name> \
 #          scripts/tools/previous.sh <dir>

@@ -198,9 +198,10 @@ test("both yt-dlp paths are run, as the app runs them, with no CI variables", ()
 });
 
 function smokeCli(newYt: string, baseYt: string, videos: readonly string[]): Ran & { result: string } {
-  const output = join(scratch, `gh-output-${Math.random()}`);
-  const r = run(process.execPath, [join(here, "smoke.ts"), "--config", config(videos, ["chan"]), "--qjs", "/opt/qjs", "--timeout", "10", "--yt-dlp", newYt, "--streamlink", live(), "--baseline-yt-dlp", baseYt, "--baseline-streamlink", live()], { ...process.env, GITHUB_OUTPUT: output, GITHUB_STEP_SUMMARY: "" });
-  return { ...r, result: existsSync(output) ? readFileSync(output, "utf8").trim() : "" };
+  const results = join(scratch, `results-${Math.random()}.json`);
+  const r = run(process.execPath, [join(here, "smoke.ts"), "--config", config(videos, ["chan"]), "--qjs", "/opt/qjs", "--timeout", "10", "--yt-dlp", newYt, "--streamlink", live(), "--baseline-yt-dlp", baseYt, "--baseline-streamlink", live(), "--results", results]);
+  const read = run(process.execPath, [join(here, "smoke-result.ts"), "--results", results], { ...process.env, GITHUB_OUTPUT: `${results}.out`, GITHUB_STEP_SUMMARY: "" });
+  return { ...r, status: read.status, stdout: r.stdout, result: existsSync(`${results}.out`) ? readFileSync(`${results}.out`, "utf8").trim() : "" };
 }
 
 test("the smoke result: pass, inconclusive when blocked, broken only against a working baseline", () => {
@@ -219,8 +220,10 @@ test("the smoke result: pass, inconclusive when blocked, broken only against a w
   assert.deepEqual([broken.status, broken.result], [1, "result=broken"], "the baseline works: the new build is broken");
   const hung = smokeCli(script("new-e", "sleep 5"), ytdlp("base-e", ["vid1"], ""), ["vid1"]);
   assert.equal(hung.result, "result=broken");
+  const regressed = smokeCli(ytdlp("new-f", [], blocked.replace("vid2", "vid1")), ytdlp("base-f", ["vid1"], ""), ["vid1"]);
+  assert.equal(regressed.result, "result=broken", "blocked for the new build only, twice: a regression");
+  assert.match(regressed.stdout, /twice; the baseline passes it/);
 });
-
 // ── Upstream checks ──────────────────────────────────────────────────────────────────────
 
 const release = (edit: Partial<Release> = {}): Release => ({

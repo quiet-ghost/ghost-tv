@@ -47,7 +47,7 @@ PY
   windows)
     unzip -q "$input" -d "$work/unzipped"
     tops=("$work/unzipped"/*)
-    [ "${#tops[@]}" -eq 1 ] && [ -d "${tops[0]}" ] || fail "$input should hold one folder"
+    if [ "${#tops[@]}" -ne 1 ] || [ ! -d "${tops[0]}" ]; then fail "$input should hold one folder"; fi
     mv "${tops[0]}" "$work/root"
     rm -rf "$work/root/ffmpeg"
     [ -f "$work/root/bin/streamlink.exe" ] || fail "no bin/streamlink.exe in $input"

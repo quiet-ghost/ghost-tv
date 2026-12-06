@@ -59,6 +59,8 @@ export const Config = Schema.Struct({
   hold: Schema.Struct({ "yt-dlp": Schema.optional(Schema.String), streamlink: Schema.optional(Schema.String) }),
   /** A release younger than this many hours isn't listed yet; the version listed now stays. */
   min_age_hours: Schema.Struct({ "yt-dlp": Schema.Number, streamlink: Schema.Number }),
+  /** An inconclusive smoke test fails the run once a release has waited this long unlisted. */
+  stall_hours: Schema.Number,
   smoke: Schema.Struct({ videos: Schema.Array(Schema.String), channels: Schema.Array(Schema.String) }),
 });
 export type Config = typeof Config.Type;

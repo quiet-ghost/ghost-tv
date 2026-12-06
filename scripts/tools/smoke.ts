@@ -9,14 +9,19 @@
  * Twitch channel, or a failure the baseline shares) or **broken** (anything else: extraction or
  * challenge errors, crashes, timeouts). The result is `pass` with at least one pass per yt-dlp
  * client and for Streamlink and nothing broken; `broken` if anything is; else `inconclusive`
- * (not published, not a failure: the next run tries again). Exits 1 only when broken.
+ * (not published, not a failure: the next run tries again). A check the new build fails but the
+ * baseline passes is run once more, and counts as broken if it fails again.
+ *
+ * This runs inside the smoke job's container (scripts/tools/contained.sh), never on the runner;
+ * smoke-result.ts reads what it wrote. It is a check that a build works, not a security control:
+ * a malicious build could fake a pass.
  *
  * Usage: node scripts/tools/smoke.ts --config <tools.config.json> --yt-dlp <exe> \
  *          --streamlink <exe> --qjs <qjs> [--baseline-yt-dlp <exe>] [--baseline-streamlink <exe>]
- *          [--timeout <seconds>]
+ *          [--timeout <seconds per check, 60>] [--results <file>]
  */
 import { spawnSync } from "node:child_process";
-import { appendFileSync, readFileSync } from "node:fs";
+import { readFileSync, renameSync, writeFileSync } from "node:fs";
 import { parseArgs } from "node:util";
 import { Schema } from "effect";
 import { decodeConfig } from "./lib.ts";
@@ -112,31 +117,102 @@ function runTool(exe: string, args: readonly string[], timeoutSeconds: number): 
   return { ok: result.status === 0, stdout: result.stdout, error };
 }
 
-export function runChecks(configPath: string, ytdlp: string, streamlink: string, qjs: string, timeoutSeconds: number): Check[] {
+/** One check, as both builds run it. */
+interface Spec {
+  readonly key: string;
+  readonly group: Group;
+  readonly name: string;
+  readonly run: (build: Build) => Check;
+}
+
+/** The programs one build runs. */
+export interface Build {
+  readonly ytdlp: string;
+  readonly streamlink: string;
+}
+
+function specs(configPath: string, qjs: string, timeoutSeconds: number): Spec[] {
   const config = decodeConfig(readFileSync(configPath, "utf8"));
-  const found: Check[] = [];
   const common = ["--ignore-config", "-J", "--no-warnings", "--no-playlist", "--socket-timeout", "10"];
+  const found: Spec[] = [];
   for (const id of config.smoke.videos) {
     for (const [group, name, args] of [
       ["fast", `yt-dlp ${id}, fast client`, ["--extractor-args", "youtube:player_client=visionos", ...common, "--", id]],
       ["default", `yt-dlp ${id}, default clients with QuickJS-NG`, ["--js-runtimes", `quickjs:${qjs}`, ...common, "--", id]],
     ] as const) {
-      const run = runTool(ytdlp, args, timeoutSeconds);
-      const problem = run.ok ? videoResolved(run.stdout, id) : run.error;
-      found.push({ key: `${group}:${id}`, group, name, outcome: classify(problem === null, problem ?? ""), detail: problem ?? "resolved" });
+      const key = `${group}:${id}`;
+      found.push({
+        key,
+        group,
+        name,
+        run: (build) => {
+          const run = runTool(build.ytdlp, args, timeoutSeconds);
+          const problem = run.ok ? videoResolved(run.stdout, id) : run.error;
+          return { key, group, name, outcome: classify(problem === null, problem ?? ""), detail: problem ?? "resolved" };
+        },
+      });
     }
   }
   for (const channel of config.smoke.channels) {
-    const run = runTool(streamlink, ["--json", `twitch.tv/${channel}`], timeoutSeconds);
-    const problem = run.ok ? streamsFound(run.stdout) : run.error;
-    found.push({ key: `streamlink:${channel}`, group: "streamlink", name: `streamlink ${channel}`, outcome: classify(problem === null, problem ?? ""), detail: problem ?? "streams found" });
+    const key = `streamlink:${channel}`;
+    const name = `streamlink ${channel}`;
+    found.push({
+      key,
+      group: "streamlink",
+      name,
+      run: (build) => {
+        const run = runTool(build.streamlink, ["--json", `twitch.tv/${channel}`], timeoutSeconds);
+        const problem = run.ok ? streamsFound(run.stdout) : run.error;
+        return { key, group: "streamlink", name, outcome: classify(problem === null, problem ?? ""), detail: problem ?? "streams found" };
+      },
+    });
   }
   return found;
 }
 
-function cell(text: string): string {
-  return text.replaceAll("|", "\\|").slice(0, 300);
+export function runChecks(configPath: string, ytdlp: string, streamlink: string, qjs: string, timeoutSeconds: number): Check[] {
+  return specs(configPath, qjs, timeoutSeconds).map((spec) => spec.run({ ytdlp, streamlink }));
 }
+
+/** A row of the summary: the new build's check beside the baseline's. */
+export interface Row {
+  readonly check: Check;
+  readonly baseline: string;
+}
+
+/** Runs each check on the new build and the baseline, one after the other, calling `done` after
+ * each with every row so far. A check the new build doesn't pass but the baseline does is run
+ * once more on the new build; failing again, it's broken: a regression, not a block. */
+export function runBoth(configPath: string, qjs: string, timeoutSeconds: number, fresh: Build, baseline: Build | null, done: (rows: readonly Row[]) => void): Row[] {
+  const rows: Row[] = [];
+  for (const spec of specs(configPath, qjs, timeoutSeconds)) {
+    let check = spec.run(fresh);
+    const base = baseline === null ? undefined : spec.run(baseline);
+    if (check.outcome === "inconclusive" && base?.outcome === "pass") {
+      const again = spec.run(fresh);
+      check = again.outcome === "pass" ? again : { ...again, outcome: "broken", detail: `${again.detail} (twice; the baseline passes it: a regression)` };
+    }
+    rows.push({ check: compare(check, base), baseline: base === undefined ? "not run" : `${base.outcome}: ${base.detail}` });
+    done(rows);
+  }
+  return rows;
+}
+
+function cell(text: string): string {
+  return text.replaceAll("|", "\\|").replaceAll("\n", " ").slice(0, 300);
+}
+
+/** The summary table. */
+export function table(rows: readonly Row[]): string {
+  const lines = rows.map((r) => `| ${r.check.outcome} | ${cell(r.check.name)} | ${cell(r.check.detail)} | ${cell(r.baseline)} |`);
+  return ["| Outcome | Check | New build | Baseline |", "| --- | --- | --- | --- |", ...lines].join("\n");
+}
+
+export const VERDICTS = {
+  pass: "**pass**: at least one pass per yt-dlp client and for Streamlink, nothing broken.",
+  inconclusive: "**inconclusive**: nothing broken, but not enough passed (YouTube or Twitch refused this runner, or the channels were offline). Not published this run; the next run tries again.",
+  broken: "**broken**: a check failed in a way the baseline doesn't, or the results are missing or malformed. Not published.",
+} satisfies Readonly<Record<Outcome, string>>;
 
 function need(value: string | undefined, flag: string): string {
   if (value === undefined) {
@@ -146,6 +222,9 @@ function need(value: string | undefined, flag: string): string {
   return value;
 }
 
+/** Runs in the smoke container: writes `--results` after every check (so a run cut short still
+ * leaves what it found), and prints the table. The host reads the file as untrusted data
+ * (smoke-result.ts). */
 if (import.meta.main) {
   const { values } = parseArgs({
     options: {
@@ -156,29 +235,19 @@ if (import.meta.main) {
       "baseline-yt-dlp": { type: "string" },
       "baseline-streamlink": { type: "string" },
       timeout: { type: "string" },
+      results: { type: "string" },
     },
   });
-  const config = need(values.config, "--config");
-  const qjs = need(values.qjs, "--qjs");
-  const timeout = Number(values.timeout ?? "120");
-  const candidate = runChecks(config, need(values["yt-dlp"], "--yt-dlp"), need(values.streamlink, "--streamlink"), qjs, timeout);
+  const results = values.results;
+  const fresh = { ytdlp: need(values["yt-dlp"], "--yt-dlp"), streamlink: need(values.streamlink, "--streamlink") };
   const baseYtdlp = values["baseline-yt-dlp"];
   const baseStreamlink = values["baseline-streamlink"];
-  const baseline = baseYtdlp !== undefined && baseStreamlink !== undefined ? runChecks(config, baseYtdlp, baseStreamlink, qjs, timeout) : [];
-  const final = candidate.map((c) => compare(c, baseline.find((b) => b.key === c.key)));
-  const result = gate(final);
-  const rows = final.map((c) => {
-    const b = baseline.find((x) => x.key === c.key);
-    return `| ${c.outcome} | ${c.name} | ${cell(c.detail)} | ${b === undefined ? "not run" : `${b.outcome}: ${cell(b.detail)}`} |`;
+  const baseline = baseYtdlp !== undefined && baseStreamlink !== undefined ? { ytdlp: baseYtdlp, streamlink: baseStreamlink } : null;
+  const rows = runBoth(need(values.config, "--config"), need(values.qjs, "--qjs"), Number(values.timeout ?? "60"), fresh, baseline, (sofar) => {
+    if (results !== undefined) {
+      writeFileSync(`${results}.tmp`, `${JSON.stringify({ rows: sofar })}\n`);
+      renameSync(`${results}.tmp`, results);
+    }
   });
-  const table = ["| Outcome | Check | New build | Baseline |", "| --- | --- | --- | --- |", ...rows].join("\n");
-  const verdict = {
-    pass: "**pass**: at least one pass per yt-dlp client and for Streamlink, nothing broken.",
-    inconclusive: "**inconclusive**: nothing broken, but not enough passed (YouTube or Twitch refused this runner, or the channels were offline). Not published this run; the next run tries again.",
-    broken: "**broken**: a check failed in a way the baseline doesn't. Not published.",
-  }[result];
-  console.log(`${table}\n\nResult: ${verdict}`);
-  if (process.env["GITHUB_STEP_SUMMARY"]) appendFileSync(process.env["GITHUB_STEP_SUMMARY"], `### Smoke test\n\n${table}\n\nResult: ${verdict}\n\n`);
-  if (process.env["GITHUB_OUTPUT"]) appendFileSync(process.env["GITHUB_OUTPUT"], `result=${result}\n`);
-  if (result === "broken") process.exit(1);
+  console.log(`${table(rows)}\n\nResult: ${VERDICTS[gate(rows.map((r) => r.check))]}`);
 }

@@ -408,6 +408,10 @@ minisign -G -p ghost-tv-tools.pub -s ghost-tv-tools.key              # the curre
 minisign -G -p ghost-tv-tools-spare.pub -s ghost-tv-tools-spare.key  # the spare, kept offline
 ```
 
+With minisign 2.0 or later add **`-E`** to each `-G` (and to the update keys' too): 2.0 makes
+post-quantum keys (`U0…`, `.minisig2`) by default, which the app can't read; it needs Ed25519 keys
+(`RW…`). The workflows sign with Ubuntu's minisign 0.11, which reads only Ed25519 keys too.
+
 The build reads the public keys at compile time from **`GHOST_TV_TOOLS_PUBKEY`** and
 **`GHOST_TV_TOOLS_PUBKEY_SPARE`** (repository variables of those names; the release workflow and
 `scripts/appimage/build.sh` pass them in). A build without them carries placeholder keys whose
@@ -435,7 +439,7 @@ lists, stub tools in zips, a replayed list, a rollback, hostile zips, two ghost-
 ### The Tools workflow
 
 `.github/workflows/tools.yml` ("Tools") produces the list, every 6 hours and by hand (Actions ›
-Tools › Run workflow), in three jobs:
+Tools › Run workflow), in four jobs:
 
 1. **verify** runs nothing it downloads:
    - **The published list** (`scripts/tools/previous.sh`): `tools.json` and its signature from
@@ -477,38 +481,63 @@ Tools › Run workflow), in three jobs:
      and the app's own checks (URL prefixes, sizes, archive file counts and unpacked size,
      `.exe` names, versions, the sequence bound) or the run stops. A list that offers nothing new
      isn't published. The job's outputs carry the SHA-256 of `tools.json` and of every file it
-     names; the list is also signed with a throwaway key, and kept as the run's `tools` artifact.
-2. **smoke** (`scripts/tools/smoke.ts`) is the only job that runs the downloaded programs, with no
-   token (`permissions: {}`), no stored credentials and no dependency cache, and the programs get
-   none of the job's variables. On the Linux builds: `yt-dlp -J` on each video in the config
-   through the fast `visionos` client and through the default clients with the pinned QuickJS-NG,
-   as the app resolves, and `streamlink --json` on each channel. The same checks run on a
-   **baseline**, the builds the published list names (else the pinned ones). Each check is
-   **pass**; **inconclusive** (YouTube's "Sign in to confirm you're not a bot", "Video
-   unavailable", "This video is unavailable" or "This content isn't available"; Twitch's "No
-   playable streams found", an offline channel; or a failure the baseline shares, which is the
-   runner's network); or **broken** (anything else: extraction, signature or challenge errors,
-   crashes, timeouts). The result is **pass** with at least one pass per yt-dlp client and for
-   Streamlink and nothing broken, **broken** if anything is (the job fails), else
-   **inconclusive**: nothing is published and the run doesn't fail; the next run tries again.
-   The summary has the table, new build beside baseline. **YouTube blocks GitHub's runners by
-   IP:** in the runs made while setting this up, one heavily watched video (`dQw4w9WgXcQ`)
-   resolved through both clients every time and every other video met the bot check or
-   "unavailable", so a run passes on that one video, and a run where YouTube refuses everything
-   is inconclusive rather than red. The channels are 24/7 ones, an organisation's first
-   (RiffTrax), tried in order. A run by hand with **smoke: skip** publishes without the smoke
-   test, for when the service refuses the runners for days; never when a tool is broken.
-3. **publish**, only on master with `GHOST_TV_TOOLS_PUBLISH` set to `true` and the smoke test
-   passed (or skipped by hand), checks nothing out. It first checks the artifact against
-   verify's outputs (job outputs can't be changed by a later job; an artifact could): the list's
-   SHA-256, every repack's, and that the list names exactly the files verify checked (the
-   `artifact` job runs the same check on every run, so a dry run shows it too). Then it
-   signs with the tools list key from the `tools` environment (only on `refs/heads/master`),
-   checks the signature against `GHOST_TV_TOOLS_PUBKEY`, creates the `tools` prerelease once if
-   needed (never "latest"), uploads the repacks it doesn't have yet, then `tools.json.minisig` and
-   `tools.json`; repacks neither this list nor the verified previous one names are deleted, and
-   nothing is deleted when there was no verified previous list.
+     names, the repack names to keep, and how long the newest unlisted release has been out; the
+     list is also signed with a throwaway key, and kept as the run's `tools` artifact. The
+     scripts' own tests run here first (they need minisign, gpg and squashfs-tools).
+2. **smoke** is the only job that runs the downloaded programs, and it runs them only inside a
+   container (`scripts/tools/contained.sh`), the new builds and the baseline alike:
+   `node:24-bookworm-slim`, pinned by digest (the workflows' Node, which the smoke script needs;
+   Debian's glibc and bash for yt-dlp's onedir build and Streamlink's tree, which brings its own
+   Python), run as `nobody` with no capabilities and `no-new-privileges`, a read-only root and a
+   private `/tmp`, its own process namespace (the runner's processes, and so its runtime token,
+   aren't visible), no Docker socket, and none of the runner's variables. The inputs and the
+   scripts are mounted read-only; the only thing that leaves it is `/out/results.json`, which the
+   runner reads as untrusted data (`scripts/tools/smoke-result.ts`: anything malformed is
+   broken). The network stays on. Before the run, `scripts/tools/isolation-probe.sh` checks all
+   this from inside the container and prints it in the summary. The job itself has no token
+   (`permissions: {}`), no stored credentials and no dependency cache.
 
+   The checks (`scripts/tools/smoke.ts`), on the Linux builds: `yt-dlp -J` on each video in the
+   config through the fast `visionos` client and through the default clients with the pinned
+   QuickJS-NG, as the app resolves, and `streamlink --json` on each channel, at most 60 s each.
+   The same checks run on a **baseline**, the builds the published list names (else the pinned
+   ones). Each check is **pass**; **inconclusive** (YouTube's "Sign in to confirm you're not a
+   bot", "Video unavailable", "This video is unavailable" or "This content isn't available";
+   Twitch's "No playable streams found", an offline channel; or a failure the baseline shares,
+   which is the runner's network); or **broken** (anything else: extraction, signature or
+   challenge errors, crashes, timeouts; and a check the new build fails twice while the baseline
+   passes it, a regression). The result is **pass** with at least one pass per yt-dlp client and
+   for Streamlink and nothing broken, **broken** if anything is (the job fails), else
+   **inconclusive**: nothing is published and the run doesn't fail; the next run tries again.
+   Results are written after each check, so a run cut short still shows what it found. **When
+   it stalls:** an inconclusive run fails with an error once the newest release not yet listed
+   has been out longer than `stall_hours` (48 by default, in `tools.config.json`), so the owner
+   hears that updates have stopped.
+
+   **The smoke test checks that a build works; it is not a security control.** A malicious build
+   could fake a pass. The security controls are the upstream signature and digest checks, the
+   minimum age, the tools list's own key, and keeping the smoke job's programs contained.
+
+   **YouTube blocks GitHub's runners by IP:** in the runs made while setting this up, one heavily
+   watched video (`dQw4w9WgXcQ`) resolved through both clients every time and every other video
+   met the bot check or "unavailable", so a run passes on that one video. The channels are 24/7
+   ones, an organisation's first (RiffTrax), tried in order. A run by hand with **smoke: skip**
+   publishes without the smoke test, for when the services refuse the runners for days; never
+   when a tool is broken.
+3. **artifact** checks the `tools` artifact against verify's outputs on every run
+   (`scripts/tools/check-artifact.sh`; job outputs can't be changed by a later job, an artifact
+   could): the list's SHA-256, every repack's, that the list names exactly the files verify
+   checked, and that the artifact holds nothing else.
+4. **publish**, only on master with `GHOST_TV_TOOLS_PUBLISH` set to `true` and the smoke test
+   passed (or skipped by hand), checks out only `scripts/tools` and runs the same check on the
+   artifact. Then it signs with the tools list key from the `tools` environment (only on
+   `refs/heads/master`), checks the signature against `GHOST_TV_TOOLS_PUBKEY`, and
+   (`scripts/tools/publish.sh`) creates the `tools` prerelease once if needed (never "latest") and
+   uploads the repacks, then `tools.json.minisig` and `tools.json`. An asset of the same name is
+   kept only if GitHub reports its SHA-256 and a finished upload; otherwise it's deleted and
+   uploaded again, and every upload's digest is read back. Repacks that neither this list nor the
+   verified previous one name (the names come from verify's outputs) are deleted; nothing is
+   deleted when there was no verified previous list.
 Pull requests that change `scripts/tools/` or the workflow run it as a dry run.
 
 **Turning it on** (nothing is published until then):
@@ -612,6 +641,9 @@ with the spare can carry a new pair of keys to every install.
 minisign -G -p ghost-tv-update.pub -s ghost-tv-update.key              # the current key
 minisign -G -p ghost-tv-update-spare.pub -s ghost-tv-update-spare.key  # the spare
 ```
+
+With minisign 2.0 or later add `-E` to each `-G`: the app reads only Ed25519 keys (`RW…`), not
+2.0's default post-quantum ones.
 
 Each asks for a passphrase that encrypts its secret key. Use a long, different one for each.
 
@@ -798,5 +830,5 @@ The repository is private, so Actions minutes count (Linux 1×, Windows 2×).
   cache miss adds its build (about 25 minutes).
 - A pull request that changes `scripts/appimage/`, `scripts/release/` or `release.yml` runs the
   same dry run, about 27 minutes again per push. The Sentry job adds about a minute to each run.
-- **Tools**: a few minutes a run, in three jobs (about 300 MB of downloads, two repacks, the
+- **Tools**: a few minutes a run, in four jobs (about 300 MB of downloads, two repacks, the
   smoke test twice: new builds and baseline), four runs a day; a pull request that changes `scripts/tools/` or `tools.yml` runs it once per push.

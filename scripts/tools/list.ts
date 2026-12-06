@@ -26,6 +26,7 @@ function fail(message: string): never {
 
 const File = Schema.Struct({ path: Schema.String, url: Schema.String, size: Schema.Number, sha256: Schema.String });
 const Upstream = Schema.Struct({
+  pending_hours: Schema.Number,
   "yt-dlp": Schema.Struct({ version: Schema.String, rollback: Schema.Boolean, source: Schema.String, files: Schema.Record(Schema.String, Schema.Struct({ ...File.fields, exe: Schema.String })) }),
   streamlink: Schema.Struct({ version: Schema.String, rollback: Schema.Boolean, source: Schema.String, files: Schema.Record(Schema.String, File) }),
 });
