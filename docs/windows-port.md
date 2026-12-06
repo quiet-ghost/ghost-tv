@@ -135,8 +135,11 @@ download, cache or working-folder lookup (`target_executable`). The child's envi
 `BUN_COMPILE_TARGET_TARBALL_URL`. Every target build-exe.ts builds is checked: the shipped
 `bun-windows-x64-baseline` and `bun-linux-x64-baseline` (to try locally and for exe-smoke.ts's
 crash fixture off Windows); any other target is refused until it has a pin. A mismatch or a failed
-download stops the build with what was expected and found, and nothing is built; a cached tarball
-that doesn't match is discarded and downloaded again. With the cached tarball, builds work offline.
+download stops the build with what was expected and found, nothing is built, and nothing is left at
+the output path. A cached tarball that isn't the pinned package is discarded and downloaded again;
+one that is, but whose executable doesn't match, means the pin is wrong: the build stops and the
+cache stays. With the cached tarball, builds work offline. The Bun that runs the build is checked
+too, against the `host` pins of the same file (docs/releasing.md, "Windows").
 The output is byte for byte what Bun's own download made (same hash at the same `--outfile`;
 a Linux build embeds its output path). Bumping Bun: docs/releasing.md, "Windows".
 
