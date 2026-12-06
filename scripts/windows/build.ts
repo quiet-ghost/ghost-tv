@@ -26,6 +26,7 @@ import { parseArgs } from "node:util";
 import { importsOf, VC_RUNTIME } from "./pe.ts";
 import { SHIPPED, fetchPin, pin, readPins, toolVersions } from "./pins.ts";
 import { WINDOWS_DLLS } from "./system-dlls.ts";
+import { scan, type Scan } from "./dll-scan.ts";
 
 const root = resolve(import.meta.dirname, "../..");
 
@@ -163,7 +164,7 @@ if (!existsSync(join(unpacked, streamlinkDir, "ffmpeg", "ffmpeg.exe"))) fail(`St
 rmSync(join(unpacked, streamlinkDir, "ffmpeg"), { recursive: true });
 renameSync(join(unpacked, streamlinkDir), join(stage, "tools", "streamlink"));
 
-step("each program's and library's DLLs: beside it, or part of Windows 10");
+step("each program's and library's DLLs: beside it, loaded with it, or part of every Windows 10");
 /** The Visual C++ runtime that ships, from Visual Studio's redistributable folder; at least `MIN_VC`. */
 const MIN_VC = [14, 40];
 const vc = (() => {
@@ -181,32 +182,23 @@ const vc = (() => {
 const [vcMajor = 0, vcMinor = 0] = vc.version.split(".").map(Number);
 if (vcMajor < (MIN_VC[0] ?? 0) || (vcMajor === MIN_VC[0] && vcMinor < (MIN_VC[1] ?? 0))) fail(`the Visual C++ runtime here is ${vc.version}, older than ${MIN_VC.join(".")}`);
 console.log(`Visual C++ redistributable ${vc.version} (${vc.dir})`);
-const binaries = (dir: string): string[] =>
-  readdirSync(dir, { withFileTypes: true }).flatMap((e) => (e.isDirectory() ? binaries(join(dir, e.name)) : /\.(exe|dll)$/i.test(e.name) ? [join(dir, e.name)] : []));
+const binaryFiles = (dir: string): string[] =>
+  readdirSync(dir, { withFileTypes: true }).flatMap((e) => (e.isDirectory() ? binaryFiles(join(dir, e.name)) : /\.(exe|dll|pyd)$/i.test(e.name) ? [join(dir, e.name)] : []));
+const scanStage = (): Scan => scan(binaryFiles(stage).map((file) => ({ path: file.slice(stage.length + 1).replaceAll("\\", "/"), imports: importsOf(file) })), WINDOWS_DLLS, VC_RUNTIME);
 const added: string[] = [];
-const fromWindows = new Set<string>();
-const unknown: string[] = [];
-for (const binary of binaries(stage)) {
-  const here = dirname(binary);
-  for (const dll of importsOf(binary)) {
-    const lower = dll.toLowerCase();
-    if (readdirSync(here).some((f) => f.toLowerCase() === lower)) continue;
-    if (/^(api|ext)-ms-win-/.test(lower) || WINDOWS_DLLS.has(lower)) {
-      fromWindows.add(lower);
-      continue;
-    }
-    if (VC_RUNTIME.test(dll)) {
-      const from = readdirSync(vc.dir).find((f) => f.toLowerCase() === lower) ?? fail(`${vc.dir} has no ${dll}, which ${binary} needs`);
-      cpSync(join(vc.dir, from), join(here, from));
-      added.push(`${join(here, from).slice(stage.length + 1)} (${basename(binary)})`);
-      continue;
-    }
-    unknown.push(`${binary.slice(stage.length + 1)} needs ${dll}`);
+for (const [binary, dll] of scanStage().needVc) {
+  const here = join(stage, dirname(binary));
+  const from = readdirSync(vc.dir).find((f) => f.toLowerCase() === dll.toLowerCase()) ?? fail(`${vc.dir} has no ${dll}, which ${binary} needs`);
+  if (!existsSync(join(here, from))) {
+    cpSync(join(vc.dir, from), join(here, from));
+    added.push(`${join(dirname(binary), from).replaceAll("\\", "/")} (${basename(binary)})`);
   }
 }
-if (unknown.length > 0) fail(`DLLs that are neither beside what needs them nor in the list of DLLs a clean Windows 10 has (scripts/windows/system-dlls.ts):\n  ${unknown.join("\n  ")}`);
+const checked = scanStage();
+const unresolved = [...checked.unknown, ...checked.needVc.map(([binary, dll]) => `${binary} needs ${dll}`)];
+if (unresolved.length > 0) fail(`DLLs that are neither beside what needs them, loaded with it, nor in the list of DLLs every Windows 10 has (scripts/windows/system-dlls.ts):\n  ${unresolved.join("\n  ")}`);
 console.log(added.length > 0 ? `added the Visual C++ runtime ${vc.version}: ${added.join(", ")}` : "nothing needs the Visual C++ runtime");
-console.log(`from Windows: ${[...fromWindows].toSorted().join(" ")}`);
+console.log(`from Windows: ${[...checked.fromWindows].toSorted().join(" ")}`);
 // The install's notices say which Visual C++ runtime ships.
 writeFileSync(join(stage, "THIRD_PARTY_NOTICES.md"), `${readFileSync(join(stage, "THIRD_PARTY_NOTICES.md"), "utf8").trimEnd()}\n\n---\n\n## This Windows build\n\n- Microsoft Visual C++ runtime: ${added.length > 0 ? added.map((a) => `\`${a.split(" ")[0]}\``).join(", ") : "none"}, from the Visual C++ Redistributable ${vc.version}.\n`);
 const summaryFile = process.env["GITHUB_STEP_SUMMARY"];
