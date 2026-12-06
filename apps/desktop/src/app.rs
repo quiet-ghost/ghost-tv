@@ -1286,15 +1286,17 @@ impl App {
         }
         let tenths = (st.time * 10.0) as i64;
         let step = if page { 1 } else { mini_time_step(st.duration) };
+        let live = self.now.as_ref().is_some_and(|n| n.video.is_live());
         let next = PlayerView {
             phase: Some(st.phase),
             time_tenths: tenths - tenths.rem_euclid(step),
             duration: st.duration,
             video_height: st.video_size.map(|[_, h]| h),
             live_behind_s: self.live_behind() as i64,
+            buffered: ghost_player::buffered_bar(&st.buffered, st.duration, (!page).then_some(crate::ui::MINI_W), live),
         };
-        let changed = next != self.player_view;
-        self.player_view = next;
+        let old = std::mem::replace(&mut self.player_view, next);
+        let changed = old != self.player_view;
         if ended_now && self.play_next() {
             return true;
         }

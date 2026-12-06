@@ -1,0 +1,22 @@
+# The Bun build-exe.ts runs and the runtime it builds into the compiled worker, for the Bun version
+# sidecars/package.json pins. How to update them with a new Bun: docs/releasing.md, "Windows".
+#
+# runtime <target> <version> <integrity> <exe-sha256>
+#   integrity: npm's dist.integrity of @oven/bun-<target>@<version>, the tarball build-exe.ts downloads.
+#   exe-sha256: the SHA-256 of that tarball's package/bin/bun(.exe), the same file as in the zip of
+#   Bun's GitHub release (bun-v<version>, listed in its SHASUMS256.txt).
+# host <zip> <version> <exe-sha256>
+#   The SHA-256 of the bun(.exe) in <zip>.zip of Bun's GitHub release, listed in its SHASUMS256.txt:
+#   the Bun allowed to run the build on that platform.
+
+# Ships: the Windows worker.
+runtime bun-windows-x64-baseline 1.4.5 sha512-/U3Dc74uGqE6EUqef7mPtg9KwJs7iJH4JHRMfIZIn18MrJh6Xz4gVvWDXRvzCL2j8wPlTnJVyrO4n7Qq4uM7TQ== e06ad0864463c68892ae71a2a64af7eae1585cac5dd9b80bc042f45605587cb1
+# Never shipped: the Linux build of the worker to try locally, and exe-smoke.ts's crash fixture off Windows.
+runtime bun-linux-x64-baseline 1.4.5 sha512-s8yMwYcFnnrA178gji0gZbkE2WVDej/Ti1x770oPfihxyRxSMNhGhiAQNXV53aDeraZxksdvKV/RAdQBCd0qPA== f05d28a3862f4b84395c7fa32480b835dd47482e80b7e7a49a115227f0c06083
+
+# In 1.4.5 each platform's default and baseline zips hold the same executable.
+host bun-linux-x64 1.4.5 f05d28a3862f4b84395c7fa32480b835dd47482e80b7e7a49a115227f0c06083
+host bun-linux-x64-baseline 1.4.5 f05d28a3862f4b84395c7fa32480b835dd47482e80b7e7a49a115227f0c06083
+host bun-linux-aarch64 1.4.5 04778f1f42399a69d086853e9c7af4acf574b2f21a43d0dc673853d8b84a2923
+host bun-windows-x64 1.4.5 e06ad0864463c68892ae71a2a64af7eae1585cac5dd9b80bc042f45605587cb1
+host bun-windows-x64-baseline 1.4.5 e06ad0864463c68892ae71a2a64af7eae1585cac5dd9b80bc042f45605587cb1
