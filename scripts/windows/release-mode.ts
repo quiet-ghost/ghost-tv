@@ -236,7 +236,8 @@ if ($window -eq [IntPtr]::Zero) { 'no window' } else { [void][GhostTv.Win]::Post
   } else {
     // No window in this session (a CI runner's): Ctrl+Break to the console instead, which reaches
     // every process attached to it and ends one with the default handler, as closing does. The
-    // sender detaches from its own console and ignores it; ping in the console's foreground shows
+    // sender detaches from its own console and handles it, doing nothing (a null handler would
+    // ignore only Ctrl+C); ping in the console's foreground shows
     // that it arrived.
     const pingPid = powershell(`(Get-CimInstance Win32_Process -Filter "ParentProcessId=${shellPid} AND Name='PING.EXE'" | Select-Object -First 1).ProcessId`).trim();
     if (pingPid === "") fail("console", "ping didn't start in the console window");
@@ -244,12 +245,15 @@ if ($window -eq [IntPtr]::Zero) { 'no window' } else { [void][GhostTv.Win]::Post
 Add-Type -Namespace GhostTv -Name Con -MemberDefinition @'
 [DllImport("kernel32.dll")] public static extern bool FreeConsole();
 [DllImport("kernel32.dll", SetLastError = true)] public static extern bool AttachConsole(uint pid);
-[DllImport("kernel32.dll")] public static extern bool SetConsoleCtrlHandler(IntPtr handler, bool add);
+public delegate bool Handler(uint ctrl);
+// Kept in a field so the collector never frees it while Windows may call it.
+public static readonly Handler Ignore = ctrl => true;
+[DllImport("kernel32.dll")] public static extern bool SetConsoleCtrlHandler(Handler handler, bool add);
 [DllImport("kernel32.dll", SetLastError = true)] public static extern bool GenerateConsoleCtrlEvent(uint ctrl, uint group);
 '@
 [void][GhostTv.Con]::FreeConsole()
 if (-not [GhostTv.Con]::AttachConsole(${shellPid})) { throw "AttachConsole: $([Runtime.InteropServices.Marshal]::GetLastWin32Error())" }
-[void][GhostTv.Con]::SetConsoleCtrlHandler([IntPtr]::Zero, $true)
+[void][GhostTv.Con]::SetConsoleCtrlHandler([GhostTv.Con]::Ignore, $true)
 if (-not [GhostTv.Con]::GenerateConsoleCtrlEvent(1, 0)) { throw "GenerateConsoleCtrlEvent: $([Runtime.InteropServices.Marshal]::GetLastWin32Error())" }
 Start-Sleep -Seconds 1
 [void][GhostTv.Con]::FreeConsole()`);
