@@ -185,6 +185,7 @@ const binaries = (dir: string): string[] =>
   readdirSync(dir, { withFileTypes: true }).flatMap((e) => (e.isDirectory() ? binaries(join(dir, e.name)) : /\.(exe|dll)$/i.test(e.name) ? [join(dir, e.name)] : []));
 const added: string[] = [];
 const fromWindows = new Set<string>();
+const unknown: string[] = [];
 for (const binary of binaries(stage)) {
   const here = dirname(binary);
   for (const dll of importsOf(binary)) {
@@ -200,9 +201,10 @@ for (const binary of binaries(stage)) {
       added.push(`${join(here, from).slice(stage.length + 1)} (${basename(binary)})`);
       continue;
     }
-    fail(`${binary.slice(stage.length + 1)} needs ${dll}, which is neither beside it nor in the list of DLLs a clean Windows 10 has (scripts/windows/system-dlls.ts)`);
+    unknown.push(`${binary.slice(stage.length + 1)} needs ${dll}`);
   }
 }
+if (unknown.length > 0) fail(`DLLs that are neither beside what needs them nor in the list of DLLs a clean Windows 10 has (scripts/windows/system-dlls.ts):\n  ${unknown.join("\n  ")}`);
 console.log(added.length > 0 ? `added the Visual C++ runtime ${vc.version}: ${added.join(", ")}` : "nothing needs the Visual C++ runtime");
 console.log(`from Windows: ${[...fromWindows].toSorted().join(" ")}`);
 // The install's notices say which Visual C++ runtime ships.

@@ -6,11 +6,13 @@
  */
 export const WINDOWS_DLLS: ReadonlySet<string> = new Set(
   `
-advapi32 avrt bcrypt bcryptprimitives cfgmgr32 comctl32 comdlg32 crypt32 cryptbase cryptnet d2d1 d3d10warp d3d11 d3d12 d3d9
-d3dcompiler_47 dbghelp dcomp dnsapi dwmapi dwrite dxgi dxva2 evr gdi32 gdiplus glu32 hid imagehlp imm32 iphlpapi kernel32
-kernelbase ksuser mf mfplat mfreadwrite mmdevapi mpr msacm32 msctf msimg32 msvcp_win msvcrt mswsock ncrypt netapi32 normaliz
-ntdll ole32 oleacc oleaut32 opengl32 powrprof propsys psapi rpcrt4 secur32 setupapi shcore shell32 shlwapi sspicli ucrtbase
-userenv user32 usp10 uxtheme version winhttp wininet winmm winspool.drv wintrust wldap32 ws2_32 wtsapi32 xinput1_4
+advapi32 avrt bcrypt bcryptprimitives cfgmgr32 combase comctl32 comdlg32 coremessaging credui crypt32 cryptbase cryptnet
+cryptsp cryptui d2d1 d3d10warp d3d11 d3d12 d3d9 d3dcompiler_47 dbgcore dbghelp dcomp devobj dhcpcsvc dnsapi dwmapi dwrite dxcore
+dxgi dxva2 evr fwpuclnt gdi32 gdiplus glu32 hid iertutil imagehlp imm32 iphlpapi kernel32 kernelbase ksuser mf mfplat
+mfreadwrite mmdevapi mpr msacm32 mscms msctf msimg32 msvcp_win msvcrt mswsock ncrypt netapi32 netutils normaliz nsi ntdll ole32
+oleacc oleaut32 opengl32 powrprof profapi propsys psapi rpcrt4 rstrtmgr samcli sechost secur32 setupapi shcore shell32 shlwapi
+srvcli sspicli tdh twinapi.appcore ucrtbase uiautomationcore urlmon user32 userenv usp10 uxtheme version wevtapi
+windows.storage windowscodecs winhttp wininet winmm winnsi winspool.drv wintrust wldap32 ws2_32 wsock32 wtsapi32 xinput1_4
   `
     .split(/\s+/)
     .filter((name) => name !== "")
