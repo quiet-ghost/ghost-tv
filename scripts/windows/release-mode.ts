@@ -211,61 +211,63 @@ step("started from a console window, it outlives the window");
     `& ${quote(join(installDir, "tools", "qjs.exe"))} -e 'for (;;) {}'`,
     "Start-Sleep -Seconds 600",
   ].join("\r\n"));
-  powershell(`Start-Process powershell.exe -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-File',${quote(script)}`);
+  // Ended whatever happens, so a failed check leaves nothing running.
   let shellPid = "";
   let appPid = "";
-  for (let i = 0; i < 40 && appPid === ""; i++) {
-    await new Promise((done) => setTimeout(done, 500));
-    shellPid = existsSync(pidFile) ? readFileSync(pidFile, "utf8").trim() : "";
-    if (shellPid !== "") appPid = powershell(`(Get-CimInstance Win32_Process -Filter "ParentProcessId=${shellPid} AND Name='ghost-tv.exe'" | Select-Object -First 1).ProcessId`).trim();
-  }
-  if (appPid === "") fail("console", `ghost-tv didn't start from the console window (PowerShell pid ${shellPid || "unknown"})`);
-  await new Promise((done) => setTimeout(done, 5000));
-  const closed = powershell(`
-Add-Type -Namespace GhostTv -Name Win -MemberDefinition '[DllImport("user32.dll")] public static extern bool PostMessageW(IntPtr hWnd, uint msg, IntPtr w, IntPtr l);'
-$window = (Get-Process -Id ${shellPid}).MainWindowHandle
-if ($window -eq [IntPtr]::Zero) { 'no window' } else { [void][GhostTv.Win]::PostMessageW($window, 0x10, [IntPtr]::Zero, [IntPtr]::Zero); 'closed' }`).trim();
-  if (closed === "closed") {
+  let witnessPid = "";
+  try {
+    powershell(`Start-Process powershell.exe -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-File',${quote(script)}`);
+    for (let i = 0; i < 40 && appPid === ""; i++) {
+      await new Promise((done) => setTimeout(done, 500));
+      shellPid = existsSync(pidFile) ? readFileSync(pidFile, "utf8").trim() : "";
+      if (shellPid !== "") appPid = powershell(`(Get-CimInstance Win32_Process -Filter "ParentProcessId=${shellPid} AND Name='ghost-tv.exe'" | Select-Object -First 1).ProcessId`).trim();
+    }
+    if (appPid === "") fail("console", `ghost-tv didn't start from the console window (PowerShell pid ${shellPid || "unknown"})`);
     await new Promise((done) => setTimeout(done, 5000));
-    const shellGone = !alive(shellPid);
-    const appAlive = alive(appPid);
-    run("taskkill.exe", ["/PID", appPid, "/T", "/F"]);
-    run("taskkill.exe", ["/PID", shellPid, "/T", "/F"]);
-    if (!shellGone) fail("console", "closing the console window didn't end its PowerShell, so this proves nothing");
-    if (!appAlive) fail("console", "ghost-tv ended when the console window it was started from closed");
-    console.log(`console window closed (PowerShell ${shellPid} ended); ghost-tv ${appPid} still running 5 s later`);
-  } else {
-    // No window in this session (a CI runner's): Ctrl+Break to the console instead, which reaches
-    // every process attached to it and ends one with the default handler, as closing does. The
-    // sender detaches from its own console and handles it, doing nothing (a null handler would
-    // ignore only Ctrl+C); qjs.exe in the console's foreground shows
-    // that it arrived.
-    const witnessPid = powershell(`(Get-CimInstance Win32_Process -Filter "ParentProcessId=${shellPid} AND Name='qjs.exe'" | Select-Object -First 1).ProcessId`).trim();
-    if (witnessPid === "") fail("console", "qjs.exe didn't start in the console window");
-    powershell(`
-Add-Type -Namespace GhostTv -Name Con -MemberDefinition @'
-[DllImport("kernel32.dll")] public static extern bool FreeConsole();
-[DllImport("kernel32.dll", SetLastError = true)] public static extern bool AttachConsole(uint pid);
-public delegate bool Handler(uint ctrl);
-// Kept in a field so the collector never frees it while Windows may call it.
-public static readonly Handler Ignore = ctrl => true;
-[DllImport("kernel32.dll")] public static extern bool SetConsoleCtrlHandler(Handler handler, bool add);
-[DllImport("kernel32.dll", SetLastError = true)] public static extern bool GenerateConsoleCtrlEvent(uint ctrl, uint group);
+    const closed = powershell(`
+  Add-Type -Namespace GhostTv -Name Win -MemberDefinition '[DllImport("user32.dll")] public static extern bool PostMessageW(IntPtr hWnd, uint msg, IntPtr w, IntPtr l);'
+  $window = (Get-Process -Id ${shellPid}).MainWindowHandle
+  if ($window -eq [IntPtr]::Zero) { 'no window' } else { [void][GhostTv.Win]::PostMessageW($window, 0x10, [IntPtr]::Zero, [IntPtr]::Zero); 'closed' }`).trim();
+    if (closed === "closed") {
+      await new Promise((done) => setTimeout(done, 5000));
+      const shellGone = !alive(shellPid);
+      const appAlive = alive(appPid);
+      if (!shellGone) fail("console", "closing the console window didn't end its PowerShell, so this proves nothing");
+      if (!appAlive) fail("console", "ghost-tv ended when the console window it was started from closed");
+      console.log(`console window closed (PowerShell ${shellPid} ended); ghost-tv ${appPid} still running 5 s later`);
+    } else {
+      // No window in this session (a CI runner's): Ctrl+Break to the console instead, which reaches
+      // every process attached to it and ends one with the default handler, as closing does. The
+      // sender detaches from its own console and handles it, doing nothing (a null handler would
+      // ignore only Ctrl+C); qjs.exe in the console's foreground shows
+      // that it arrived.
+      witnessPid = powershell(`(Get-CimInstance Win32_Process -Filter "ParentProcessId=${shellPid} AND Name='qjs.exe'" | Select-Object -First 1).ProcessId`).trim();
+      if (witnessPid === "") fail("console", "qjs.exe didn't start in the console window");
+      powershell(`
+  Add-Type -Namespace GhostTv -Name Con -MemberDefinition @'
+  [DllImport("kernel32.dll")] public static extern bool FreeConsole();
+  [DllImport("kernel32.dll", SetLastError = true)] public static extern bool AttachConsole(uint pid);
+  public delegate bool Handler(uint ctrl);
+  // Kept in a field so the collector never frees it while Windows may call it.
+  public static readonly Handler Ignore = ctrl => true;
+  [DllImport("kernel32.dll")] public static extern bool SetConsoleCtrlHandler(Handler handler, bool add);
+  [DllImport("kernel32.dll", SetLastError = true)] public static extern bool GenerateConsoleCtrlEvent(uint ctrl, uint group);
 '@
-[void][GhostTv.Con]::FreeConsole()
-if (-not [GhostTv.Con]::AttachConsole(${shellPid})) { throw "AttachConsole: $([Runtime.InteropServices.Marshal]::GetLastWin32Error())" }
-[void][GhostTv.Con]::SetConsoleCtrlHandler([GhostTv.Con]::Ignore, $true)
-if (-not [GhostTv.Con]::GenerateConsoleCtrlEvent(1, 0)) { throw "GenerateConsoleCtrlEvent: $([Runtime.InteropServices.Marshal]::GetLastWin32Error())" }
-Start-Sleep -Seconds 1
-[void][GhostTv.Con]::FreeConsole()`);
-    await new Promise((done) => setTimeout(done, 5000));
-    const witnessGone = !alive(witnessPid);
-    const appAlive = alive(appPid);
-    run("taskkill.exe", ["/PID", appPid, "/T", "/F"]);
-    run("taskkill.exe", ["/PID", shellPid, "/T", "/F"]);
-    if (!witnessGone) fail("console", "Ctrl+Break in the console didn't end the qjs.exe running in it, so this proves nothing");
-    if (!appAlive) fail("console", "ghost-tv ended on a Ctrl+Break in the console it was started from");
-    console.log(`no console window in this session; Ctrl+Break in the console ended qjs.exe ${witnessPid}; ghost-tv ${appPid} still running 5 s later`);
+  [void][GhostTv.Con]::FreeConsole()
+  if (-not [GhostTv.Con]::AttachConsole(${shellPid})) { throw "AttachConsole: $([Runtime.InteropServices.Marshal]::GetLastWin32Error())" }
+  [void][GhostTv.Con]::SetConsoleCtrlHandler([GhostTv.Con]::Ignore, $true)
+  if (-not [GhostTv.Con]::GenerateConsoleCtrlEvent(1, 0)) { throw "GenerateConsoleCtrlEvent: $([Runtime.InteropServices.Marshal]::GetLastWin32Error())" }
+  Start-Sleep -Seconds 1
+  [void][GhostTv.Con]::FreeConsole()`);
+      await new Promise((done) => setTimeout(done, 5000));
+      const witnessGone = !alive(witnessPid);
+      const appAlive = alive(appPid);
+      if (!witnessGone) fail("console", "Ctrl+Break in the console didn't end the qjs.exe running in it, so this proves nothing");
+      if (!appAlive) fail("console", "ghost-tv ended on a Ctrl+Break in the console it was started from");
+      console.log(`no console window in this session; Ctrl+Break in the console ended qjs.exe ${witnessPid}; ghost-tv ${appPid} still running 5 s later`);
+    }
+  } finally {
+    for (const pid of [appPid, witnessPid, shellPid].filter((p) => p !== "")) run("taskkill.exe", ["/PID", pid, "/T", "/F"]);
   }
 }
 
