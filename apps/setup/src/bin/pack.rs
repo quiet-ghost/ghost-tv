@@ -2,6 +2,7 @@
 //! "Windows"). Runs on the build machine; never shipped.
 //!
 //! ```text
+//! ghost-tv-pack mark <folder>                        writes the install marker (`product::MARKER`) into it
 //! ghost-tv-pack check <folder>                       the folder is a complete install (`layout`)
 //! ghost-tv-pack zip <folder> <out.zip>               the update zip of that folder
 //! ghost-tv-pack setup <stub.exe> <zip> <out.exe>     the setup: the stub with the zip appended
@@ -14,7 +15,7 @@
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use ghost_tv_setup::{archive, layout, payload};
+use ghost_tv_setup::{archive, layout, payload, product};
 use ghost_update::Version;
 use ghost_update::folder::Folder;
 
@@ -22,6 +23,10 @@ fn main() -> ExitCode {
     let args: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
     let word = args.first().map(|a| a.to_string_lossy().into_owned()).unwrap_or_default();
     let result = match (word.as_str(), &args[args.len().min(1)..]) {
+        ("mark", [folder]) => {
+            let marker = folder.join(product::MARKER);
+            std::fs::write(&marker, product::marker_text()).map_err(|e| format!("couldn't write {} ({e})", marker.display()))
+        }
         ("check", [folder]) => check(folder),
         ("zip", [folder, out]) => check(folder).and_then(|()| {
             archive::zip_folder(folder, out).map(|n| println!("{}: {n} files", out.display())).map_err(|e| format!("couldn't write {} ({e})", out.display()))
@@ -30,7 +35,7 @@ fn main() -> ExitCode {
             .map(|p| println!("{}: the setup ({} bytes) with a {}-byte payload", out.display(), p.offset, p.len))
             .map_err(|e| format!("couldn't write {} ({e})", out.display())),
         ("stage", [root, zip]) => stage(root, zip),
-        _ => Err("usage: ghost-tv-pack check <folder> | zip <folder> <out.zip> | setup <stub.exe> <zip> <out.exe> | stage <install folder> <zip>".to_owned()),
+        _ => Err("usage: ghost-tv-pack mark <folder> | check <folder> | zip <folder> <out.zip> | setup <stub.exe> <zip> <out.exe> | stage <install folder> <zip>".to_owned()),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,

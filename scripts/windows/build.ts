@@ -14,6 +14,7 @@
  * Writes to --out (default target/windows/dist):
  *   ghost-tv-<version>-windows-x86_64-setup.exe   the per-user setup (the zip inside)
  *   ghost-tv-<version>-windows-x86_64.zip         the install folder, the updater's windows-x86_64 target
+ *   THIRD_PARTY_NOTICES-windows.md                the notices the install carries (with the Visual C++ runtime's version)
  *   debug/ghost_tv.pdb                            the app's debug info, for Sentry; never shipped
  *   ci/ghost-tv-pack.exe                          the packing tool, for the smoke test
  */
@@ -23,7 +24,8 @@ import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, r
 import { basename, dirname, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { importsOf, VC_RUNTIME } from "./pe.ts";
-import { fetchPin, pin, readPins, toolVersions } from "./pins.ts";
+import { SHIPPED, fetchPin, pin, readPins, toolVersions } from "./pins.ts";
+import { WINDOWS_DLLS } from "./system-dlls.ts";
 
 const root = resolve(import.meta.dirname, "../..");
 
@@ -72,7 +74,7 @@ const linuxYtDlp = /^yt-dlp (\S+) /m.exec(readFileSync(join(root, "scripts", "ap
 if (pin(pins, "yt-dlp").version !== linuxYtDlp) fail(`yt-dlp is ${pin(pins, "yt-dlp").version} here and ${linuxYtDlp} in scripts/appimage/pins.txt; a release attaches one version's source, so pin the same`);
 const downloads = join(work, "downloads");
 const fetched = new Map<string, string>();
-for (const p of pins) fetched.set(p.name, await fetchPin(downloads, p));
+for (const p of pins.filter((each) => SHIPPED.some((name) => name === each.name))) fetched.set(p.name, await fetchPin(downloads, p));
 const download = (name: string): string => fetched.get(name) ?? fail(`${name} wasn't downloaded`);
 
 step("runtime package");
@@ -156,45 +158,63 @@ mkdirSync(unpacked, { recursive: true });
 run(tar, ["-xf", download("streamlink"), "-C", unpacked]);
 const [streamlinkDir, ...extra] = readdirSync(unpacked);
 if (streamlinkDir === undefined || extra.length > 0) fail(`Streamlink's zip should hold one folder; it has ${readdirSync(unpacked).join(", ")}`);
-rmSync(join(unpacked, streamlinkDir, "ffmpeg"), { recursive: true, force: true });
+// Left out: Streamlink's own FFmpeg (GPL). Its absence would mean the zip's layout changed.
+if (!existsSync(join(unpacked, streamlinkDir, "ffmpeg", "ffmpeg.exe"))) fail(`Streamlink's zip has no ffmpeg\\ffmpeg.exe to leave out; check its layout before shipping it`);
+rmSync(join(unpacked, streamlinkDir, "ffmpeg"), { recursive: true });
 renameSync(join(unpacked, streamlinkDir), join(stage, "tools", "streamlink"));
 
-step("each program's DLLs: beside it or Windows' own");
-const vcRuntime = (() => {
+step("each program's and library's DLLs: beside it, or part of Windows 10");
+/** The Visual C++ runtime that ships, from Visual Studio's redistributable folder; at least `MIN_VC`. */
+const MIN_VC = [14, 40];
+const vc = (() => {
   const vswhere = join(process.env["ProgramFiles(x86)"] ?? "C:\\Program Files (x86)", "Microsoft Visual Studio", "Installer", "vswhere.exe");
   const vs = output(vswhere, ["-latest", "-products", "*", "-property", "installationPath"]);
   const redist = join(vs, "VC", "Redist", "MSVC");
-  const versions = existsSync(redist) ? readdirSync(redist).filter((v) => /^\d/.test(v)).toSorted((a, b) => b.localeCompare(a, "en", { numeric: true })) : [];
-  for (const v of versions) {
-    const x64 = join(redist, v, "x64");
+  const versions = existsSync(redist) ? readdirSync(redist).filter((v) => /^\d+\.\d+\.\d+$/.test(v)).toSorted((x, y) => y.localeCompare(x, "en", { numeric: true })) : [];
+  for (const redistVersion of versions) {
+    const x64 = join(redist, redistVersion, "x64");
     const crt = existsSync(x64) ? readdirSync(x64).find((d) => /^Microsoft\.VC\d+\.CRT$/.test(d)) : undefined;
-    if (crt !== undefined) return join(x64, crt);
+    if (crt !== undefined) return { dir: join(x64, crt), version: redistVersion };
   }
   return fail(`no Visual C++ runtime under ${redist} (Visual Studio's "C++ build tools" install it)`);
 })();
-const programs = (dir: string): string[] =>
-  readdirSync(dir, { withFileTypes: true }).flatMap((e) => (e.isDirectory() ? programs(join(dir, e.name)) : /\.exe$/i.test(e.name) ? [join(dir, e.name)] : []));
+const [vcMajor = 0, vcMinor = 0] = vc.version.split(".").map(Number);
+if (vcMajor < (MIN_VC[0] ?? 0) || (vcMajor === MIN_VC[0] && vcMinor < (MIN_VC[1] ?? 0))) fail(`the Visual C++ runtime here is ${vc.version}, older than ${MIN_VC.join(".")}`);
+console.log(`Visual C++ redistributable ${vc.version} (${vc.dir})`);
+const binaries = (dir: string): string[] =>
+  readdirSync(dir, { withFileTypes: true }).flatMap((e) => (e.isDirectory() ? binaries(join(dir, e.name)) : /\.(exe|dll)$/i.test(e.name) ? [join(dir, e.name)] : []));
 const added: string[] = [];
-for (const program of programs(stage)) {
-  const here = dirname(program);
-  for (const dll of importsOf(program)) {
-    const beside = readdirSync(here).some((f) => f.toLowerCase() === dll.toLowerCase());
-    if (beside || /^api-ms-win-/i.test(dll)) continue;
-    if (VC_RUNTIME.test(dll)) {
-      const from = readdirSync(vcRuntime).find((f) => f.toLowerCase() === dll.toLowerCase()) ?? fail(`${vcRuntime} has no ${dll}, which ${program} needs`);
-      cpSync(join(vcRuntime, from), join(here, from));
-      added.push(`${join(here, from).slice(stage.length + 1)} (${basename(program)})`);
+const fromWindows = new Set<string>();
+for (const binary of binaries(stage)) {
+  const here = dirname(binary);
+  for (const dll of importsOf(binary)) {
+    const lower = dll.toLowerCase();
+    if (readdirSync(here).some((f) => f.toLowerCase() === lower)) continue;
+    if (/^(api|ext)-ms-win-/.test(lower) || WINDOWS_DLLS.has(lower)) {
+      fromWindows.add(lower);
       continue;
     }
-    if (!existsSync(join(system32, dll))) fail(`${program.slice(stage.length + 1)} needs ${dll}, which is neither beside it nor part of Windows`);
+    if (VC_RUNTIME.test(dll)) {
+      const from = readdirSync(vc.dir).find((f) => f.toLowerCase() === lower) ?? fail(`${vc.dir} has no ${dll}, which ${binary} needs`);
+      cpSync(join(vc.dir, from), join(here, from));
+      added.push(`${join(here, from).slice(stage.length + 1)} (${basename(binary)})`);
+      continue;
+    }
+    fail(`${binary.slice(stage.length + 1)} needs ${dll}, which is neither beside it nor in the list of DLLs a clean Windows 10 has (scripts/windows/system-dlls.ts)`);
   }
 }
-console.log(added.length > 0 ? `added the Visual C++ runtime: ${added.join(", ")}` : "every program finds its DLLs");
+console.log(added.length > 0 ? `added the Visual C++ runtime ${vc.version}: ${added.join(", ")}` : "nothing needs the Visual C++ runtime");
+console.log(`from Windows: ${[...fromWindows].toSorted().join(" ")}`);
+// The install's notices say which Visual C++ runtime ships.
+writeFileSync(join(stage, "THIRD_PARTY_NOTICES.md"), `${readFileSync(join(stage, "THIRD_PARTY_NOTICES.md"), "utf8").trimEnd()}\n\n---\n\n## This Windows build\n\n- Microsoft Visual C++ runtime: ${added.length > 0 ? added.map((a) => `\`${a.split(" ")[0]}\``).join(", ") : "none"}, from the Visual C++ Redistributable ${vc.version}.\n`);
+const summaryFile = process.env["GITHUB_STEP_SUMMARY"];
+if (summaryFile !== undefined && summaryFile !== "") writeFileSync(summaryFile, `Visual C++ redistributable: ${vc.version}; shipped: ${added.join(", ") || "none"}\n\n`, { flag: "a" });
 
 step("check, zip and wrap (ghost-tv-pack)");
 rmSync(out, { recursive: true, force: true });
 mkdirSync(join(out, "debug"), { recursive: true });
 mkdirSync(join(out, "ci"), { recursive: true });
+run(pack, ["mark", stage]);
 run(pack, ["check", stage]);
 const zip = join(out, `${stem}.zip`);
 const setup = join(out, `${stem}-setup.exe`);
@@ -204,6 +224,7 @@ run(pack, ["setup", stub, zip, setup]);
 const pdb = ["ghost_tv.pdb", "ghost-tv.pdb"].map((f) => join(appTarget, "release", f)).find((f) => existsSync(f)) ?? fail("the app's build left no PDB");
 cpSync(pdb, join(out, "debug", basename(pdb)));
 cpSync(pack, join(out, "ci", "ghost-tv-pack.exe"));
+cpSync(join(stage, "THIRD_PARTY_NOTICES.md"), join(out, "THIRD_PARTY_NOTICES-windows.md"));
 
 step("--version");
 const channel = process.env["GHOST_TV_CHANNEL"] ?? "";

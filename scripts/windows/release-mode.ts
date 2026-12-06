@@ -16,10 +16,12 @@ import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, join, relative, resolve } from "node:path";
 import { Schema } from "effect";
-import { fail, powershell, run, step } from "./run.ts";
+import { fail, powershell, requireThrowawayMachine, run, step } from "./run.ts";
 
 if (process.platform !== "win32") fail("release mode", "this checks the Windows build; on Linux use scripts/appimage/release-mode.sh");
-const [exeArg, expected = "", channel = ""] = process.argv.slice(2);
+// It starts ghost-tv in this account (a second start hands over to a running one).
+requireThrowawayMachine("release mode");
+const [exeArg, expected = "", channel = ""] = process.argv.slice(2).filter((a) => !a.startsWith("--"));
 if (exeArg === undefined) fail("release mode", "usage: node scripts/windows/release-mode.ts <ghost-tv.exe> [version] [channel]");
 const exe = resolve(exeArg);
 const installDir = dirname(exe);
@@ -144,14 +146,19 @@ const started = await startFor(box, [], 20);
 console.log(`still running after 20 s: ${started.exited === undefined}${started.exited === undefined ? "" : ` (exited ${started.exited})`}\nprocesses from the install: ${started.processes === "" ? "none" : `\n  ${started.processes.replaceAll("\n", "\n  ")}`}`);
 console.log(started.stderr.replace(/^/gm, "  stderr: "));
 if (/^smoke:/m.test(started.stderr)) fail("start", "a GHOST_TV_SMOKE run started");
-// The bundled libmpv has no Lua; the player must start with it anyway. A runner without a GPU has
-// only Windows' OpenGL 1.1, which the player's GL path can't use: that is the runner's, and the
-// Windows job plays a clip through the player with Mesa instead (headless_player).
+// The bundled libmpv has no Lua; the player must start with it anyway. On a machine without a GPU
+// driver (a CI runner: only Microsoft's basic or Hyper-V display adapter) Windows' OpenGL is GDI's
+// 1.1, which lacks framebuffers: that one failure is the machine's, and the Windows job plays a clip
+// through the player with Mesa instead (headless_player). Any other failure fails here.
 const unavailable = /embedded playback is unavailable \((.*)\)/.exec(started.stderr)?.[1];
-if (unavailable !== undefined && /^GL function \w+ is missing$/.test(unavailable)) {
-  console.log(`note: the player can't start on this runner's OpenGL (${unavailable}); the Windows job's player check covers it with Mesa`);
-} else if (unavailable !== undefined) {
-  fail("start", `the embedded player didn't start with the bundled libmpv: ${unavailable}`);
+if (unavailable !== undefined) {
+  const adapters = powershell("(Get-CimInstance Win32_VideoController | ForEach-Object { $_.Name }) -join '|'").split("|").filter((n) => n !== "");
+  const noGpu = adapters.length > 0 && adapters.every((name) => /^Microsoft (Basic Display Adapter|Hyper-V Video)$/.test(name.trim()));
+  if (unavailable === "GL function glGenFramebuffers is missing" && noGpu) {
+    console.log(`note: the player can't start on this machine's OpenGL (${unavailable}; display adapters: ${adapters.join(", ")}); the Windows job's player check covers it with Mesa`);
+  } else {
+    fail("start", `the embedded player didn't start with the bundled libmpv: ${unavailable} (display adapters: ${adapters.join(", ") || "none"})`);
+  }
 }
 await new Promise((done) => setTimeout(done, 1000));
 if (requests.length > 0) fail("start", `requests reached the loopback feed or DSNs: ${requests.join(", ")}`);

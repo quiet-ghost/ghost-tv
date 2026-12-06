@@ -53,6 +53,9 @@ export function pinPath(dir: string, p: Pin): string {
   return join(dir, `${p.name}-${p.version}.${basename(new URL(p.url).pathname)}`);
 }
 
+/** The pins the install ships (the rest are build or check tools). */
+export const SHIPPED = ["yt-dlp", "streamlink", "qjs", "qjs-license", "bun-license"] as const;
+
 /** The tools the install ships, as `tools\\versions.txt` lists them. */
 export const SHIPPED_TOOLS = ["yt-dlp", "streamlink", "qjs"] as const;
 

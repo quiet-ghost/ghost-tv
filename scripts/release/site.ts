@@ -48,6 +48,13 @@ const PLATFORMS = new Map([
   ["linux-x86_64", "linux"],
   ["windows-x86_64", "windows"],
 ]);
+/** Targets whose download isn't the updater's file: Windows offers its setup, never the update zip. */
+const NEEDS_DOWNLOAD = ["windows-x86_64"];
+for (const target of NEEDS_DOWNLOAD) {
+  if (feed.targets[target] !== undefined && !instead.has(target)) {
+    fail(`the feed offers ${target}, but no --download ${target}=<setup.exe> was given; the site would offer the update zip. release.json was not written.`);
+  }
+}
 const downloads = Object.entries(feed.targets).map(([target, file]) => {
   const platform = PLATFORMS.get(target) ?? fail(`the feed has a target the site doesn't show: ${target}`);
   const other = instead.get(target);

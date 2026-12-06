@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { parsePins, pin, pinPath, readPins, toolVersions } from "./pins.ts";
+import { SHIPPED, parsePins, pin, pinPath, readPins, toolVersions } from "./pins.ts";
 
 const SHA = "a".repeat(64);
 
@@ -20,7 +20,7 @@ test("refuses lines it can't trust", () => {
 
 test("the repository's pins parse and name what build.ts needs", () => {
   const pins = readPins();
-  for (const name of ["yt-dlp", "streamlink", "qjs", "qjs-license", "bun-license"]) assert.ok(pin(pins, name).sha256 !== "-", name);
+  for (const name of [...SHIPPED, "mesa"]) assert.ok(pin(pins, name).sha256 !== "-", name);
 });
 
 test("versions.txt lists each shipped tool's pinned version, one LF line each", () => {

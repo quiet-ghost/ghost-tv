@@ -42,6 +42,18 @@ export function step(what: string): void {
   console.log(`\n== ${what}`);
 }
 
+/** The flag that lets a check run outside CI: it changes this Windows account. */
+export const THROWAWAY = "--on-a-throwaway-machine";
+
+/**
+ * Stops `check` unless this is CI (`CI=true`) or `--on-a-throwaway-machine` was given: it installs
+ * into, uninstalls from or starts ghost-tv in this account, and may replace or delete its sign-ins.
+ */
+export function requireThrowawayMachine(check: string): void {
+  if (process.env["CI"] === "true" || process.argv.includes(THROWAWAY)) return;
+  fail(check, `this changes this Windows account's ghost-tv install, settings and sign-ins. It runs in CI (CI=true); on a machine you can throw away, add ${THROWAWAY}. Nothing was changed.`);
+}
+
 /** A line in the job's summary, when there is one. */
 export function summary(line: string): void {
   const file = process.env["GITHUB_STEP_SUMMARY"];
