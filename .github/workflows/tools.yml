@@ -181,6 +181,9 @@ jobs:
     permissions: {}
     outputs:
       result: ${{ steps.result.outputs.result }}
+    env:
+      # Unique to the run and attempt, so the stop step finds them (and only them).
+      SMOKE_NAME: ghost-tv-smoke-${{ github.run_id }}-${{ github.run_attempt }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -199,8 +202,11 @@ jobs:
       - name: Inputs
         run: |
           inputs=/tmp/ghost-tv-smoke/in
-          mkdir -p "$inputs" /tmp/ghost-tv-smoke/out
-          chmod 0777 /tmp/ghost-tv-smoke/out
+          # The container writes only into out/c; it can't replace c itself (out isn't writable to
+          # it), and the result step opens its file without following links.
+          mkdir -p "$inputs" /tmp/ghost-tv-smoke/out/c
+          chmod 0755 /tmp/ghost-tv-smoke/out
+          chmod 0777 /tmp/ghost-tv-smoke/out/c
           scripts/appimage/fetch.sh /tmp/ghost-tv-smoke/qjs qjs
           install -m 0755 /tmp/ghost-tv-smoke/qjs/qjs-* "$inputs/qjs"
           for build in new baseline; do
@@ -208,32 +214,60 @@ jobs:
             unzip -q "smoke/$build/yt-dlp.zip" -d "$inputs/$build/yt-dlp"
             unzip -q "smoke/$build/streamlink.zip" -d "$inputs/$build/streamlink"
           done
+      - name: The container's network (no metadata addresses, not the runner)
+        id: network
+        run: |
+          set -o pipefail
+          scripts/tools/smoke-network.sh "$SMOKE_NAME" | tee -a "$GITHUB_OUTPUT"
+      # Whatever runs in a container prints between stop-commands markers whose token only the
+      # runner knows, so nothing it prints is taken as a workflow command.
       - name: Isolation check
+        env:
+          CONTAINER_NAME: ${{ env.SMOKE_NAME }}-probe
+          SMOKE_NETWORK: ${{ env.SMOKE_NAME }}
+          GATEWAY: ${{ steps.network.outputs.gateway }}
         run: |
           set -o pipefail
           runner=$(pgrep -f Runner.Worker | head -1)
+          token=$(head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n')
+          echo "::stop-commands::$token"
+          trap 'echo "::$token::"' EXIT
           { echo '### Smoke container isolation'; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
-          scripts/tools/contained.sh /tmp/ghost-tv-smoke/in /tmp/ghost-tv-smoke/out -- \
-            sh /smoke/scripts/tools/isolation-probe.sh "$runner" | tee -a "$GITHUB_STEP_SUMMARY"
+          scripts/tools/contained.sh /tmp/ghost-tv-smoke/in /tmp/ghost-tv-smoke/out/c -- \
+            sh /smoke/scripts/tools/isolation-probe.sh "$runner" "$GATEWAY" | tee -a "$GITHUB_STEP_SUMMARY"
           echo '```' >> "$GITHUB_STEP_SUMMARY"
-      # A run cut short still leaves the results written so far.
+      # A run cut short still leaves the results written so far. `timeout` stops the docker
+      # client, which stops the container (its init passes the signal on); -k kills both if not.
       - name: Run the builds (in the container)
         continue-on-error: true
+        env:
+          CONTAINER_NAME: ${{ env.SMOKE_NAME }}-run
+          SMOKE_NETWORK: ${{ env.SMOKE_NAME }}
         run: |
-          timeout 35m scripts/tools/contained.sh /tmp/ghost-tv-smoke/in /tmp/ghost-tv-smoke/out -- \
+          token=$(head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n')
+          echo "::stop-commands::$token"
+          trap 'echo "::$token::"' EXIT
+          timeout -k 30s 35m scripts/tools/contained.sh /tmp/ghost-tv-smoke/in /tmp/ghost-tv-smoke/out/c -- \
             node /smoke/scripts/tools/smoke.ts --config /smoke/scripts/tools/tools.config.json --qjs /in/qjs \
               --yt-dlp /in/new/yt-dlp/yt-dlp_linux --streamlink /in/new/streamlink/AppRun \
               --baseline-yt-dlp /in/baseline/yt-dlp/yt-dlp_linux --baseline-streamlink /in/baseline/streamlink/AppRun \
               --results /out/results.json
+      - name: Stop the containers (whatever happened)
+        if: always()
+        run: |
+          for name in "$SMOKE_NAME-probe" "$SMOKE_NAME-run"; do
+            if docker kill "$name" >/dev/null 2>&1; then echo "Stopped $name, which was still running."; fi
+          done
       - name: Result (read on the runner, as untrusted data)
         id: result
         if: ${{ !cancelled() }}
         env:
+          CHANGED: ${{ needs.verify.outputs.changed }}
           PENDING_HOURS: ${{ needs.verify.outputs.pending_hours }}
           PUBLISHING: ${{ needs.verify.outputs.publish }}
         run: |
-          node scripts/tools/smoke-result.ts --results /tmp/ghost-tv-smoke/out/results.json --publishing "$PUBLISHING" \
-            --pending-hours "$PENDING_HOURS" --stall-hours "$(jq .stall_hours scripts/tools/tools.config.json)"
+          node scripts/tools/smoke-result.ts --results /tmp/ghost-tv-smoke/out/c/results.json --publishing "$PUBLISHING" \
+            --changed "$CHANGED" --pending-hours "$PENDING_HOURS" --stall-hours "$(jq .stall_hours scripts/tools/tools.config.json)"
 
   artifact:
     name: Check the artifact against verify's hashes

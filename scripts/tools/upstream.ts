@@ -13,8 +13,9 @@
  * Releases must be published, not prereleases, and immutable, and at least `min_age_hours` old
  * (unless `--waive-min-age`); a younger one is skipped this run, and the version the published
  * list names (else the pinned one) is listed again. Writes `<out>/upstream.json`, with
- * `pending_hours`: how long the newest release the published list doesn't name has been out (0
- * when it names the newest), for the smoke test's stall warning.
+ * `pending_hours`: how long the newest release the published list doesn't name has been listable,
+ * past its minimum age (0 when the list names it, or a tool is held), for the smoke test's stall
+ * warning.
  *
  * Usage: node scripts/tools/upstream.ts --config scripts/tools/tools.config.json --out <dir>
  *          [--previous <verified published tools.json>] [--waive-min-age]
@@ -27,7 +28,7 @@ import { join } from "node:path";
 import { parseArgs } from "node:util";
 import { Schema } from "effect";
 import { type TargetName, YTDLP_ASSETS, decodeConfig, decodeList, streamlinkAsset, validVersion } from "./lib.ts";
-import { Release, ageHours, checkRelease, chooseTag, onlyAsset, sameTag, verifySums } from "./upstream-check.ts";
+import { Release, ageHours, checkRelease, chooseTag, listableHours, onlyAsset, sameTag, verifySums } from "./upstream-check.ts";
 
 function fail(message: string): never {
   console.error(`upstream: ${message}`);
@@ -85,9 +86,8 @@ function choose(tool: "yt-dlp" | "streamlink", latest: () => readonly Release[])
   const held = config.hold[tool];
   const releases = held === undefined ? latest() : [];
   const hours = Math.min(...releases.map((r) => ageHours(r, Date.now())));
-  const newest = releases[0];
-  if (newest !== undefined && newest.tag_name !== previous?.tools[tool]?.version) pending.push(hours);
   const minimum = config.min_age_hours[tool];
+  pending.push(listableHours(releases[0]?.tag_name, previous?.tools[tool]?.version, held, hours, minimum, values["waive-min-age"] === true));
   return chooseTag(held, hours, minimum, values["waive-min-age"] === true, () => {
     const stays = previous?.tools[tool]?.version ?? pinned(tool) ?? fail(`no version to keep listing for ${tool}`);
     notes.push(`${tool} ${releases[0]?.tag_name ?? "?"} is ${hours.toFixed(1)} h old, under ${minimum} h: ${stays} stays listed this run.`);

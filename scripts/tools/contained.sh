@@ -5,14 +5,18 @@
 # so no runtime token, is visible), with no Docker socket and none of the runner's variables.
 # Mounted: <inputs> read-only at /in, the smoke scripts and their packages read-only at /smoke,
 # and <outputs> at /out, the only place it can write that outlives it. The network stays on: the
-# smoke test needs YouTube and Twitch.
+# smoke test needs YouTube and Twitch; with SMOKE_NETWORK it is that bridge network, which
+# smoke-network.sh keeps from the cloud's metadata addresses and the runner itself.
+#
+# CONTAINER_NAME names it, so a later step can stop it whatever happened; --init gives it an init
+# process that passes signals on and reaps, so a stop doesn't wait on a program that ignores one.
 #
 # The image is Node's official Debian slim image for the Node the workflows use (the smoke script
 # is TypeScript), pinned by digest: Debian's glibc (2.36) runs yt-dlp's onedir build and
 # Streamlink's manylinux_2_28 tree, which brings its own Python, and it has the bash Streamlink's
 # AppRun needs.
 #
-# Usage: scripts/tools/contained.sh <inputs> <outputs> -- <command...>
+# Usage: [CONTAINER_NAME=…] [SMOKE_NETWORK=…] scripts/tools/contained.sh <inputs> <outputs> -- <command...>
 set -euo pipefail
 
 image=node:24-bookworm-slim@sha256:f3690d9da7fcdea20facb2f14f08cbd0f6e442164d8b4bae44f11e850597b48f
@@ -22,7 +26,10 @@ shift 2
 [ "${1:-}" = -- ] && shift
 repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 
-args=(run --rm
+args=(run --rm --init)
+if [ -n "${CONTAINER_NAME:-}" ]; then args+=(--name "$CONTAINER_NAME"); fi
+if [ -n "${SMOKE_NETWORK:-}" ]; then args+=(--network "$SMOKE_NETWORK"); fi
+args+=(
   --user 65534:65534 --cap-drop ALL --security-opt no-new-privileges
   --read-only --tmpfs "/tmp:rw,nosuid,nodev,size=1g"
   --pids-limit 1024 --memory 4g

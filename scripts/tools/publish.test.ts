@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
-import { decide, parseResults, stalled } from "./smoke-result.ts";
+import { MAX_RESULTS_BYTES, type Read, decide, parseResults, stalled } from "./smoke-result.ts";
+import { cell, runTool, table } from "./smoke.ts";
 
 const here = import.meta.dirname;
 const scratch = mkdtempSync(join(tmpdir(), "ghost-tv-publish-test-"));
@@ -548,6 +549,20 @@ test("pointer.sh: a refused push fails clearly", { skip: !has("git") }, () => {
   assert.equal(head(bare, "tools-list"), "", "nothing moved");
 });
 
+test("pointer.sh: the token reaches git only through its environment", () => {
+  const dir = fresh("gitstub");
+  const log = join(dir, "git.log");
+  // Records each call, then answers ls-remote with an error: nothing is pushed anywhere.
+  writeFileSync(join(dir, "git"), `#!/bin/sh\nprintf 'args:%s\\n' "$*" >> "${log}"\nprintf 'env:%s\\n' "$GIT_CONFIG_VALUE_0" >> "${log}"\ncase "$*" in *ls-remote*) exit 128 ;; esac\nexit 0\n`);
+  chmodSync(join(dir, "git"), 0o755);
+  const r = spawnSync(join(here, "pointer.sh"), ["30"], { encoding: "utf8", env: { ...process.env, PATH: `${dir}:${process.env["PATH"] ?? ""}`, GH_REPO: REPO, GH_TOKEN: "ghs_TOKEN123" } });
+  assert.equal(r.status, 1, "the stub's ls-remote fails");
+  const calls = readFileSync(log, "utf8").split("\n");
+  const basic = Buffer.from("x-access-token:ghs_TOKEN123").toString("base64");
+  assert.ok(calls.filter((l) => l.startsWith("args:")).every((l) => !l.includes("ghs_TOKEN123") && !l.includes(basic)), "not on any command line");
+  assert.ok(calls.some((l) => l === `env:AUTHORIZATION: basic ${basic}`), "in GIT_CONFIG_VALUE_0");
+});
+
 // ── prune.sh ─────────────────────────────────────────────────────────────────────────────────
 
 test("prune.sh: old releases and stray drafts go, only after a verified previous list", () => {
@@ -572,44 +587,116 @@ test("prune.sh: old releases and stray drafts go, only after a verified previous
 
 const row = (key: string, group: string, outcome: string) => ({ check: { key, group, name: key, outcome, detail: "d" }, baseline: "pass: d" });
 const results = (rows: readonly unknown[]) => JSON.stringify({ rows });
+const text = (t: string): Read => ({ ok: true, text: t });
 
 test("the smoke results are parsed strictly; anything else is broken", () => {
   const good = [row("fast:a", "fast", "pass"), row("default:a", "default", "pass"), row("streamlink:c", "streamlink", "pass")];
-  assert.equal(decide(results(good)).result, "pass");
-  assert.equal(decide(results([...good, row("fast:b", "fast", "inconclusive")])).result, "pass");
-  assert.equal(decide(results(good.slice(1))).result, "inconclusive");
-  for (const [name, text] of [
-    ["no file", null],
-    ["not JSON", "{"],
-    ["no rows", results([])],
-    ["another outcome", results([row("fast:a", "fast", "great")])],
-    ["another group", results([row("x:a", "x", "pass")])],
-    ["an extra field", JSON.stringify({ rows: good, result: "pass" })],
-    ["an extra field in a check", results([{ ...good[0], check: { ...good[0]?.check, verdict: "pass" } }])],
-    ["a key twice", results([...good, row("fast:a", "fast", "pass")])],
-    ["a field too long", results([{ ...good[0], baseline: "x".repeat(3000) }])],
-    ["a number for a string", results([{ ...good[0], baseline: 1 }])],
+  assert.equal(decide(text(results(good))).result, "pass");
+  assert.equal(decide(text(results([...good, row("fast:b", "fast", "inconclusive")]))).result, "pass");
+  assert.equal(decide(text(results(good.slice(1)))).result, "inconclusive");
+  for (const [name, given] of [
+    ["no file", { ok: false, problem: "the container wrote no results" }],
+    ["not JSON", text("{")],
+    ["no rows", text(results([]))],
+    ["another outcome", text(results([row("fast:a", "fast", "great")]))],
+    ["another group", text(results([row("x:a", "x", "pass")]))],
+    ["an extra field", text(JSON.stringify({ rows: good, result: "pass" }))],
+    ["an extra field in a check", text(results([{ ...good[0], check: { ...good[0]?.check, verdict: "pass" } }]))],
+    ["a key twice", text(results([...good, row("fast:a", "fast", "pass")]))],
+    ["a field too long", text(results([{ ...good[0], baseline: "x".repeat(3000) }]))],
+    ["a number for a string", text(results([{ ...good[0], baseline: 1 }]))],
   ] as const) {
-    const decided = decide(text);
+    const decided = decide(given);
     assert.equal(decided.result, "broken", name);
     assert.ok(decided.problem !== null, name);
   }
   assert.equal(parseResults(results(good)).ok, true);
 });
 
-test("an inconclusive run tells the owner once a release has waited too long", () => {
-  assert.ok(stalled("inconclusive", 49, 48));
-  assert.ok(!stalled("inconclusive", 47, 48));
-  assert.ok(!stalled("pass", 100, 48), "a passing run publishes it");
-  assert.ok(!stalled("broken", 100, 48), "a broken run fails anyway");
+/** What smoke-result.ts did: its exit status, everything it printed or put in the summary, and
+ * its step outputs. */
+interface ResultRun {
+  readonly status: number | null;
+  readonly printed: string;
+  readonly output: string;
+}
+
+function readResults(path: string, extra: readonly string[] = []): ResultRun {
+  const summary = join(scratch, `summary-${counter++}.md`);
+  const output = join(scratch, `output-${counter++}`);
+  writeFileSync(summary, "");
+  const r = spawnSync(process.execPath, [join(here, "smoke-result.ts"), "--results", path, ...extra], { encoding: "utf8", timeout: 20_000, env: { ...process.env, GITHUB_STEP_SUMMARY: summary, GITHUB_OUTPUT: output } });
+  return { status: r.status, printed: r.stdout + r.stderr + readFileSync(summary, "utf8"), output: existsSync(output) ? readFileSync(output, "utf8") : "" };
+}
+
+test("the results file is read only if it is a regular file, and none of it is quoted", { skip: !has("mkfifo") }, () => {
+  const dir = fresh("results");
+  const secret = join(dir, "runner-secret");
+  writeFileSync(secret, "ghs_SECRETtoken123 and more");
+  const cases: Array<readonly [string, string, RegExp]> = [];
+  const link = join(dir, "link.json");
+  symlinkSync(secret, link);
+  cases.push(["a link", link, /results file is a link/]);
+  const fifo = join(dir, "fifo.json");
+  assert.equal(spawnSync("mkfifo", [fifo]).status, 0);
+  cases.push(["a FIFO", fifo, /isn't a regular file/]);
+  const folder = join(dir, "folder.json");
+  mkdirSync(folder);
+  cases.push(["a folder", folder, /isn't a regular file/]);
+  const big = join(dir, "big.json");
+  writeFileSync(big, "x".repeat(MAX_RESULTS_BYTES + 1));
+  cases.push(["too large", big, /too large/]);
+  const malformed = join(dir, "malformed.json");
+  writeFileSync(malformed, "ghs_SECRETtoken123 {not json");
+  cases.push(["malformed", malformed, /not the results format/]);
+  const unknownCheck = join(dir, "shape.json");
+  writeFileSync(unknownCheck, JSON.stringify({ rows: [{ check: { key: "ghs_SECRETtoken123" } }] }));
+  cases.push(["a wrong shape", unknownCheck, /not the results format/]);
+  cases.push(["missing", join(dir, "none.json"), /wrote no results/]);
+  for (const [why, path, problem] of cases) {
+    const started = Date.now();
+    const r = readResults(path);
+    assert.ok(Date.now() - started < 15_000, `${why}: doesn't block`);
+    assert.equal(r.status, 1, `${why}: broken`);
+    assert.match(r.printed, problem, why);
+    assert.ok(!r.printed.includes("ghs_SECRET"), `${why}: nothing of the file is printed`);
+    assert.match(r.output, /result=broken/, why);
+  }
+});
+
+test("an inconclusive run tells the owner once a listable release has waited too long", () => {
+  assert.ok(stalled("inconclusive", true, 49, 48));
+  assert.ok(!stalled("inconclusive", true, 47, 48));
+  assert.ok(!stalled("inconclusive", false, 100, 48), "nothing new to publish this run");
+  assert.ok(!stalled("pass", true, 100, 48), "a passing run publishes it");
+  assert.ok(!stalled("broken", true, 100, 48), "a broken run fails anyway");
   const out = join(scratch, "smoke-out.json");
   writeFileSync(out, results([row("fast:a", "fast", "inconclusive")]));
-  const cli = (publishing: string) => spawnSync(process.execPath, [join(here, "smoke-result.ts"), "--results", out, "--pending-hours", "60", "--stall-hours", "48", "--publishing", publishing], { encoding: "utf8", env: { ...process.env, GITHUB_STEP_SUMMARY: "", GITHUB_OUTPUT: join(scratch, "gh-out") } });
+  const cli = (publishing: string, changed = "true") => readResults(out, ["--changed", changed, "--pending-hours", "60", "--stall-hours", "48", "--publishing", publishing]);
   const publishing = cli("true");
   assert.equal(publishing.status, 1, "a publishing run fails");
-  assert.match(publishing.stderr, /::error::.*stalled/);
+  assert.match(publishing.printed, /::error::.*stalled/);
+  assert.match(publishing.output, /result=inconclusive/);
   const dry = cli("false");
   assert.equal(dry.status, 0, "a dry run only warns");
-  assert.match(dry.stderr, /::warning::.*stalled/);
-  assert.match(readFileSync(join(scratch, "gh-out"), "utf8"), /result=inconclusive/);
+  assert.match(dry.printed, /::warning::.*stalled/);
+  assert.equal(cli("true", "false").status, 0, "nothing new: no stall");
+});
+
+test("table cells carry no control characters from the container", () => {
+  assert.equal(cell("a\r\n::error::x\u001b[31m|y z\u0000"), "a  ::error::x [31m\\|y z ");
+  assert.equal(cell("x".repeat(400)).length, 300);
+  const hostile = { check: { key: "k", group: "fast", name: "n\r::warning::w", outcome: "pass", detail: "d\n::add-mask::m" }, baseline: "b\r\n" } as const;
+  assert.ok(!/[\r\n]::/.test(table([hostile]).split("\n").slice(2).join("")), "no line of the table starts a workflow command");
+});
+
+test("a tool that ignores SIGTERM is still stopped at the timeout", () => {
+  const dir = fresh("stubborn");
+  const tool = join(dir, "stubborn");
+  writeFileSync(tool, "#!/bin/sh\ntrap '' TERM\nsleep 30\n");
+  chmodSync(tool, 0o755);
+  const started = Date.now();
+  const r = runTool(tool, [], 1);
+  assert.ok(Date.now() - started < 10_000, "killed, not waited for");
+  assert.equal(r.ok, false);
 });

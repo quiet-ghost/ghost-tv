@@ -50,6 +50,14 @@ export function chooseTag(held: string | undefined, latestHours: number, minimum
   return stays();
 }
 
+/** How long the newest release has been listable (past its minimum age, or at once when the rule
+ * is waived) without the published list naming it, for the smoke test's stall warning; 0 when
+ * the list names it, there is none, or the tool is held (a hold lists another tag on purpose). */
+export function listableHours(newest: string | undefined, listed: string | undefined, held: string | undefined, latestHours: number, minimum: number, waive: boolean): number {
+  if (held !== undefined || newest === undefined || newest === listed) return 0;
+  return Math.max(0, latestHours - (waive ? 0 : minimum));
+}
+
 /** The same tag from both of Streamlink's build repositories. */
 export function sameTag(linux: Release, windows: Release): void {
   if (linux.tag_name !== windows.tag_name) throw new Error(`Streamlink's builds differ: ${linux.tag_name} (Linux) and ${windows.tag_name} (Windows).`);

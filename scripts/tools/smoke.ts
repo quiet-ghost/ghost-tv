@@ -98,7 +98,7 @@ export function jsonError(stdout: string): string | undefined {
   }
 }
 
-interface ToolRun {
+export interface ToolRun {
   readonly ok: boolean;
   readonly stdout: string;
   readonly error: string;
@@ -110,8 +110,9 @@ function toolEnv(): NodeJS.ProcessEnv {
   return Object.fromEntries(keep.flatMap((k) => (process.env[k] === undefined ? [] : [[k, process.env[k]]])));
 }
 
-function runTool(exe: string, args: readonly string[], timeoutSeconds: number): ToolRun {
-  const result = spawnSync(exe, args, { encoding: "utf8", timeout: timeoutSeconds * 1000, maxBuffer: 64 << 20, env: toolEnv() });
+/** Runs a tool for one check. At the timeout it is killed outright: a tool can ignore SIGTERM. */
+export function runTool(exe: string, args: readonly string[], timeoutSeconds: number): ToolRun {
+  const result = spawnSync(exe, args, { encoding: "utf8", timeout: timeoutSeconds * 1000, killSignal: "SIGKILL", maxBuffer: 64 << 20, env: toolEnv() });
   const lastError = result.stderr.split("\n").filter((l) => l.trim() !== "").at(-1) ?? jsonError(result.stdout) ?? "";
   const error = result.error?.message ?? (result.status === 0 ? "" : `exit ${result.status ?? result.signal}: ${lastError}`);
   return { ok: result.status === 0, stdout: result.stdout, error };
@@ -198,8 +199,10 @@ export function runBoth(configPath: string, qjs: string, timeoutSeconds: number,
   return rows;
 }
 
-function cell(text: string): string {
-  return text.replaceAll("|", "\\|").replaceAll("\n", " ").slice(0, 300);
+/** A table cell from text the container wrote: no control characters (no line breaks, carriage
+ * returns or escapes, so nothing starts a line of the log), pipes escaped, at most 300 characters. */
+export function cell(text: string): string {
+  return text.replaceAll(/[\p{Cc}\u2028\u2029]/gu, " ").replaceAll("|", "\\|").slice(0, 300);
 }
 
 /** The summary table. */

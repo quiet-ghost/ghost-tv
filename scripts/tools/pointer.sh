@@ -16,13 +16,14 @@ fail() { echo "::error::pointer: $*. The release tools-$sequence is published; i
 
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
-git() {
-  if [ -n "${GH_TOKEN:-}" ] && [[ "$remote" == https://github.com/* ]]; then
-    command git -C "$work" -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)" "$@"
-  else
-    command git -C "$work" "$@"
-  fi
-}
+# The token goes to git through its environment, never on a command line (/proc/*/cmdline).
+if [ -n "${GH_TOKEN:-}" ] && [[ "$remote" == https://github.com/* ]]; then
+  GIT_CONFIG_COUNT=1
+  GIT_CONFIG_KEY_0=http.https://github.com/.extraheader
+  GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
+  export GIT_CONFIG_COUNT GIT_CONFIG_KEY_0 GIT_CONFIG_VALUE_0
+fi
+git() { command git -C "$work" "$@"; }
 git init -q
 git config user.name "github-actions[bot]"
 git config user.email "41898282+github-actions[bot]@users.noreply.github.com"

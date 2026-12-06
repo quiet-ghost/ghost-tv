@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { after, test } from "node:test";
 import { MAX_SEQUENCE, POINTER_URL, RELEASES, type ToolsList, allowedUrl, archiveProblems, buildList, changed, decodeConfig, decodeList, nextSequence, parseSums, problems, repackName, retention, streamlinkAsset, tagOfUrl, tagSequence, validVersion } from "./lib.ts";
 import { type Check, classify, compare, gate, jsonError, runChecks, streamsFound, videoResolved } from "./smoke.ts";
-import { type Release, ageHours, checkRelease, chooseTag, onlyAsset, sameTag, verifySums } from "./upstream-check.ts";
+import { type Release, ageHours, checkRelease, chooseTag, listableHours, onlyAsset, sameTag, verifySums } from "./upstream-check.ts";
 
 const here = import.meta.dirname;
 const scratch = mkdtempSync(join(tmpdir(), "ghost-tv-tools-test-"));
@@ -285,6 +285,16 @@ test("only published, immutable releases with exactly one of each asset", () => 
 function stays(): string {
   return "8.6.2-1";
 }
+
+test("a release counts as waiting only once it is listable", () => {
+  assert.equal(listableHours("8.6.4-1", "8.6.3-1", undefined, 60, 72, false), 0, "60 h, under Streamlink's 72: nothing could be published yet");
+  assert.equal(listableHours("8.6.4-1", "8.6.3-1", undefined, 130, 72, false), 58, "listable for 58 h");
+  assert.equal(listableHours("2026.12.06", "2026.11.23", undefined, 50, 0, false), 50, "yt-dlp's 0 h");
+  assert.equal(listableHours("8.6.4-1", "8.6.3-1", undefined, 30, 72, true), 30, "waived: listable at once");
+  assert.equal(listableHours("8.6.4-1", "8.6.4-1", undefined, 500, 72, false), 0, "already listed");
+  assert.equal(listableHours("8.6.4-1", "8.6.3-1", "8.6.2-1", 500, 72, false), 0, "held on purpose");
+  assert.equal(listableHours(undefined, undefined, undefined, 500, 0, false), 0);
+});
 
 test("a release younger than its minimum age isn't listed yet", () => {
   const now = Date.parse("2026-12-03T00:00:00Z");
