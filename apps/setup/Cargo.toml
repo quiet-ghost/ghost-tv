@@ -1,0 +1,46 @@
+[package]
+name = "ghost-tv-setup"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "ghost-tv's per-user Windows setup and uninstaller, and the tool that packs them (docs/releasing.md, \"Windows\")."
+
+# The setup and, under another name in the install folder, the uninstaller.
+[[bin]]
+name = "ghost-tv-setup"
+path = "src/setup/main.rs"
+
+# Build machine only: checks the install folder, zips it and wraps the zip in the setup.
+[[bin]]
+name = "ghost-tv-pack"
+path = "src/bin/pack.rs"
+
+[dependencies]
+ghost-sys = { path = "../../crates/ghost-sys" }
+ghost-update = { path = "../../crates/ghost-update" }
+sha2 = "0.10"
+zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
+
+[target.'cfg(windows)'.dependencies]
+# Already in the build for Rune; safe registry calls.
+windows-registry = "0.6"
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Security_Credentials",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[dev-dependencies]
+tempfile = "3"
+
+[build-dependencies]
+# The program's icon and manifest, on Windows.
+win-res = { path = "../../crates/win-res" }
+
+[lints]
+workspace = true

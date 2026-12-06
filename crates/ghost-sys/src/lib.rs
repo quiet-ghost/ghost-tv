@@ -40,6 +40,19 @@ compile_error!(
     "ghost-sys has no backend for this platform yet: add one beside src/unix.rs with the same functions."
 );
 
+/// Prints `text` (a line) to stdout, for a run that prints and exits (`--version`). A Windows GUI
+/// program started from a terminal (`cmd`, PowerShell) has no console of its own, so it attaches to
+/// the terminal's for the print and detaches again. Only for this: a process attached to a console
+/// gets its Ctrl+C and close events, which would end the app without its shutdown. Output already
+/// sent somewhere (a pipe, a file) stays where it goes; started from the Start menu there's no
+/// terminal, and no console window appears.
+pub fn print_to_terminal(text: &str) {
+    #[cfg(windows)]
+    platform::print_to_terminal(text);
+    #[cfg(not(windows))]
+    println!("{text}");
+}
+
 /// Starts a helper process (yt-dlp, Streamlink, the YouTube worker): one with no window of its
 /// own that must never outlive ghost-tv.
 ///
@@ -152,8 +165,9 @@ fn remove_leftovers_with(dir: &Path, prefix: &str, suffix: &str, kind: Leftover,
     failed
 }
 
-/// The pid in `<prefix><pid>-<n><suffix>`; `None` for any other name.
-fn leftover_pid(name: &str, prefix: &str, suffix: &str) -> Option<u32> {
+/// The pid in `<prefix><pid>-<n><suffix>`, as [`remove_leftovers`] names its files; `None` for any
+/// other name.
+pub fn leftover_pid(name: &str, prefix: &str, suffix: &str) -> Option<u32> {
     let (pid, n) = name.strip_prefix(prefix)?.strip_suffix(suffix)?.split_once('-')?;
     let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
     if !digits(pid) || !digits(n) {

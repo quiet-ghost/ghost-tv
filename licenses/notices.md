@@ -31,6 +31,10 @@ covers and, where a licence asks for it, its copyright notice and full licence t
   Windows folder swap adapted from opencode-rune's `features/updater` (`protocol.rs`, `feed.rs`,
   `engine.rs`, `service.rs`, `machine.rs`, `apply.rs`, `windows/bundle.rs`; licence:
   `crates/ghost-update/LICENSE.opencode-rune`).
+- `apps/setup/src/win/`: the Windows setup's uninstall entry, Start menu shortcut and running-copy
+  check, adapted from opencode-rune's `crates/win-install` (`win/registry.rs`, `win/shortcut.rs`,
+  `win/process.rs`, `win/folders.rs`, and the setup's dialogs from `apps/installer`; licence:
+  `apps/setup/LICENSE.opencode-rune`).
 - `apps/desktop/src/ui/about.rs`, `apps/desktop/src/ui/notices.rs` and
   `crates/ghost-ui/src/notices.rs`: Settings › About and its notices dialog, modelled on
   opencode-rune's `features/settings/src/pages/about.rs` and `about/notices.rs`, whose notices
@@ -142,14 +146,17 @@ program or is a dynamically linked library that users can replace, so ghost-tv i
 The exact versions are in each release's notes and files: `scripts/appimage/pins.txt` and the
 runtime's `manifest.json` name them for a build. In the Linux AppImage, the licence texts named
 below are under `usr/share/licenses/ghost-tv/` unless another folder is given (extract it with
-`--appimage-extract` to read them). The Windows installer follows (DEV-836).
+`--appimage-extract` to read them). In the Windows install (`%LOCALAPPDATA%\Programs\ghost-tv`),
+they are under `licenses\` beside `ghost-tv.exe`, and the tools' inside their own folders under
+`tools\`, as each entry below says.
 
 - **libmpv** (LGPL-2.1-or-later, built with `-Dgpl=false`) and **FFmpeg** (LGPL-2.1-or-later,
   built without `--enable-gpl`, `--enable-nonfree` and `--enable-version3`), built in ghost-tv's
   CI (`.github/workflows/runtime.yml`, `docs/runtime-builds.md`). Linked into them: libplacebo
   and FriBidi (LGPL-2.1-or-later), libass (ISC), FreeType (FTL), HarfBuzz, libdisplay-info and
   nv-codec-headers (MIT), dav1d (BSD-2-Clause) and, on Windows, zlib (Zlib). Licence texts:
-  `runtime/`, with `runtime/manifest.json` (every version, source and build flag).
+  `runtime/` (Windows: `licenses\runtime\`), with `runtime/manifest.json` (every version, source
+  and build flag).
 
   > This release includes libmpv and FFmpeg, licensed under the GNU Lesser General Public
   > License, version 2.1 or later. They are dynamically linked and can be replaced with
@@ -183,15 +190,23 @@ below are under `usr/share/licenses/ghost-tv/` unless another folder is given (e
   so as a whole it is GPL-3.0-or-later and its source is offered with it: upstream's
   `yt-dlp-<version>.tar.gz` is attached to each release, and the tag is at
   <https://github.com/yt-dlp/yt-dlp/releases>. The licences of what it bundles:
-  `usr/lib/ghost-tv/tools/yt-dlp/_internal/THIRD_PARTY_LICENSES.txt` and the `*.dist-info`
-  folders beside it.
+  `usr/lib/ghost-tv/tools/yt-dlp/_internal/THIRD_PARTY_LICENSES.txt` (Windows:
+  `tools\yt-dlp\_internal\THIRD_PARTY_LICENSES.txt`) and the `*.dist-info` folders beside it.
 - **Streamlink** (BSD-2-Clause), from its official AppImage
   (<https://github.com/streamlink/streamlink-appimage>), with the Python runtime (PSF-2.0) and the
   Python packages that build bundles (permissive and LGPL licences): their texts are in
   `usr/lib/ghost-tv/tools/streamlink/usr/share/licenses/` and the `*.dist-info` folders under
-  its `usr/lib/python3.*/site-packages/`.
-- **QuickJS-NG** (MIT), yt-dlp's JavaScript runtime: `quickjs-ng/LICENSE`.
-  <https://github.com/quickjs-ng/quickjs>
+  its `usr/lib/python3.*/site-packages/`. On Windows, its official portable build
+  (<https://github.com/streamlink/windows-builds>) without the FFmpeg it bundles: Streamlink's
+  licence in `tools\streamlink\LICENSE.txt`, Python's in `tools\streamlink\Python\LICENSE.txt`,
+  and the packages' in the `*.dist-info` folders under `tools\streamlink\pkgs\`.
+- **QuickJS-NG** (MIT), yt-dlp's JavaScript runtime: `quickjs-ng/LICENSE` (Windows:
+  `licenses\quickjs-ng\LICENSE`). <https://github.com/quickjs-ng/quickjs>
+- **Microsoft Visual C++ runtime** (Windows only): `vcruntime140.dll` beside `ghost-tv.exe`,
+  which the app's Rust build needs. They are Microsoft's redistributable
+  files, shipped as Visual Studio's licence terms allow for its distributable code; the same
+  files the Visual C++ Redistributable installs. The Windows install's own notices name the
+  redistributable version they came from.
 
 ---
 

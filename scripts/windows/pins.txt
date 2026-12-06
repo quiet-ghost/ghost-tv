@@ -1,0 +1,21 @@
+# What the Windows install bundles, and Mesa for its checks, `name version sha256 url`; pins.ts
+# checks each SHA-256.
+# To update one: change its version and URL, set sha256 to `-`, run
+# `node scripts/windows/pins.ts --print-sha <dir>`, and check the digest against upstream's
+# (yt-dlp's signed SHA2-256SUMS, the GitHub release's asset digest) before pasting it.
+# yt-dlp stays at the version scripts/appimage/pins.txt pins: a release attaches that version's
+# source for both downloads (build.ts checks).
+
+# yt-dlp's onedir build (yt-dlp.exe and _internal\).
+yt-dlp 2026.11.23 824860984b96ca01de09f98f7bfd74ed7bbdce72a3340b51af8b9dc5ee037a5f https://github.com/yt-dlp/yt-dlp/releases/download/2026.11.23/yt-dlp_win.zip
+# Streamlink's portable build; its ffmpeg\ is left out (mpv plays the stream).
+streamlink 8.6.3-1 3b1f1470d4b135080a8107ca2917379ca3ff5acadbcdc215568b79eea1450497 https://github.com/streamlink/windows-builds/releases/download/8.6.3-1/streamlink-8.6.3-1-py315-x86_64.zip
+# QuickJS-NG, yt-dlp's JavaScript runtime, and its licence.
+qjs 0.18.0 ff03398d74ea6e6bd3a8e58058f7003225abcac229d7d57775b7aaae812a49c7 https://github.com/quickjs-ng/quickjs/releases/download/v0.18.0/qjs-windows-x86_64.exe
+qjs-license 0.18.0 96f73f9d2a16c21a36b418f06073be26e7d6d5e7c1bc99756b21a4f2c74ef171 https://raw.githubusercontent.com/quickjs-ng/quickjs/v0.18.0/LICENSE
+# Bun's licence, for the runtime compiled into the worker: the version sidecars/package.json pins
+# (build.ts checks).
+bun-license 1.4.5 362fe32c954ec829240bd7429c53d705eef08c6bfa45ffc2d02005f857cba4dd https://raw.githubusercontent.com/oven-sh/bun/bun-v1.4.5/LICENSE.md
+# Not shipped: Mesa's software OpenGL, for the release workflow's headless player check on a
+# runner without a GPU.
+mesa 26.3.1 64e84cf13d67dd354640bf443ed0445e6a83afd06a5729f0750b3744d633b3f1 https://github.com/pal1000/mesa-dist-win/releases/download/26.3.1/mesa3d-26.3.1-release-msvc.7z

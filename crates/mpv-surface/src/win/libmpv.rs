@@ -12,7 +12,7 @@ use std::ptr;
 use std::sync::OnceLock;
 use windows::Win32::Foundation::{FreeLibrary, HMODULE};
 use windows::Win32::System::LibraryLoader::{
-    GetProcAddress, LOAD_LIBRARY_SEARCH_DEFAULT_DIRS, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, LoadLibraryExW,
+    GetModuleFileNameW, GetProcAddress, LOAD_LIBRARY_SEARCH_DEFAULT_DIRS, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, LoadLibraryExW,
 };
 use windows::core::{HSTRING, PCSTR};
 
@@ -21,6 +21,13 @@ const NOT_LOADED: c_int = -3;
 
 /// The loaded DLL's exports. Set once; the DLL stays loaded until the process exits.
 static API: OnceLock<Api> = OnceLock::new();
+/// The file Windows loaded it from, as it reports it.
+static LOADED: OnceLock<PathBuf> = OnceLock::new();
+
+/// Where the loaded libmpv is, as Windows reports the module's file: `None` before [`load`].
+pub fn loaded() -> Option<&'static Path> {
+    LOADED.get().map(PathBuf::as_path)
+}
 
 /// Loads libmpv unless it already is: from `path` (the DLL, or a folder holding it) when given,
 /// else from [`LIBMPV_ENV`], else beside the executable. The first DLL loaded stays for the
@@ -35,9 +42,11 @@ pub fn load(path: Option<&Path>) -> Result<(), String> {
     let mut tried: Vec<(PathBuf, String)> = Vec::new();
     for candidate in libmpv_candidates(explicit.as_deref(), env.as_deref(), exe.as_deref()) {
         match open(&candidate) {
-            Ok(api) => {
+            Ok((api, file)) => {
                 // Another thread may have loaded one meanwhile; either serves.
-                API.set(api).ok();
+                if API.set(api).is_ok() {
+                    LOADED.set(file).ok();
+                }
                 return Ok(());
             }
             Err(why) => tried.push((candidate, why)),
@@ -46,7 +55,7 @@ pub fn load(path: Option<&Path>) -> Result<(), String> {
     Err(libmpv_load_error(&tried))
 }
 
-fn open(path: &Path) -> Result<Api, String> {
+fn open(path: &Path) -> Result<(Api, PathBuf), String> {
     // SAFETY: loads a DLL by absolute path; its own imports resolve from its folder and the system
     // folders, never the current directory or PATH. Its initialisers are libmpv's own.
     let module = unsafe {
@@ -58,11 +67,20 @@ fn open(path: &Path) -> Result<Api, String> {
         check_client_api(unsafe { (api.mpv_client_api_version)() })?;
         Ok(api)
     });
-    if api.is_err() {
-        // SAFETY: the module loaded above, unused by anything else.
-        unsafe { FreeLibrary(module) }.ok();
-    }
-    api
+    let api = match api {
+        Ok(api) => api,
+        Err(e) => {
+            // SAFETY: the module loaded above, unused by anything else.
+            unsafe { FreeLibrary(module) }.ok();
+            return Err(e);
+        }
+    };
+    let mut name = vec![0u16; 32_768];
+    // SAFETY: the module loaded above, which stays loaded; the call writes at most `name.len()` units
+    // and returns how many it wrote, the whole buffer's length when the name didn't fit.
+    let len = unsafe { GetModuleFileNameW(Some(module), &mut name) } as usize;
+    let file = if len == 0 || len >= name.len() { path.to_path_buf() } else { PathBuf::from(String::from_utf16_lossy(&name[..len])) };
+    Ok((api, file))
 }
 
 /// Declares the exports (name, arguments, return type and the value a call returns before libmpv

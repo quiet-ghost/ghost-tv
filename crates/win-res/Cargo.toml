@@ -1,0 +1,9 @@
+[package]
+name = "win-res"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Build scripts' Windows resources without rc.exe: a program's icon and application manifest written as a .res file the MSVC linker takes."
+
+[lints]
+workspace = true

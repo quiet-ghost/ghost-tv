@@ -29,12 +29,22 @@ required checks in branch protection yet. They become required before the Window
 | ghost-module-youtube | yes | pass | — (the compiled worker: below) | DEV-834 |
 | ghost-module-twitch | yes | pass | — | — |
 | ghost-tv (apps/desktop) | yes | pass, with a Credential Manager round trip (below) | — | DEV-831 |
+| ghost-tv-setup (apps/setup) | yes | pass; the release workflow installs, upgrades and uninstalls it on `windows-latest` (below) | — | DEV-836 |
 
 Since 2026-12-03 the whole workspace builds and passes clippy for `x86_64-pc-windows-msvc`, and CI
-requires it, with the viewer build (`--no-default-features`). What is left is behaviour, not
-compile errors: the installer (DEV-836). None of this has run on
-a real Windows desktop yet:
-CI builds, lints and runs the unit tests, and has no window, browser, yt-dlp or Streamlink.
+requires it, with the viewer build (`--no-default-features`). The release workflow builds the
+per-user setup and tests it on a runner (below). None of this has run on a real Windows desktop
+yet: CI builds, lints, runs the unit tests and the installed tools' `--version`, and has no
+browser, sign-in or playback of a real stream.
+
+A release build of `ghost-tv.exe` uses the Windows subsystem, so starting it from the Start menu
+opens no console window beside it; a debug build keeps its console for the logs. For `--version`
+it attaches to the terminal it was started from, prints and detaches
+(`ghost_sys::print_to_terminal`); redirected output goes where it was sent. A normal start never
+attaches, so closing that terminal or pressing Ctrl+C in it doesn't end the app (release mode
+closes the console window, or, where the runner gives it no window, sends it Ctrl+Break). It carries the
+app icon and a manifest (`crates/win-res`: `asInvoker`, supported Windows versions, `PerMonitorV2`,
+long paths).
 
 ## Processes, folders and the shell (DEV-832, DEV-833)
 
@@ -201,6 +211,39 @@ caused in the shipped worker, so a fixture built by build-exe.ts with the same B
 (another entry) is crashed: its report is tagged `runtime: bun`, its frame is in-app, and it
 registers the same integrations as under Node (names only, as above). Not tried yet: a real
 YouTube request through it, a Windows desktop, and how Sentry shows its frames.
+
+## The setup (DEV-836)
+
+`apps/setup` builds `ghost-tv-setup.exe`: a per-user setup, no administrator, that installs into
+`%LOCALAPPDATA%\Programs\ghost-tv` with the updater's folder swap, adds the Start menu shortcut and
+the uninstall entry under `HKCU`, and, as `ghost-tv-uninstall.exe` in the install folder,
+uninstalls. What it writes, its switches and exit codes, and the checklist for a real PC are in
+docs/releasing.md, "Windows". The registry, shortcut and process code is adapted from
+opencode-rune's `crates/win-install` (MIT, `apps/setup/LICENSE.opencode-rune`).
+
+The release workflow's `smoke-windows` job (`scripts/windows/smoke.ts`, with a standard user's rights:
+Administrators deny-only, integrity still High; what that proves and doesn't is in
+docs/releasing.md) installs it on `windows-latest` and checks: both programs' manifests (read as resources) and icons;
+a damaged setup exits 4 without uninstalling; a folder of someone's files is refused untouched, an
+empty one installs and uninstalls, and a user's `.Media.notes.txt` beside it stays; `ghost-tv.exe --version` in a console window; the folder is exactly
+the update zip; the uninstall entry's values; the shortcut's target, icon and working folder;
+`ghost-tv.exe --version`; `yt-dlp.exe` and `streamlink.exe --version` and `qjs.exe` from `tools\`;
+`libmpv-2.dll` loading with its FFmpeg DLLs and initialising; the installed worker's
+`exe-smoke.ts`; the updater staging the update zip beside the install; an upgrade in place
+keeping the user's data, `ghost-tv.exe` written again; a file that isn't ghost-tv's in the install
+folder makes the silent setup and uninstaller exit 8 and their questions default to No, with the
+folder untouched; Streamlink's Python loading `ssl` with its own `vcruntime140.dll` and
+`libcrypto-3.dll` from the install; exit 3 from the setup and the uninstaller
+while `ghost-tv.exe` or a tool runs from the install; an uninstall through its dialogs (unattended,
+`--test-dialogs`) that leaves nothing in `Programs` but a user's `.ghost-tv.mine.txt`, which stays; and a silent `--remove-data` uninstall that
+removes the data folders and the three Credential Manager entries (with parts) and keeps an
+unrelated one. The uninstall keys under `HKLM` and the `Program Files` and `ProgramData` folders
+are compared before and after; with a standard user's rights, writing there would fail anyway.
+`scripts/windows/release-mode.ts` then runs the installed exe with an empty profile: `--version`
+first, no scenes or headless tooling, the debug-only variables ignored, and a 20-second start on the
+runner's desktop that sends nothing to the loopback update feed and crash-report addresses, writes
+only the app's folders, and loads `vcruntime140.dll` from the install (not System32) in every
+process of the install; and a start from a console window that outlives the window being closed.
 
 ## Sessions in Credential Manager (DEV-831)
 

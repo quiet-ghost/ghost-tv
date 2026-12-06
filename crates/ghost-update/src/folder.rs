@@ -7,7 +7,7 @@
 //! Adapted from opencode-rune's `features/updater` (MIT, see `LICENSE.opencode-rune`).
 
 use std::ffi::OsString;
-use std::io::Read as _;
+use std::io::{Read, Seek};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
@@ -21,6 +21,15 @@ pub const HELPER_FLAG: &str = "--apply-update";
 pub const EXE: &str = "ghost-tv.exe";
 /// Far above the install's ~200 MB: guards against a zip bomb.
 const MAX_UNPACKED_BYTES: u64 = 4 << 30;
+/// Far above the install's ~2,100 files: an archive of millions of tiny entries is refused too.
+const MAX_ENTRIES: usize = 100_000;
+
+/// The updater's working entries beside the install folder, `.<folder>.<name>`: the staged update,
+/// downloads, the trial marker and the note for the next start.
+pub const BESIDE: [&str; 4] = ["staged", "updates", "update.json", "update-note.json"];
+/// And those named `.<folder>.<name>-<pid>`: the previous version set aside, a failed update's
+/// folder, the writability probe.
+pub const BESIDE_PID: [&str; 3] = ["old", "failed", "probe"];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Folder {
@@ -82,20 +91,20 @@ impl Folder {
     }
 
     pub fn staged(&self) -> PathBuf {
-        self.beside("staged")
+        self.beside(BESIDE[0])
     }
 
     /// Downloads, the helper's exe copy and its `apply.log`.
     pub fn updates(&self) -> PathBuf {
-        self.beside("updates")
+        self.beside(BESIDE[1])
     }
 
     pub fn marker(&self) -> PathBuf {
-        self.beside("update.json")
+        self.beside(BESIDE[2])
     }
 
     pub fn note(&self) -> PathBuf {
-        self.beside("update-note.json")
+        self.beside(BESIDE[3])
     }
 
     fn aside(&self, what: &str, pid: u32) -> PathBuf {
@@ -104,7 +113,7 @@ impl Folder {
 
     /// Where the update unpacks.
     pub fn writable(&self) -> Result<(), UpdateError> {
-        let probe = self.beside(&format!("probe-{}", std::process::id()));
+        let probe = self.aside(BESIDE_PID[2], std::process::id());
         std::fs::create_dir(&probe).map_err(|e| UpdateError::io("create", &probe, &e))?;
         std::fs::remove_dir(&probe).map_err(|e| UpdateError::io("remove", &probe, &e))
     }
@@ -172,14 +181,14 @@ impl Folder {
     }
 
     pub fn apply(&self, from: &Version, to: &Version, pid: u32, tries: Tries) -> Result<(), UpdateError> {
-        let old = self.aside("old", pid);
+        let old = self.aside(BESIDE_PID[0], pid);
         self.swap_in(&self.staged(), &old, tries)?;
         let m = Marker { from: from.to_string(), to: to.to_string(), previous: old, stage: Stage::Applied };
         marker::write(&self.marker(), &m)
     }
 
     pub fn roll_back(&self, previous: &Path, bad: &Version, pid: u32, tries: Tries) -> Result<(), UpdateError> {
-        let failed = self.aside("failed", pid);
+        let failed = self.aside(BESIDE_PID[1], pid);
         self.swap_in(previous, &failed, tries)?;
         marker::remove(&self.marker()).ok();
         marker::write(&self.note(), &Note::RolledBack { bad: bad.to_string() })
@@ -263,19 +272,36 @@ fn remove_dir(path: &Path) -> Result<(), UpdateError> {
     }
 }
 
-/// Refuses entries outside `into`, links, and more than [`MAX_UNPACKED_BYTES`] in all.
+/// Refuses entries outside `into`, links, more than [`MAX_ENTRIES`] entries or [`MAX_UNPACKED_BYTES`]
+/// in all, names Windows can't hold as given ([`windows_name_problem`]), and two entries whose names
+/// differ only in case (one would overwrite the other on Windows).
 pub fn extract(archive: &Path, into: &Path) -> Result<(), UpdateError> {
-    let bad = |detail: String| UpdateError::Archive { detail };
     let file = std::fs::File::open(archive).map_err(|e| UpdateError::io("open", archive, &e))?;
-    let mut zip = zip::ZipArchive::new(file).map_err(|e| bad(e.to_string()))?;
+    extract_from(file, into)
+}
+
+/// [`extract`] from any zip reader: the Windows setup unpacks the same archive from inside itself.
+pub fn extract_from(reader: impl Read + Seek, into: &Path) -> Result<(), UpdateError> {
+    let bad = |detail: String| UpdateError::Archive { detail };
+    let mut zip = zip::ZipArchive::new(reader).map_err(|e| bad(e.to_string()))?;
+    if zip.len() > MAX_ENTRIES {
+        return Err(bad(format!("it has {} entries, more than {MAX_ENTRIES}", zip.len())));
+    }
     std::fs::create_dir_all(into).map_err(|e| UpdateError::io("create", into, &e))?;
     let mut total: u64 = 0;
+    let mut seen = std::collections::HashSet::new();
     for i in 0..zip.len() {
         let mut entry = zip.by_index(i).map_err(|e| bad(e.to_string()))?;
-        let name = entry.name().to_owned();
+        let name = entry.name().map(|n| n.into_owned()).map_err(|e| bad(e.to_string()))?;
         let Some(relative) = entry.enclosed_name() else {
             return Err(bad(format!("{name:?} would unpack outside the folder")));
         };
+        if let Some(why) = windows_name_problem(&name) {
+            return Err(bad(format!("{name:?} {why}")));
+        }
+        if !seen.insert(name.trim_end_matches('/').to_lowercase()) {
+            return Err(bad(format!("{name:?} differs from another entry only in case")));
+        }
         if entry.is_symlink() {
             return Err(bad(format!("{name:?} is a link")));
         }
@@ -296,6 +322,31 @@ pub fn extract(archive: &Path, into: &Path) -> Result<(), UpdateError> {
         }
     }
     Ok(())
+}
+
+/// Why Windows can't create an entry named `name` (parts split at `/` or `\`) as given, if it
+/// can't: a device name (`CON`, `NUL`, `COM1`, … with any extension), a part ending in a dot or a
+/// space, or a character Windows doesn't allow in names (`:` names a stream; `<>"|?*` and control
+/// characters).
+pub fn windows_name_problem(name: &str) -> Option<&'static str> {
+    // With the superscript digits Windows also reads as COM and LPT ports.
+    const DEVICES: [&str; 31] = [
+        "con", "prn", "aux", "nul", "conin$", "conout$", "clock$", "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8", "com9", "com\u{b9}",
+        "com\u{b2}", "com\u{b3}", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9", "lpt\u{b9}", "lpt\u{b2}", "lpt\u{b3}",
+    ];
+    for part in name.split(['/', '\\']).filter(|p| !p.is_empty()) {
+        if part.chars().any(|c| c.is_control() || matches!(c, ':' | '<' | '>' | '"' | '|' | '?' | '*')) {
+            return Some("has a character Windows doesn't allow in a name");
+        }
+        if part.ends_with('.') || part.ends_with(' ') {
+            return Some("has a part ending in a dot or a space");
+        }
+        let stem = part.split('.').next().unwrap_or(part).trim_end().to_lowercase();
+        if DEVICES.contains(&stem.as_str()) {
+            return Some("names a Windows device");
+        }
+    }
+    None
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -510,6 +561,24 @@ mod tests {
         assert!(!f.staged().exists(), "nothing half-unpacked is kept");
         let not_zip = f.stage(&v("0.2.0"), put(b"not a zip".to_vec()));
         assert!(matches!(not_zip, Err(UpdateError::Archive { .. })));
+    }
+
+    #[test]
+    fn unpacking_refuses_names_windows_cant_hold() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = install(dir.path(), "0.1.0");
+        let devices = ["CONIN$", "conout$.txt", "x/CLOCK$", "COM\u{b9}", "com\u{b2}.log", "x/LPT\u{b3}", "lpt\u{b9}.dll"];
+        for name in ["tools/aux.txt", "NUL", "lpt1.dll", "x/com9", "a./b", "a /b", "c:stream", "x/y:z", "q?.txt", "pipe|"].into_iter().chain(devices) {
+            let staged = f.stage(&v("0.2.0"), put(zip_of(&[(EXE, b"x"), (name, b"x")])));
+            assert!(matches!(staged, Err(UpdateError::Archive { .. })), "{name}: {staged:?}");
+        }
+        let twins = f.stage(&v("0.2.0"), put(zip_of(&[(EXE, b"x"), ("tools/QJS.exe", b"x"), ("tools/qjs.exe", b"y")])));
+        assert!(matches!(twins, Err(UpdateError::Archive { ref detail }) if detail.contains("only in case")), "{twins:?}");
+        assert!(!f.staged().exists());
+        for fine in ["auxiliary.txt", "console/x", "com10", "a.b/c.d", "con-figure", "conin", "clock", "com\u{b9}0", "lpt\u{b2}x"] {
+            assert_eq!(windows_name_problem(fine), None, "{fine}");
+        }
+        assert_eq!(read(f.exe()), "exe 0.1.0", "the install is untouched");
     }
 
     #[test]

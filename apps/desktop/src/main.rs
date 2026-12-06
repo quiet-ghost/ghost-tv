@@ -6,6 +6,9 @@
 //! comes back through `poll`.
 
 #![forbid(unsafe_code)]
+// A release build opens no console window beside its own on Windows (it attaches to a terminal it
+// was started from); a debug build keeps one for its logs.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod app;
 mod connect;
@@ -63,8 +66,9 @@ fn instance_id(channel: Option<&str>) -> String {
 
 fn main() {
     // First: answering it starts no update, reports or window (the smoke test runs it headless).
+    // A release build on Windows has no console: this attaches to the terminal's for the print only.
     if std::env::args_os().nth(1).is_some_and(|arg| arg == "--version") {
-        println!("ghost-tv {}{}", env!("CARGO_PKG_VERSION"), channel().map(|c| format!(" ({c})")).unwrap_or_default());
+        ghost_sys::print_to_terminal(&format!("ghost-tv {}{}", env!("CARGO_PKG_VERSION"), channel().map(|c| format!(" ({c})")).unwrap_or_default()));
         return;
     }
     // The Windows update helper does its job and exits here.
