@@ -596,7 +596,7 @@ dependencies = [
 
 [[package]]
 name = "browser-signin"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
  "ghost-sys",
@@ -1410,7 +1410,7 @@ dependencies = [
 
 [[package]]
 name = "ghost-images"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "rune",
  "ureq",
@@ -1418,14 +1418,14 @@ dependencies = [
 
 [[package]]
 name = "ghost-kernel"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "rune",
 ]
 
 [[package]]
 name = "ghost-module-stream-legacy"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "chrono",
  "fontique",
@@ -1443,7 +1443,7 @@ dependencies = [
 
 [[package]]
 name = "ghost-module-twitch"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "browser-signin",
  "ghost-images",
@@ -1461,7 +1461,7 @@ dependencies = [
 
 [[package]]
 name = "ghost-module-youtube"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "browser-signin",
  "ghost-images",
@@ -1481,7 +1481,7 @@ dependencies = [
 
 [[package]]
 name = "ghost-player"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "media-core",
  "mpv-surface",
@@ -1490,7 +1490,7 @@ dependencies = [
 
 [[package]]
 name = "ghost-sys"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "libc",
  "tempfile",
@@ -1499,7 +1499,7 @@ dependencies = [
 
 [[package]]
 name = "ghost-tv"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "browser-signin",
  "ghost-images",
@@ -1529,7 +1529,7 @@ dependencies = [
 
 [[package]]
 name = "ghost-tv-setup"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "ghost-sys",
  "ghost-update",
@@ -1543,7 +1543,7 @@ dependencies = [
 
 [[package]]
 name = "ghost-ui"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "rune",
  "rune-kit",
@@ -1554,7 +1554,7 @@ dependencies = [
 
 [[package]]
 name = "ghost-update"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "ghost-sys",
  "minisign",
@@ -2281,7 +2281,7 @@ checksum = "4050469837a6ff301cd14c1f8f24f88549e6d548f24f64e2148eb0f72cebc51f"
 
 [[package]]
 name = "media-core"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -2289,7 +2289,7 @@ dependencies = [
 
 [[package]]
 name = "media-ui"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "ghost-images",
  "ghost-kernel",
@@ -2384,7 +2384,7 @@ dependencies = [
 
 [[package]]
 name = "mpv-surface"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "ash",
  "libc",
@@ -4734,7 +4734,7 @@ checksum = "a2eb9349b6444b326872e140eb1cf5e7c522154d69e7a0ffb0fb81c06b37543f"
 
 [[package]]
 name = "stream-contract"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "prettyplease",
  "regress",
@@ -5234,7 +5234,7 @@ checksum = "d2df906b07856748fa3f6e0ad0cbaa047052d4a7dd609e231c4f72cee8c36f31"
 
 [[package]]
 name = "twitch-core"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "browser-signin",
  "media-core",
@@ -5890,7 +5890,7 @@ dependencies = [
 
 [[package]]
 name = "win-res"
-version = "0.0.1"
+version = "0.1.0"
 
 [[package]]
 name = "winapi-util"
