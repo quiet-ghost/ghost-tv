@@ -11,8 +11,9 @@ use std::path::{Path, PathBuf};
 
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree, IPersistFile, STGM_READ};
 use windows::Win32::UI::Shell::{
-    FOLDERID_Desktop, FOLDERID_Documents, FOLDERID_Downloads, FOLDERID_LocalAppData, FOLDERID_Profile, FOLDERID_ProgramFiles, FOLDERID_ProgramFilesX86,
-    FOLDERID_Programs, FOLDERID_RoamingAppData, FOLDERID_System, FOLDERID_UserProgramFiles, FOLDERID_Windows, IShellLinkW, KF_FLAG_DONT_VERIFY,
+    FOLDERID_Desktop, FOLDERID_Documents, FOLDERID_Downloads, FOLDERID_LocalAppData, FOLDERID_Music, FOLDERID_Pictures, FOLDERID_Profile,
+    FOLDERID_ProgramData, FOLDERID_ProgramFiles, FOLDERID_ProgramFilesX86, FOLDERID_Programs, FOLDERID_Public, FOLDERID_RoamingAppData, FOLDERID_SkyDrive,
+    FOLDERID_System, FOLDERID_UserProgramFiles, FOLDERID_Videos, FOLDERID_Windows, IShellLinkW, KF_FLAG_DONT_VERIFY,
     SHGetKnownFolderPath, ShellLink,
 };
 use windows::core::{GUID, HSTRING, Interface};
@@ -51,7 +52,8 @@ pub fn system() -> Option<PathBuf> {
     known(&FOLDERID_System)
 }
 
-/// The folders that hold the user's and the system's files, never installed over or deleted.
+/// The folders that hold the user's and the system's files, never installed over or deleted (the
+/// marker rule already keeps them safe; this is a second guard). OneDrive's is there when it's set up.
 pub fn protected() -> Vec<PathBuf> {
     [
         &FOLDERID_Profile,
@@ -61,6 +63,12 @@ pub fn protected() -> Vec<PathBuf> {
         &FOLDERID_Desktop,
         &FOLDERID_Documents,
         &FOLDERID_Downloads,
+        &FOLDERID_Pictures,
+        &FOLDERID_Music,
+        &FOLDERID_Videos,
+        &FOLDERID_SkyDrive,
+        &FOLDERID_Public,
+        &FOLDERID_ProgramData,
         &FOLDERID_Programs,
         &FOLDERID_Windows,
         &FOLDERID_ProgramFiles,

@@ -16,13 +16,14 @@ pub use shell::{local_app_data, roaming_app_data};
 use crate::{paths, product};
 
 /// Everything the setup never installs over or deletes: the user's and the system's folders
-/// ([`shell::protected`]), the same named by the environment, and the app's own data folders.
+/// ([`shell::protected`]), the same named by the environment, the temp folder, and the app's own
+/// data folders.
 pub fn protected_folders() -> Vec<PathBuf> {
-    let env = ["USERPROFILE", "LOCALAPPDATA", "APPDATA", "SystemRoot", "ProgramFiles", "ProgramFiles(x86)"]
-        .into_iter()
-        .filter_map(|name| std::env::var_os(name).map(PathBuf::from).filter(|p| p.is_absolute()));
+    let names = ["USERPROFILE", "LOCALAPPDATA", "APPDATA", "SystemRoot", "ProgramFiles", "ProgramFiles(x86)", "ProgramData", "PUBLIC", "OneDrive", "TEMP", "TMP"];
+    let env = names.into_iter().filter_map(|name| std::env::var_os(name).map(PathBuf::from).filter(|p| p.is_absolute()));
+    let temp = Some(std::env::temp_dir()).filter(|p| p.is_absolute());
     let data = [roaming_app_data(), local_app_data()].into_iter().flatten().map(|base| base.join(product::NAME));
-    shell::protected().into_iter().chain(env).chain(data).collect()
+    shell::protected().into_iter().chain(env).chain(temp).chain(data).collect()
 }
 
 /// Deletes `file` (this program's moved copy) once this process has exited: a hidden `cmd`, started
