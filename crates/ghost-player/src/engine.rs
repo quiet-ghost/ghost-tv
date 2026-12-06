@@ -222,3 +222,21 @@ impl Playback {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use mpv_surface::{LUA_OFF, skipped_without_lua};
+
+    /// The bundled libmpv has no Lua: an option of a Lua script that the app sets must be one the
+    /// player may skip there, or no video would ever play in a packaged build.
+    #[test]
+    fn lua_script_options_are_only_turned_off() {
+        const OPTION_NOT_FOUND: i32 = -5;
+        for (k, v) in &super::mpv_options().options {
+            if LUA_OFF.iter().any(|(name, _)| name == k) {
+                assert!(skipped_without_lua(k, v, OPTION_NOT_FOUND), "{k}={v} would stop the player on a libmpv without Lua");
+            }
+        }
+        assert!(super::mpv_options().options.iter().any(|(k, v)| k == "ytdl" && v == "no"), "ghost-tv resolves streams itself");
+    }
+}
