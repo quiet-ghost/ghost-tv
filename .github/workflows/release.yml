@@ -293,6 +293,8 @@ jobs:
     outputs:
       # The SHA-256 of the source offer, checked before it's attached to the release.
       sources: ${{ steps.sums.outputs.sources }}
+      # The SHA-256 of the runtime zip and its SHA256SUMS, checked before the Windows build uses them.
+      runtime: ${{ steps.sums.outputs.runtime }}
     steps:
       - uses: actions/checkout@v4
       - id: package
@@ -320,7 +322,10 @@ jobs:
         run: (cd .runtime/out && sha256sum -c SHA256SUMS && ls -la)
       - id: sums
         run: |
-          { echo "sources<<SUMS_EOF"; scripts/release/sums.sh write .runtime/out/*-sources.tar; echo SUMS_EOF; } >> "$GITHUB_OUTPUT"
+          {
+            echo "sources<<SUMS_EOF"; scripts/release/sums.sh write .runtime/out/*-sources.tar; echo SUMS_EOF
+            echo "runtime<<SUMS_EOF"; scripts/release/sums.sh write .runtime/out/*.zip .runtime/out/SHA256SUMS; echo SUMS_EOF
+          } >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@v4
         with:
           name: runtime-windows-x64
@@ -358,6 +363,10 @@ jobs:
         with:
           name: runtime-windows-x64
           path: runtime
+      - name: The runtime is what its build made (its digests)
+        env:
+          EXPECTED: ${{ needs.runtime-windows.outputs.runtime }}
+        run: scripts/release/sums.sh check runtime
       - uses: actions/setup-node@v4
         with:
           node-version: 24
@@ -735,10 +744,24 @@ jobs:
           node-version: 24
           cache: npm
       - run: npm ci --no-audit --no-fund
-      - uses: actions/download-artifact@v4
-        with:
-          name: release-files
-          path: dist
+      - name: minisign
+        run: sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends minisign && minisign -v
+      # The feed as published, checked with the key built into the app: the Linux download's URL,
+      # hash and version come from it.
+      - name: The published feed (stable.json), its signature verified
+        env:
+          PUBKEY: ${{ vars.GHOST_TV_UPDATE_PUBKEY }}
+        run: |
+          mkdir -p dist
+          gh release download "v$VERSION" --repo "$GITHUB_REPOSITORY" --pattern stable.json --pattern stable.json.minisig --dir dist
+          if ! minisign -V -P "$PUBKEY" -m dist/stable.json; then
+            echo "::error::v$VERSION's published stable.json doesn't verify with GHOST_TV_UPDATE_PUBKEY. release.json was left as it was. Check the release's feed and signature, then rerun this job."
+            exit 1
+          fi
+          if ! jq -e --arg v "$VERSION" '.version == $v' dist/stable.json > /dev/null; then
+            echo "::error::v$VERSION's published stable.json names version $(jq -r .version dist/stable.json). release.json was left as it was."
+            exit 1
+          fi
       # People download the setup on Windows, not the update zip: it's taken from the published release.
       - name: The Windows setup, from the published release, as the build made it
         env:
