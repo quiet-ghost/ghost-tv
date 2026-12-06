@@ -61,7 +61,7 @@ What works today, in detail.
   as its own yt-dlp hook does: `stream-lavf-o=request_size=…` for FFmpeg's http (the bundled
   libmpv; FFmpeg 8.1 or newer, older ones ignore it) and `curl-max-request-size` for a system libmpv
   that fetches with libcurl. Every other load clears both. `GHOST_TV_MPV_LOG=all=info scripts/dev`
-  shows mpv's cache lines; adding `ffmpeg=debug` (bundled) or `curl=trace` (system libmpv) shows each
+  shows mpv's cache lines; adding `ffmpeg=trace` (bundled) or `curl=trace` (system libmpv) shows each
   request's `Range`.
 - Fast starts: resting the pointer on a card for 800 ms resolves it in the background. Measured
   click → playing: ~1.1 s after a hover, ~2.3 s without, ~1.8 s for a live stream. Background
