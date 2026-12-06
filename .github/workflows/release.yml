@@ -363,6 +363,43 @@ jobs:
             export GHOST_TV_CHANNEL=$KIND
           fi
           node scripts/windows/build.ts --runtime "$(ls runtime/libmpv-*-windows-x64.zip)" --out dist
+      # The player as the app starts it (ghost-player's options), with the libmpv and FFmpeg DLLs the
+      # install carries beside it, on Mesa's software OpenGL: the runner has no GPU, and Windows' own
+      # OpenGL 1.1 can't run the player's render path.
+      - name: The player starts with the packaged libmpv (headless, Mesa llvmpipe)
+        env:
+          MESA_URL: https://github.com/pal1000/mesa-dist-win/releases/download/26.3.1/mesa3d-26.3.1-release-msvc.7z
+          MESA_SHA256: 64e84cf13d67dd354640bf443ed0445e6a83afd06a5729f0750b3744d633b3f1
+          MPV_SURFACE_READBACK: "1"
+          GALLIUM_DRIVER: llvmpipe
+        run: |
+          # The app's build settings, so the build reuses its compiled crates.
+          CARGO_TARGET_DIR=target/windows/cargo CARGO_PROFILE_RELEASE_DEBUG=line-tables-only RUSTFLAGS="-C link-arg=/PDBALTPATH:%_PDB%" \
+            cargo build --release --locked -p ghost-player --example headless_player
+          dir="$RUNNER_TEMP/player" && rm -rf "$dir" && mkdir -p "$dir"
+          cp target/windows/cargo/release/examples/headless_player.exe "$dir/"
+          cp target/windows/stage/*.dll "$dir/"
+          curl -sSfL -o "$RUNNER_TEMP/mesa.7z" "$MESA_URL"
+          echo "$MESA_SHA256  $RUNNER_TEMP/mesa.7z" | sha256sum -c -
+          7z e -y -o"$dir" "$RUNNER_TEMP/mesa.7z" x64/opengl32.dll x64/libgallium_wgl.dll >/dev/null
+          ffmpeg=$(ls target/windows/runtime/*/bin/ffmpeg.exe target/windows/runtime/bin/ffmpeg.exe 2>/dev/null | head -1)
+          "$ffmpeg" -hide_banner -loglevel error -filter_complex "testsrc2=size=640x360:rate=30:duration=2[v];sine=frequency=440:duration=2[a]" \
+            -map "[v]" -map "[a]" -c:v mpeg4 -q:v 5 -c:a aac "$RUNNER_TEMP/clip.mkv"
+          ls "$dir"
+          # Three tries: llvmpipe on a cold shader cache sometimes renders black (docs/development.md).
+          for try in 1 2 3; do
+            out=$("$dir/headless_player.exe" "$(cygpath -w "$RUNNER_TEMP/clip.mkv")" --frames 30) && ok=1 || ok=
+            echo "$out"
+            if [ -n "$ok" ]; then
+              # Which libmpv Windows loaded, as the process reports it: the one beside the exe.
+              loaded=$(sed -n 's/^libmpv loaded from: //p' <<< "$out" | tr -d '\r')
+              want=$(cygpath -w "$dir/libmpv-2.dll")
+              if [ "${loaded,,}" != "${want,,}" ]; then echo "::error::libmpv came from '$loaded', not '$want'"; exit 1; fi
+              exit 0
+            fi
+            echo "::warning::try $try of 3 failed"
+          done
+          exit 1
       - uses: actions/upload-artifact@v4
         with:
           name: windows

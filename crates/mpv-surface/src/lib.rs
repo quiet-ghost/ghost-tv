@@ -58,6 +58,9 @@ pub use zero_copy::probe as probe_zero_copy;
 /// already. Optional: [`Player::new`] loads it from `MPV_SURFACE_LIBMPV` or beside the executable.
 #[cfg(windows)]
 pub use win::libmpv::load as load_libmpv;
+/// Windows: where the loaded libmpv is, as Windows reports it.
+#[cfg(windows)]
+pub use win::libmpv::loaded as libmpv_loaded_from;
 use rune::NativeSurface;
 use std::ffi::{c_char, c_int, c_void};
 use std::ptr;

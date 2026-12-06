@@ -39,6 +39,9 @@ fn play(clip: &str, want: u64, limit: Duration) -> Result<String, String> {
     options.options.push(("ao".into(), "null".into()));
     let player = Player::new(NativeSurface::new(), &options, Arc::new(|| {})).map_err(|e| format!("the player didn't start: {e}"))?;
     println!("mpv-version: {}", player.property("mpv-version").unwrap_or_default());
+    // Which DLL Windows loaded (beside the exe, or MPV_SURFACE_LIBMPV), as the process reports it.
+    #[cfg(windows)]
+    println!("libmpv loaded from: {}", mpv_surface::libmpv_loaded_from().map(|p| p.display().to_string()).unwrap_or_default());
     player.set_size([320, 180]);
     mpv_surface::play_headless(&player, clip, want, limit).map(|summary| format!("{summary}, with ghost-tv's options"))
 }
