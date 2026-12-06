@@ -45,7 +45,7 @@ if [ -z "$app" ]; then
   image=$(sed -n 's/^  MANYLINUX_IMAGE: //p' .github/workflows/runtime.yml)
   docker run --rm -v "$repo:/w" -w /w -e HOST_UID="$(id -u)" -e HOST_GID="$(id -g)" \
     -e SENTRY_CLI="$sentry_cli" -e GHOST_TV_CHANNEL -e GHOST_TV_SENTRY_DSN_APP -e GHOST_TV_SENTRY_DSN_WORKER \
-    -e GHOST_TV_UPDATE_PUBKEY -e GHOST_TV_UPDATE_PUBKEY_SPARE \
+    -e GHOST_TV_UPDATE_PUBKEY -e GHOST_TV_UPDATE_PUBKEY_SPARE -e GHOST_TV_TOOLS_PUBKEY -e GHOST_TV_TOOLS_PUBKEY_SPARE \
     "$image" "$here/build-app.sh" "$work/runtime" "$app"
 fi
 
@@ -87,6 +87,8 @@ rm -rf "$work/streamlink" && mkdir -p "$work/streamlink"
 chmod +x "$streamlink_image"
 (cd "$work/streamlink" && "$streamlink_image" --appimage-extract >/dev/null)
 mv "$work/streamlink/squashfs-root" "$appdir/usr/lib/ghost-tv/tools/streamlink"
+# The shipped tools' versions: updated ones must be newer (crates/ghost-sys/src/managed.rs).
+awk '$1 == "yt-dlp" || $1 == "streamlink" || $1 == "qjs" { print $1, $2 }' "$here/pins.txt" > "$appdir/usr/lib/ghost-tv/tools/versions.txt"
 
 # Desktop entry, icons, AppStream metadata.
 cp "$here/ghost-tv.desktop" "$appdir/ghost-tv.desktop"

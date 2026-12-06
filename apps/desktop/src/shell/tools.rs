@@ -1,7 +1,9 @@
 //! The tools updater in the shell (`ghost_update::tools`): its worker, the Settings › General row
 //! "Update yt-dlp and Streamlink automatically", and what the app says when a tool couldn't be
 //! updated or an updated one didn't start. Gated like the app updater: shipped builds only, or a
-//! debug build given `GHOST_TV_TOOLS_LIST`.
+//! debug build given `GHOST_TV_TOOLS_LIST` (whose tools go to `tools-test`, never `tools`). The
+//! list is verified with the tools list's own keys, built in; a build without them doesn't update
+//! tools, and never falls back to the app update keys.
 
 use std::time::SystemTime;
 
@@ -13,7 +15,7 @@ use ghost_sys::managed::{self, ToolVersion};
 use ghost_sys::tools::Tool;
 use ghost_update::tools::service::{Command, Config, Event, Service};
 use ghost_update::tools::{self as tools_update, Change, ToolsFolder};
-use ghost_update::{Keys, Transport, Version};
+use ghost_update::{ToolsKeys, Transport, Version};
 use rune::Tx;
 
 pub static TOOLS: Slot<Tools> = Slot::new();
@@ -44,6 +46,8 @@ pub struct Status {
     pub in_use: Vec<(Tool, ToolVersion)>,
     /// The last check's problem, until a check without one.
     pub problem: Option<String>,
+    /// Failed updates already shown as a toast this run: a timed check says each once.
+    toasted: Vec<(Tool, ToolVersion)>,
 }
 
 impl Status {
@@ -68,7 +72,7 @@ impl Status {
                 self.problem = Some(message.clone());
                 if *manual { vec![message] } else { Vec::new() }
             }
-            Event::Checked { at, outcomes, .. } => {
+            Event::Checked { manual, at, outcomes } => {
                 self.checking = false;
                 self.last_check = Some(*at);
                 self.problem = None;
@@ -89,7 +93,13 @@ impl Status {
                         Err((version, error)) => {
                             let message = format!("Couldn't update {name} to {version}: {error}. The {name} you have still works; ghost-tv tries again later.");
                             self.problem = Some(message.clone());
-                            said.push(message);
+                            let first = !self.toasted.contains(&(outcome.tool, version.clone()));
+                            if first {
+                                self.toasted.push((outcome.tool, version.clone()));
+                            }
+                            if first || *manual {
+                                said.push(message);
+                            }
                         }
                     }
                 }
@@ -116,25 +126,17 @@ pub fn register(b: &mut Builder) {
 
 /// The managed versions in use now, before any check this run.
 fn in_use(root: &std::path::Path) -> Vec<(Tool, ToolVersion)> {
-    tools_update::TOOLS
-        .into_iter()
-        .filter_map(|tool| {
-            let pointer = managed::read_pointer(root, tool);
-            let current = pointer.current.filter(|v| managed::verified(root, tool, v).is_ok())?;
-            let newer = pointer.pinned || managed::bundled(tool).is_none_or(|b| current > b);
-            newer.then_some((tool, current))
-        })
-        .collect()
+    tools_update::TOOLS.into_iter().filter_map(|tool| managed::in_use(root, tool, tool.shipped_version().as_ref()).map(|v| (tool, v))).collect()
 }
 
 fn setup(s: &mut Shell, waker: &rune::Waker) {
     let headless = crate::app::headless() || cfg!(test);
     let root = ghost_sys::tools::managed_root();
     if !headless && root.is_some() {
-        // The first use of a managed version runs its start-up check: here, not on the UI thread.
+        // Start-up checks run here, so plays (which never run one) can use the updated versions.
         let spawned = std::thread::Builder::new().name("ghost-tv tools check".into()).spawn(|| {
             for tool in tools_update::TOOLS {
-                tool.find();
+                tool.find_checked();
             }
         });
         if let Err(e) = spawned {
@@ -150,9 +152,13 @@ fn setup(s: &mut Shell, waker: &rune::Waker) {
     };
     t.status.in_use = in_use(&root);
     let keys = match keys(transport) {
-        Ok(keys) => keys,
-        Err(e) => {
-            t.status.problem = Some(format!("yt-dlp and Streamlink updates are off: {e}."));
+        Keys::Use(keys) => keys,
+        Keys::NoneBuiltIn => {
+            t.status.problem = Some("yt-dlp and Streamlink updates are off: this build has no tools list key. The versions it came with still work.".into());
+            return;
+        }
+        Keys::Broken(e) => {
+            t.status.problem = Some(format!("yt-dlp and Streamlink updates are off: this build's tools list key isn't a minisign public key ({}). The versions it came with still work.", e.detail));
             return;
         }
     };
@@ -176,13 +182,26 @@ fn setup(s: &mut Shell, waker: &rune::Waker) {
     t.service = Some(Service::start(config, move || waker()));
 }
 
-/// The release keys; a debug build's test list may name its own key.
-fn keys(transport: Transport) -> Result<Keys, ghost_update::KeyError> {
-    let test_key = (cfg!(debug_assertions) && transport == Transport::AllowLoopback).then(|| std::env::var(tools_update::PUBKEY_OVERRIDE_VAR).ok()).flatten();
-    match test_key.filter(|k| !k.trim().is_empty()) {
-        Some(key) => Keys::from_text(&key, &key),
-        None => Keys::built_in(),
-    }
+enum Keys {
+    Use(ToolsKeys),
+    NoneBuiltIn,
+    Broken(ghost_update::KeyError),
+}
+
+/// The tools list keys built in, never the app update keys; only a debug build's test list may
+/// name its own key.
+fn keys(transport: Transport) -> Keys {
+    let test_key = (cfg!(debug_assertions) && transport == Transport::AllowLoopback).then(|| std::env::var(tools_update::TEST_PUBKEY_VAR).ok()).flatten();
+    keys_from(test_key, ghost_update::keys::TOOLS_BUILT_IN)
+}
+
+fn keys_from(test_key: Option<String>, built_in: bool) -> Keys {
+    let made = match test_key.filter(|k| !k.trim().is_empty()) {
+        Some(key) => ToolsKeys::from_text(&key, &key),
+        None if built_in => ToolsKeys::built_in(),
+        None => return Keys::NoneBuiltIn,
+    };
+    made.map_or_else(Keys::Broken, Keys::Use)
 }
 
 fn poll(s: &mut Shell, _: f64, _: &mut Tx) -> bool {
@@ -273,6 +292,29 @@ mod tests {
         toggle(&mut s);
         assert!(!s.app().settings.update_tools && s.app().settings.check_updates, "only this setting");
         assert!(describe(&s).ends_with("Off in this run."), "{}", describe(&s));
+    }
+
+    #[test]
+    fn without_a_tools_key_nothing_updates_and_nothing_falls_back() {
+        assert!(matches!(keys_from(None, false), Keys::NoneBuiltIn), "no tools key: off, not the update keys");
+        assert!(matches!(keys_from(Some(" ".into()), false), Keys::NoneBuiltIn));
+        assert!(matches!(keys_from(None, true), Keys::Use(_)));
+        assert!(matches!(keys_from(Some("RWQnope".into()), true), Keys::Broken(_)));
+        // A release build never reads the test key's variable.
+        if !cfg!(debug_assertions) {
+            assert!(matches!(keys(Transport::AllowLoopback), Keys::NoneBuiltIn | Keys::Use(_)));
+        }
+    }
+
+    #[test]
+    fn a_failure_toasts_once_unless_asked() {
+        let failed = || vec![Outcome { tool: Tool::Streamlink, result: Err((v("8.7.0-1"), ToolError::Update(UpdateError::Hash))) }];
+        let mut st = Status::default();
+        assert_eq!(st.on(&checked(failed())).len(), 1, "the first time");
+        assert!(st.on(&checked(failed())).is_empty(), "a timed check after it: only the settings row");
+        assert!(st.problem.as_deref().is_some_and(|p| p.contains("streamlink")));
+        let asked = Event::Checked { manual: true, at: SystemTime::UNIX_EPOCH, outcomes: failed() };
+        assert_eq!(st.on(&asked).len(), 1, "asked for: said again");
     }
 
     #[test]

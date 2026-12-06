@@ -123,7 +123,13 @@ jobs:
           DSN_WORKER: ${{ vars.GHOST_TV_SENTRY_DSN_WORKER }}
           PUBKEY: ${{ vars.GHOST_TV_UPDATE_PUBKEY }}
           PUBKEY_SPARE: ${{ vars.GHOST_TV_UPDATE_PUBKEY_SPARE }}
+          TOOLS_PUBKEY: ${{ vars.GHOST_TV_TOOLS_PUBKEY }}
+          TOOLS_PUBKEY_SPARE: ${{ vars.GHOST_TV_TOOLS_PUBKEY_SPARE }}
         run: |
+          # Without the tools list keys the app runs, with yt-dlp and Streamlink updates off.
+          if [ -z "$TOOLS_PUBKEY" ] || [ -z "$TOOLS_PUBKEY_SPARE" ]; then
+            echo "::warning::GHOST_TV_TOOLS_PUBKEY or GHOST_TV_TOOLS_PUBKEY_SPARE isn't set: this build won't update yt-dlp and Streamlink (docs/releasing.md, \"The tools list\")."
+          fi
           missing=
           [ -n "$DSN_APP" ] || missing="$missing GHOST_TV_SENTRY_DSN_APP"
           [ -n "$DSN_WORKER" ] || missing="$missing GHOST_TV_SENTRY_DSN_WORKER"
@@ -143,6 +149,8 @@ jobs:
           GHOST_TV_SENTRY_DSN_WORKER: ${{ vars.GHOST_TV_SENTRY_DSN_WORKER }}
           GHOST_TV_UPDATE_PUBKEY: ${{ vars.GHOST_TV_UPDATE_PUBKEY }}
           GHOST_TV_UPDATE_PUBKEY_SPARE: ${{ vars.GHOST_TV_UPDATE_PUBKEY_SPARE }}
+          GHOST_TV_TOOLS_PUBKEY: ${{ vars.GHOST_TV_TOOLS_PUBKEY }}
+          GHOST_TV_TOOLS_PUBKEY_SPARE: ${{ vars.GHOST_TV_TOOLS_PUBKEY_SPARE }}
         run: |
           # Any channel turns the updater off, so a release sets none; a build without the update
           # keys needs one to compile.

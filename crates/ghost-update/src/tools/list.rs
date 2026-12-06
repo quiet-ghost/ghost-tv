@@ -1,6 +1,6 @@
 //! The tools list, `tools.json`, schema 1 (format in docs/releasing.md): one version of each
-//! managed tool per platform, signed with the release key like the update feed. Unknown fields
-//! and tools are ignored so later lists can add some; another schema is refused.
+//! managed tool per platform, signed with the tools list's own key ([`crate::keys::ToolsKeys`]).
+//! Unknown fields and tools are ignored so later lists can add some; another schema is refused.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -14,9 +14,17 @@ use crate::feed::{Transport, loopback};
 /// yt-dlp's onedir zip is about 40 MB and Streamlink about 40 MB; past this a list is broken.
 pub const MAX_TOOL_BYTES: u64 = 512 << 20;
 
-/// Where tools may be downloaded from (loopback too, for a debug build's test list). GitHub's
-/// release downloads redirect to its asset hosts; the client follows those over HTTPS only.
-pub const HOSTS: &[&str] = &["github.com"];
+/// yt-dlp's own release downloads: `<tag>/<file>` follows.
+pub const YTDLP_RELEASES: &str = "https://github.com/yt-dlp/yt-dlp/releases/download/";
+
+/// The highest `sequence` a list may carry. Seconds since 1970 reach it in about 3,100 years;
+/// milliseconds passed it in 1973, so a list signed with milliseconds by mistake is refused
+/// rather than freezing every install that took it.
+pub const MAX_SEQUENCE: u64 = 100_000_000_000;
+
+/// Accepted sequences are kept per epoch (`.sequence-<epoch>` in the tools folder). A release that
+/// raises it starts counting anew, the way out if a list ever carried a sequence far too high.
+pub const SEQUENCE_EPOCH: u32 = 1;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct List {
@@ -52,6 +60,9 @@ pub enum ListError {
     WrongApp(String),
     WrongKind(String),
     Tool { tool: String, problem: String },
+    /// A download from somewhere the tool's files don't come from.
+    Url { tool: String, url: String, allowed: &'static str },
+    Sequence(u64),
 }
 
 impl fmt::Display for ListError {
@@ -63,6 +74,8 @@ impl fmt::Display for ListError {
             ListError::WrongApp(app) => write!(f, "it's for {app:?}, not ghost-tv"),
             ListError::WrongKind(kind) => write!(f, "it's a {kind:?} file, not a tools list"),
             ListError::Tool { tool, problem } => write!(f, "{tool}: {problem}"),
+            ListError::Url { tool, url, allowed } => write!(f, "{tool} would be downloaded from {url}, and its files only come from {allowed}"),
+            ListError::Sequence(n) => write!(f, "its sequence {n} is past {MAX_SEQUENCE}, so it was signed with a wrong one (milliseconds?)"),
         }
     }
 }
@@ -95,14 +108,26 @@ struct RawArtifact {
     exe: String,
 }
 
-/// HTTPS to a host in [`HOSTS`], or loopback when the transport allows it.
-pub fn allowed_url(url: &str, transport: Transport) -> bool {
+/// Where `tool`'s files come from: yt-dlp's own releases, or the `tools` release we repack
+/// Streamlink's builds into (both its Linux and Windows builds are changed, so both are ours).
+pub fn allowed_prefix(tool: Tool) -> &'static str {
+    match tool {
+        Tool::YtDlp => YTDLP_RELEASES,
+        Tool::Streamlink | Tool::Qjs => crate::tools::TOOLS_RELEASE,
+    }
+}
+
+/// `url` is a file under `tool`'s prefix (or loopback when the transport allows it): plain path
+/// segments only, so nothing (`..`, `%2e`, a query) can lead a client elsewhere.
+pub fn allowed_url(tool: Tool, url: &str, transport: Transport) -> bool {
     if transport == Transport::AllowLoopback && loopback(url) {
         return true;
     }
-    let Some(rest) = url.strip_prefix("https://") else { return false };
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
-    HOSTS.contains(&authority) && rest.len() > authority.len()
+    let Some(rest) = url.strip_prefix(allowed_prefix(tool)) else { return false };
+    let segments: Vec<&str> = rest.split('/').collect();
+    let depth = if tool == Tool::YtDlp { 2 } else { 1 };
+    segments.len() == depth
+        && segments.iter().all(|s| !s.is_empty() && *s != "." && *s != ".." && s.len() <= 255 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"._+-".contains(&b)))
 }
 
 fn tool_named(name: &str) -> Option<Tool> {
@@ -123,6 +148,9 @@ pub fn parse(bytes: &[u8], transport: Transport) -> Result<List, ListError> {
     if raw.kind != "tools" {
         return Err(ListError::WrongKind(raw.kind));
     }
+    if raw.sequence > MAX_SEQUENCE {
+        return Err(ListError::Sequence(raw.sequence));
+    }
     let mut tools = Vec::new();
     for (name, entry) in raw.tools {
         let Some(tool) = tool_named(&name) else { continue };
@@ -131,8 +159,8 @@ pub fn parse(bytes: &[u8], transport: Transport) -> Result<List, ListError> {
         let mut targets = BTreeMap::new();
         for (target, a) in entry.targets {
             let problem = |p: &str| problem(format!("target {target}: {p}"));
-            if !allowed_url(&a.url, transport) {
-                return Err(problem(&format!("{} isn't an HTTPS address on {}", a.url, HOSTS.join(", "))));
+            if !allowed_url(tool, &a.url, transport) {
+                return Err(ListError::Url { tool: name.clone(), url: a.url, allowed: allowed_prefix(tool) });
             }
             if a.size == 0 || a.size > MAX_TOOL_BYTES {
                 return Err(problem("size must be between 1 byte and 512 MiB"));
@@ -255,8 +283,39 @@ pub(crate) mod tests {
         let mut v = json(1, "2026.12.01");
         v["tools"]["yt-dlp"]["targets"]["linux-x86_64"]["url"] = "http://127.0.0.1:8080/a.zip".into();
         assert!(parse(&serde_json::to_vec(&v).unwrap(), Transport::AllowLoopback).is_ok());
-        assert!(allowed_url("https://github.com/yt-dlp/yt-dlp/releases/download/x/y", Transport::HttpsOnly));
-        assert!(!allowed_url("https://github.com", Transport::HttpsOnly), "a host alone isn't a file");
-        assert!(!allowed_url("https://github.com:444/x", Transport::HttpsOnly));
+    }
+
+    #[test]
+    fn each_tool_downloads_only_from_its_own_releases() {
+        let ok = |tool, url: &str| allowed_url(tool, url, Transport::HttpsOnly);
+        assert!(ok(Tool::YtDlp, "https://github.com/yt-dlp/yt-dlp/releases/download/2026.11.23/yt-dlp_linux.zip"));
+        assert!(ok(Tool::Streamlink, "https://github.com/quiet-ghost/ghost-tv/releases/download/tools/streamlink-8.6.3-1-linux-x86_64.zip"));
+        assert!(crate::tools::LIST_URL.starts_with(crate::tools::TOOLS_RELEASE), "one source for the list's release");
+        for (tool, url) in [
+            (Tool::YtDlp, "https://github.com/quiet-ghost/ghost-tv/releases/download/tools/yt-dlp_linux.zip"),
+            (Tool::Streamlink, "https://github.com/yt-dlp/yt-dlp/releases/download/x/streamlink.zip"),
+            (Tool::Streamlink, "https://github.com/streamlink/streamlink-appimage/releases/download/8.6.3-1/s.AppImage"),
+            (Tool::YtDlp, "https://github.com/attacker/yt-dlp/releases/download/x/y.zip"),
+            (Tool::YtDlp, "https://github.com/yt-dlp/yt-dlp/releases/download/x/../../../../attacker/r/releases/download/t/y.zip"),
+            (Tool::YtDlp, "https://github.com/yt-dlp/yt-dlp/releases/download/x/%2e%2e/y.zip"),
+            (Tool::YtDlp, "https://github.com/yt-dlp/yt-dlp/releases/download/x/y.zip?redirect=1"),
+            (Tool::YtDlp, "https://github.com/yt-dlp/yt-dlp/releases/download/y.zip"),
+            (Tool::Streamlink, "https://github.com/quiet-ghost/ghost-tv/releases/download/tools/a/b.zip"),
+            (Tool::Streamlink, "https://github.com/quiet-ghost/ghost-tv/releases/download/tools/"),
+            (Tool::Streamlink, "https://github.com/quiet-ghost/ghost-tv/releases/download/tools/..zip/.."),
+            (Tool::YtDlp, "https://github.com/yt-dlp/yt-dlp/releases/download/x/y.zip#f"),
+        ] {
+            assert!(!ok(tool, url), "{url}");
+        }
+        let mut v = json(1, "2026.12.01");
+        v["tools"]["yt-dlp"]["targets"]["linux-x86_64"]["url"] = "https://github.com/attacker/x/releases/download/t/y.zip".into();
+        assert!(matches!(parse_json(&v), Err(ListError::Url { .. })), "its own error");
+    }
+
+    #[test]
+    fn a_sequence_signed_in_milliseconds_is_refused() {
+        assert!(parse_json(&json(1_796_472_000, "2026.12.01")).is_ok(), "seconds");
+        assert_eq!(parse_json(&json(1_796_472_000_000, "2026.12.01")), Err(ListError::Sequence(1_796_472_000_000)));
+        assert!(parse_json(&json(MAX_SEQUENCE, "2026.12.01")).is_ok());
     }
 }

@@ -1,6 +1,6 @@
 //! The managed tools folder from the updater's side: one updater at a time (a lock file, so a
 //! development build beside the installed app can't interleave with it), downloads and unpacks
-//! in `.tmp/`, a version renamed into place whole with its marker already inside, the pointer
+//! in `.tmp/`, a version checked and then renamed into place whole with its marker already inside, the pointer
 //! switched by an atomic rename, and old versions removed only when no ghost-tv holds them.
 //! A crash at any step leaves the previous version in use; the next run clears `.tmp/`.
 
@@ -17,7 +17,10 @@ use crate::tools::list::Artifact;
 use crate::tools::unpack::{self, LIMITS};
 
 const UPDATE_LOCK: &str = ".update.lock";
-const SEQUENCE: &str = ".list";
+/// The highest list sequence accepted, per [`crate::tools::list::SEQUENCE_EPOCH`].
+fn sequence_file() -> String {
+    format!(".sequence-{}", crate::tools::list::SEQUENCE_EPOCH)
+}
 const TMP: &str = ".tmp";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -33,6 +36,13 @@ pub struct Wanted<'a> {
     pub artifact: &'a Artifact,
     /// The list's.
     pub sequence: u64,
+}
+
+/// A version in place: its program, and whether this install just ran its start-up check.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Installed {
+    pub exe: PathBuf,
+    pub checked: bool,
 }
 
 /// Held while this process updates the folder.
@@ -64,11 +74,11 @@ impl ToolsFolder {
 
     /// The highest list sequence accepted here, by any ghost-tv.
     pub fn sequence(&self) -> u64 {
-        std::fs::read_to_string(self.root.join(SEQUENCE)).ok().and_then(|t| t.trim().strip_prefix("sequence ").and_then(|n| n.parse().ok())).unwrap_or(0)
+        std::fs::read_to_string(self.root.join(sequence_file())).ok().and_then(|t| t.trim().strip_prefix("sequence ").and_then(|n| n.parse().ok())).unwrap_or(0)
     }
 
     pub fn save_sequence(&self, _lock: &UpdateLock, sequence: u64) -> Result<(), UpdateError> {
-        let path = self.root.join(SEQUENCE);
+        let path = self.root.join(sequence_file());
         let n = sequence.max(self.sequence());
         managed::write_atomic(&path, &format!("sequence {n}\n")).map_err(|e| UpdateError::io("write", &path, &e))
     }
@@ -100,15 +110,15 @@ impl ToolsFolder {
 
     /// Puts `version` in place unless it already is, verified, from the same archive. `fetch`
     /// must leave the archive at the path it's given, its size and SHA-256 checked; `check` is
-    /// the start-up check, run before the version can be used.
-    pub fn install(&self, lock: &UpdateLock, wanted: &Wanted, fetch: &mut dyn FnMut(&Artifact, &Path) -> Result<(), UpdateError>, check: &dyn Fn(&Path) -> Result<(), String>) -> Result<(), ToolError> {
+    /// the start-up check, run after the last write into the folder and before it can be used.
+    pub fn install(&self, lock: &UpdateLock, wanted: &Wanted, fetch: &mut dyn FnMut(&Artifact, &Path) -> Result<(), UpdateError>, check: &dyn Fn(&Path) -> Result<(), String>) -> Result<Installed, ToolError> {
         let Wanted { tool, version, artifact, sequence } = *wanted;
         let dir = managed::version_dir(&self.root, tool, version);
-        if let Ok(text) = std::fs::read_to_string(dir.join(managed::MARKER))
-            && Marker::decode(&text).is_some_and(|m| m.sha256 == artifact.sha256 && m.exe == artifact.exe)
-            && managed::verified(&self.root, tool, version).is_ok()
+        if let Ok((marker, exe)) = managed::verified(&self.root, tool, version)
+            && marker.sha256 == artifact.sha256
+            && marker.exe == artifact.exe
         {
-            return Ok(());
+            return Ok(Installed { exe, checked: false });
         }
         if dir.exists() {
             self.remove_version(lock, tool, version).map_err(|_| ToolError::InUse)?;
@@ -125,12 +135,13 @@ impl ToolsFolder {
             }
             unpack::unpack(&archive, &staged, &artifact.exe, LIMITS)?;
             std::fs::remove_file(&archive).ok();
-            check(&staged.join(&artifact.exe)).map_err(ToolError::SelfCheck)?;
             let marker = Marker { tool: tool.name().into(), version: version.clone(), exe: artifact.exe.clone(), sha256: artifact.sha256.clone(), sequence };
-            write_private(&staged.join(managed::LOCK), "")?;
-            write_private(&staged.join(managed::MARKER), &marker.encode())?;
+            write_new_private(&staged.join(managed::LOCK), "")?;
+            write_new_private(&staged.join(managed::MARKER), &marker.encode())?;
+            check(&staged.join(&artifact.exe)).map_err(ToolError::SelfCheck)?;
             make_private_dirs(&managed::tool_dir(&self.root, tool))?;
-            std::fs::rename(&staged, &dir).map_err(|e| ToolError::Update(UpdateError::io("move into place", &dir, &e)))
+            std::fs::rename(&staged, &dir).map_err(|e| ToolError::Update(UpdateError::io("move into place", &dir, &e)))?;
+            Ok(Installed { exe: dir.join(&artifact.exe), checked: true })
         })();
         if result.is_err() {
             std::fs::remove_file(&archive).ok();
@@ -180,9 +191,11 @@ fn make_private_dirs(path: &Path) -> Result<(), UpdateError> {
     builder.create(path).map_err(|e| UpdateError::io("create", path, &e))
 }
 
-fn write_private(path: &Path, text: &str) -> Result<(), UpdateError> {
+/// Never through a link or over a file the archive left (it refuses those names; this holds
+/// anyway).
+fn write_new_private(path: &Path, text: &str) -> Result<(), UpdateError> {
     let mut options = std::fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
+    options.write(true).create_new(true);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
     let mut file = options.open(path).map_err(|e| UpdateError::io("write", path, &e))?;

@@ -113,7 +113,7 @@ impl YouTube {
         self.worker = Worker::spawn(waker.clone(), self.reports);
         let runtime = crate::js_runtime::JsRuntime::find();
         (self.reports.breadcrumb)("resolve", &runtime.describe());
-        self.resolver = Some(Resolver::new(crate::resolve::ytdlp(), crate::resolve::ytdlp_args(&runtime), waker, self.reports));
+        self.resolver = Some(Resolver::new(crate::resolve::Lookup::SYSTEM, crate::resolve::ytdlp_args(&runtime), waker, self.reports));
         self.worker.as_ref().map(|_| ()).map_err(Clone::clone)
     }
 

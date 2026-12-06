@@ -1,10 +1,11 @@
 //! Keeps yt-dlp and Streamlink current between app releases. CI checks each upstream release
-//! (signatures, digests, a smoke test) and publishes `tools.json`, signed with the same release
-//! key as the update feed; the app verifies it with [`crate::Keys`], refuses a list older than
-//! one it already took, downloads each newer tool over HTTPS from the hosts in [`list::HOSTS`],
-//! checks its size and SHA-256, unpacks it defensively, runs `--version`, and only then points
-//! the tool at it. `ghost_sys::tools` picks the version per run, so a play never switches
-//! mid-way. Format and policy: docs/releasing.md, "The tools list".
+//! (signatures, digests, a smoke test) and publishes `tools.json`, signed with the tools list's
+//! own key; the app verifies it with [`ToolsKeys`] (never the update feed's keys), refuses a list
+//! older than one it already took, downloads each newer tool over HTTPS from its fixed prefix
+//! ([`list::allowed_prefix`]), checks its size and SHA-256, unpacks it defensively, runs
+//! `--version`, and only then points the tool at it. `ghost_sys::tools` picks the version when a
+//! play starts, so a play never switches mid-way. Format and policy: docs/releasing.md, "The tools
+//! list".
 
 pub mod folder;
 pub mod list;
@@ -22,19 +23,29 @@ use ghost_sys::tools::Tool;
 use crate::error::{Fetch, UpdateError};
 use crate::feed::{Target, Transport};
 use crate::http::Client;
-use crate::keys::{KeyError, Keys, SignatureError};
+use crate::keys::{KeyError, SignatureError, ToolsKeys};
 
 pub use folder::ToolsFolder;
 pub use list::{Artifact, Entry, List, ListError};
 pub use plan::Plan;
 
-/// A fixed prerelease on the app's repository that the tools workflow updates in place, so the
-/// address never changes (and `releases/latest`, the app feed's, never points at it).
-pub const LIST_URL: &str = "https://github.com/quiet-ghost/ghost-tv/releases/download/tools/tools.json";
-/// Debug builds only: a test list (loopback allowed), which also turns the tools updater on.
-pub const LIST_OVERRIDE_VAR: &str = "GHOST_TV_TOOLS_LIST";
-/// Debug builds only, with [`LIST_OVERRIDE_VAR`]: the public key the test list is signed with.
-pub const PUBKEY_OVERRIDE_VAR: &str = "GHOST_TV_TOOLS_PUBKEY";
+macro_rules! tools_release {
+    () => {
+        "https://github.com/quiet-ghost/ghost-tv/releases/download/tools/"
+    };
+}
+
+/// A fixed prerelease on the app's repository that the tools workflow updates, so the address
+/// never changes (and `releases/latest`, the app feed's, never points at it). The list and the
+/// archives we repack live there.
+pub const TOOLS_RELEASE: &str = tools_release!();
+pub const LIST_URL: &str = concat!(tools_release!(), "tools.json");
+/// Debug builds only: a test list (loopback allowed), which also turns the tools updater on and
+/// keeps its tools in `tools-test` (`ghost_sys::tools::managed_root`).
+pub const LIST_OVERRIDE_VAR: &str = ghost_sys::tools::TEST_LIST_VAR;
+/// Debug builds only, with [`LIST_OVERRIDE_VAR`]: the public key the test list is signed with. A
+/// run-time variable, unlike the build-time `GHOST_TV_TOOLS_PUBKEY`, which release builds bake in.
+pub const TEST_PUBKEY_VAR: &str = "GHOST_TV_TOOLS_TEST_PUBKEY";
 
 /// The tools the list may update; QuickJS-NG and libmpv change only with app releases.
 pub const TOOLS: [Tool; 2] = [Tool::YtDlp, Tool::Streamlink];
@@ -116,17 +127,51 @@ pub struct Context<'a> {
     pub target: &'a str,
     pub shipped: &'a dyn Fn(Tool) -> Option<ToolVersion>,
     pub check: &'a dyn Fn(&Path) -> Result<(), String>,
+    /// A version's program is in place and passed its check (so plays can use it at once).
+    pub passed: &'a dyn Fn(&Path),
 }
 
 impl Context<'_> {
-    /// This process's platform, the shipped versions from the pins, the real start-up check.
+    /// This process's platform, the shipped versions found on disk, the real start-up check
+    /// (tried twice), and this process's check results.
     pub fn live(target: &str) -> Context<'_> {
-        Context { target, shipped: &managed::bundled, check: &|exe| managed::self_check(exe, managed::SELF_CHECK_TIMEOUT) }
+        Context { target, shipped: &Tool::shipped_version, check: &managed::self_check_twice, passed: &managed::passed }
+    }
+}
+
+/// Downloads that failed in this run, so a broken list entry costs one download, not one per
+/// check. Forgotten when the list's sequence changes: a new list gets a new try.
+#[derive(Debug, Default)]
+pub struct Attempts {
+    sequence: Option<u64>,
+    failed: Vec<((Tool, String, String), ToolError)>,
+}
+
+impl Attempts {
+    fn for_list(&mut self, sequence: u64) {
+        if self.sequence != Some(sequence) {
+            self.sequence = Some(sequence);
+            self.failed.clear();
+        }
+    }
+
+    fn failed(&self, key: &(Tool, String, String)) -> Option<&ToolError> {
+        self.failed.iter().find(|(k, _)| k == key).map(|(_, e)| e)
     }
 }
 
 /// Fetches and verifies the list, then [`apply`]s it.
-pub fn check(client: &Client, keys: &Keys, url: &str, transport: Transport, folder: &ToolsFolder, cx: &Context, progress: &mut dyn FnMut(Tool, u64, u64)) -> Result<Vec<Outcome>, ToolsError> {
+#[allow(clippy::too_many_arguments)]
+pub fn check(
+    client: &Client,
+    keys: &ToolsKeys,
+    url: &str,
+    transport: Transport,
+    folder: &ToolsFolder,
+    cx: &Context,
+    attempts: &mut Attempts,
+    progress: &mut dyn FnMut(Tool, u64, u64),
+) -> Result<Vec<Outcome>, ToolsError> {
     let signed = client.fetch_signed(url, Fetch::ToolsList, Fetch::ToolsListSignature).map_err(ToolsError::Fetch)?;
     keys.verify(&signed.feed, &signed.signature).map_err(ToolsError::Signature)?;
     let list = list::parse(&signed.feed, transport).map_err(ToolsError::List)?;
@@ -134,42 +179,58 @@ pub fn check(client: &Client, keys: &Keys, url: &str, transport: Transport, fold
         let target = Target { url: artifact.url.clone(), size: artifact.size, sha256: artifact.sha256.clone(), rollout_percent: 100, required: false };
         client.download_as(Fetch::Tool, &target, dest, &mut |done, total| progress(tool, done, total))
     };
-    apply(folder, &list, cx, &mut fetch)
+    apply(folder, &list, cx, attempts, &mut fetch)
 }
 
 /// Brings each tool in a verified list to the version it names, as [`plan::plan`] allows.
-pub fn apply(folder: &ToolsFolder, list: &List, cx: &Context, fetch: &mut dyn FnMut(Tool, &Artifact, &Path) -> Result<(), UpdateError>) -> Result<Vec<Outcome>, ToolsError> {
+pub fn apply(folder: &ToolsFolder, list: &List, cx: &Context, attempts: &mut Attempts, fetch: &mut dyn FnMut(Tool, &Artifact, &Path) -> Result<(), UpdateError>) -> Result<Vec<Outcome>, ToolsError> {
     let lock = folder.lock().map_err(ToolsError::Folder)?.ok_or(ToolsError::Busy)?;
     let seen = folder.sequence();
     if list.sequence < seen {
         return Err(ToolsError::Replayed { got: list.sequence, seen });
     }
+    attempts.for_list(list.sequence);
     folder.clear_tmp(&lock);
     let mut outcomes = Vec::new();
     for entry in &list.tools {
         let tool = entry.tool;
         let pointer = folder.pointer(tool);
-        let in_use = || Ok(Change::Nothing { in_use: pointer.current.clone().filter(|c| pointer.pinned || (cx.shipped)(tool).is_none_or(|s| *c > s)) });
+        let shipped = (cx.shipped)(tool);
+        let in_use = || Ok(Change::Nothing { in_use: managed::in_use(folder.root(), tool, shipped.as_ref()) });
         let result = match entry.targets.get(cx.target) {
             None => in_use(),
             Some(artifact) => {
-                let failed = managed::read_failed(folder.root(), tool);
-                match plan::plan(&entry.version, entry.rollback, (cx.shipped)(tool).as_ref(), &pointer, &failed) {
+                let failed = managed::has_failed(folder.root(), tool, &entry.version, &artifact.sha256);
+                match plan::plan(&entry.version, entry.rollback, shipped.as_ref(), &pointer, failed) {
                     Plan::Keep => in_use(),
                     Plan::UseShipped => folder.set_pointer(&lock, tool, &managed::Pointer::default()).map(|()| Change::Shipped).map_err(|e| (entry.version.clone(), e.into())),
                     Plan::Install { version, pinned } => {
-                        let mut fetch_one = |a: &Artifact, dest: &Path| fetch(tool, a, dest);
-                        let wanted = folder::Wanted { tool, version: &version, artifact, sequence: list.sequence };
-                        let installed = folder.install(&lock, &wanted, &mut fetch_one, cx.check);
-                        if let Err(ToolError::SelfCheck(_)) = &installed
-                            && let Err(e) = managed::add_failed(folder.root(), tool, &version)
-                        {
-                            eprintln!("ghost-tv: couldn't note that {} {version} failed ({e}).", tool.name());
+                        let key = (tool, version.as_str().to_owned(), artifact.sha256.clone());
+                        if let Some(error) = attempts.failed(&key) {
+                            Err((version, error.clone()))
+                        } else {
+                            let mut fetch_one = |a: &Artifact, dest: &Path| fetch(tool, a, dest);
+                            let wanted = folder::Wanted { tool, version: &version, artifact, sequence: list.sequence };
+                            let installed = folder.install(&lock, &wanted, &mut fetch_one, cx.check);
+                            if let Err(ToolError::SelfCheck(_)) = &installed
+                                && let Err(e) = managed::add_failed(folder.root(), tool, &version, &artifact.sha256)
+                            {
+                                eprintln!("ghost-tv: couldn't note that {} {version} failed ({e}).", tool.name());
+                            }
+                            let result = installed
+                                .and_then(|installed| {
+                                    folder.set_pointer(&lock, tool, &plan::moved_to(&pointer, &version, pinned)).map_err(ToolError::from)?;
+                                    if installed.checked {
+                                        (cx.passed)(&installed.exe);
+                                    }
+                                    Ok(())
+                                })
+                                .map(|()| if pinned { Change::RolledBack { version: version.clone() } } else { Change::Updated { version: version.clone() } });
+                            if let Err(e) = &result {
+                                attempts.failed.push((key, e.clone()));
+                            }
+                            result.map_err(|e| (version, e))
                         }
-                        installed
-                            .and_then(|()| folder.set_pointer(&lock, tool, &plan::moved_to(&pointer, &version, pinned)).map_err(ToolError::from))
-                            .map(|()| if pinned { Change::RolledBack { version: version.clone() } } else { Change::Updated { version: version.clone() } })
-                            .map_err(|e| (version, e))
                     }
                 }
             }

@@ -4,8 +4,9 @@
 # Usage (in the container): scripts/appimage/build-app.sh <runtime-dir> <out-dir>
 # Writes ghost-tv (stripped), ghost-tv.debug and fallback/va, and with SENTRY_CLI (a sentry-cli
 # binary) ghost-tv.src.zip, the sources ghost-tv.debug names. Builds in GHOST_TV_SENTRY_DSN_APP,
-# GHOST_TV_SENTRY_DSN_WORKER, GHOST_TV_UPDATE_PUBKEY, GHOST_TV_UPDATE_PUBKEY_SPARE and
-# GHOST_TV_CHANNEL when set. HOST_UID/HOST_GID own the outputs (the container runs as root).
+# GHOST_TV_SENTRY_DSN_WORKER, GHOST_TV_UPDATE_PUBKEY, GHOST_TV_UPDATE_PUBKEY_SPARE,
+# GHOST_TV_TOOLS_PUBKEY, GHOST_TV_TOOLS_PUBKEY_SPARE and GHOST_TV_CHANNEL when set. HOST_UID/HOST_GID
+# own the outputs (the container runs as root).
 set -euo pipefail
 
 runtime=$(realpath "${1:?usage: build-app.sh <runtime-dir> <out-dir>}")
