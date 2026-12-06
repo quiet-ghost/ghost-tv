@@ -33,7 +33,8 @@ covers and, where a licence asks for it, its copyright notice and full licence t
   `crates/ghost-update/LICENSE.opencode-rune`).
 - `apps/setup/src/win/`: the Windows setup's uninstall entry, Start menu shortcut and running-copy
   check, adapted from opencode-rune's `crates/win-install` (`win/registry.rs`, `win/shortcut.rs`,
-  `win/process.rs`, `win/folders.rs`; licence: `apps/setup/LICENSE.opencode-rune`).
+  `win/process.rs`, `win/folders.rs`, and the setup's dialogs from `apps/installer`; licence:
+  `apps/setup/LICENSE.opencode-rune`).
 - `apps/desktop/src/ui/about.rs`, `apps/desktop/src/ui/notices.rs` and
   `crates/ghost-ui/src/notices.rs`: Settings › About and its notices dialog, modelled on
   opencode-rune's `features/settings/src/pages/about.rs` and `about/notices.rs`, whose notices
@@ -204,7 +205,8 @@ they are under `licenses\` beside `ghost-tv.exe`, and the tools' inside their ow
 - **Microsoft Visual C++ runtime** (Windows only): `vcruntime140.dll` beside `ghost-tv.exe`,
   which the app's Rust build needs. They are Microsoft's redistributable
   files, shipped as Visual Studio's licence terms allow for its distributable code; the same
-  files the Visual C++ Redistributable installs.
+  files the Visual C++ Redistributable installs. The Windows install's own notices name the
+  redistributable version they came from.
 
 ---
 
