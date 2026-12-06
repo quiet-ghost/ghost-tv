@@ -6,6 +6,9 @@
 //! comes back through `poll`.
 
 #![forbid(unsafe_code)]
+// A release build opens no console window beside its own on Windows; a debug build keeps one for
+// its logs.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod app;
 mod connect;

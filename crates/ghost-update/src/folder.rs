@@ -7,7 +7,7 @@
 //! Adapted from opencode-rune's `features/updater` (MIT, see `LICENSE.opencode-rune`).
 
 use std::ffi::OsString;
-use std::io::Read as _;
+use std::io::{Read, Seek};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
@@ -265,9 +265,14 @@ fn remove_dir(path: &Path) -> Result<(), UpdateError> {
 
 /// Refuses entries outside `into`, links, and more than [`MAX_UNPACKED_BYTES`] in all.
 pub fn extract(archive: &Path, into: &Path) -> Result<(), UpdateError> {
-    let bad = |detail: String| UpdateError::Archive { detail };
     let file = std::fs::File::open(archive).map_err(|e| UpdateError::io("open", archive, &e))?;
-    let mut zip = zip::ZipArchive::new(file).map_err(|e| bad(e.to_string()))?;
+    extract_from(file, into)
+}
+
+/// [`extract`] from any zip reader: the Windows setup unpacks the same archive from inside itself.
+pub fn extract_from(reader: impl Read + Seek, into: &Path) -> Result<(), UpdateError> {
+    let bad = |detail: String| UpdateError::Archive { detail };
+    let mut zip = zip::ZipArchive::new(reader).map_err(|e| bad(e.to_string()))?;
     std::fs::create_dir_all(into).map_err(|e| UpdateError::io("create", into, &e))?;
     let mut total: u64 = 0;
     for i in 0..zip.len() {

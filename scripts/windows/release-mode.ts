@@ -1,0 +1,147 @@
+/**
+ * Checks that an installed Windows release build behaves as a shipped app, as far as a CI runner
+ * shows (docs/releasing.md, "Release mode"; scripts/appimage/release-mode.sh is the Linux one):
+ * --version answers first and writes nothing, the debug-only variables and the headless tooling do
+ * nothing, the streamer tools aren't in the binary, and a start writes only the app's folders and
+ * sends nothing to the loopback update feed and crash-report addresses. Every run gets an empty
+ * profile (USERPROFILE, APPDATA, LOCALAPPDATA, TEMP).
+ *
+ * Usage: node scripts/windows/release-mode.ts <installed ghost-tv.exe> [version] [channel]
+ *   version: expected in --version (any when empty); channel: the build's GHOST_TV_CHANNEL, empty
+ *   for a shipped build.
+ */
+import { spawn } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync } from "node:fs";
+import { createServer } from "node:http";
+import { tmpdir } from "node:os";
+import { dirname, join, relative, resolve } from "node:path";
+import { Schema } from "effect";
+import { fail, powershell, run, step } from "./run.ts";
+
+if (process.platform !== "win32") fail("release mode", "this checks the Windows build; on Linux use scripts/appimage/release-mode.sh");
+const [exeArg, expected = "", channel = ""] = process.argv.slice(2);
+if (exeArg === undefined) fail("release mode", "usage: node scripts/windows/release-mode.ts <ghost-tv.exe> [version] [channel]");
+const exe = resolve(exeArg);
+const installDir = dirname(exe);
+const work = mkdtempSync(join(tmpdir(), "ghost-tv-release-mode-"));
+
+// A loopback listener: the update feed and the Sentry DSNs point at it, so anything sent shows.
+const requests: string[] = [];
+const server = createServer((req, res) => {
+  requests.push(`${req.method ?? "?"} ${req.url ?? ""}`);
+  res.writeHead(404).end();
+});
+await new Promise<void>((done) => server.listen(0, "127.0.0.1", done));
+const { port } = Schema.decodeUnknownSync(Schema.Struct({ port: Schema.Number }))(server.address());
+
+const DEV_VARS = {
+  GHOST_TV_SMOKE: "lofi", GHOST_TV_SMOKE_SECS: "1", GHOST_TV_SMOKE_ACCOUNTS: "1", GHOST_TV_SMOKE_TWITCH_SIGN_IN: "1",
+  GHOST_TV_KEYRING: "memory", GHOST_TV_UPDATE_FEED: `http://127.0.0.1:${port}/stable.json`,
+  GHOST_TV_SCENE_IMAGES: join(work, "images"), GHOST_TV_SCENE_DEMO: "live=30",
+  GHOST_TV_THEME: "nord", GHOST_TV_APPEARANCE: "light", GHOST_TV_ACCENT: "red",
+  SENTRY_DSN_APP: `http://public@127.0.0.1:${port}/1`, SENTRY_DSN_WORKER: `http://public@127.0.0.1:${port}/2`,
+} satisfies NodeJS.ProcessEnv;
+const PROFILE_VARS = ["USERPROFILE", "APPDATA", "LOCALAPPDATA", "TEMP", "TMP", "HOMEDRIVE", "HOMEPATH", "HOME"];
+
+interface Box {
+  readonly dir: string;
+  readonly env: NodeJS.ProcessEnv;
+}
+
+/** An empty profile, and the environment that points the app at it. */
+function newBox(): Box {
+  const dir = mkdtempSync(join(work, "box-"));
+  for (const sub of ["profile", "Roaming", "Local", "Temp", "cwd"]) mkdirSync(join(dir, sub));
+  const env: NodeJS.ProcessEnv = {};
+  for (const [name, value] of Object.entries(process.env)) {
+    if (PROFILE_VARS.includes(name.toUpperCase()) || /^(GHOST_TV_|SENTRY_|XDG_)/i.test(name)) continue;
+    env[name] = value;
+  }
+  Object.assign(env, DEV_VARS, {
+    USERPROFILE: join(dir, "profile"), APPDATA: join(dir, "Roaming"), LOCALAPPDATA: join(dir, "Local"), TEMP: join(dir, "Temp"), TMP: join(dir, "Temp"),
+  });
+  return { dir, env };
+}
+
+/** Every file and folder under `dir`. */
+function walk(dir: string): string[] {
+  return readdirSync(dir, { withFileTypes: true }).flatMap((e) => (e.isDirectory() ? [...walk(join(dir, e.name)), join(dir, e.name)] : [join(dir, e.name)]));
+}
+
+/** What a run wrote in its box, relative, with `/`. */
+function written(box: Box): string[] {
+  const base = ["profile", "Roaming", "Local", "Temp", "cwd"].map((s) => join(box.dir, s));
+  return walk(box.dir).filter((p) => !base.includes(p)).map((p) => relative(box.dir, p).replaceAll("\\", "/")).toSorted();
+}
+
+/** Only the app's own folders (and the temp folder) may be written. */
+const outside = (paths: string[]): string[] => paths.filter((p) => !/^(Roaming\/ghost-tv|Local\/ghost-tv|Temp)(\/|$)/.test(p));
+
+// Files the app writes where Windows says the profile is, not where the environment says: a
+// ghost-tv folder there would mean it ignored the variables.
+const realData = [process.env["APPDATA"], process.env["LOCALAPPDATA"]].filter((d): d is string => d !== undefined).map((d) => join(d, "ghost-tv"));
+const realBefore = realData.filter((d) => existsSync(d));
+
+step("--version answers first: the version, no development channel, nothing written");
+const want = `ghost-tv ${expected}${channel === "" ? "" : ` (${channel})`}`;
+for (const args of [["--version"], ["--version", "--snap", join(work, "version.png"), "--scene", "grid"]]) {
+  const box = newBox();
+  const r = run(exe, args, { env: box.env, cwd: join(box.dir, "cwd"), timeoutMs: 30_000 });
+  if (r.status !== 0) fail("--version", `ghost-tv ${args.join(" ")} exited ${r.status}: ${r.stderr}`);
+  if (expected !== "" ? r.stdout !== want : !r.stdout.startsWith("ghost-tv ")) fail("--version", `ghost-tv ${args.join(" ")} printed '${r.stdout}', expected '${want}'`);
+  if (channel === "" && r.stdout.includes("(")) fail("--version", `a shipped build printed a channel: '${r.stdout}'`);
+  if (written(box).length > 0) fail("--version", `ghost-tv ${args.join(" ")} wrote ${written(box).join(", ")}`);
+  if (existsSync(join(work, "version.png"))) fail("--version", "it drew a snapshot");
+  console.log(r.stdout);
+}
+
+step("the binary: no streamer tools, no source-tree paths");
+const binary = readFileSync(exe).toString("latin1");
+const both = (path: string): string[] => [path, path.replaceAll("/", "\\")];
+for (const path of [...both("modules/stream-legacy/"), ...both("sidecars/youtube-worker/dist")]) {
+  if (binary.includes(path)) fail("binary", `ghost-tv.exe contains '${path}'`);
+}
+if (!both("modules/youtube/src/").some((p) => binary.includes(p))) fail("binary", "ghost-tv.exe has no source paths at all, so the check above proves nothing");
+console.log("ok");
+
+step("the headless tooling and scenes are left out (--snap, --list-scenes)");
+for (const args of [["--snap", join(work, "grid.png"), "--scene", "grid", "--settle"], ["--list-scenes"]]) {
+  const box = newBox();
+  const r = run(exe, args, { env: box.env, cwd: join(box.dir, "cwd"), timeoutMs: 60_000 });
+  console.log(`ghost-tv ${args.join(" ")} -> exit ${r.status}${r.timedOut ? " (timed out)" : ""}\n  stdout: ${r.stdout}\n  stderr: ${r.stderr}`);
+  if (r.timedOut) fail("tooling", `ghost-tv ${args.join(" ")} didn't exit: a release build should refuse it`);
+  if (r.status === 0) fail("tooling", `ghost-tv ${args.join(" ")} succeeded`);
+  if (!/no agent tooling/.test(r.stderr)) fail("tooling", `ghost-tv ${args.join(" ")} failed for another reason (exit ${r.status})`);
+  if (/\bgrid\b/.test(r.stdout)) fail("tooling", "it listed scenes");
+  if (existsSync(join(work, "grid.png"))) fail("tooling", "it drew a snapshot");
+  if (outside(written(box)).length > 0) fail("tooling", `wrote outside the app's folders: ${outside(written(box)).join(", ")}`);
+}
+
+step("a start on the runner's desktop: no smoke run, nothing sent, only the app's folders written");
+const box = newBox();
+const app = spawn(exe, [], { env: box.env, cwd: join(box.dir, "cwd"), stdio: ["ignore", "pipe", "pipe"], windowsHide: false });
+let stderr = "";
+app.stderr.on("data", (chunk: Buffer) => (stderr += chunk.toString()));
+let exited: number | null | undefined;
+app.on("exit", (code) => (exited = code));
+// Past the updater's first check (10 s after start), which must ignore GHOST_TV_UPDATE_FEED.
+await new Promise((done) => setTimeout(done, 20_000));
+const processes = powershell(`Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -like '${installDir.replaceAll("'", "''")}\\*' } | ForEach-Object { "$($_.ProcessId) $($_.ExecutablePath)" }`);
+const running = exited === undefined;
+if (running) {
+  run("taskkill.exe", ["/PID", String(app.pid), "/T", "/F"]);
+  await new Promise((done) => app.once("exit", done));
+}
+console.log(`still running after 20 s: ${running}${running ? "" : ` (exited ${exited})`}\nprocesses from the install: ${processes === "" ? "none" : `\n  ${processes.replaceAll("\n", "\n  ")}`}`);
+console.log(stderr.replace(/^/gm, "  stderr: "));
+if (/^smoke:/m.test(stderr)) fail("start", "a GHOST_TV_SMOKE run started");
+await new Promise((done) => setTimeout(done, 1000));
+if (requests.length > 0) fail("start", `requests reached the loopback feed or DSNs: ${requests.join(", ")}`);
+if (outside(written(box)).length > 0) fail("start", `files written outside the app's folders: ${outside(written(box)).join(", ")}`);
+const realNew = realData.filter((d) => existsSync(d) && !realBefore.includes(d));
+if (realNew.length > 0) fail("start", `it wrote to the real profile, not the one the environment named: ${realNew.join(", ")}`);
+if (running && !/ghost-tv-youtube-worker\.exe/i.test(processes)) console.log("note: the worker wasn't running at 20 s (it starts on the first YouTube request)");
+console.log(`wrote: ${written(box).join(" ") || "nothing"}`);
+
+server.close();
+console.log("\nrelease-mode: all checks passed");

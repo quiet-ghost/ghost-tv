@@ -1,10 +1,14 @@
 /**
  * Writes the site's release.json from the update feed, so the download page and the updater offer
- * the same files.
+ * the same release. A platform whose people download something else than the updater does (on
+ * Windows the setup, not the update zip) names that file with --download.
  *
- * Usage: node scripts/release/site.ts <stable.json> <release.json>
+ * Usage: node scripts/release/site.ts <stable.json> <release.json> [--download windows-x86_64=<setup.exe>]
  */
-import { readFileSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { readFileSync, statSync, writeFileSync } from "node:fs";
+import { basename } from "node:path";
+import { parseArgs } from "node:util";
 import { Schema } from "effect";
 import { FEED } from "./protocol.ts";
 
@@ -22,8 +26,15 @@ const Feed = Schema.Struct({
   targets: Schema.Record(Schema.String, Schema.Struct({ url: Schema.String, size: Schema.Number, sha256: Schema.String })),
 });
 
-const [input, output] = process.argv.slice(2);
-if (input === undefined || output === undefined) fail("usage: node scripts/release/site.ts <stable.json> <release.json>");
+const { positionals, values } = parseArgs({ allowPositionals: true, options: { download: { type: "string", multiple: true } } });
+const [input, output] = positionals;
+if (input === undefined || output === undefined) fail("usage: node scripts/release/site.ts <stable.json> <release.json> [--download <target>=<file>]");
+/** The file people download for a target, when it isn't the updater's. */
+const instead = new Map((values.download ?? []).map((spec) => {
+  const [target = "", file = ""] = spec.split("=", 2);
+  if (target === "" || file === "") fail(`--download ${spec}: expected <target>=<file>`);
+  return [target, file] as const;
+}));
 
 const feed = (() => {
   try {
@@ -39,8 +50,25 @@ const PLATFORMS = new Map([
 ]);
 const downloads = Object.entries(feed.targets).map(([target, file]) => {
   const platform = PLATFORMS.get(target) ?? fail(`the feed has a target the site doesn't show: ${target}`);
-  return { platform, file: decodeURIComponent(file.url.slice(file.url.lastIndexOf("/") + 1)), url: file.url, sha256: file.sha256, bytes: file.size };
+  const other = instead.get(target);
+  if (other === undefined) {
+    return { platform, file: decodeURIComponent(file.url.slice(file.url.lastIndexOf("/") + 1)), url: file.url, sha256: file.sha256, bytes: file.size };
+  }
+  // Attached to the same release as the feed's file, so it's in the same folder.
+  const name = basename(other);
+  const bytes = (() => {
+    try {
+      return statSync(other).size;
+    } catch (error) {
+      return fail(`the ${target} download ${other} can't be read (${String(error)})`);
+    }
+  })();
+  const url = `${file.url.slice(0, file.url.lastIndexOf("/") + 1)}${encodeURIComponent(name)}`;
+  return { platform, file: name, url, sha256: createHash("sha256").update(readFileSync(other)).digest("hex"), bytes };
 });
+for (const target of instead.keys()) {
+  if (feed.targets[target] === undefined) fail(`--download names ${target}, which the feed doesn't offer`);
+}
 
 const release = { version: feed.version, notes: feed.notes_url, downloads };
 writeFileSync(output, `${JSON.stringify(release, null, 2)}\n`);

@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
     "apps/desktop",
+    "apps/setup",
     "crates/browser-signin",
     "crates/ghost-images",
     "crates/ghost-kernel",

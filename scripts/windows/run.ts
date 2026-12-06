@@ -1,0 +1,49 @@
+/** Running programs from the Windows checks, with what they printed. */
+import { spawnSync } from "node:child_process";
+import { appendFileSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+export interface Ran {
+  readonly status: number | null;
+  readonly stdout: string;
+  readonly stderr: string;
+  readonly timedOut: boolean;
+}
+
+export function run(command: string, args: readonly string[], options: { env?: NodeJS.ProcessEnv; cwd?: string; timeoutMs?: number } = {}): Ran {
+  const r = spawnSync(command, args, { encoding: "utf8", env: options.env ?? process.env, cwd: options.cwd, timeout: options.timeoutMs ?? 120_000, windowsHide: true });
+  const timedOut = r.error !== undefined && "code" in r.error && r.error.code === "ETIMEDOUT";
+  if (r.error !== undefined && !timedOut) return { status: null, stdout: "", stderr: `couldn't start ${command}: ${r.error.message}`, timedOut };
+  return { status: r.status, stdout: r.stdout.trim(), stderr: r.stderr.trim(), timedOut };
+}
+
+/** A PowerShell script's output (Windows PowerShell, on every Windows), run from a file so it may
+ * span lines. */
+export function powershell(script: string): string {
+  const dir = mkdtempSync(join(tmpdir(), "ghost-tv-ps-"));
+  const file = join(dir, "check.ps1");
+  writeFileSync(file, script);
+  try {
+    const r = run("powershell.exe", ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", file]);
+    if (r.status !== 0) throw new Error(`PowerShell failed (${r.status}): ${r.stderr || r.stdout}`);
+    return r.stdout;
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+export function fail(check: string, message: string): never {
+  console.error(`::error::${check}: ${message}`);
+  process.exit(1);
+}
+
+export function step(what: string): void {
+  console.log(`\n== ${what}`);
+}
+
+/** A line in the job's summary, when there is one. */
+export function summary(line: string): void {
+  const file = process.env["GITHUB_STEP_SUMMARY"];
+  if (file !== undefined && file !== "") appendFileSync(file, `${line}\n`);
+}

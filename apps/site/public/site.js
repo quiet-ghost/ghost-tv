@@ -64,11 +64,14 @@ function visitorPlatform() {
 
 const PLATFORM_NAME = { linux: "Linux", windows: "Windows" };
 
-/** Names the visitor's platform on the hero's download button. */
-function labelPrimary() {
+/** Names the visitor's platform on the hero's download button; once a release is known, only
+ *  when it has a download for that platform. @param {Release | null} release */
+function labelPrimary(release) {
   const label = document.getElementById("primary-label");
   const platform = visitorPlatform();
-  if (label !== null && platform !== null) label.textContent = `Download for ${PLATFORM_NAME[platform]}`;
+  if (label === null) return;
+  const offered = platform !== null && (release === null || release.downloads.some((d) => d.platform === platform));
+  label.textContent = offered ? `Download for ${PLATFORM_NAME[platform]}` : "Download";
 }
 
 /**
@@ -147,7 +150,16 @@ function showRelease(release) {
   const status = document.getElementById("hero-status");
   const title = document.getElementById("download-title");
   const summary = document.getElementById("download-summary");
-  if (status !== null) status.textContent = `v${release.version} for Linux and Windows`;
+  const platforms = Object.keys(PLATFORM_NAME).filter((p) => release.downloads.some((d) => d.platform === p));
+  if (status !== null) status.textContent = `v${release.version} for ${platforms.map((p) => PLATFORM_NAME[p]).join(" and ")}`;
+  // A platform the release has no download for isn't offered.
+  for (const row of document.querySelectorAll("#platforms tr[data-platform]")) {
+    row.hidden = !platforms.includes(row.getAttribute("data-platform") ?? "");
+  }
+  for (const link of document.querySelectorAll("[data-download-platform]")) {
+    link.hidden = !platforms.includes(link.getAttribute("data-download-platform") ?? "");
+  }
+  labelPrimary(release);
   if (title !== null) title.textContent = `ghost-tv v${release.version}`;
   if (summary !== null) {
     summary.textContent = "Check a file against its SHA-256 before you run it, if you like. ";
@@ -204,7 +216,7 @@ async function loadRelease() {
 applyTheme(savedTheme() ?? systemTheme());
 document.addEventListener("DOMContentLoaded", () => {
   setUpToggle();
-  labelPrimary();
+  labelPrimary(null);
   setUpTrailer();
   void loadRelease();
 });

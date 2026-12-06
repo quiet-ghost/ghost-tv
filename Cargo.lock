@@ -1526,6 +1526,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "ghost-tv-setup"
+version = "0.0.1"
+dependencies = [
+ "ghost-update",
+ "sha2",
+ "tempfile",
+ "windows",
+ "windows-registry",
+ "zip",
+]
+
+[[package]]
 name = "ghost-ui"
 version = "0.0.1"
 dependencies = [

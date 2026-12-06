@@ -9,7 +9,7 @@
     "build": "npm run build --workspace @ghost-tv/youtube-worker",
     "build:exe": "npm run build:exe --workspace @ghost-tv/youtube-worker --",
     "typecheck": "npm run typecheck --workspace @ghost-tv/youtube-worker && tsc -p scripts/tsconfig.json && tsc -p apps/site/redirect/tsconfig.json",
-    "test": "npm run test --workspace @ghost-tv/youtube-worker && node --test scripts/release/*.test.ts",
+    "test": "npm run test --workspace @ghost-tv/youtube-worker && node --test scripts/release/*.test.ts scripts/windows/*.test.ts",
     "lint": "oxlint --deny-warnings .",
     "guardrails": "node scripts/guardrails.ts",
     "snap-diff": "node scripts/snap-diff.ts",

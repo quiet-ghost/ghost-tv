@@ -1,0 +1,142 @@
+//! The names the install is known by, and the values its uninstall entry holds.
+
+use std::path::{Path, PathBuf};
+
+/// The uninstall entry's key, as the AppStream id (`dev.quietghost.ghost_tv`).
+pub const APP_ID: &str = "dev.quietghost.ghost_tv";
+pub const NAME: &str = "ghost-tv";
+/// Who Apps & features says made it: the copyright holder in `LICENSE`.
+pub const PUBLISHER: &str = "quietghost";
+pub const HOMEPAGE: &str = "https://ghost-tv.quietghost.dev";
+/// The install folder's name under `%LOCALAPPDATA%\Programs`. The app's data folder,
+/// `%LOCALAPPDATA%\ghost-tv`, has the same name one level up: never confuse the two.
+pub const FOLDER: &str = "ghost-tv";
+pub const EXE: &str = ghost_update::folder::EXE;
+/// This crate's program, copied into the install folder.
+pub const UNINSTALLER: &str = "ghost-tv-uninstall.exe";
+/// Shortcuts and Apps & features show it; `ghost-tv.exe` carries no icon resource.
+pub const ICON: &str = "ghost-tv.ico";
+pub const SHORTCUT: &str = "ghost-tv.lnk";
+
+const UNINSTALL: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall";
+
+/// Under `HKEY_CURRENT_USER`.
+pub fn uninstall_key() -> String {
+    format!(r"{UNINSTALL}\{APP_ID}")
+}
+
+/// Where the setup installs: `<%LOCALAPPDATA%>\Programs\ghost-tv`, the folder the updater
+/// recognises as the per-user install (`ghost_update::Install::detect`).
+pub fn default_root(local_app_data: &Path) -> PathBuf {
+    local_app_data.join("Programs").join(FOLDER)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Value {
+    Text(String),
+    Number(u32),
+}
+
+/// The uninstall entry for the install at `root` (Apps & features reads it).
+pub fn uninstall_entry(root: &Path, version: &str, size_kb: u32) -> Vec<(&'static str, Value)> {
+    let path = |file: &str| root.join(file).to_string_lossy().into_owned();
+    let uninstaller = path(UNINSTALLER);
+    vec![
+        ("DisplayName", Value::Text(NAME.to_owned())),
+        ("DisplayVersion", Value::Text(version.to_owned())),
+        ("Publisher", Value::Text(PUBLISHER.to_owned())),
+        ("DisplayIcon", Value::Text(path(ICON))),
+        ("InstallLocation", Value::Text(root.to_string_lossy().into_owned())),
+        ("UninstallString", Value::Text(format!("\"{uninstaller}\" --uninstall"))),
+        ("QuietUninstallString", Value::Text(format!("\"{uninstaller}\" --uninstall --silent"))),
+        ("URLInfoAbout", Value::Text(HOMEPAGE.to_owned())),
+        ("EstimatedSize", Value::Number(size_kb)),
+        ("NoModify", Value::Number(1)),
+        ("NoRepair", Value::Number(1)),
+    ]
+}
+
+/// The app's Credential Manager targets (`apps/desktop/src/shell/vault.rs`).
+pub const CREDENTIALS: [&str; 3] = ["ghost-tv.youtube-session", "ghost-tv.twitch-session", "ghost-tv.twitch-web-session"];
+/// A split secret has at most this many parts per half (`shell/vault/split.rs`).
+const MAX_PARTS: u32 = 32;
+
+/// Every Credential Manager entry the app may have written: each target, and its parts
+/// `<target>.part-a1` … `.part-b32`.
+pub fn credential_targets() -> Vec<String> {
+    let mut all = Vec::new();
+    for target in CREDENTIALS {
+        all.push(target.to_owned());
+        for half in ['a', 'b'] {
+            all.extend((1..=MAX_PARTS).map(|n| format!("{target}.part-{half}{n}")));
+        }
+    }
+    all
+}
+
+/// The total size of the files under `dir`, for Apps & features.
+pub fn size_kb(dir: &Path) -> u32 {
+    fn walk(dir: &Path) -> u64 {
+        std::fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| match e.metadata() {
+                Ok(m) if m.is_dir() => walk(&e.path()),
+                Ok(m) => m.len(),
+                Err(_) => 0,
+            })
+            .sum()
+    }
+    u32::try_from(walk(dir) / 1024).unwrap_or(u32::MAX)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_install_and_the_data_folder_differ() {
+        let local = Path::new(r"C:\Users\A\AppData\Local");
+        let root = default_root(local);
+        assert_eq!(root, local.join("Programs").join("ghost-tv"));
+        assert_ne!(root, local.join("ghost-tv"), "the app's data folder (ghost_sys::dirs)");
+        assert!(uninstall_key().ends_with(r"\Uninstall\dev.quietghost.ghost_tv"));
+    }
+
+    #[test]
+    fn the_uninstall_entry_names_the_uninstaller_and_the_folder() {
+        let root = Path::new("/x/Programs/ghost-tv");
+        let entry = uninstall_entry(root, "0.1.0", 1234);
+        let get = |name: &str| entry.iter().find(|(n, _)| *n == name).map(|(_, v)| v.clone());
+        let uninstaller = root.join(UNINSTALLER).to_string_lossy().into_owned();
+        assert_eq!(get("DisplayName"), Some(Value::Text("ghost-tv".into())));
+        assert_eq!(get("DisplayVersion"), Some(Value::Text("0.1.0".into())));
+        assert_eq!(get("Publisher"), Some(Value::Text(PUBLISHER.into())));
+        assert_eq!(get("InstallLocation"), Some(Value::Text(root.to_string_lossy().into_owned())));
+        assert_eq!(get("UninstallString"), Some(Value::Text(format!("\"{uninstaller}\" --uninstall"))));
+        assert_eq!(get("QuietUninstallString"), Some(Value::Text(format!("\"{uninstaller}\" --uninstall --silent"))));
+        assert_eq!(get("DisplayIcon"), Some(Value::Text(root.join(ICON).to_string_lossy().into_owned())));
+        assert_eq!(get("EstimatedSize"), Some(Value::Number(1234)));
+        assert_eq!((get("NoModify"), get("NoRepair")), (Some(Value::Number(1)), Some(Value::Number(1))));
+        assert_eq!(entry.len(), 11);
+    }
+
+    #[test]
+    fn credential_targets_are_the_three_and_their_parts() {
+        let all = credential_targets();
+        assert_eq!(all.len(), 3 * (1 + 2 * 32));
+        assert!(all.iter().all(|t| CREDENTIALS.iter().any(|c| t == c || t.starts_with(&format!("{c}.part-")))));
+        assert!(all.contains(&"ghost-tv.twitch-web-session.part-b32".to_owned()));
+        assert!(!all.iter().any(|t| t.starts_with("ghost-tv.test")), "never a test's entries");
+    }
+
+    #[test]
+    fn size_counts_every_file() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("a/b")).unwrap();
+        std::fs::write(dir.path().join("a/b/f"), vec![0u8; 4096]).unwrap();
+        std::fs::write(dir.path().join("g"), vec![0u8; 2048]).unwrap();
+        assert_eq!(size_kb(dir.path()), 6);
+    }
+}

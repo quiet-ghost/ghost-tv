@@ -122,7 +122,7 @@ jobs:
       PORTABLE: >-
         -p ghost-kernel -p ghost-ui -p ghost-images -p media-core -p media-ui -p stream-contract
         -p ghost-module-stream-legacy -p ghost-sys -p mpv-surface -p ghost-update -p ghost-player
-        -p ghost-module-youtube -p ghost-module-twitch -p ghost-tv -p browser-signin -p twitch-core
+        -p ghost-module-youtube -p ghost-module-twitch -p ghost-tv -p browser-signin -p twitch-core -p ghost-tv-setup
     steps:
       - uses: actions/checkout@v4
       - name: Toolchain (the channel rust-toolchain.toml pins) with clippy

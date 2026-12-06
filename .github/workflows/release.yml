@@ -1,4 +1,5 @@
-# A tag vX.Y.Z builds the Linux AppImage, signs the update feed and publishes the GitHub Release.
+# A tag vX.Y.Z builds the Linux AppImage and the Windows setup, signs the update feed and publishes
+# the GitHub Release.
 # Merging release-please's PR makes the tag, and release-please.yml starts this run on it.
 # Test tags (v0.0.0-test.N) leave a draft signed with a throwaway key; dry runs (packaging PRs,
 # Run workflow) keep everything as artifacts. See docs/releasing.md.
@@ -13,7 +14,9 @@ on:
     branches: [master]
     paths:
       - scripts/appimage/**
+      - scripts/windows/**
       - scripts/release/**
+      - apps/setup/**
       - .github/workflows/release.yml
 
 concurrency:
@@ -243,18 +246,174 @@ jobs:
             apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends $LIBS binutils >/dev/null &&
             scripts/appimage/smoke.sh dist/ghost-tv-*-x86_64.AppImage "$VERSION"'
 
-  # Placeholder until the Windows app builds; docs/releasing.md, "Windows", lists what it needs.
-  windows:
-    name: Windows installer (placeholder)
+  # runtime.yml's LGPL libmpv/FFmpeg for Windows, cross-built on Linux: same key, so its cache hits;
+  # on a miss it's built the same way. Keep in step with runtime.yml's Windows build.
+  runtime-windows:
+    name: Windows runtime (libmpv, FFmpeg)
     needs: plan
-    if: false
-    runs-on: windows-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
     steps:
-      - run: echo "The Windows installer is built here once the Windows app builds."
+      - uses: actions/checkout@v4
+      - id: package
+        uses: actions/cache@v4
+        with:
+          path: .runtime/out
+          key: runtime-windows-${{ hashFiles('scripts/runtime/**', 'docs/runtime-builds.md', '.github/workflows/runtime.yml') }}
+      - if: steps.package.outputs.cache-hit != 'true'
+        uses: actions/cache@v4
+        with:
+          path: .runtime/sources
+          key: runtime-sources-windows-${{ hashFiles('scripts/runtime/sources.txt') }}
+          restore-keys: runtime-sources-windows-
+      - name: Runtime sources (not cached)
+        if: steps.package.outputs.cache-hit != 'true'
+        run: scripts/runtime/fetch-sources.sh windows .runtime/sources
+      - name: Runtime build (not cached; llvm-mingw cross-compile)
+        if: steps.package.outputs.cache-hit != 'true'
+        env:
+          WORK: ${{ github.workspace }}/.runtime/work
+        run: |
+          sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends nasm ccache zip
+          scripts/runtime/build-windows.sh .runtime/sources .runtime/out
+      - name: Runtime package
+        run: (cd .runtime/out && sha256sum -c SHA256SUMS && ls -la)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: runtime-windows-x64
+          path: |
+            .runtime/out/*.zip
+            .runtime/out/SHA256SUMS
+          retention-days: 7
+          compression-level: 0
+      # The LGPL source offer, attached to the release beside the Linux one.
+      - uses: actions/upload-artifact@v4
+        with:
+          name: runtime-windows-x64-sources
+          path: .runtime/out/*-sources.tar
+          retention-days: 7
+          compression-level: 0
+
+  windows:
+    name: Windows setup (build)
+    needs: [plan, runtime-windows]
+    runs-on: windows-latest
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: bash
+    steps:
+      # LF checkouts, as on Linux: the notices compare and embed files byte for byte.
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: runtime-windows-x64
+          path: runtime
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.5
+      - name: Toolchain (the channel rust-toolchain.toml pins)
+        run: rustup toolchain install "$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)" --profile minimal
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-about@0.9.3
+      - name: Build the setup (scripts/windows/build.ts)
+        env:
+          KIND: ${{ needs.plan.outputs.kind }}
+          GHOST_TV_SENTRY_DSN_APP: ${{ vars.GHOST_TV_SENTRY_DSN_APP }}
+          GHOST_TV_SENTRY_DSN_WORKER: ${{ vars.GHOST_TV_SENTRY_DSN_WORKER }}
+          GHOST_TV_UPDATE_PUBKEY: ${{ vars.GHOST_TV_UPDATE_PUBKEY }}
+          GHOST_TV_UPDATE_PUBKEY_SPARE: ${{ vars.GHOST_TV_UPDATE_PUBKEY_SPARE }}
+        run: |
+          # As the AppImage job: a release sets no channel; a build without the update keys needs one
+          # (and the AppImage job stops a release run that lacks them).
+          if [ -z "$GHOST_TV_UPDATE_PUBKEY" ] || [ -z "$GHOST_TV_UPDATE_PUBKEY_SPARE" ]; then
+            export GHOST_TV_CHANNEL=$KIND
+          fi
+          node scripts/windows/build.ts --runtime "$(ls runtime/libmpv-*-windows-x64.zip)" --out dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: |
+            dist/*-setup.exe
+            dist/*-windows-x86_64.zip
+          retention-days: 7
+          compression-level: 0
+      # The PDB goes to Sentry (a later step); the smoke test needs the packing tool.
+      - uses: actions/upload-artifact@v4
+        with:
+          name: debug-windows
+          path: dist/debug/
+          retention-days: 7
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-ci
+          path: dist/ci/
+          retention-days: 7
+      - name: Summary
+        run: |
+          {
+            echo "| File | Size |"
+            echo "| --- | --- |"
+            for f in dist/*.exe dist/*.zip dist/debug/*; do echo "| \`$(basename "$f")\` | $(du -h "$f" | cut -f1) |"; done
+            echo
+            echo "Install folder, unpacked:"
+            echo '```'
+            (cd target/windows/stage && du -sh -- * tools/* 2>/dev/null)
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  smoke-windows:
+    name: Windows setup on windows-latest
+    needs: [plan, windows]
+    runs-on: windows-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows
+          path: dist
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-ci
+          path: ci
+      # The worker's smoke test (sidecars/youtube-worker/exe-smoke.ts) needs its packages and Bun.
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci --no-audit --no-fund
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.5
+      # Installs into the runner's own profile (a throwaway machine), then uninstalls.
+      - name: Install, check, upgrade, uninstall (scripts/windows/smoke.ts)
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
+          KIND: ${{ needs.plan.outputs.kind }}
+          PUBKEY: ${{ vars.GHOST_TV_UPDATE_PUBKEY }}
+          PUBKEY_SPARE: ${{ vars.GHOST_TV_UPDATE_PUBKEY_SPARE }}
+        run: |
+          # A test tag's version isn't the app's: check only that it starts.
+          [ "$KIND" = test ] && VERSION=
+          channel=
+          if [ -z "$PUBKEY" ] || [ -z "$PUBKEY_SPARE" ]; then channel=$KIND; fi
+          node scripts/windows/smoke.ts --setup "$(ls dist/*-setup.exe)" --zip "$(ls dist/*-windows-x86_64.zip)" \
+            --pack ci/ghost-tv-pack.exe --version "$VERSION" --channel "$channel"
 
   publish:
     name: Feed, checksums, GitHub Release
-    needs: [plan, appimage, smoke]
+    needs: [plan, appimage, smoke, windows, smoke-windows, runtime-windows]
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     # Only a real release uses the `release` environment (and its signing key).
@@ -275,11 +434,22 @@ jobs:
         with:
           name: appimage
           path: dist
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows
+          path: dist
+      - uses: actions/download-artifact@v4
+        with:
+          name: runtime-windows-x64-sources
+          path: dist
       - name: minisign
         run: sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends minisign && minisign -v
 
       - name: Update feed (stable.json)
-        run: node scripts/release/feed.ts --repo "$GITHUB_REPOSITORY" --tag "$TAG" --version "$VERSION" --target linux-x86_64="$(ls dist/ghost-tv-*-x86_64.AppImage)" --out dist/stable.json
+        run: |
+          node scripts/release/feed.ts --repo "$GITHUB_REPOSITORY" --tag "$TAG" --version "$VERSION" \
+            --target linux-x86_64="$(ls dist/ghost-tv-*-x86_64.AppImage)" \
+            --target windows-x86_64="$(ls dist/ghost-tv-*-windows-x86_64.zip)" --out dist/stable.json
       - name: Sign the feed (release key)
         if: env.KIND == 'release'
         env:
@@ -306,7 +476,8 @@ jobs:
       - name: SHA256SUMS
         run: |
           cd dist
-          sha256sum -- *.AppImage THIRD_PARTY_NOTICES.md *-sources.tar yt-dlp-*.tar.gz stable.json stable.json.minisig > SHA256SUMS
+          sha256sum -- *.AppImage *-windows-x86_64-setup.exe *-windows-x86_64.zip THIRD_PARTY_NOTICES.md *-sources.tar yt-dlp-*.tar.gz \
+            stable.json stable.json.minisig > SHA256SUMS
           { echo '```'; cat SHA256SUMS; echo '```'; echo '```json'; cat stable.json; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
         with:
@@ -340,8 +511,8 @@ jobs:
             gh release create "$TAG" --draft --verify-tag --title "v$VERSION" --notes-file "$RUNNER_TEMP/notes.md"
           fi
           gh release edit "$TAG" --notes-file "$RUNNER_TEMP/notes.md"
-          gh release upload "$TAG" --clobber dist/*.AppImage dist/THIRD_PARTY_NOTICES.md dist/*-sources.tar \
-            dist/yt-dlp-*.tar.gz dist/stable.json dist/stable.json.minisig dist/SHA256SUMS
+          gh release upload "$TAG" --clobber dist/*.AppImage dist/*-windows-x86_64-setup.exe dist/*-windows-x86_64.zip \
+            dist/THIRD_PARTY_NOTICES.md dist/*-sources.tar dist/yt-dlp-*.tar.gz dist/stable.json dist/stable.json.minisig dist/SHA256SUMS
       - name: Publish
         if: env.KIND == 'release'
         run: gh release edit "$TAG" --draft=false --latest
@@ -446,10 +617,14 @@ jobs:
         with:
           name: release-files
           path: dist
+      # People download the setup on Windows, not the update zip: it's taken from the published release.
+      - name: The Windows setup, if the release has one
+        run: gh release download "v$VERSION" --repo "$GITHUB_REPOSITORY" --pattern 'ghost-tv-*-windows-x86_64-setup.exe' --dir dist || true
       # A push with the workflow's token doesn't trigger site.yml.
       - name: Commit release.json to master
         run: |
-          node scripts/release/site.ts dist/stable.json apps/site/public/release.json
+          setup=$(ls dist/ghost-tv-*-windows-x86_64-setup.exe 2>/dev/null || true)
+          node scripts/release/site.ts dist/stable.json apps/site/public/release.json ${setup:+--download "windows-x86_64=$setup"}
           if git diff --quiet apps/site/public/release.json; then
             echo "release.json already names v$VERSION."
           else
