@@ -89,7 +89,9 @@ function entry(): Map<string, string> | null {
 
 
 /** What sits beside the install folder (the updater's and the setup's working folders). */
-const beside = (): string[] => (existsSync(programs) ? readdirSync(programs).filter((n) => n.startsWith(".ghost-tv.")) : []);
+/** A user's file beside the install whose name starts like the setup's working entries: never removed. */
+const MINE = ".ghost-tv.mine.txt";
+const beside = (): string[] => (existsSync(programs) ? readdirSync(programs).filter((n) => n.startsWith(".ghost-tv.") && n !== MINE) : []);
 
 // Generic credentials as the app writes them (CRED_TYPE_GENERIC, this user, this PC).
 const CRED = `
@@ -262,12 +264,16 @@ try {
   if (setupRun(setup, ["--silent", "--dir", foreign]) !== 1) fail("foreign", "installing into a folder with someone's files didn't fail");
   if (readFileSync(join(foreign, "Taxes", "2025.pdf"), "utf8") !== "keep me" || files(foreign).join() !== "Taxes/2025.pdf") fail("foreign", "the folder's files changed");
   console.log("refused, the folder's files intact");
-  const empty = join(logs, "Apps");
+  const empty = join(logs, "Media");
   mkdirSync(empty);
+  // A user's file beside the custom folder, named like the setup's working entries.
+  const notes = join(logs, ".Media.notes.txt");
+  writeFileSync(notes, "keep me");
   if (setupRun(setup, ["--silent", "--dir", empty]) !== 0) fail("empty", "installing into an empty folder failed");
   if (setupRun(join(empty, "ghost-tv-uninstall.exe"), ["--silent"]) !== 0 || existsSync(empty)) fail("empty", "the install in an empty folder didn't uninstall");
   if (entry() !== null) fail("empty", "the uninstall entry stayed");
-  console.log("an empty folder: installed, then uninstalled");
+  if (!existsSync(notes) || readFileSync(notes, "utf8") !== "keep me") fail("beside", `the uninstall deleted ${notes}, a file beside the install that isn't its`);
+  console.log(`an empty folder: installed, then uninstalled; ${basename(notes)} beside it kept`);
 
   step("silent install");
   if (setupRun(setup, ["--silent"]) !== 0) fail("install", "the silent install failed");
@@ -453,6 +459,28 @@ public static class Mpv {
   if (exeAfter.mtimeMs === exeBefore.mtimeMs && exeAfter.birthtimeMs === exeBefore.birthtimeMs) fail("upgrade", "ghost-tv.exe wasn't written again");
   console.log("replaced: ghost-tv.exe written again; data kept");
 
+  step("files that aren't ghost-tv's in the install folder: a silent run refuses, a question defaults to No");
+  mkdirSync(join(root, "Photos"));
+  writeFileSync(join(root, "Photos", "kid.jpg"), "keep me");
+  const withPhoto = [...expected, "Photos/kid.jpg"].toSorted();
+  const foreignRuns: [string, string, string[], number][] = [
+    ["silent setup", setup, ["--silent"], 8],
+    ["setup through its dialogs", setup, ["--test-dialogs", "2"], 5],
+    ["silent uninstall", join(root, "ghost-tv-uninstall.exe"), ["--silent"], 8],
+    ["uninstall through its dialogs", join(root, "ghost-tv-uninstall.exe"), ["--test-dialogs", "2"], 5],
+  ];
+  for (const [what, program, flags, wantExit] of foreignRuns) {
+    const code = setupRun(program, flags);
+    if (code !== wantExit) fail("foreign files", `${what} with Photos\\kid.jpg in the install: exit ${code}, expected ${wantExit}`);
+    if (files(root).filter((f) => !f.includes("__pycache__")).join("\n") !== withPhoto.join("\n") || readFileSync(join(root, "Photos", "kid.jpg"), "utf8") !== "keep me") {
+      fail("foreign files", `${what} changed the install folder`);
+    }
+    if (entry() === null) fail("foreign files", `${what} removed the uninstall entry`);
+  }
+  rmSync(join(root, "Photos"), { recursive: true });
+  console.log("Photos\\kid.jpg in the install: silent setup and uninstall exit 8, through their dialogs exit 5 (No); the folder and the entry untouched");
+  summary("- A file that isn't ghost-tv's in the install folder: silent setup and uninstall exit 8, the question's default (No) exits 5; nothing changed");
+
   step("the setup and the uninstaller refuse while ghost-tv, or a program of its, runs from the install");
   const running: [string, string, string[]][] = [
     ["ghost-tv.exe", join(root, "ghost-tv.exe"), []],
@@ -474,6 +502,7 @@ public static class Mpv {
   step("uninstall through its dialogs, unattended (--test-dialogs): nothing left in Programs");
   for (const name of [...testCredentials, other]) writeCredential(name);
   if (!testCredentials.every(stored)) fail("credentials", "the test entries weren't stored in Credential Manager");
+  writeFileSync(join(programs, MINE), "keep me");
   if (setupRun(join(root, "ghost-tv-uninstall.exe"), ["--test-dialogs", "4"]) !== 0) fail("uninstall", "the uninstall through its dialogs failed");
   const gone = (): string[] => [existsSync(root) ? root : "", entry() !== null ? KEY : "", existsSync(shortcut) ? shortcut : ""].filter((x) => x !== "");
   if (gone().length > 0) fail("uninstall", `still there: ${gone().join(", ")}`);
@@ -482,9 +511,11 @@ public static class Mpv {
   // The moved uninstaller is deleted once it has exited.
   for (let i = 0; i < 40 && beside().length > 0; i++) await sleep(1000);
   if (beside().length > 0) fail("uninstall", `left beside the install: ${beside().join(", ")}`);
-  const leftInPrograms = existsSync(programs) ? readdirSync(programs).filter((n) => /ghost/i.test(n)) : [];
+  const leftInPrograms = existsSync(programs) ? readdirSync(programs).filter((n) => /ghost/i.test(n) && n !== MINE) : [];
   if (leftInPrograms.length > 0) fail("uninstall", `left in ${programs}: ${leftInPrograms.join(", ")}`);
-  console.log("removed the folder, the shortcut and the entry; data and sign-ins kept; nothing left in Programs");
+  if (!existsSync(join(programs, MINE)) || readFileSync(join(programs, MINE), "utf8") !== "keep me") fail("beside", `the uninstall deleted ${MINE}, a file beside the install that isn't its`);
+  rmSync(join(programs, MINE));
+  console.log(`removed the folder, the shortcut and the entry; data and sign-ins kept; ${MINE} kept; nothing else left in Programs`);
   summary("- Uninstall through its dialogs (unattended): folder, shortcut and entry removed, data and sign-ins kept, nothing left in Programs");
 
   step("silent uninstall --remove-data removes the data and only ghost-tv's three sign-ins");

@@ -2,16 +2,17 @@
  * Checks that an installed Windows release build behaves as a shipped app, as far as a CI runner
  * shows (docs/releasing.md, "Release mode"; scripts/appimage/release-mode.sh is the Linux one):
  * --version answers first and writes nothing, the debug-only variables and the headless tooling do
- * nothing, the streamer tools aren't in the binary, and a start writes only the app's folders and
- * sends nothing to the loopback update feed and crash-report addresses. Every run gets an empty
- * profile (USERPROFILE, APPDATA, LOCALAPPDATA, TEMP).
+ * nothing, the streamer tools aren't in the binary, a start writes only the app's folders, sends
+ * nothing to the loopback update feed and crash-report addresses and runs on the install's own
+ * Visual C++ runtime, and a start from a console window outlives the window. Every run gets an
+ * empty profile (USERPROFILE, APPDATA, LOCALAPPDATA, TEMP).
  *
  * Usage: node scripts/windows/release-mode.ts <installed ghost-tv.exe> [version] [channel]
  *   version: expected in --version (any when empty); channel: the build's GHOST_TV_CHANNEL, empty
  *   for a shipped build.
  */
 import { spawn } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, join, relative, resolve } from "node:path";
@@ -25,6 +26,12 @@ function walk(dir: string): string[] {
 
 /** Only the app's own folders (and the temp folder) may be written. */
 const outside = (paths: string[]): string[] => paths.filter((p) => !/^(Roaming\/ghost-tv|Local\/ghost-tv|Temp)(\/|$)/.test(p));
+
+/** `text` as a PowerShell string. */
+const quote = (text: string): string => `'${text.replaceAll("'", "''")}'`;
+
+/** Whether the process `pid` runs. */
+const alive = (pid: string): boolean => powershell(`if (Get-Process -Id ${pid} -ErrorAction SilentlyContinue) { 'yes' }`).trim() === "yes";
 
 /** A source path as written with `/` and with `\\`. */
 const both = (path: string): string[] => [path, path.replaceAll("/", "\\")];
@@ -184,6 +191,52 @@ const realNew = realData.filter((d) => existsSync(d) && !realBefore.includes(d))
 if (realNew.length > 0) fail("start", `it wrote to the real profile, not the one the environment named: ${realNew.join(", ")}`);
 if (started.exited === undefined && !/ghost-tv-youtube-worker\.exe/i.test(started.processes)) console.log("note: the worker wasn't running at 20 s (it starts on the first YouTube request)");
 console.log(`wrote: ${written(box).join(" ") || "nothing"}`);
+
+step("started from a console window, it outlives the window");
+// A process attached to a console is ended when the console closes (CTRL_CLOSE_EVENT): ghost-tv
+// attaches only to print --version. PowerShell in a window of its own starts it as a person would;
+// then the window is closed as its close button does (WM_CLOSE).
+{
+  const consoleBox = newBox();
+  const pidFile = join(consoleBox.dir, "console-pid.txt");
+  const script = join(consoleBox.dir, "console.ps1");
+  const vars = Object.entries(consoleBox.env).filter(([name]) => PROFILE_VARS.includes(name.toUpperCase()) || name in DEV_VARS);
+  writeFileSync(script, [
+    ...vars.map(([name, value]) => `$env:${name} = ${quote(value ?? "")}`),
+    `Set-Location ${quote(join(consoleBox.dir, "cwd"))}`,
+    `$PID | Out-File -Encoding ascii ${quote(pidFile)}`,
+    `& ${quote(exe)}`,
+    "Start-Sleep -Seconds 600",
+  ].join("\r\n"));
+  powershell(`Start-Process powershell.exe -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-File',${quote(script)}`);
+  let shellPid = "";
+  let appPid = "";
+  for (let i = 0; i < 40 && appPid === ""; i++) {
+    await new Promise((done) => setTimeout(done, 500));
+    shellPid = existsSync(pidFile) ? readFileSync(pidFile, "utf8").trim() : "";
+    if (shellPid !== "") appPid = powershell(`(Get-CimInstance Win32_Process -Filter "ParentProcessId=${shellPid} AND Name='ghost-tv.exe'" | Select-Object -First 1).ProcessId`).trim();
+  }
+  if (appPid === "") fail("console", `ghost-tv didn't start from the console window (PowerShell pid ${shellPid || "unknown"})`);
+  await new Promise((done) => setTimeout(done, 5000));
+  const closed = powershell(`
+Add-Type -Namespace GhostTv -Name Win -MemberDefinition '[DllImport("user32.dll")] public static extern bool PostMessageW(IntPtr hWnd, uint msg, IntPtr w, IntPtr l);'
+$window = (Get-Process -Id ${shellPid}).MainWindowHandle
+if ($window -eq [IntPtr]::Zero) { 'no window' } else { [void][GhostTv.Win]::PostMessageW($window, 0x10, [IntPtr]::Zero, [IntPtr]::Zero); 'closed' }`).trim();
+  if (closed === "closed") {
+    await new Promise((done) => setTimeout(done, 5000));
+    const shellGone = !alive(shellPid);
+    const appAlive = alive(appPid);
+    run("taskkill.exe", ["/PID", appPid, "/T", "/F"]);
+    run("taskkill.exe", ["/PID", shellPid, "/T", "/F"]);
+    if (!shellGone) fail("console", "closing the console window didn't end its PowerShell, so this proves nothing");
+    if (!appAlive) fail("console", "ghost-tv ended when the console window it was started from closed");
+    console.log(`console window closed (PowerShell ${shellPid} ended); ghost-tv ${appPid} still running 5 s later`);
+  } else {
+    run("taskkill.exe", ["/PID", appPid, "/T", "/F"]);
+    run("taskkill.exe", ["/PID", shellPid, "/T", "/F"]);
+    console.log("note: the console window has no window handle in this session, so closing it wasn't tested");
+  }
+}
 
 server.close();
 console.log("\nrelease-mode: all checks passed");
