@@ -38,12 +38,17 @@ compile_error!(
     "ghost-sys has no backend for this platform yet: add one beside src/unix.rs with the same functions."
 );
 
-/// A Windows GUI program started from a terminal (`cmd`, PowerShell) writes its output there: call
-/// first thing in `main`. Output already sent somewhere (a pipe, a file) stays where it goes; started
-/// from the Start menu there's no terminal, and no console window appears. Does nothing elsewhere.
-pub fn attach_parent_console() {
+/// Prints `text` (a line) to stdout, for a run that prints and exits (`--version`). A Windows GUI
+/// program started from a terminal (`cmd`, PowerShell) has no console of its own, so it attaches to
+/// the terminal's for the print and detaches again. Only for this: a process attached to a console
+/// gets its Ctrl+C and close events, which would end the app without its shutdown. Output already
+/// sent somewhere (a pipe, a file) stays where it goes; started from the Start menu there's no
+/// terminal, and no console window appears.
+pub fn print_to_terminal(text: &str) {
     #[cfg(windows)]
-    platform::attach_parent_console();
+    platform::print_to_terminal(text);
+    #[cfg(not(windows))]
+    println!("{text}");
 }
 
 /// Starts a helper process (yt-dlp, Streamlink, the YouTube worker): one with no window of its

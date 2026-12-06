@@ -14,7 +14,7 @@ use std::process::{Child, Command};
 use std::sync::{Mutex, MutexGuard};
 
 use windows_sys::Win32::Foundation::{ERROR_INVALID_PARAMETER, HWND, LPARAM, WAIT_OBJECT_0};
-use windows_sys::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole};
+use windows_sys::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole, FreeConsole};
 use windows_sys::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
     JobObjectExtendedLimitInformation, SetInformationJobObject, TerminateJobObject,
@@ -116,11 +116,20 @@ fn new_job() -> io::Result<OwnedHandle> {
     Ok(job)
 }
 
-pub fn attach_parent_console() {
+pub fn print_to_terminal(text: &str) {
+    use std::io::Write as _;
     // SAFETY: takes a plain value and touches no memory of ours. It fails when the parent has no
     // console (a Start menu launch) or this process already has one, which leaves things as they
     // are. Standard handles already set (redirected output) are kept; unset ones get the console's.
-    unsafe { AttachConsole(ATTACH_PARENT_PROCESS) };
+    let attached = unsafe { AttachConsole(ATTACH_PARENT_PROCESS) } != 0;
+    let mut out = io::stdout().lock();
+    writeln!(out, "{text}").and_then(|()| out.flush()).ok();
+    drop(out);
+    if attached {
+        // SAFETY: takes nothing. Detaches the console attached above, after the last write to it, so
+        // its Ctrl+C and close events no longer reach this process.
+        unsafe { FreeConsole() };
+    }
 }
 
 /// Whether `pid` names a running process, any user's.

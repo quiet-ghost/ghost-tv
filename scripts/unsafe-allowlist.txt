@@ -4,6 +4,6 @@
 # reviewed, each block with its `// SAFETY:` comment. Every other crate root has
 # #![forbid(unsafe_code)].
 crates/mpv-surface 131  # libmpv (with the mpv_node it sends for the demuxer cache), EGL, GL and Vulkan FFI; on Windows libmpv-2.dll loaded at run time (and the file Windows loaded it from), WGL, D3D11 and the CRT descriptors mpv reads pipes through
-crates/ghost-sys 16  # kill(2) and prctl(2); on Windows Job Objects for child processes, OpenProcess to tell a live process, WM_CLOSE to a child's windows and ShellExecute for links; AttachConsole so a release build started from a terminal writes there
+crates/ghost-sys 17  # kill(2) and prctl(2); on Windows Job Objects for child processes, OpenProcess to tell a live process, WM_CLOSE to a child's windows and ShellExecute for links; AttachConsole and FreeConsole so a release build's --version prints in the terminal it was started from
 crates/browser-signin 6  # Windows only: DPAPI (CryptUnprotectData) for Chromium's cookie key, and the registry's App Paths for installed browsers
 apps/setup 9  # Windows only: the setup's Start menu shortcut (COM), its message boxes, the known Start menu folder, the processes running from the install (Toolhelp), and deleting the app's Credential Manager entries

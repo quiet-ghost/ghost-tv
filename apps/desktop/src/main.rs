@@ -65,12 +65,10 @@ fn instance_id(channel: Option<&str>) -> String {
 }
 
 fn main() {
-    // A release build has no console of its own: started from a terminal, it writes there.
-    #[cfg(all(windows, not(debug_assertions)))]
-    ghost_sys::attach_parent_console();
     // First: answering it starts no update, reports or window (the smoke test runs it headless).
+    // A release build on Windows has no console: this attaches to the terminal's for the print only.
     if std::env::args_os().nth(1).is_some_and(|arg| arg == "--version") {
-        println!("ghost-tv {}{}", env!("CARGO_PKG_VERSION"), channel().map(|c| format!(" ({c})")).unwrap_or_default());
+        ghost_sys::print_to_terminal(&format!("ghost-tv {}{}", env!("CARGO_PKG_VERSION"), channel().map(|c| format!(" ({c})")).unwrap_or_default()));
         return;
     }
     // The Windows update helper does its job and exits here.
