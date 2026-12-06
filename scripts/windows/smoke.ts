@@ -12,7 +12,7 @@
  * --standard-user: it must be running with a standard user's rights (as-standard-user.ts).
  */
 import { spawn } from "node:child_process";
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, statSync, truncateSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, truncateSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
@@ -193,14 +193,27 @@ try {
   console.log(`install folder: ${root}\nStart menu: ${startMenu}`);
 
   step("rights");
-  const groups = run("whoami.exe", ["/groups"]).stdout.split(/\r?\n/);
-  const label = groups.find((l) => l.includes("S-1-16-")) ?? "(no integrity label)";
+  const who = run("whoami.exe", ["/groups", "/fo", "csv", "/nh"]);
+  const groups = who.stdout.split(/\r?\n/);
+  const label = groups.find((l) => l.includes("S-1-16-")) ?? `(no integrity label; whoami exit ${who.status}: ${who.stderr || who.stdout.slice(0, 200)})`;
   const admins = groups.find((l) => l.includes("S-1-5-32-544")) ?? "(not in Administrators)";
-  console.log(`integrity: ${label.replace(/\s+/g, " ").trim()}\nAdministrators: ${admins.replace(/\s+/g, " ").trim()}`);
-  const high = label.includes("S-1-16-12288") || label.includes("S-1-16-16384");
-  const limited = label.includes("S-1-16-8192") || /deny only/i.test(admins) || !admins.includes("S-1-5-32-544");
-  if (args["standard-user"] && (high || !limited)) fail("rights", "this should run with a standard user's rights (as-standard-user.ts) but has an administrator's");
-  if (args["standard-user"]) summary("- Ran with a standard user's rights (medium integrity, Administrators deny-only): any write outside the account fails");
+  console.log(`integrity: ${label}\nAdministrators: ${admins}`);
+  // The proof: what only an administrator may write is refused. Both are removed again if it wasn't.
+  const probeKey = String.raw`HKLM\Software\GhostTvSmokeProbe`;
+  const keyWritten = run("reg.exe", ["add", probeKey, "/f"]).status === 0;
+  if (keyWritten) run("reg.exe", ["delete", probeKey, "/f"]);
+  const probeDir = join(process.env["ProgramData"] ?? String.raw`C:\ProgramData`, "ghost-tv-smoke-probe");
+  let dirWritten = false;
+  try {
+    mkdirSync(probeDir);
+    dirWritten = true;
+    rmSync(probeDir, { recursive: true, force: true });
+  } catch {
+    dirWritten = false;
+  }
+  console.log(`writing ${probeKey}: ${keyWritten ? "allowed" : "refused"}; creating ${probeDir}: ${dirWritten ? "allowed" : "refused"}`);
+  if (args["standard-user"] && (keyWritten || dirWritten)) fail("rights", "this should run with a standard user's rights (as-standard-user.ts), but it could write to HKLM or ProgramData");
+  if (args["standard-user"]) summary(`- Ran with a standard user's rights: writing ${probeKey} and creating ${probeDir} were refused`);
   const machineBefore = machineKeys();
   const foldersBefore = machineFolders();
 
