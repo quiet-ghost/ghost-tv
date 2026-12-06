@@ -251,6 +251,20 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn reads_what_the_tools_workflow_writes() {
+        // Written by scripts/tools/list.ts; its test checks the file is still what it writes.
+        let list = parse(include_bytes!("../../../../scripts/tools/fixtures/tools.json"), Transport::HttpsOnly).unwrap();
+        assert!(list.sequence > 0);
+        let get = |tool: Tool| list.tools.iter().find(|e| e.tool == tool).unwrap();
+        let (y, s) = (get(Tool::YtDlp), get(Tool::Streamlink));
+        assert_eq!((y.version.as_str(), s.version.as_str(), y.rollback), ("2026.11.23", "8.6.3-1", false));
+        assert_eq!(y.targets["windows-x86_64"].exe, "yt-dlp.exe");
+        assert_eq!(s.targets["linux-x86_64"].exe, "AppRun");
+        assert_eq!(s.targets["windows-x86_64"].exe, "bin/streamlink.exe");
+        assert!(s.targets["linux-x86_64"].url.starts_with("https://github.com/quiet-ghost/ghost-tv/releases/download/tools/"));
+    }
+
+    #[test]
     fn loopback_only_for_tests() {
         let mut v = json(1, "2026.12.01");
         v["tools"]["yt-dlp"]["targets"]["linux-x86_64"]["url"] = "http://127.0.0.1:8080/a.zip".into();

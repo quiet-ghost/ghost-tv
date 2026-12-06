@@ -366,7 +366,7 @@ prerelease, so `releases/latest`, the app feed's address, never points at it).
 older one (the shipped version when they match, which then runs the shipped copy), and pins it
 there: the fallback is then the shipped copy, not the version rolled back from. Since a rollback
 is a newer list, the bad list can't be replayed over it. The next ordinary list moves the tool on
-again, so CI holds the rollback in each list until it is lifted (Tools workflow, below).
+again, so CI holds the rollback in each list until it is lifted ([The Tools workflow](#the-tools-workflow)).
 
 **Testing it by hand:** a debug build checks a test list when `GHOST_TV_TOOLS_LIST` names one
 (loopback `http://` allowed only there) and verifies it with `GHOST_TV_TOOLS_PUBKEY` if set, else
@@ -383,6 +383,68 @@ XDG_DATA_HOME=/tmp/tl-data GHOST_TV_TOOLS_LIST=http://127.0.0.1:8000/tools.json 
 `cargo test -p ghost-update --test tools` covers the same path end to end on loopback: signed
 lists, stub tools in zips, a replayed list, a rollback, hostile zips, two ghost-tvs at once.
 
+### The Tools workflow
+
+`.github/workflows/tools.yml` ("Tools") produces the list, every 6 hours and by hand (Actions ›
+Tools › Run workflow):
+
+1. **Fetch and verify** (`scripts/tools/upstream.ts`): the newest stable release of yt-dlp
+   (`yt-dlp/yt-dlp`) and of Streamlink's builds (`streamlink/streamlink-appimage`,
+   `streamlink/windows-builds`, which must be at the same version), or the tags `hold` names in
+   `scripts/tools/tools.config.json`. Each release must be published, not a prerelease, and
+   immutable. yt-dlp: `SHA2-256SUMS` must carry a valid signature (`SHA2-256SUMS.sig`) from the
+   key kept in `scripts/tools/yt-dlp-signing-key.asc` (upstream's `public.key`, fingerprint
+   `AC0C BBE6 848D 6A87 3464 AF4E 57CF 6593 3B5A 7581`, pinned in the config), and
+   `yt-dlp_linux.zip` and `yt-dlp_win.zip` must match it and GitHub's asset digests. Streamlink:
+   the x86_64 AppImage without FFmpeg and the portable zip must match GitHub's asset digests.
+   Every file must also pass `gh release verify-asset`: GitHub's signed attestation of what an
+   immutable release holds. (Streamlink's build repositories publish no build-provenance
+   attestations for these files, so `gh attestation verify` has nothing to check.)
+2. **Repack Streamlink** (`scripts/tools/repack.sh`): the AppImage's contents (extracted as
+   `scripts/appimage/build.sh` does) and the portable build without its top folder and `ffmpeg\`,
+   as deterministic zips (`streamlink-<version>-<target>.zip`). Links that leave their folder and
+   special files stop the run. The list records the upstream file's digest beside ours.
+3. **Smoke test** (`scripts/tools/smoke.ts`, on the Linux builds): `yt-dlp -J` on each video in
+   the config through the fast `visionos` client and through the default clients with the pinned
+   QuickJS-NG, as the app resolves; `streamlink --json` on the config's channels until one has
+   streams. Any failure stops the run (the list is still written and signed with the throwaway
+   key, for the summary). The videos are long-lived public ones (`dQw4w9WgXcQ`, and
+   `M7lc1UVf-VE`, the sample in YouTube's player API docs); the channels are 24/7 ones
+   (Monstercat's radio first, then "Always On" rerun channels), tried in order. **YouTube blocks
+   GitHub's runners:** in the runs made while setting this up, the first video resolved through
+   both clients and the second always met YouTube's bot check ("Sign in to confirm you're not a
+   bot", or "Video unavailable"), whichever video it was. So a scheduled run fails its smoke test
+   and publishes nothing; publishing needs a run by hand with **smoke: skip** (the summary says
+   so), or a smoke test from somewhere YouTube doesn't block (a self-hosted runner), until this is
+   decided.
+4. **Write the list** (`scripts/tools/list.ts`) against the published one: `sequence` above it,
+   and a tool whose version didn't change keeps its published files. A list that offers nothing
+   new isn't published.
+5. **Sign**: a throwaway key in every run (the run's `tools` artifact holds the list, signature and
+   repacks). The **publish** job then, only on master with `GHOST_TV_TOOLS_PUBLISH` set to `true`,
+   signs with the release key from the `tools` environment, checks it against
+   `GHOST_TV_UPDATE_PUBKEY`, creates the `tools` prerelease once if needed (never "latest"), and
+   uploads the repacks the list names, `tools.json.minisig` and `tools.json`; repacks neither this
+   list nor the previous one names are deleted. Pull requests that change `scripts/tools/` or the
+   workflow run it as a dry run.
+
+**Turning it on** (nothing is published until then):
+
+1. Settings › Environments › New environment **`tools`**: deployment branches "Selected branches
+   and tags" with `master` only; secrets `MINISIGN_SECRET_KEY` and `MINISIGN_PASSWORD`, the same
+   current key as the `release` environment's (one key signs the feed and the list, so one key
+   is built into the app). This puts the signing key within reach of scheduled master runs as
+   well as release tags; a leak is handled as in [If the current key leaks](#if-the-current-key-leaks).
+2. Repository variable **`GHOST_TV_TOOLS_PUBLISH`** = `true` (anything else, or unset, keeps
+   every run a dry run). `GHOST_TV_UPDATE_PUBKEY` is already set for releases.
+3. Run Actions › Tools › Run workflow on master once and check the `tools` release and the
+   run's summary. If immutable releases are turned on for the repository, the `tools` release
+   can't be updated in place: keep that setting off, or move the list to the site.
+
+**A bad upstream release:** set `hold` in `scripts/tools/tools.config.json` to the last good tag
+(`"hold": { "yt-dlp": "2026.11.23" }`) and merge it: the next run lists that version with
+`"rollback": true`, which moves every install back (the shipped copy if it's the same version).
+Remove the hold once upstream has a fixed release; the next list moves installs on.
 ## Sentry
 
 Release builds ship without their debug info, and the worker as a bundle, so a crash report from
@@ -549,7 +611,8 @@ Once, in the repository's settings on GitHub:
    can't compile without the update keys, DEV-824); without `SENTRY_AUTH_TOKEN` or the `SENTRY_*`
    variables it publishes and warns that nothing went to Sentry.
 
-The keys themselves: [Update signing keys](#update-signing-keys).
+The keys themselves: [Update signing keys](#update-signing-keys). The tools list's own switch
+(the `tools` environment and `GHOST_TV_TOOLS_PUBLISH`): [The Tools workflow](#the-tools-workflow).
 
 ## Windows
 
@@ -629,4 +692,6 @@ The repository is private, so Actions minutes count (Linux 1×, Windows 2×).
   minute each; the feed and release under a minute. The runtime comes from runtime.yml's cache; a
   cache miss adds its build (about 25 minutes).
 - A pull request that changes `scripts/appimage/`, `scripts/release/` or `release.yml` runs the
-  same dry run, about 27 minutes again per push. The Sentry job adds about a minute to each run.
+  same dry run, about 27 minutes again per push.
+- **Tools**: a few minutes a run (about 230 MB of downloads, two repacks, the smoke test), four
+  runs a day; a pull request that changes `scripts/tools/` or `tools.yml` runs it once per push. The Sentry job adds about a minute to each run.

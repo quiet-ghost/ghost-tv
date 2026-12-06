@@ -1,0 +1,198 @@
+# Keeps yt-dlp and Streamlink current between releases (docs/releasing.md, "The tools list").
+# Every 6 hours it fetches the newest stable builds, checks them as their projects publish them
+# (yt-dlp's GPG-signed checksums; asset digests and GitHub's release attestations), repacks
+# Streamlink's, smoke-tests them on this runner, and writes tools.json.
+#
+# Publishing (signing with the release key and updating the `tools` prerelease that installed
+# apps read) happens only on master, when the repository variable GHOST_TV_TOOLS_PUBLISH is
+# `true` AND the `tools` environment has the signing secret. Until then every run is a dry run:
+# the list is signed with a throwaway key and kept as the run's artifact, and nothing is
+# published. Pull requests that change the workflow or scripts/tools/ always dry-run.
+name: Tools
+
+on:
+  schedule:
+    - cron: "23 */6 * * *"
+  workflow_dispatch:
+    inputs:
+      smoke:
+        description: "required: a failing smoke test blocks the list. skip: only when YouTube or Twitch blocks GitHub's runners, not when a tool is broken."
+        type: choice
+        options: [required, skip]
+        default: required
+  pull_request:
+    branches: [master]
+    paths:
+      - scripts/tools/**
+      - .github/workflows/tools.yml
+
+concurrency:
+  group: tools-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: Fetch, verify, smoke-test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    outputs:
+      publish: ${{ steps.plan.outputs.publish }}
+      changed: ${{ steps.list.outputs.changed }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci --no-audit --no-fund
+      - name: minisign
+        run: sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends minisign && minisign -v
+
+      - id: plan
+        env:
+          PUBLISH: ${{ vars.GHOST_TV_TOOLS_PUBLISH }}
+        run: |
+          if [ "$GITHUB_EVENT_NAME" != pull_request ] && [ "$GITHUB_REF" = refs/heads/master ] && [ "$PUBLISH" = true ]; then
+            publish=true; what="publishing run: a new list is signed with the release key and published"
+          else
+            publish=false; what="dry run: signed with a throwaway key, nothing is published (GHOST_TV_TOOLS_PUBLISH is off, or not master)"
+          fi
+          echo "publish=$publish" >> "$GITHUB_OUTPUT"
+          echo "### Tools: $what" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Fetch and verify the upstream builds
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -o pipefail
+          node scripts/tools/upstream.ts --config scripts/tools/tools.config.json --out .tools | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Repack Streamlink
+        run: |
+          version=$(jq -r .streamlink.version .tools/upstream.json)
+          mkdir -p .tools/out
+          scripts/tools/repack.sh linux "$(jq -r '.streamlink.files["linux-x86_64"].path' .tools/upstream.json)" ".tools/out/streamlink-$version-linux-x86_64.zip"
+          scripts/tools/repack.sh windows "$(jq -r '.streamlink.files["windows-x86_64"].path' .tools/upstream.json)" ".tools/out/streamlink-$version-windows-x86_64.zip"
+
+      # A failure here fails the job at its end (so nothing is published), after the list is still
+      # written and signed with the throwaway key for the run's summary.
+      - name: Smoke test
+        id: smoke
+        if: github.event_name != 'workflow_dispatch' || inputs.smoke != 'skip'
+        continue-on-error: true
+        run: |
+          scripts/appimage/fetch.sh .tools/qjs qjs
+          qjs=$(ls .tools/qjs/qjs-*) && chmod +x "$qjs"
+          mkdir -p .tools/run
+          unzip -q "$(jq -r '.["yt-dlp"].files["linux-x86_64"].path' .tools/upstream.json)" -d .tools/run/yt-dlp
+          unzip -q .tools/out/streamlink-*-linux-x86_64.zip -d .tools/run/streamlink
+          node scripts/tools/smoke.ts --config scripts/tools/tools.config.json \
+            --yt-dlp .tools/run/yt-dlp/yt-dlp_linux --streamlink .tools/run/streamlink/AppRun --qjs "$qjs"
+      - name: Smoke test skipped
+        if: github.event_name == 'workflow_dispatch' && inputs.smoke == 'skip'
+        run: |
+          echo "::warning::The smoke test was skipped by hand (smoke: skip); this list is checked only against upstream's signatures and digests."
+          echo "**Smoke test skipped by hand.**" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: The published list
+        run: |
+          if curl -sSfL -o .tools/published.json "https://github.com/$GITHUB_REPOSITORY/releases/download/tools/tools.json"; then
+            echo "Published list: sequence $(jq .sequence .tools/published.json)." >> "$GITHUB_STEP_SUMMARY"
+          else
+            rm -f .tools/published.json
+            echo "No list is published yet." >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - id: list
+        run: |
+          set -o pipefail
+          version=$(jq -r .streamlink.version .tools/upstream.json)
+          node scripts/tools/list.ts --upstream .tools/upstream.json --repo "$GITHUB_REPOSITORY" --previous .tools/published.json --out .tools/out/tools.json \
+            --streamlink "linux-x86_64=.tools/out/streamlink-$version-linux-x86_64.zip" \
+            --streamlink "windows-x86_64=.tools/out/streamlink-$version-windows-x86_64.zip" | tee -a "$GITHUB_STEP_SUMMARY"
+          if [ -f .tools/published.json ]; then cp .tools/published.json .tools/out/previous.json; fi
+
+      - name: Sign the list (throwaway key)
+        run: |
+          minisign -G -W -p "$RUNNER_TEMP/test.pub" -s "$RUNNER_TEMP/test.key"
+          minisign -S -s "$RUNNER_TEMP/test.key" -m .tools/out/tools.json -t "ghost-tv tools $(jq .sequence .tools/out/tools.json) (throwaway key)"
+          minisign -V -p "$RUNNER_TEMP/test.pub" -m .tools/out/tools.json
+          { echo '```json'; cat .tools/out/tools.json; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tools
+          path: .tools/out/
+          retention-days: 14
+      - name: The smoke test failed
+        if: steps.smoke.outcome == 'failure'
+        run: |
+          echo "::error::The smoke test failed (its table is above), so this list is not published. If YouTube or Twitch blocks GitHub's runners rather than a tool being broken, run the workflow by hand with smoke: skip."
+          exit 1
+
+  publish:
+    name: Sign and publish
+    needs: check
+    if: needs.check.outputs.publish == 'true' && needs.check.outputs.changed == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    # Holds the signing secret; its deployment branches: master only (docs/releasing.md).
+    environment: tools
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: tools
+          path: out
+      - name: minisign
+        run: sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends minisign && minisign -v
+      - name: Sign the list (release key)
+        env:
+          MINISIGN_SECRET_KEY: ${{ secrets.MINISIGN_SECRET_KEY }}
+          MINISIGN_PASSWORD: ${{ secrets.MINISIGN_PASSWORD }}
+          PUBKEY: ${{ vars.GHOST_TV_UPDATE_PUBKEY }}
+        run: |
+          if [ -z "$MINISIGN_SECRET_KEY" ] || [ -z "$PUBKEY" ]; then
+            echo "::error::GHOST_TV_TOOLS_PUBLISH is on, but the tools environment has no MINISIGN_SECRET_KEY or GHOST_TV_UPDATE_PUBKEY isn't set. Nothing was published (docs/releasing.md, \"The tools list\")."
+            exit 1
+          fi
+          key="$RUNNER_TEMP/minisign.key"
+          trap 'rm -f "$key"' EXIT
+          ( umask 077 && printf '%s\n' "$MINISIGN_SECRET_KEY" > "$key" )
+          rm -f out/tools.json.minisig
+          echo "$MINISIGN_PASSWORD" | minisign -S -s "$key" -m out/tools.json -t "ghost-tv tools $(jq .sequence out/tools.json)"
+          # The key the apps were built with must accept it, or no install would take the list.
+          if ! minisign -V -P "$PUBKEY" -m out/tools.json; then
+            echo "::error::The list's signature doesn't verify with GHOST_TV_UPDATE_PUBKEY, the key built into the app. Nothing was published."
+            exit 1
+          fi
+      - name: Publish to the tools prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          # A prerelease, never "latest": the app updater reads releases/latest.
+          if ! gh release view tools >/dev/null 2>&1; then
+            gh release create tools --prerelease --latest=false --target master --title "Tools list" \
+              --notes "yt-dlp and Streamlink versions for installed ghost-tv apps, updated by the Tools workflow. Not an app release."
+          fi
+          # The files a list names first, then the signature and the list, so a list never names
+          # a missing file; a reader between the last two sees a mismatch and tries again later.
+          # Only repacks the list names with these bytes: an unchanged Streamlink keeps the
+          # published file (and its digest), which a new repack must not replace.
+          for zip in out/streamlink-*.zip; do
+            sha=$(sha256sum "$zip" | cut -d' ' -f1)
+            if jq -e --arg sha "$sha" '[.tools[].targets[].sha256] | index($sha)' out/tools.json >/dev/null; then
+              gh release upload tools "$zip" --clobber
+            fi
+          done
+          gh release upload tools out/tools.json.minisig --clobber
+          gh release upload tools out/tools.json --clobber
+          # Repacks neither this list nor the one before names are removed.
+          keep=$(jq -r '[.tools[].targets[].url] | map(split("/") | last) | .[]' out/tools.json $( [ -f out/previous.json ] && echo out/previous.json ) | sort -u)
+          gh release view tools --json assets -q '.assets[].name' | grep '^streamlink-.*\.zip$' | while read -r asset; do
+            grep -qxF "$asset" <<< "$keep" || gh release delete-asset tools "$asset" --yes
+          done
+          echo "Published tools.json, sequence $(jq .sequence out/tools.json)." >> "$GITHUB_STEP_SUMMARY"

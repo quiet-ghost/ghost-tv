@@ -1,0 +1,15 @@
+{
+  "ytdlp": {
+    "repo": "yt-dlp/yt-dlp",
+    "fingerprint": "AC0CBBE6848D6A873464AF4E57CF65933B5A7581"
+  },
+  "streamlink": {
+    "linux_repo": "streamlink/streamlink-appimage",
+    "windows_repo": "streamlink/windows-builds"
+  },
+  "hold": {},
+  "smoke": {
+    "videos": ["dQw4w9WgXcQ", "M7lc1UVf-VE"],
+    "channels": ["monstercat", "theburntpeanut_247", "missmikkaa247", "rifftrax"]
+  }
+}
