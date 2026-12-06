@@ -1,0 +1,49 @@
+{
+  "schema": 1,
+  "app": "ghost-tv",
+  "kind": "tools",
+  "sequence": 1796472000,
+  "published": "2026-12-05T12:00:00Z",
+  "tools": {
+    "yt-dlp": {
+      "version": "2026.11.23",
+      "rollback": false,
+      "source": "https://github.com/yt-dlp/yt-dlp/releases/tag/2026.11.23",
+      "targets": {
+        "linux-x86_64": {
+          "url": "https://github.com/yt-dlp/yt-dlp/releases/download/2026.11.23/yt-dlp_linux.zip",
+          "size": 41243981,
+          "sha256": "cc4a3aa98fb438a1dac04a6fb006fe57acbeed00fc12db9ec84e3036dbbe6ccb",
+          "exe": "yt-dlp_linux"
+        },
+        "windows-x86_64": {
+          "url": "https://github.com/yt-dlp/yt-dlp/releases/download/2026.11.23/yt-dlp_win.zip",
+          "size": 23918721,
+          "sha256": "824860984b96ca01de09f98f7bfd74ed7bbdce72a3340b51af8b9dc5ee037a5f",
+          "exe": "yt-dlp.exe"
+        }
+      }
+    },
+    "streamlink": {
+      "version": "8.6.3-1",
+      "rollback": false,
+      "source": "https://github.com/streamlink/streamlink-appimage/releases/tag/8.6.3-1",
+      "targets": {
+        "linux-x86_64": {
+          "url": "https://github.com/quiet-ghost/ghost-tv/releases/download/tools-1796472000/streamlink-8.6.3-1-linux-x86_64-2f0b3e4ce1b7.zip",
+          "size": 133,
+          "sha256": "2f0b3e4ce1b74f2dc1a8073f164d7e999abeca17e20655519b4997b2e696231b",
+          "exe": "AppRun",
+          "upstream_sha256": "ccee9ba370c607330a1c9fb7fd645c63972cc6cf7dda206ec9fc2c22e994429a"
+        },
+        "windows-x86_64": {
+          "url": "https://github.com/quiet-ghost/ghost-tv/releases/download/tools-1796472000/streamlink-8.6.3-1-windows-x86_64-705dd53a978c.zip",
+          "size": 151,
+          "sha256": "705dd53a978ca36e1ad362961feb4a89418bb9958e1a93e0c0451c181f25a609",
+          "exe": "bin/streamlink.exe",
+          "upstream_sha256": "3b1f1470d4b135080a8107ca2917379ca3ff5acadbcdc215568b79eea1450497"
+        }
+      }
+    }
+  }
+}
