@@ -52,6 +52,7 @@ impl Module for Core {
         b.schedule(REACT, "shell.tray", super::tray::sync);
         b.schedule(PERSIST, "shell.smoke", |s, _, tx| crate::app::smoke(s.app_mut(), tx)).after("watch.save");
         super::update::register(b);
+        super::tools::register(b);
     }
 }
 

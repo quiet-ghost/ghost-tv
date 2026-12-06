@@ -67,7 +67,9 @@ pub struct Playback {
     muted: bool,
 }
 
-fn options() -> Options {
+/// The mpv options ghost-tv plays with, after mpv-surface's defaults. Public so the packaged
+/// builds' checks start the player exactly as the app does (`examples/headless_player.rs`).
+pub fn mpv_options() -> Options {
     let mut options = vec![
         ("ytdl".to_owned(), "no".to_owned()),
         ("demuxer-max-bytes".to_owned(), "96MiB".to_owned()),
@@ -85,7 +87,7 @@ impl Playback {
     pub fn start(waker: Waker, volume: f64, muted: bool) -> Self {
         let surface = NativeSurface::new();
         surface.set_waker(waker.clone());
-        let options = options();
+        let options = mpv_options();
         let (tx, rx) = mpsc::channel();
         let (thread_surface, thread_options) = (surface.clone(), options.clone());
         std::thread::spawn(move || {
@@ -267,6 +269,7 @@ impl Playback {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mpv_surface::{MPV_ERROR_OPTION_NOT_FOUND, SCRIPT_ONLY, skipped_without_lua};
 
     fn stream(request_size: Option<u64>) -> Stream {
         Stream { video: "https://v".into(), audio: Some("https://a".into()), user_agent: None, headers: vec![], available_at: None, height: 1080, request_size }
@@ -288,5 +291,17 @@ mod tests {
         for new in ["n8.1", "8.1.1", "9.0.3", "n9.1", "10", "N-121234-gabcdef", "git-2026-11-01", ""] {
             assert!(!lacks_request_size(new), "{new}");
         }
+    }
+
+    /// The bundled libmpv has no Lua: an option that exists only with a script backend (ytdl,
+    /// ytdl-format, osc, ...) that the app sets must be one the player may skip there, so adding
+    /// one fails here rather than only in the packaged builds' checks.
+    #[test]
+    fn script_only_options_are_only_turned_off() {
+        let options = super::mpv_options().options;
+        for (k, v) in options.iter().filter(|(k, _)| SCRIPT_ONLY.contains(&k.as_str())) {
+            assert!(skipped_without_lua(k, v, MPV_ERROR_OPTION_NOT_FOUND), "{k}={v} would stop the player on a libmpv without Lua");
+        }
+        assert!(options.iter().any(|(k, v)| k == "ytdl" && v == "no"), "ghost-tv resolves streams itself");
     }
 }

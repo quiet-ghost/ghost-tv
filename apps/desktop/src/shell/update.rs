@@ -35,32 +35,39 @@ pub enum Gate {
     On { feed: String, transport: Transport },
 }
 
-/// What decides whether this run checks for updates.
-struct Run {
+/// What decides whether this run checks for updates (of the app, or of its tools).
+pub struct Run {
     /// A test, or a headless run (`--snap` and the other tooling flags).
-    headless: bool,
-    debug_build: bool,
-    /// `GHOST_TV_UPDATE_FEED`, read only by debug builds.
-    feed_override: Option<String>,
+    pub headless: bool,
+    pub debug_build: bool,
+    /// `GHOST_TV_UPDATE_FEED` (`GHOST_TV_TOOLS_LIST` for the tools), read only by debug builds.
+    pub feed_override: Option<String>,
     /// A `GHOST_TV_SMOKE*` variable is set.
-    smoke: bool,
-    channel: Option<&'static str>,
+    pub smoke: bool,
+    pub channel: Option<&'static str>,
+}
+
+impl Run {
+    /// This process, with `override_var` as the debug override.
+    pub fn of_process(override_var: &str) -> Self {
+        let debug_build = cfg!(debug_assertions);
+        Run {
+            headless: cfg!(test) || crate::app::headless(),
+            debug_build,
+            feed_override: debug_build.then(|| std::env::var(override_var).ok()).flatten(),
+            smoke: std::env::vars_os().any(|(k, _)| k.to_string_lossy().starts_with("GHOST_TV_SMOKE")),
+            channel: crate::channel(),
+        }
+    }
 }
 
 pub fn gate() -> Gate {
-    let debug_build = cfg!(debug_assertions);
-    decide(Run {
-        headless: cfg!(test) || crate::app::headless(),
-        debug_build,
-        feed_override: debug_build.then(|| std::env::var(ghost_update::FEED_OVERRIDE_VAR).ok()).flatten(),
-        smoke: std::env::vars_os().any(|(k, _)| k.to_string_lossy().starts_with("GHOST_TV_SMOKE")),
-        channel: crate::channel(),
-    })
+    decide(Run::of_process(ghost_update::FEED_OVERRIDE_VAR), ghost_update::FEED_URL)
 }
 
-/// Only a shipped build (release, no channel) checks the real feed; the debug feed override wins
+/// Only a shipped build (release, no channel) checks the real `url`; the debug override wins
 /// over the run's kind, in debug builds only.
-fn decide(run: Run) -> Gate {
+pub fn decide(run: Run, url: &str) -> Gate {
     if run.headless {
         return Gate::Off(Off::Headless);
     }
@@ -76,7 +83,7 @@ fn decide(run: Run) -> Gate {
     if run.channel.is_some() {
         return Gate::Off(Off::Development);
     }
-    Gate::On { feed: ghost_update::FEED_URL.to_owned(), transport: Transport::HttpsOnly }
+    Gate::On { feed: url.to_owned(), transport: Transport::HttpsOnly }
 }
 
 fn running() -> Option<Version> {
@@ -441,22 +448,22 @@ mod tests {
     fn only_a_shipped_build_checks_the_real_feed() {
         let shipped = || Run { headless: false, debug_build: false, feed_override: None, smoke: false, channel: None };
         let real = Gate::On { feed: ghost_update::FEED_URL.to_owned(), transport: Transport::HttpsOnly };
-        assert_eq!(decide(shipped()), real);
+        assert_eq!(decide(shipped(), ghost_update::FEED_URL), real);
         let feed = Some("http://127.0.0.1:8000/stable.json".to_owned());
-        assert_eq!(decide(Run { feed_override: feed.clone(), ..shipped() }), real, "a release build ignores GHOST_TV_UPDATE_FEED");
-        assert_eq!(decide(Run { headless: true, ..shipped() }), Gate::Off(Off::Headless));
-        assert_eq!(decide(Run { smoke: true, ..shipped() }), Gate::Off(Off::Smoke));
-        assert_eq!(decide(Run { channel: Some("dev"), ..shipped() }), Gate::Off(Off::Development), "scripts/dev --release");
-        assert_eq!(decide(Run { channel: Some("dry-run"), ..shipped() }), Gate::Off(Off::Development));
+        assert_eq!(decide(Run { feed_override: feed.clone(), ..shipped() }, ghost_update::FEED_URL), real, "a release build ignores GHOST_TV_UPDATE_FEED");
+        assert_eq!(decide(Run { headless: true, ..shipped() }, ghost_update::FEED_URL), Gate::Off(Off::Headless));
+        assert_eq!(decide(Run { smoke: true, ..shipped() }, ghost_update::FEED_URL), Gate::Off(Off::Smoke));
+        assert_eq!(decide(Run { channel: Some("dev"), ..shipped() }, ghost_update::FEED_URL), Gate::Off(Off::Development), "scripts/dev --release");
+        assert_eq!(decide(Run { channel: Some("dry-run"), ..shipped() }, ghost_update::FEED_URL), Gate::Off(Off::Development));
         let debug = || Run { debug_build: true, channel: Some("dev"), ..shipped() };
-        assert_eq!(decide(debug()), Gate::Off(Off::Development));
-        assert_eq!(decide(Run { feed_override: Some(" \n".into()), ..debug() }), Gate::Off(Off::Development), "blank counts as unset");
+        assert_eq!(decide(debug(), ghost_update::FEED_URL), Gate::Off(Off::Development));
+        assert_eq!(decide(Run { feed_override: Some(" \n".into()), ..debug() }, ghost_update::FEED_URL), Gate::Off(Off::Development), "blank counts as unset");
         assert_eq!(
-            decide(Run { feed_override: feed, ..debug() }),
+            decide(Run { feed_override: feed, ..debug() }, ghost_update::FEED_URL),
             Gate::On { feed: "http://127.0.0.1:8000/stable.json".into(), transport: Transport::AllowLoopback },
             "a debug build checks a test feed"
         );
-        assert_eq!(decide(Run { headless: true, ..debug() }), Gate::Off(Off::Headless), "headless wins over the override");
+        assert_eq!(decide(Run { headless: true, ..debug() }, ghost_update::FEED_URL), Gate::Off(Off::Headless), "headless wins over the override");
     }
 
     #[test]

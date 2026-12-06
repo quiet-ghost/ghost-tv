@@ -14,7 +14,7 @@ mod session;
 mod source;
 mod stream;
 
-pub use engine::Playback;
+pub use engine::{Playback, mpv_options};
 pub use live::{Dvr, LIVE_SLACK, LiveClock};
 pub use media_core::Quality;
 pub use mpv_surface::Phase;

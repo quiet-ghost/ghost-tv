@@ -123,15 +123,19 @@ jobs:
           DSN_WORKER: ${{ vars.GHOST_TV_SENTRY_DSN_WORKER }}
           PUBKEY: ${{ vars.GHOST_TV_UPDATE_PUBKEY }}
           PUBKEY_SPARE: ${{ vars.GHOST_TV_UPDATE_PUBKEY_SPARE }}
+          TOOLS_PUBKEY: ${{ vars.GHOST_TV_TOOLS_PUBKEY }}
+          TOOLS_PUBKEY_SPARE: ${{ vars.GHOST_TV_TOOLS_PUBKEY_SPARE }}
         run: |
           missing=
           [ -n "$DSN_APP" ] || missing="$missing GHOST_TV_SENTRY_DSN_APP"
           [ -n "$DSN_WORKER" ] || missing="$missing GHOST_TV_SENTRY_DSN_WORKER"
           [ -n "$PUBKEY" ] || missing="$missing GHOST_TV_UPDATE_PUBKEY"
           [ -n "$PUBKEY_SPARE" ] || missing="$missing GHOST_TV_UPDATE_PUBKEY_SPARE"
+          [ -n "$TOOLS_PUBKEY" ] || missing="$missing GHOST_TV_TOOLS_PUBKEY"
+          [ -n "$TOOLS_PUBKEY_SPARE" ] || missing="$missing GHOST_TV_TOOLS_PUBKEY_SPARE"
           if [ -n "$missing" ]; then
             if [ "$KIND" = release ]; then
-              echo "::error::Repository variables missing:$missing. A release built without them can't report crashes or check its updates. Add them (docs/releasing.md, \"What the owner sets up\") and run the release workflow again on the tag."
+              echo "::error::Repository variables missing:$missing. A release built without them can't report crashes, check its updates or update yt-dlp and Streamlink. Add them (docs/releasing.md, \"What the owner sets up\") and run the release workflow again on the tag."
               exit 1
             fi
             echo "::warning::Repository variables missing:$missing (fine for a $KIND run: this build has none built in)."
@@ -143,6 +147,8 @@ jobs:
           GHOST_TV_SENTRY_DSN_WORKER: ${{ vars.GHOST_TV_SENTRY_DSN_WORKER }}
           GHOST_TV_UPDATE_PUBKEY: ${{ vars.GHOST_TV_UPDATE_PUBKEY }}
           GHOST_TV_UPDATE_PUBKEY_SPARE: ${{ vars.GHOST_TV_UPDATE_PUBKEY_SPARE }}
+          GHOST_TV_TOOLS_PUBKEY: ${{ vars.GHOST_TV_TOOLS_PUBKEY }}
+          GHOST_TV_TOOLS_PUBKEY_SPARE: ${{ vars.GHOST_TV_TOOLS_PUBKEY_SPARE }}
         run: |
           # Any channel turns the updater off, so a release sets none; a build without the update
           # keys needs one to compile.
@@ -151,6 +157,30 @@ jobs:
           fi
           scripts/appimage/build.sh --runtime "$(ls .runtime/out/libmpv-*-linux-x64.tar.xz)" --out dist
           cp .runtime/out/libmpv-*-linux-x64-sources.tar dist/
+      # The player as the app starts it (its own mpv options), with the libmpv and FFmpeg the AppImage
+      # carries (AppDir/usr/lib), on Mesa's software renderer: the AppImage's smoke test can't play.
+      - name: The player starts with the bundled libmpv (headless, Mesa llvmpipe)
+        env:
+          MPV_SURFACE_READBACK: "1"
+          LIBGL_ALWAYS_SOFTWARE: "1"
+        run: |
+          sudo apt-get install -y -q --no-install-recommends libegl1 libegl-mesa0 libgl1-mesa-dri libgbm1 libva2 libva-drm2 \
+            libva-wayland2 libpipewire-0.3-0t64 libpulse0 libasound2t64 libegl-dev libwayland-dev libxkbcommon-dev libfontconfig1-dev pkg-config
+          runtime=target/appimage/runtime
+          RUSTFLAGS="-L native=$runtime/lib" CARGO_TARGET_DIR=target/player-check cargo build -p ghost-player --example headless_player --locked
+          "$runtime/bin/ffmpeg" -hide_banner -loglevel error -filter_complex "testsrc2=size=640x360:rate=30:duration=2[v];sine=frequency=440:duration=2[a]" \
+            -map "[v]" -map "[a]" -c:v mpeg4 -q:v 5 -c:a aac "$RUNNER_TEMP/clip.mkv"
+          export LD_LIBRARY_PATH="$PWD/target/appimage/AppDir/usr/lib"
+          ldd target/player-check/debug/examples/headless_player | grep -E 'libmpv|libav|libsw'
+          if ldd target/player-check/debug/examples/headless_player | grep -E 'libmpv|libav|libsw' | grep -v "$LD_LIBRARY_PATH"; then
+            echo "::error::the check loaded libmpv or FFmpeg from outside the AppImage"; exit 1
+          fi
+          # Three tries: llvmpipe on a cold shader cache sometimes renders black (docs/development.md).
+          for try in 1 2 3; do
+            target/player-check/debug/examples/headless_player "$RUNNER_TEMP/clip.mkv" --frames 30 && exit 0
+            echo "::warning::try $try of 3 failed"
+          done
+          exit 1
       - uses: actions/upload-artifact@v4
         with:
           name: appimage
