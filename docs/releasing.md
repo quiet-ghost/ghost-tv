@@ -555,9 +555,11 @@ ghost-tv-X.Y.Z-windows-x86_64-setup.exe --uninstall [...]     the default instal
 `--dir` must be a plain full path below a drive or share (`C:\…` or `\\server\share\…`), with no
 `.` or `..` part, no part ending in a dot or a space, and no device name (`NUL`, `COM1`, `CONIN$`…)
 as a part; anything else is refused before it's used. `--test-dialogs <seconds>` is for CI only and
-stays out of the usage text: each message box waits that long and takes its default (install; keep
-the data; No to removing files that aren't ghost-tv's; don't open the app), so the interactive path
-runs unattended.
+stays out of the usage text: each message box waits that long and takes the answer Enter gives
+(`apps/setup/src/question.rs`: install; keep the data; No to removing files that aren't ghost-tv's;
+open the app; Cancel while ghost-tv runs), so the interactive path runs unattended. The two questions
+that delete what can't be had back (the data and sign-ins, files that aren't ghost-tv's) show a
+warning and answer No to Enter.
 
 A running ghost-tv (any program running from the install folder: the app, its worker, a tool) stops
 both with exit 3 and nothing changed; the window asks to close it and Retry. `--remove-data` (or

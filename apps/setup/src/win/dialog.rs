@@ -4,10 +4,12 @@
 //! see `LICENSE.opencode-rune`).
 
 use windows::Win32::UI::WindowsAndMessaging::{
-    IDOK, IDRETRY, IDYES, MB_ICONERROR, MB_ICONINFORMATION, MB_ICONQUESTION, MB_ICONWARNING, MB_OK, MB_OKCANCEL, MB_RETRYCANCEL, MB_SETFOREGROUND, MB_YESNO,
-    MESSAGEBOX_RESULT, MESSAGEBOX_STYLE, MessageBoxW,
+    IDOK, IDRETRY, IDYES, MB_ICONERROR, MB_ICONINFORMATION, MB_ICONWARNING, MB_OK, MB_RETRYCANCEL, MB_SETFOREGROUND, MESSAGEBOX_RESULT, MESSAGEBOX_STYLE,
+    MessageBoxW,
 };
 use windows::core::HSTRING;
+
+use crate::question::Question;
 
 fn show(text: &str, style: MESSAGEBOX_STYLE) -> MESSAGEBOX_RESULT {
     let (text, title) = (HSTRING::from(text), HSTRING::from("ghost-tv Setup"));
@@ -15,14 +17,9 @@ fn show(text: &str, style: MESSAGEBOX_STYLE) -> MESSAGEBOX_RESULT {
     unsafe { MessageBoxW(None, &text, &title, style | MB_SETFOREGROUND) }
 }
 
-/// OK or Cancel; true for OK.
-pub fn confirm(text: &str) -> bool {
-    show(text, MB_OKCANCEL | MB_ICONINFORMATION) == IDOK
-}
-
-/// Yes or No; true for Yes.
-pub fn ask(text: &str) -> bool {
-    show(text, MB_YESNO | MB_ICONQUESTION) == IDYES
+/// A question with the buttons, icon and default button `kind` has; true for OK or Yes.
+pub fn ask(kind: Question, text: &str) -> bool {
+    matches!(show(text, MESSAGEBOX_STYLE(kind.style())), IDOK | IDYES)
 }
 
 /// Retry or Cancel; true for Retry.

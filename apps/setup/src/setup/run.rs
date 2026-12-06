@@ -9,6 +9,7 @@ use ghost_tv_setup::cli::{self, Args, Mode};
 use ghost_tv_setup::payload::{Payload, Window};
 use ghost_tv_setup::place::{self, PlaceError, Target};
 use ghost_tv_setup::product::{self, EXE, ICON, NAME, SHORTCUT, UNINSTALLER};
+use ghost_tv_setup::question::Question;
 use ghost_tv_setup::win::{self, dialog, registry, shell};
 use ghost_tv_setup::{paths, remove};
 
@@ -42,6 +43,11 @@ impl Say<'_> {
             }
             None => ask(text),
         }
+    }
+
+    /// A question; with `--test-dialogs`, the answer Enter gives in the real box.
+    fn ask(&self, kind: Question, text: &str) -> bool {
+        self.show(text, kind.default_answer(), |t| dialog::ask(kind, t))
     }
 
     fn done(&self, text: &str) {
@@ -115,7 +121,7 @@ fn install(say: &Say, file: std::fs::File, p: &Payload) -> Exit {
             _ => "No administrator rights are needed.".to_owned(),
         };
         let text = format!("Install ghost-tv {VERSION} for this Windows account?\n\nIt goes in {}. {what}", root.display());
-        if !say.show(&text, true, dialog::confirm) {
+        if !say.ask(Question::Confirm, &text) {
             say.log("cancelled before anything was written");
             return Exit::Cancelled;
         }
@@ -146,7 +152,7 @@ fn install(say: &Say, file: std::fs::File, p: &Payload) -> Exit {
         );
     }
     say.log(&format!("installed ghost-tv {VERSION} ({})", if placed.replaced { "replaced the previous version" } else { "new install" }));
-    let open = say.args.launch || (!say.args.silent && say.show(&format!("ghost-tv {VERSION} is installed. It's in the Start menu.\n\nOpen it now?"), false, dialog::ask));
+    let open = say.args.launch || (!say.args.silent && say.ask(Question::Ask, &format!("ghost-tv {VERSION} is installed. It's in the Start menu.\n\nOpen it now?")));
     if open {
         launch(say, &root);
     }
@@ -192,7 +198,7 @@ fn foreign_allowed(say: &Say, root: &Path, doing: &str) -> Option<Exit> {
         "{} holds files that aren't ghost-tv's: {named}.\n\n{doing} ghost-tv removes everything in this folder, these too. Remove everything in it?\n\nChoose No to change nothing; you can move them out first.",
         root.display()
     );
-    if say.show(&text, false, dialog::ask) {
+    if say.ask(Question::Destructive, &text) {
         say.log(&format!("removing files that aren't ghost-tv's from {}, as asked: {named}", root.display()));
         None
     } else {
@@ -214,6 +220,7 @@ fn wait_until_closed(say: &Say, root: &Path, doing: &str) -> Option<Exit> {
             say.log(&format!("{doing} stopped: {text}"));
             return Some(Exit::Running);
         }
+        // Unattended, Cancel: Retry, the box's default, would wait for ghost-tv forever.
         if !say.show(&text, false, dialog::retry) {
             say.log(&format!("{doing} cancelled while ghost-tv was running"));
             return Some(Exit::Cancelled);
@@ -237,12 +244,12 @@ fn uninstall(say: &Say, exe: &Path) -> Exit {
     let mut remove_data = say.args.remove_data;
     if !say.args.silent {
         let text = format!("Remove ghost-tv from this Windows account?\n\nThis removes the folder {} and everything in it, and the Start menu entry.", root.display());
-        if !say.show(&text, true, dialog::confirm) {
+        if !say.ask(Question::Confirm, &text) {
             say.log("cancelled before anything was removed");
             return Exit::Cancelled;
         }
         let question = "Also remove your ghost-tv settings, queue, history, cache and sign-ins?\n\nChoose No to keep them for a later install.";
-        remove_data = remove_data || say.show(question, false, dialog::ask);
+        remove_data = remove_data || say.ask(Question::Destructive, question);
     }
     if let Some(exit) = wait_until_closed(say, &root, "uninstall") {
         return exit;

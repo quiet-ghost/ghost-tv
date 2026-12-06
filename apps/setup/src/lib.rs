@@ -29,6 +29,7 @@ pub mod paths;
 pub mod payload;
 pub mod place;
 pub mod product;
+pub mod question;
 pub mod remove;
 #[cfg(windows)]
 pub mod win;

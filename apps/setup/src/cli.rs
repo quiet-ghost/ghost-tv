@@ -16,8 +16,9 @@ pub struct Args {
     pub remove_data: bool,
     pub dir: Option<PathBuf>,
     pub log: Option<PathBuf>,
-    /// For CI: where a message box would ask, wait this many seconds and take its default (Install,
-    /// no to removing data, no to opening the app), so the interactive path runs unattended.
+    /// For CI: where a message box would ask, wait this many seconds and take the answer Enter gives
+    /// (`question::Question::default_answer`; Cancel when ghost-tv is running), so the interactive
+    /// path runs unattended.
     pub test_dialogs: Option<u64>,
 }
 
