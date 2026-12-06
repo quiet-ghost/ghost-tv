@@ -39,6 +39,17 @@ test("a library loaded with Python gets the runtime beside Python's DLL", () => 
   assert.deepEqual(scan(alone, WINDOWS, VC_RUNTIME).needVc, [["tools/streamlink/Python/DLLs/libcrypto-3.dll", "VCRUNTIME140.dll"]]);
 });
 
+test("an extension module Python loads by name gets Python's runtime", () => {
+  const streamlink: Binary[] = [
+    { path: "tools/streamlink/Python/python315.dll", imports: ["VCRUNTIME140.dll"] },
+    { path: "tools/streamlink/Python/vcruntime140.dll", imports: [] },
+    { path: "tools/streamlink/pkgs/Crypto/Cipher/_ARC4.pyd", imports: ["VCRUNTIME140.dll", "kernel32.dll"] },
+  ];
+  assert.deepEqual(scan(streamlink, WINDOWS, VC_RUNTIME).needVc, []);
+  const otherTool: Binary[] = [...streamlink.slice(0, 2), { path: "tools/other/x.pyd", imports: ["VCRUNTIME140.dll"] }];
+  assert.deepEqual(scan(otherTool, WINDOWS, VC_RUNTIME).needVc, [["tools/other/x.pyd", "VCRUNTIME140.dll"]], "only its own tool's Python");
+});
+
 test("a copy in another tool's folder doesn't count", () => {
   const files: Binary[] = [
     { path: "tools/a/a.exe", imports: ["shared.dll"] },

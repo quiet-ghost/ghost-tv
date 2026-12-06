@@ -30,8 +30,8 @@ const groupOf = (path: string): string => (path.startsWith("tools/") ? path.spli
 
 /**
  * Scans `binaries`. A binary's import is satisfied by a file of that name beside it; or beside a
- * binary loaded together with it: the binaries it imports and that import it, within its tool's
- * folder (Windows loads a DLL once per process, so a later import of the same name gets the copy
+ * binary loaded together with it: the binaries it imports and that import it, and for a `.pyd`
+ * the tool's Python DLL, within its tool's folder (Windows loads a DLL once per process, so a later import of the same name gets the copy
  * already loaded: Python's `_ssl.pyd` imports `python3xx.dll`, whose folder has `vcruntime140.dll`,
  * so the `libcrypto-3.dll` it also imports gets that one); or by Windows (`windows`, and API sets).
  */
@@ -52,6 +52,14 @@ export function scan(binaries: readonly Binary[], windows: ReadonlySet<string>, 
       if (target === undefined) continue;
       links.get(b.path)?.add(target.path);
       links.get(target.path)?.add(b.path);
+    }
+    // Python loads its extension modules (`.pyd`) into its own process by name, with no import of
+    // its DLL needed (pycryptodome's): one is loaded with the tool's `python3xx.dll`.
+    if (/\.pyd$/i.test(b.path)) {
+      for (const python of binaries.filter((p) => /^python3\d*\.dll$/.test(nameOf(p.path)) && groupOf(p.path) === groupOf(b.path))) {
+        links.get(b.path)?.add(python.path);
+        links.get(python.path)?.add(b.path);
+      }
     }
   }
   const together = (start: string): Set<string> => {

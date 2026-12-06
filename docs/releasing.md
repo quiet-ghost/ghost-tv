@@ -517,7 +517,8 @@ Its other messages don't reach a terminal.
 (`scripts/windows/dll-scan.ts`, tested): each must be beside it; or beside a binary loaded together
 with it in the same tool (Windows loads a DLL once per process, so Streamlink's `libcrypto-3.dll`,
 which `_ssl.pyd` loads after `python315.dll`, gets the `vcruntime140.dll` Streamlink ships beside
-`python315.dll`); an API set (`api-ms-win-*`, `ext-ms-*`); or in the list of DLLs every Windows 10
+`python315.dll`, and a `.pyd` Python loads by name, such as pycryptodome's, counts as loaded with
+the tool's `python3xx.dll`); an API set (`api-ms-win-*`, `ext-ms-*`); or in the list of DLLs every Windows 10
 edition has (`scripts/windows/system-dlls.ts`; Media Foundation, `evr` and `dxcore` are left out,
 since N editions or older builds lack them). Anything else fails the build. The app's own
 `vcruntime140.dll` is added beside `ghost-tv.exe`; the tools bring theirs (yt-dlp's and
