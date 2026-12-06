@@ -329,9 +329,10 @@ pub fn extract_from(reader: impl Read + Seek, into: &Path) -> Result<(), UpdateE
 /// space, or a character Windows doesn't allow in names (`:` names a stream; `<>"|?*` and control
 /// characters).
 pub fn windows_name_problem(name: &str) -> Option<&'static str> {
-    const DEVICES: [&str; 22] = [
-        "con", "prn", "aux", "nul", "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8", "com9", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5",
-        "lpt6", "lpt7", "lpt8", "lpt9",
+    // With the superscript digits Windows also reads as COM and LPT ports.
+    const DEVICES: [&str; 31] = [
+        "con", "prn", "aux", "nul", "conin$", "conout$", "clock$", "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8", "com9", "com\u{b9}",
+        "com\u{b2}", "com\u{b3}", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9", "lpt\u{b9}", "lpt\u{b2}", "lpt\u{b3}",
     ];
     for part in name.split(['/', '\\']).filter(|p| !p.is_empty()) {
         if part.chars().any(|c| c.is_control() || matches!(c, ':' | '<' | '>' | '"' | '|' | '?' | '*')) {
@@ -566,14 +567,15 @@ mod tests {
     fn unpacking_refuses_names_windows_cant_hold() {
         let dir = tempfile::tempdir().unwrap();
         let f = install(dir.path(), "0.1.0");
-        for name in ["tools/aux.txt", "NUL", "lpt1.dll", "x/com9", "a./b", "a /b", "c:stream", "x/y:z", "q?.txt", "pipe|"] {
+        let devices = ["CONIN$", "conout$.txt", "x/CLOCK$", "COM\u{b9}", "com\u{b2}.log", "x/LPT\u{b3}", "lpt\u{b9}.dll"];
+        for name in ["tools/aux.txt", "NUL", "lpt1.dll", "x/com9", "a./b", "a /b", "c:stream", "x/y:z", "q?.txt", "pipe|"].into_iter().chain(devices) {
             let staged = f.stage(&v("0.2.0"), put(zip_of(&[(EXE, b"x"), (name, b"x")])));
             assert!(matches!(staged, Err(UpdateError::Archive { .. })), "{name}: {staged:?}");
         }
         let twins = f.stage(&v("0.2.0"), put(zip_of(&[(EXE, b"x"), ("tools/QJS.exe", b"x"), ("tools/qjs.exe", b"y")])));
         assert!(matches!(twins, Err(UpdateError::Archive { ref detail }) if detail.contains("only in case")), "{twins:?}");
         assert!(!f.staged().exists());
-        for fine in ["auxiliary.txt", "console/x", "com10", "a.b/c.d", "con-figure"] {
+        for fine in ["auxiliary.txt", "console/x", "com10", "a.b/c.d", "con-figure", "conin", "clock", "com\u{b9}0", "lpt\u{b2}x"] {
             assert_eq!(windows_name_problem(fine), None, "{fine}");
         }
         assert_eq!(read(f.exe()), "exe 0.1.0", "the install is untouched");
