@@ -7,7 +7,7 @@ use crate::{Pipe, Stream};
 use mpv_surface::{Options, Player};
 use rune::{NativeSurface, Waker};
 use std::process::{Command, Stdio};
-use std::sync::mpsc;
+use std::sync::{OnceLock, mpsc};
 
 /// What to play once the player has started.
 enum Queued {
@@ -20,6 +20,56 @@ enum Queued {
 /// buffer) so pausing and ←/j seek within it, as streamlink-twitch-gui's mpv does
 /// (`--force-seekable=yes --hr-seek=yes`).
 const PIPE_OPTIONS: &str = "cache=yes,force-seekable=yes,hr-seek=yes,hr-seek-framedrop=yes";
+
+/// How mpv fetches a stream's URLs, as (property, value): in ranges of the stream's
+/// `request_size` through FFmpeg's http (the bundled libmpv) or mpv's libcurl backend (a system
+/// libmpv built with it), or open-ended for `None` and anything else. Both are set on every load,
+/// since they outlast it.
+fn fetch_options(stream: Option<&Stream>) -> [(&'static str, String); 2] {
+    let size = stream.and_then(|s| s.request_size);
+    [("stream-lavf-o", stream.map_or_else(String::new, Stream::lavf_options)), ("curl-max-request-size", size.unwrap_or(0).to_string())]
+}
+
+fn set_fetch_options(player: &Player, stream: Option<&Stream>) {
+    for (name, value) in fetch_options(stream) {
+        // A libmpv without libcurl has no `curl-*` options; FFmpeg's http then does the fetching.
+        if let Err(e) = player.set_property(name, &value)
+            && name == "stream-lavf-o"
+        {
+            eprintln!("ghost-tv: {e}");
+        }
+    }
+}
+
+/// True for an FFmpeg release older than 8.1, whose http has no `request_size` (it ignores the
+/// option). Development builds' versions (`N-…`, `git-…`) count as new enough.
+fn lacks_request_size(ffmpeg_version: &str) -> bool {
+    let mut parts = ffmpeg_version.trim_start_matches('n').split(['.', '-']).map(str::parse::<u32>);
+    match (parts.next(), parts.next()) {
+        (Some(Ok(major)), Some(Ok(minor))) => (major, minor) < (8, 1),
+        (Some(Ok(major)), _) => major < 8,
+        _ => false,
+    }
+}
+
+/// The version of `mpv --version`'s first line (`mpv v0.42.0 …`, `mpv 0.38.0-…`) as
+/// (major, minor); `None` when it can't be read.
+fn parse_mpv_version(output: &str) -> Option<(u32, u32)> {
+    let word = output.lines().next()?.split_whitespace().nth(1)?;
+    let mut parts = word.trim_start_matches('v').split('.');
+    let number = |s: &str| s.split(|c: char| !c.is_ascii_digit()).next()?.parse::<u32>().ok();
+    Some((number(parts.next()?)?, number(parts.next()?)?))
+}
+
+/// Whether the `mpv` on PATH has `--curl-max-request-size` (0.42+). Asked once; an mpv that
+/// doesn't know an option refuses to start, so anything unreadable counts as no.
+fn external_mpv_has_curl_options() -> bool {
+    static ANSWER: OnceLock<bool> = OnceLock::new();
+    *ANSWER.get_or_init(|| {
+        let output = Command::new("mpv").arg("--version").stdin(Stdio::null()).stderr(Stdio::null()).output();
+        output.ok().and_then(|o| parse_mpv_version(&String::from_utf8_lossy(&o.stdout))).is_some_and(|v| v >= (0, 42))
+    })
+}
 
 enum Engine {
     Starting { rx: mpsc::Receiver<Result<Player, String>>, queued: Option<Queued> },
@@ -73,7 +123,13 @@ impl Playback {
         let Ok(result) = rx.try_recv() else { return false };
         let queued = queued.take();
         self.engine = match result {
-            Ok(player) => Engine::Embedded(player),
+            Ok(player) => {
+                let curl = player.property("curl-enabled").as_deref() == Some("yes");
+                if let Some(version) = player.property("ffmpeg-version").filter(|v| !curl && lacks_request_size(v)) {
+                    eprintln!("ghost-tv: FFmpeg {version} fetches each video in one request (ranges need 8.1); YouTube videos may pause to buffer.");
+                }
+                Engine::Embedded(player)
+            }
             Err(reason) => {
                 eprintln!("ghost-tv: embedded playback is unavailable ({reason}); videos open in mpv's window.");
                 Engine::External { reason }
@@ -95,6 +151,7 @@ impl Playback {
             Engine::Starting { queued, .. } => *queued = Some(Queued::Pipe(pipe)),
             Engine::Embedded(player) => {
                 player.set_property("demuxer-lavf-o", "").ok();
+                set_fetch_options(player, None);
                 player.command(&["change-list", "http-header-fields", "clr", ""]).ok();
                 player.set_property("pause", "no").ok();
                 if let Err(e) = player.load_pipe(pipe, PIPE_OPTIONS) {
@@ -133,6 +190,7 @@ impl Playback {
         if let Engine::Embedded(player) = &self.engine {
             let opt = live_index.map_or(String::new(), |i| format!("live_start_index={i}"));
             player.set_property("demuxer-lavf-o", &opt).ok();
+            set_fetch_options(player, Some(stream));
         }
         match &mut self.engine {
             Engine::Starting { queued, .. } => *queued = Some(Queued::Stream(stream.clone(), start)),
@@ -206,6 +264,12 @@ impl Playback {
         for header in &stream.headers {
             cmd.arg(format!("--http-header-fields-append={header}"));
         }
+        if let Some(size) = stream.request_size {
+            cmd.arg(format!("--stream-lavf-o={}", stream.lavf_options()));
+            if external_mpv_has_curl_options() {
+                cmd.arg(format!("--curl-max-request-size={size}"));
+            }
+        }
         if let Some(ua) = &stream.user_agent {
             cmd.arg(format!("--user-agent={ua}"));
         }
@@ -225,7 +289,43 @@ impl Playback {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
     use mpv_surface::{MPV_ERROR_OPTION_NOT_FOUND, SCRIPT_ONLY, skipped_without_lua};
+
+    fn stream(request_size: Option<u64>) -> Stream {
+        Stream { video: "https://v".into(), audio: Some("https://a".into()), user_agent: None, headers: vec![], available_at: None, height: 1080, request_size }
+    }
+
+    #[test]
+    fn fetch_options_ask_for_ranges_and_clear_them_for_everything_else() {
+        assert_eq!(fetch_options(Some(&stream(Some(10 << 20)))), [("stream-lavf-o", "request_size=10485760".into()), ("curl-max-request-size", "10485760".into())]);
+        let open_ended = [("stream-lavf-o", String::new()), ("curl-max-request-size", "0".into())];
+        assert_eq!(fetch_options(Some(&stream(None))), open_ended, "HLS and live streams");
+        assert_eq!(fetch_options(None), open_ended, "a relay's pipe");
+    }
+
+    #[test]
+    fn ffmpeg_releases_before_8_1_lack_request_size() {
+        for old in ["n8.0", "8.0.1", "7.1.2", "n6.1-3", "4.4"] {
+            assert!(lacks_request_size(old), "{old}");
+        }
+        for new in ["n8.1", "8.1.1", "9.0.3", "n9.1", "10", "N-121234-gabcdef", "git-2026-11-01", ""] {
+            assert!(!lacks_request_size(new), "{new}");
+        }
+    }
+
+    #[test]
+    fn mpv_versions_are_read_from_the_first_line_of_mpv_version() {
+        assert_eq!(parse_mpv_version("mpv v0.42.0 Copyright © 2000-2026 mpv/MPlayer/mplayer2 projects\n built on …"), Some((0, 42)));
+        assert_eq!(parse_mpv_version("mpv 0.38.0-dirty Copyright"), Some((0, 38)));
+        assert_eq!(parse_mpv_version("mpv v0.40.0-512-gabcdef0 Copyright"), Some((0, 40)));
+        assert_eq!(parse_mpv_version("mpv 0.43-dev"), Some((0, 43)));
+        for unreadable in ["", "mpv", "mpv git-2026-11-01", "mpv vX.Y", "bash: mpv: command not found"] {
+            assert_eq!(parse_mpv_version(unreadable), None, "{unreadable}");
+        }
+        assert!(parse_mpv_version("mpv v0.42.0").is_some_and(|v| v >= (0, 42)));
+        assert!(!parse_mpv_version("mpv v0.41.0").is_some_and(|v| v >= (0, 42)));
+    }
 
     /// The bundled libmpv has no Lua: an option that exists only with a script backend (ytdl,
     /// ytdl-format, osc, ...) that the app sets must be one the player may skip there, so adding

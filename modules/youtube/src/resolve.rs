@@ -58,7 +58,14 @@ struct Format {
     available_at: Option<f64>,
     user_agent: Option<String>,
     headers: Vec<String>,
+    /// yt-dlp's `downloader_options.http_chunk_size`: YouTube serves an HTTPS format at full speed
+    /// only in ranges up to this size.
+    chunk_size: Option<u64>,
 }
+
+/// Chunk sizes taken from yt-dlp (it gives 10 MiB): smaller would be a request every few frames,
+/// larger is close to one request for the whole file.
+const CHUNK_SIZES: std::ops::RangeInclusive<u64> = 64 << 10..=1 << 30;
 
 impl Format {
     fn parse(v: &Value) -> Option<Format> {
@@ -108,6 +115,10 @@ impl Format {
             available_at: num("available_at"),
             user_agent,
             headers,
+            chunk_size: v
+                .pointer("/downloader_options/http_chunk_size")
+                .and_then(Value::as_u64)
+                .filter(|n| protocol == Protocol::Https && CHUNK_SIZES.contains(n)),
         })
     }
 
@@ -198,6 +209,8 @@ impl Resolved {
             headers: video.headers.clone(),
             available_at,
             height: video.height,
+            // Both URLs share mpv's options, so the smaller size, as mpv's yt-dlp hook picks.
+            request_size: [Some(video), audio].into_iter().flatten().filter_map(|f| f.chunk_size).min(),
         })
     }
 }
@@ -686,6 +699,38 @@ mod tests {
             s.mpv_url(),
             "edl://!new_stream;!no_clip;!no_chapters;%14%https://vp1080;!new_stream;!no_clip;!no_chapters;%12%https://opus"
         );
+    }
+
+    #[test]
+    fn chunk_sizes_are_read_within_bounds_and_the_smaller_one_is_used() {
+        let size = |options: Value| {
+            let format = json!({ "protocol": "https", "url": "https://v", "vcodec": "vp9", "acodec": "opus", "height": 720, "downloader_options": options });
+            Format::parse(&format).unwrap().chunk_size
+        };
+        assert_eq!(size(json!({ "http_chunk_size": 10485760 })), Some(10 << 20));
+        assert_eq!(size(json!({})), None, "absent");
+        assert_eq!(size(Value::Null), None, "no options");
+        for absurd in [json!(0), json!(-1), json!(1u64 << 40), json!(1024), json!("10485760"), json!(10485760.5)] {
+            assert_eq!(size(json!({ "http_chunk_size": absurd })), None, "{absurd}");
+        }
+        let hls = json!({ "protocol": "m3u8_native", "url": "https://v", "vcodec": "avc1", "height": 720, "downloader_options": { "http_chunk_size": 10485760 } });
+        assert_eq!(Format::parse(&hls).unwrap().chunk_size, None, "only HTTPS is fetched in ranges");
+
+        let pair = |video: Option<u64>, audio: Option<u64>| {
+            let options = |n: Option<u64>| n.map_or(json!({}), |n| json!({ "http_chunk_size": n }));
+            parse(&json!({ "formats": [
+                { "protocol": "https", "url": "https://v", "vcodec": "vp9", "acodec": "none", "height": 1080, "downloader_options": options(video) },
+                { "protocol": "https", "url": "https://a", "vcodec": "none", "acodec": "opus", "downloader_options": options(audio) },
+            ]}))
+            .unwrap()
+            .stream(1080)
+            .unwrap()
+            .request_size
+        };
+        assert_eq!(pair(Some(10 << 20), Some(4 << 20)), Some(4 << 20));
+        assert_eq!(pair(Some(2 << 20), Some(10 << 20)), Some(2 << 20));
+        assert_eq!(pair(None, Some(10 << 20)), Some(10 << 20));
+        assert_eq!(pair(None, None), None);
     }
 
     #[test]
