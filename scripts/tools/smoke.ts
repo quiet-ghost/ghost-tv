@@ -1,11 +1,19 @@
 /**
- * The Tools workflow's smoke test, run before a list is published: yt-dlp resolves each video
- * the way the app does (`resolve.rs`: the fast `visionos` client, then the default clients with
- * QuickJS-NG for YouTube's challenges), and Streamlink finds streams for one of the channels.
- * Any failure blocks the list. The videos and channels are in tools.config.json.
+ * The Tools workflow's smoke test: yt-dlp resolves each video the way the app does
+ * (`resolve.rs`: the fast `visionos` client, then the default clients with QuickJS-NG for
+ * YouTube's challenges), and Streamlink finds streams on the channels. The same checks run with a
+ * baseline build (the one listed now, else the pinned one), so a failure that both share is the
+ * runner's network, not the new build.
+ *
+ * Each check is **pass**, **inconclusive** (YouTube's bot check or "unavailable", an offline
+ * Twitch channel, or a failure the baseline shares) or **broken** (anything else: extraction or
+ * challenge errors, crashes, timeouts). The result is `pass` with at least one pass per yt-dlp
+ * client and for Streamlink and nothing broken; `broken` if anything is; else `inconclusive`
+ * (not published, not a failure: the next run tries again). Exits 1 only when broken.
  *
  * Usage: node scripts/tools/smoke.ts --config <tools.config.json> --yt-dlp <exe> \
- *          --streamlink <exe> --qjs <qjs> [--timeout <seconds>]
+ *          --streamlink <exe> --qjs <qjs> [--baseline-yt-dlp <exe>] [--baseline-streamlink <exe>]
+ *          [--timeout <seconds>]
  */
 import { spawnSync } from "node:child_process";
 import { appendFileSync, readFileSync } from "node:fs";
@@ -18,10 +26,41 @@ const Streams = Schema.Struct({ streams: Schema.Record(Schema.String, Schema.Str
 /** `--json` reports failures on stdout. */
 const Failure = Schema.Struct({ error: Schema.String });
 
+export type Outcome = "pass" | "inconclusive" | "broken";
+export type Group = "fast" | "default" | "streamlink";
+
 export interface Check {
+  readonly key: string;
+  readonly group: Group;
   readonly name: string;
-  readonly ok: boolean;
+  readonly outcome: Outcome;
   readonly detail: string;
+}
+
+/** What blocked or offline looks like: the service refusing this machine, not the tool failing. */
+const ENVIRONMENT = [
+  /Sign in to confirm you(’|')re not a bot/i,
+  /Video unavailable/i,
+  /This video is unavailable/i,
+  /This content isn(’|')t available/i,
+  /No playable streams found/i,
+];
+
+export function classify(ok: boolean, detail: string): Outcome {
+  if (ok) return "pass";
+  return ENVIRONMENT.some((p) => p.test(detail)) ? "inconclusive" : "broken";
+}
+
+/** A broken check the baseline also fails isn't the new build's fault. */
+export function compare(check: Check, baseline: Check | undefined): Check {
+  if (check.outcome !== "broken" || baseline === undefined || baseline.outcome === "pass") return check;
+  return { ...check, outcome: "inconclusive", detail: `${check.detail} (the baseline fails too: ${baseline.detail})` };
+}
+
+export function gate(results: readonly Check[]): Outcome {
+  if (results.some((c) => c.outcome === "broken")) return "broken";
+  const passes = (g: Group) => results.some((c) => c.group === g && c.outcome === "pass");
+  return passes("fast") && passes("default") && passes("streamlink") ? "pass" : "inconclusive";
 }
 
 /** What yt-dlp's `-J` printed for `id`: the video, with formats. */
@@ -45,12 +84,6 @@ export function streamsFound(stdout: string): string | null {
   }
 }
 
-interface ToolRun {
-  readonly ok: boolean;
-  readonly stdout: string;
-  readonly error: string;
-}
-
 /** The message a tool's `--json` output carries, if it is a failure. */
 export function jsonError(stdout: string): string | undefined {
   try {
@@ -60,40 +93,49 @@ export function jsonError(stdout: string): string | undefined {
   }
 }
 
+interface ToolRun {
+  readonly ok: boolean;
+  readonly stdout: string;
+  readonly error: string;
+}
+
+/** The tools get no CI variables (the step summary, outputs, tokens): only what they need. */
+function toolEnv(): NodeJS.ProcessEnv {
+  const keep = ["PATH", "HOME", "LANG", "LC_ALL", "TMPDIR", "SSL_CERT_FILE"];
+  return Object.fromEntries(keep.flatMap((k) => (process.env[k] === undefined ? [] : [[k, process.env[k]]])));
+}
+
 function runTool(exe: string, args: readonly string[], timeoutSeconds: number): ToolRun {
-  const result = spawnSync(exe, args, { encoding: "utf8", timeout: timeoutSeconds * 1000, maxBuffer: 64 << 20 });
+  const result = spawnSync(exe, args, { encoding: "utf8", timeout: timeoutSeconds * 1000, maxBuffer: 64 << 20, env: toolEnv() });
   const lastError = result.stderr.split("\n").filter((l) => l.trim() !== "").at(-1) ?? jsonError(result.stdout) ?? "";
   const error = result.error?.message ?? (result.status === 0 ? "" : `exit ${result.status ?? result.signal}: ${lastError}`);
   return { ok: result.status === 0, stdout: result.stdout, error };
 }
 
-export function smoke(configPath: string, ytdlp: string, streamlink: string, qjs: string, timeoutSeconds: number): Check[] {
+export function runChecks(configPath: string, ytdlp: string, streamlink: string, qjs: string, timeoutSeconds: number): Check[] {
   const config = decodeConfig(readFileSync(configPath, "utf8"));
-  const checks: Check[] = [];
+  const found: Check[] = [];
   const common = ["--ignore-config", "-J", "--no-warnings", "--no-playlist", "--socket-timeout", "10"];
   for (const id of config.smoke.videos) {
-    for (const [name, args] of [
-      [`yt-dlp ${id}, fast client`, ["--extractor-args", "youtube:player_client=visionos", ...common, "--", id]],
-      [`yt-dlp ${id}, default clients with QuickJS-NG`, ["--js-runtimes", `quickjs:${qjs}`, ...common, "--", id]],
+    for (const [group, name, args] of [
+      ["fast", `yt-dlp ${id}, fast client`, ["--extractor-args", "youtube:player_client=visionos", ...common, "--", id]],
+      ["default", `yt-dlp ${id}, default clients with QuickJS-NG`, ["--js-runtimes", `quickjs:${qjs}`, ...common, "--", id]],
     ] as const) {
       const run = runTool(ytdlp, args, timeoutSeconds);
       const problem = run.ok ? videoResolved(run.stdout, id) : run.error;
-      checks.push({ name, ok: problem === null, detail: problem ?? "resolved" });
+      found.push({ key: `${group}:${id}`, group, name, outcome: classify(problem === null, problem ?? ""), detail: problem ?? "resolved" });
     }
   }
-  const tried: string[] = [];
-  let live = false;
   for (const channel of config.smoke.channels) {
     const run = runTool(streamlink, ["--json", `twitch.tv/${channel}`], timeoutSeconds);
     const problem = run.ok ? streamsFound(run.stdout) : run.error;
-    tried.push(`${channel}: ${problem ?? "streams found"}`);
-    if (problem === null) {
-      live = true;
-      break;
-    }
+    found.push({ key: `streamlink:${channel}`, group: "streamlink", name: `streamlink ${channel}`, outcome: classify(problem === null, problem ?? ""), detail: problem ?? "streams found" });
   }
-  checks.push({ name: "streamlink --json on a live channel", ok: live, detail: tried.join("; ") || "no channels configured" });
-  return checks;
+  return found;
+}
+
+function cell(text: string): string {
+  return text.replaceAll("|", "\\|").slice(0, 300);
 }
 
 function need(value: string | undefined, flag: string): string {
@@ -105,14 +147,38 @@ function need(value: string | undefined, flag: string): string {
 }
 
 if (import.meta.main) {
-  const { values } = parseArgs({ options: { config: { type: "string" }, "yt-dlp": { type: "string" }, streamlink: { type: "string" }, qjs: { type: "string" }, timeout: { type: "string" } } });
-  const checks = smoke(need(values.config, "--config"), need(values["yt-dlp"], "--yt-dlp"), need(values.streamlink, "--streamlink"), need(values.qjs, "--qjs"), Number(values.timeout ?? "120"));
-  const lines = checks.map((c) => `| ${c.ok ? "pass" : "FAIL"} | ${c.name} | ${c.detail.replaceAll("|", "\\|")} |`);
-  const table = ["| | Check | Result |", "| --- | --- | --- |", ...lines].join("\n");
-  console.log(table);
-  if (process.env["GITHUB_STEP_SUMMARY"]) appendFileSync(process.env["GITHUB_STEP_SUMMARY"], `### Smoke test\n\n${table}\n\n`);
-  if (checks.some((c) => !c.ok)) {
-    console.error("smoke: a check failed, so this list isn't published. If YouTube or Twitch blocks the runner rather than the tool failing, rerun with smoke: skip (docs/releasing.md).");
-    process.exit(1);
-  }
+  const { values } = parseArgs({
+    options: {
+      config: { type: "string" },
+      "yt-dlp": { type: "string" },
+      streamlink: { type: "string" },
+      qjs: { type: "string" },
+      "baseline-yt-dlp": { type: "string" },
+      "baseline-streamlink": { type: "string" },
+      timeout: { type: "string" },
+    },
+  });
+  const config = need(values.config, "--config");
+  const qjs = need(values.qjs, "--qjs");
+  const timeout = Number(values.timeout ?? "120");
+  const candidate = runChecks(config, need(values["yt-dlp"], "--yt-dlp"), need(values.streamlink, "--streamlink"), qjs, timeout);
+  const baseYtdlp = values["baseline-yt-dlp"];
+  const baseStreamlink = values["baseline-streamlink"];
+  const baseline = baseYtdlp !== undefined && baseStreamlink !== undefined ? runChecks(config, baseYtdlp, baseStreamlink, qjs, timeout) : [];
+  const final = candidate.map((c) => compare(c, baseline.find((b) => b.key === c.key)));
+  const result = gate(final);
+  const rows = final.map((c) => {
+    const b = baseline.find((x) => x.key === c.key);
+    return `| ${c.outcome} | ${c.name} | ${cell(c.detail)} | ${b === undefined ? "not run" : `${b.outcome}: ${cell(b.detail)}`} |`;
+  });
+  const table = ["| Outcome | Check | New build | Baseline |", "| --- | --- | --- | --- |", ...rows].join("\n");
+  const verdict = {
+    pass: "**pass**: at least one pass per yt-dlp client and for Streamlink, nothing broken.",
+    inconclusive: "**inconclusive**: nothing broken, but not enough passed (YouTube or Twitch refused this runner, or the channels were offline). Not published this run; the next run tries again.",
+    broken: "**broken**: a check failed in a way the baseline doesn't. Not published.",
+  }[result];
+  console.log(`${table}\n\nResult: ${verdict}`);
+  if (process.env["GITHUB_STEP_SUMMARY"]) appendFileSync(process.env["GITHUB_STEP_SUMMARY"], `### Smoke test\n\n${table}\n\nResult: ${verdict}\n\n`);
+  if (process.env["GITHUB_OUTPUT"]) appendFileSync(process.env["GITHUB_OUTPUT"], `result=${result}\n`);
+  if (result === "broken") process.exit(1);
 }

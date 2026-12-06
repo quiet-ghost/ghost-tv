@@ -1,13 +1,15 @@
 #!/usr/bin/env bash
 # Repacks a verified Streamlink build as the zip the app unpacks: the Linux AppImage's contents
-# (run through its AppRun, never mounted; as scripts/appimage/build.sh bundles it) or the Windows
-# portable build without its top folder and ffmpeg\, which ghost-tv doesn't use. Refuses links
-# that leave their folder and special files, as the app would. Deterministic: sorted entries,
+# (the app runs its AppRun, never mounts it) or the Windows portable build without its top folder
+# and ffmpeg\, which ghost-tv doesn't use. Runs nothing it was given: the AppImage's squashfs is
+# read with unsquashfs from where its ELF runtime ends, which gives the same files as
+# --appimage-extract. Refuses links that leave their folder, any link in the Windows build (the
+# app refuses links there), and special files, as the app would. Deterministic: sorted entries,
 # fixed times, no extra attributes, so the same build gives the same zip.
 #
 # Usage: scripts/tools/repack.sh linux <streamlink.AppImage | extracted folder> <out.zip>
 #        scripts/tools/repack.sh windows <streamlink-…-x86_64.zip> <out.zip>
-# Needs zip and unzip.
+# Needs zip, unzip, python3 and (for an AppImage) unsquashfs.
 set -euo pipefail
 
 kind=${1:?usage: repack.sh linux|windows <input> <out.zip>}
@@ -23,10 +25,22 @@ case "$kind" in
     if [ -d "$input" ]; then
       cp -a "$input" "$work/root"
     else
-      image=$(realpath "$input")
-      chmod +x "$image"
-      (cd "$work" && "$image" --appimage-extract >/dev/null)
-      mv "$work/squashfs-root" "$work/root"
+      # Where the squashfs starts: the end of the ELF runtime's section headers. Anything but a
+      # little-endian ELF64 executable is refused.
+      offset=$(python3 -I - "$input" <<'PY'
+import struct, sys
+head = open(sys.argv[1], "rb").read(64)
+if len(head) < 64 or head[:4] != b"\x7fELF" or head[4] != 2 or head[5] != 1:
+    sys.exit("not a little-endian 64-bit ELF file")
+shoff, = struct.unpack_from("<Q", head, 0x28)
+shentsize, shnum = struct.unpack_from("<HH", head, 0x3A)
+if shentsize != 64 or shnum == 0:
+    sys.exit("unexpected ELF section headers")
+print(shoff + shentsize * shnum)
+PY
+) || fail "$input isn't an AppImage this script can read"
+      [ "$(head -c "$((offset + 4))" "$input" | tail -c 4)" = hsqs ] || fail "no squashfs at offset $offset in $input"
+      unsquashfs -q -no-xattrs -d "$work/root" -o "$offset" "$input" >/dev/null
     fi
     [ -f "$work/root/AppRun" ] || fail "no AppRun at the top of $input"
     ;;
@@ -37,6 +51,8 @@ case "$kind" in
     mv "${tops[0]}" "$work/root"
     rm -rf "$work/root/ffmpeg"
     [ -f "$work/root/bin/streamlink.exe" ] || fail "no bin/streamlink.exe in $input"
+    windows_link=$(find "$work/root" -type l -print -quit)
+    [ -z "$windows_link" ] || fail "${windows_link#"$work/root/"} is a link, and the app refuses links on Windows"
     ;;
   *) fail "unknown kind $kind (linux or windows)" ;;
 esac

@@ -30,16 +30,16 @@
       "source": "https://github.com/streamlink/streamlink-appimage/releases/tag/8.6.3-1",
       "targets": {
         "linux-x86_64": {
-          "url": "https://github.com/quiet-ghost/ghost-tv/releases/download/tools/streamlink-8.6.3-1-linux-x86_64.zip",
-          "size": 23,
-          "sha256": "4e709caaa1d8aeb800afa862f898ef18d71b2be138172593ffc56f73a2b7fe0d",
+          "url": "https://github.com/quiet-ghost/ghost-tv/releases/download/tools/streamlink-8.6.3-1-linux-x86_64-2f0b3e4ce1b7.zip",
+          "size": 133,
+          "sha256": "2f0b3e4ce1b74f2dc1a8073f164d7e999abeca17e20655519b4997b2e696231b",
           "exe": "AppRun",
           "upstream_sha256": "ccee9ba370c607330a1c9fb7fd645c63972cc6cf7dda206ec9fc2c22e994429a"
         },
         "windows-x86_64": {
-          "url": "https://github.com/quiet-ghost/ghost-tv/releases/download/tools/streamlink-8.6.3-1-windows-x86_64.zip",
-          "size": 25,
-          "sha256": "52153f41baaf25d785c8fea1570e8d86519d30ecdcbd57db83a8b347b6cdf3a4",
+          "url": "https://github.com/quiet-ghost/ghost-tv/releases/download/tools/streamlink-8.6.3-1-windows-x86_64-705dd53a978c.zip",
+          "size": 151,
+          "sha256": "705dd53a978ca36e1ad362961feb4a89418bb9958e1a93e0c0451c181f25a609",
           "exe": "bin/streamlink.exe",
           "upstream_sha256": "3b1f1470d4b135080a8107ca2917379ca3ff5acadbcdc215568b79eea1450497"
         }

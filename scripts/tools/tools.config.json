@@ -8,8 +8,12 @@
     "windows_repo": "streamlink/windows-builds"
   },
   "hold": {},
+  "min_age_hours": {
+    "yt-dlp": 0,
+    "streamlink": 72
+  },
   "smoke": {
-    "videos": ["dQw4w9WgXcQ", "M7lc1UVf-VE"],
-    "channels": ["monstercat", "theburntpeanut_247", "missmikkaa247", "rifftrax"]
+    "videos": ["dQw4w9WgXcQ", "M7lc1UVf-VE", "jNQXAC9IVRw"],
+    "channels": ["rifftrax", "theburntpeanut_247", "missmikkaa247", "lacyoffline_"]
   }
 }

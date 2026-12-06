@@ -429,60 +429,113 @@ lists, stub tools in zips, a replayed list, a rollback, hostile zips, two ghost-
 ### The Tools workflow
 
 `.github/workflows/tools.yml` ("Tools") produces the list, every 6 hours and by hand (Actions ›
-Tools › Run workflow):
+Tools › Run workflow), in three jobs:
 
-1. **Fetch and verify** (`scripts/tools/upstream.ts`): the newest stable release of yt-dlp
-   (`yt-dlp/yt-dlp`) and of Streamlink's builds (`streamlink/streamlink-appimage`,
-   `streamlink/windows-builds`, which must be at the same version), or the tags `hold` names in
-   `scripts/tools/tools.config.json`. Each release must be published, not a prerelease, and
-   immutable. yt-dlp: `SHA2-256SUMS` must carry a valid signature (`SHA2-256SUMS.sig`) from the
-   key kept in `scripts/tools/yt-dlp-signing-key.asc` (upstream's `public.key`, fingerprint
-   `AC0C BBE6 848D 6A87 3464 AF4E 57CF 6593 3B5A 7581`, pinned in the config), and
-   `yt-dlp_linux.zip` and `yt-dlp_win.zip` must match it and GitHub's asset digests. Streamlink:
-   the x86_64 AppImage without FFmpeg and the portable zip must match GitHub's asset digests.
-   Every file must also pass `gh release verify-asset`: GitHub's signed attestation of what an
-   immutable release holds. (Streamlink's build repositories publish no build-provenance
-   attestations for these files, so `gh attestation verify` has nothing to check.)
-2. **Repack Streamlink** (`scripts/tools/repack.sh`): the AppImage's contents (extracted as
-   `scripts/appimage/build.sh` does) and the portable build without its top folder and `ffmpeg\`,
-   as deterministic zips (`streamlink-<version>-<target>.zip`). Links that leave their folder and
-   special files stop the run. The list records the upstream file's digest beside ours.
-3. **Smoke test** (`scripts/tools/smoke.ts`, on the Linux builds): `yt-dlp -J` on each video in
-   the config through the fast `visionos` client and through the default clients with the pinned
-   QuickJS-NG, as the app resolves; `streamlink --json` on the config's channels until one has
-   streams. Any failure stops the run (the list is still written and signed with the throwaway
-   key, for the summary). The videos are long-lived public ones (`dQw4w9WgXcQ`, and
-   `M7lc1UVf-VE`, the sample in YouTube's player API docs); the channels are 24/7 ones
-   (Monstercat's radio first, then "Always On" rerun channels), tried in order. **YouTube blocks
-   GitHub's runners:** in the runs made while setting this up, the first video resolved through
-   both clients and the second always met YouTube's bot check ("Sign in to confirm you're not a
-   bot", or "Video unavailable"), whichever video it was. So a scheduled run fails its smoke test
-   and publishes nothing; publishing needs a run by hand with **smoke: skip** (the summary says
-   so), or a smoke test from somewhere YouTube doesn't block (a self-hosted runner), until this is
-   decided.
-4. **Write the list** (`scripts/tools/list.ts`) against the published one: `sequence` above it,
-   and a tool whose version didn't change keeps its published files. A list that offers nothing
-   new isn't published.
-5. **Sign**: a throwaway key in every run (the run's `tools` artifact holds the list, signature and
-   repacks). The **publish** job then, only on master with `GHOST_TV_TOOLS_PUBLISH` set to `true`,
-   signs with the release key from the `tools` environment, checks it against
-   `GHOST_TV_UPDATE_PUBKEY`, creates the `tools` prerelease once if needed (never "latest"), and
-   uploads the repacks the list names, `tools.json.minisig` and `tools.json`; repacks neither this
-   list nor the previous one names are deleted. Pull requests that change `scripts/tools/` or the
-   workflow run it as a dry run.
+1. **verify** runs nothing it downloads:
+   - **The published list** (`scripts/tools/previous.sh`): `tools.json` and its signature from
+     the `tools` release, verified with `GHOST_TV_TOOLS_PUBKEY` (or the spare). No release, or
+     none with a `tools.json` (GitHub's 404): no list yet. Any other fetch failure stops the run.
+     A list that doesn't verify stops a publishing run; a dry run warns and goes on as if there
+     were none (as it does without the public key). The verified list only gives the lowest
+     `sequence`, the version to keep when a release is too new (below), the smoke test's
+     baseline, and which old repacks to keep; nothing else in it is reused.
+   - **Fetch and verify** (`scripts/tools/upstream.ts`): the newest stable release of yt-dlp
+     (`yt-dlp/yt-dlp`) and of Streamlink's builds (`streamlink/streamlink-appimage`,
+     `streamlink/windows-builds`, which must be at the same version), or the tags `hold` names in
+     `scripts/tools/tools.config.json`. Each release must be published, not a prerelease, and
+     immutable, and exactly one asset must have each expected name. yt-dlp: `SHA2-256SUMS` must
+     carry a good signature (`SHA2-256SUMS.sig`) from the key kept in
+     `scripts/tools/yt-dlp-signing-key.asc` (upstream's `public.key`, fingerprint
+     `AC0C BBE6 848D 6A87 3464 AF4E 57CF 6593 3B5A 7581`, pinned in the config) and no bad one,
+     and `yt-dlp_linux.zip` and `yt-dlp_win.zip` must match it and GitHub's asset digests.
+     Streamlink: the x86_64 AppImage without FFmpeg and the portable zip must match GitHub's asset
+     digests. Every file must also pass `gh release verify-asset`: GitHub's signed attestation of
+     what an immutable release holds. (Streamlink's build repositories publish no
+     build-provenance attestations for these files, so `gh attestation verify` has nothing to
+     check.)
+   - **Minimum age** (owner-tunable, `min_age_hours` in `tools.config.json`): a release younger
+     than this isn't listed yet, and the version the published list names (else the pinned one)
+     is listed again; the next run looks again. Defaults: **yt-dlp 0** (its checksums carry an
+     independent GPG signature, and a quick fix is the point of this feature) and **Streamlink
+     72** (nothing independent signs its builds; three days for a bad or hijacked release to be
+     noticed upstream is its main defence). A run by hand may waive it once (`waive_min_age`).
+   - **Repack Streamlink** (`scripts/tools/repack.sh`): the AppImage's squashfs read with
+     `unsquashfs` from where its ELF runtime ends (a header that isn't a little-endian ELF64
+     executable stops the run), which gives the same files as `--appimage-extract` (checked: the
+     repacks of 8.6.3-1 are byte-identical either way); the portable build without its top folder
+     and `ffmpeg\`. Deterministic zips; links that leave their folder, any link in the Windows
+     build, and special files stop the run.
+   - **Write the list** (`scripts/tools/list.ts`): every target's URL, size and SHA-256 from what
+     this run verified, each repack named with the start of its hash
+     (`streamlink-<version>-<target>-<sha256[:12]>.zip`) so no published file is ever replaced,
+     and the app's own checks (URL prefixes, sizes, archive file counts and unpacked size,
+     `.exe` names, versions, the sequence bound) or the run stops. A list that offers nothing new
+     isn't published. The job's outputs carry the SHA-256 of `tools.json` and of every file it
+     names; the list is also signed with a throwaway key, and kept as the run's `tools` artifact.
+2. **smoke** (`scripts/tools/smoke.ts`) is the only job that runs the downloaded programs, with no
+   token (`permissions: {}`), no stored credentials and no dependency cache, and the programs get
+   none of the job's variables. On the Linux builds: `yt-dlp -J` on each video in the config
+   through the fast `visionos` client and through the default clients with the pinned QuickJS-NG,
+   as the app resolves, and `streamlink --json` on each channel. The same checks run on a
+   **baseline**, the builds the published list names (else the pinned ones). Each check is
+   **pass**; **inconclusive** (YouTube's "Sign in to confirm you're not a bot", "Video
+   unavailable", "This video is unavailable" or "This content isn't available"; Twitch's "No
+   playable streams found", an offline channel; or a failure the baseline shares, which is the
+   runner's network); or **broken** (anything else: extraction, signature or challenge errors,
+   crashes, timeouts). The result is **pass** with at least one pass per yt-dlp client and for
+   Streamlink and nothing broken, **broken** if anything is (the job fails), else
+   **inconclusive**: nothing is published and the run doesn't fail; the next run tries again.
+   The summary has the table, new build beside baseline. **YouTube blocks GitHub's runners by
+   IP:** in the runs made while setting this up, one heavily watched video (`dQw4w9WgXcQ`)
+   resolved through both clients every time and every other video met the bot check or
+   "unavailable", so a run passes on that one video, and a run where YouTube refuses everything
+   is inconclusive rather than red. The channels are 24/7 ones, an organisation's first
+   (RiffTrax), tried in order. A run by hand with **smoke: skip** publishes without the smoke
+   test, for when the service refuses the runners for days; never when a tool is broken.
+3. **publish**, only on master with `GHOST_TV_TOOLS_PUBLISH` set to `true` and the smoke test
+   passed (or skipped by hand), checks nothing out. It first checks the artifact against
+   verify's outputs (job outputs can't be changed by a later job; an artifact could): the list's
+   SHA-256, every repack's, and that the list names exactly the files verify checked. Then it
+   signs with the tools list key from the `tools` environment (only on `refs/heads/master`),
+   checks the signature against `GHOST_TV_TOOLS_PUBKEY`, creates the `tools` prerelease once if
+   needed (never "latest"), uploads the repacks it doesn't have yet, then `tools.json.minisig` and
+   `tools.json`; repacks neither this list nor the verified previous one names are deleted, and
+   nothing is deleted when there was no verified previous list.
+
+Pull requests that change `scripts/tools/` or the workflow run it as a dry run.
 
 **Turning it on** (nothing is published until then):
 
-1. Settings › Environments › New environment **`tools`**: deployment branches "Selected branches
-   and tags" with `master` only; secrets `MINISIGN_SECRET_KEY` and `MINISIGN_PASSWORD`, the same
-   current key as the `release` environment's (one key signs the feed and the list, so one key
-   is built into the app). This puts the signing key within reach of scheduled master runs as
-   well as release tags; a leak is handled as in [If the current key leaks](#if-the-current-key-leaks).
-2. Repository variable **`GHOST_TV_TOOLS_PUBLISH`** = `true` (anything else, or unset, keeps
-   every run a dry run). `GHOST_TV_UPDATE_PUBKEY` is already set for releases.
-3. Run Actions › Tools › Run workflow on master once and check the `tools` release and the
-   run's summary. If immutable releases are turned on for the repository, the `tools` release
-   can't be updated in place: keep that setting off, or move the list to the site.
+1. Make the [tools list keys](#tools-list-keys) and set the repository **variables**
+   `GHOST_TV_TOOLS_PUBKEY` and `GHOST_TV_TOOLS_PUBKEY_SPARE` (the `RW…` lines). Releases build
+   them into the app; installs from a release built without them never update tools. Ship a
+   release with them before publishing a list.
+2. Settings › Environments › New environment **`tools`**: deployment branches "Selected branches
+   and tags" with `master` only; environment secrets **`TOOLS_MINISIGN_SECRET_KEY`** (the whole
+   `ghost-tv-tools.key` file) and **`TOOLS_MINISIGN_PASSWORD`** (its passphrase). Put them **only**
+   in this environment, never as repository secrets: a repository secret of the same name can be
+   read by a workflow on any branch. Never the release key: the release environment keeps its own.
+3. Protect `master` (Settings › Branches: require pull requests, no force-pushes): anyone who can
+   push there can change this workflow and so use the tools key.
+4. Repository variable **`GHOST_TV_TOOLS_PUBLISH`** = `true` (anything else, or unset, keeps
+   every run a dry run).
+5. Run Actions › Tools › Run workflow on master once and check the `tools` release and the
+   run's summary. Keep the repository's "immutable releases" setting off: the list and its
+   signature are replaced in place on the `tools` release.
+
+**What a leaked key allows:** the tools key signs only the tools list, and the app takes from a
+list only yt-dlp from `github.com/yt-dlp/yt-dlp`'s releases and Streamlink from this repository's
+`tools` release. A leaked tools key lets someone move installs to any yt-dlp release that exists
+(an old, vulnerable one), and, with write access to this repository's releases as well, to a
+Streamlink build of their own. It can't update the app (the feed has its own keys), and installs
+always start from the versions they ship. A leaked update key can't sign a tools list.
+
+**Rotating to the spare** (the current tools key leaked, or was lost): make a new pair to become
+the next spare; put the spare's secret key and passphrase in the `tools` environment as
+`TOOLS_MINISIGN_SECRET_KEY` and `TOOLS_MINISIGN_PASSWORD`, and set `GHOST_TV_TOOLS_PUBKEY` to the
+spare's public key and `GHOST_TV_TOOLS_PUBKEY_SPARE` to the new pair's. Installs already trust the
+spare, so lists signed with it work at once; the next release builds in the new pair, and lists
+signed with the old key are refused from then on.
 
 **A bad upstream release:** set `hold` in `scripts/tools/tools.config.json` to the last good tag
 (`"hold": { "yt-dlp": "2026.11.23" }`) and merge it: the next run lists that version with
@@ -737,6 +790,6 @@ The repository is private, so Actions minutes count (Linux 1×, Windows 2×).
   minute each; the feed and release under a minute. The runtime comes from runtime.yml's cache; a
   cache miss adds its build (about 25 minutes).
 - A pull request that changes `scripts/appimage/`, `scripts/release/` or `release.yml` runs the
-  same dry run, about 27 minutes again per push.
-- **Tools**: a few minutes a run (about 230 MB of downloads, two repacks, the smoke test), four
-  runs a day; a pull request that changes `scripts/tools/` or `tools.yml` runs it once per push. The Sentry job adds about a minute to each run.
+  same dry run, about 27 minutes again per push. The Sentry job adds about a minute to each run.
+- **Tools**: a few minutes a run, in three jobs (about 300 MB of downloads, two repacks, the
+  smoke test twice: new builds and baseline), four runs a day; a pull request that changes `scripts/tools/` or `tools.yml` runs it once per push.
