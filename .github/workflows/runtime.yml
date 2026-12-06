@@ -17,6 +17,7 @@ on:
     paths:
       - scripts/runtime/**
       - crates/mpv-surface/**
+      - crates/ghost-player/**
       - docs/runtime-builds.md
       - .github/workflows/runtime.yml
   push:
@@ -24,6 +25,7 @@ on:
     paths:
       - scripts/runtime/**
       - crates/mpv-surface/**
+      - crates/ghost-player/**
       - docs/runtime-builds.md
       - .github/workflows/runtime.yml
 
@@ -149,14 +151,32 @@ jobs:
         run: |
           RUSTFLAGS="-L native=$RUNTIME/lib -C link-arg=-Wl,-rpath,$RUNTIME/lib" \
             cargo build -p mpv-surface --example headless --locked
-          ldd target/debug/examples/headless | grep -E 'libmpv|libav'
-          if ldd target/debug/examples/headless | grep -E 'libmpv|libav' | grep -v "$RUNTIME"; then
+          ldd target/debug/examples/headless | grep -E 'libmpv|libav|libsw'
+          if ldd target/debug/examples/headless | grep -E 'libmpv|libav|libsw' | grep -v "$RUNTIME"; then
             echo "::error::the example loaded libmpv or FFmpeg from outside the package"; exit 1
           fi
           # Three tries: on a cold shader cache llvmpipe sometimes leaves mpv rendering black for a
           # whole run, whatever the player does ("Black playback on llvmpipe", docs/development.md).
           for try in 1 2 3; do
             target/debug/examples/headless "$RUNNER_TEMP/clip.mkv" --frames 30 --hwdec auto-safe && exit 0
+            echo "::warning::try $try of 3 failed"
+          done
+          exit 1
+      # The app's own option set, which mpv-surface's example doesn't use: an option this libmpv
+      # lacks stops the player before its first frame. Three tries, as above.
+      - name: ghost-tv's player, with the app's options, against the package (headless, Mesa llvmpipe)
+        env:
+          MPV_SURFACE_READBACK: "1"
+          LIBGL_ALWAYS_SOFTWARE: "1"
+        run: |
+          RUSTFLAGS="-L native=$RUNTIME/lib -C link-arg=-Wl,-rpath,$RUNTIME/lib" \
+            cargo build -p ghost-player --example headless_player --locked
+          ldd target/debug/examples/headless_player | grep -E 'libmpv|libav|libsw'
+          if ldd target/debug/examples/headless_player | grep -E 'libmpv|libav|libsw' | grep -v "$RUNTIME"; then
+            echo "::error::the check loaded libmpv or FFmpeg from outside the package"; exit 1
+          fi
+          for try in 1 2 3; do
+            target/debug/examples/headless_player "$RUNNER_TEMP/clip.mkv" --frames 30 && exit 0
             echo "::warning::try $try of 3 failed"
           done
           exit 1
