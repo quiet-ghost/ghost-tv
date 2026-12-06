@@ -206,8 +206,9 @@ step("started from a console window, it outlives the window");
     `Set-Location ${quote(join(consoleBox.dir, "cwd"))}`,
     `$PID | Out-File -Encoding ascii ${quote(pidFile)}`,
     `& ${quote(exe)}`,
-    // In the console's foreground: what a console event ends, so the test shows it arrived.
-    `& ${quote(join(process.env["SystemRoot"] ?? "C:\\Windows", "System32", "PING.EXE"))} -n 600 127.0.0.1`,
+    // In the console's foreground, with no console handler of its own (ping's shows statistics on
+    // Ctrl+Break and goes on): the default handler ends it, so the test shows the event arrived.
+    `& ${quote(join(installDir, "tools", "qjs.exe"))} -e 'for (;;) {}'`,
     "Start-Sleep -Seconds 600",
   ].join("\r\n"));
   powershell(`Start-Process powershell.exe -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-File',${quote(script)}`);
@@ -237,10 +238,10 @@ if ($window -eq [IntPtr]::Zero) { 'no window' } else { [void][GhostTv.Win]::Post
     // No window in this session (a CI runner's): Ctrl+Break to the console instead, which reaches
     // every process attached to it and ends one with the default handler, as closing does. The
     // sender detaches from its own console and handles it, doing nothing (a null handler would
-    // ignore only Ctrl+C); ping in the console's foreground shows
+    // ignore only Ctrl+C); qjs.exe in the console's foreground shows
     // that it arrived.
-    const pingPid = powershell(`(Get-CimInstance Win32_Process -Filter "ParentProcessId=${shellPid} AND Name='PING.EXE'" | Select-Object -First 1).ProcessId`).trim();
-    if (pingPid === "") fail("console", "ping didn't start in the console window");
+    const witnessPid = powershell(`(Get-CimInstance Win32_Process -Filter "ParentProcessId=${shellPid} AND Name='qjs.exe'" | Select-Object -First 1).ProcessId`).trim();
+    if (witnessPid === "") fail("console", "qjs.exe didn't start in the console window");
     powershell(`
 Add-Type -Namespace GhostTv -Name Con -MemberDefinition @'
 [DllImport("kernel32.dll")] public static extern bool FreeConsole();
@@ -258,13 +259,13 @@ if (-not [GhostTv.Con]::GenerateConsoleCtrlEvent(1, 0)) { throw "GenerateConsole
 Start-Sleep -Seconds 1
 [void][GhostTv.Con]::FreeConsole()`);
     await new Promise((done) => setTimeout(done, 5000));
-    const pingGone = !alive(pingPid);
+    const witnessGone = !alive(witnessPid);
     const appAlive = alive(appPid);
     run("taskkill.exe", ["/PID", appPid, "/T", "/F"]);
     run("taskkill.exe", ["/PID", shellPid, "/T", "/F"]);
-    if (!pingGone) fail("console", "Ctrl+Break in the console didn't end the ping running in it, so this proves nothing");
+    if (!witnessGone) fail("console", "Ctrl+Break in the console didn't end the qjs.exe running in it, so this proves nothing");
     if (!appAlive) fail("console", "ghost-tv ended on a Ctrl+Break in the console it was started from");
-    console.log(`no console window in this session; Ctrl+Break in the console ended ping ${pingPid}; ghost-tv ${appPid} still running 5 s later`);
+    console.log(`no console window in this session; Ctrl+Break in the console ended qjs.exe ${witnessPid}; ghost-tv ${appPid} still running 5 s later`);
   }
 }
 
