@@ -47,6 +47,16 @@ pub const REQUIRED: &[&str] = &[
 /// FFmpeg's libraries libmpv loads: one `<name>-<major>.dll` each.
 pub const FFMPEG: &[&str] = &["avcodec", "avfilter", "avformat", "avutil", "swresample", "swscale"];
 
+/// Whether `name` is a top-level entry the current layout packs: the first part of a [`REQUIRED`]
+/// file, an FFmpeg library, or the Visual C++ runtime `build.ts` adds. For installs whose marker
+/// has no listing ([`crate::product::foreign`]).
+pub fn is_packed(name: &str) -> bool {
+    let lower = name.to_lowercase();
+    REQUIRED.iter().any(|f| f.split('/').next().is_some_and(|top| top.to_lowercase() == lower))
+        || FFMPEG.iter().any(|lib| lower.strip_prefix(&format!("{lib}-")).and_then(|rest| rest.strip_suffix(".dll")).is_some_and(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit())))
+        || matches!(lower.as_str(), "vcruntime140.dll" | "vcruntime140_1.dll" | "msvcp140.dll")
+}
+
 /// What must not ship: Streamlink's own FFmpeg (GPL; mpv plays the stream), FFmpeg's programs,
 /// debug files (they go to Sentry).
 fn forbidden(relative: &str) -> Option<&'static str> {
@@ -101,6 +111,10 @@ pub fn problems(root: &Path) -> Vec<String> {
     if all.iter().any(|f| f == MARKER) && !crate::product::is_install(root) {
         problems.push(format!("{MARKER} doesn't name {}", crate::product::APP_ID));
     }
+    let unlisted = crate::product::foreign(root);
+    if !unlisted.is_empty() {
+        problems.push(format!("{MARKER} doesn't list {} (run ghost-tv-pack mark last)", unlisted.join(", ")));
+    }
     problems.extend(all.iter().filter_map(|f| forbidden(f).map(|why| format!("{f} is in the folder: {why}"))));
     problems
 }
@@ -148,7 +162,8 @@ mod tests {
         std::fs::write(path(dir.path(), "tools/streamlink/ffmpeg/ffmpeg.exe"), "x").unwrap();
         std::fs::write(path(dir.path(), "ghost-tv.pdb"), "x").unwrap();
         let found = problems(dir.path());
-        assert_eq!(found.len(), 4, "{found:?}");
+        assert_eq!(found.len(), 5, "{found:?}");
+        assert!(found.iter().any(|p| p.contains("doesn't list ghost-tv.pdb")), "not in the layout either");
         assert!(found[0].starts_with("tools/qjs.exe is missing"));
         assert!(found[1].starts_with("swscale-<version>.dll is missing"));
         assert!(found.iter().any(|p| p.starts_with("ghost-tv.pdb is in the folder")));

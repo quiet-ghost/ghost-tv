@@ -11,7 +11,8 @@
 //!
 //! Exit codes ([`Exit`]): 0 done, 1 failed with the install as it was, 2 bad arguments, 3 ghost-tv
 //! is running, 4 the setup file is damaged, 5 cancelled, 6 uninstalled with files left behind,
-//! 7 failed and the install may be incomplete (run the setup again).
+//! 7 failed and the install may be incomplete (run the setup again), 8 a silent run found files in
+//! the install folder that aren't ghost-tv's and changed nothing.
 #![cfg_attr(windows, windows_subsystem = "windows")]
 // Allowlisted crate (scripts/unsafe-allowlist.txt); the Win32 calls are in the library's `win`.
 #![allow(unsafe_code)]
@@ -31,6 +32,7 @@ enum Exit {
     Cancelled = 5,
     Partial = 6,
     Broken = 7,
+    Foreign = 8,
 }
 
 fn main() {

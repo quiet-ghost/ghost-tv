@@ -2,7 +2,8 @@
 //! "Windows"). Runs on the build machine; never shipped.
 //!
 //! ```text
-//! ghost-tv-pack mark <folder>                        writes the install marker (`product::MARKER`) into it
+//! ghost-tv-pack mark <folder>                        writes the install marker (`product::MARKER`),
+//!                                                    listing the folder's top-level entries
 //! ghost-tv-pack check <folder>                       the folder is a complete install (`layout`)
 //! ghost-tv-pack zip <folder> <out.zip>               the update zip of that folder
 //! ghost-tv-pack setup <stub.exe> <zip> <out.exe>     the setup: the stub with the zip appended
@@ -25,7 +26,7 @@ fn main() -> ExitCode {
     let result = match (word.as_str(), &args[args.len().min(1)..]) {
         ("mark", [folder]) => {
             let marker = folder.join(product::MARKER);
-            std::fs::write(&marker, product::marker_text()).map_err(|e| format!("couldn't write {} ({e})", marker.display()))
+            product::marker_listing(folder).and_then(|text| std::fs::write(&marker, text)).map_err(|e| format!("couldn't write {} ({e})", marker.display()))
         }
         ("check", [folder]) => check(folder),
         ("zip", [folder, out]) => check(folder).and_then(|()| {

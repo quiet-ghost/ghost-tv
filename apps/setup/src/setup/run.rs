@@ -102,6 +102,11 @@ fn install(say: &Say, file: std::fs::File, p: &Payload) -> Exit {
         Ok(target) => target,
         Err(why) => return say.fail(&format!("ghost-tv can't be installed there: {why}. Nothing was changed."), Exit::Failed),
     };
+    if target == Target::Install
+        && let Some(exit) = foreign_allowed(say, &root, "Installing")
+    {
+        return exit;
+    }
     let previous = registry::installed().filter(|(r, _)| paths::same(r, &root)).map(|(_, v)| v);
     if !say.args.silent {
         let what = match (&previous, target) {
@@ -167,6 +172,35 @@ fn launch(say: &Say, root: &Path) {
     }
 }
 
+/// `None` when the install at `root` holds only ghost-tv's files at its top ([`product::foreign`]),
+/// or the user chose to remove the others too; else the exit to return. A silent run refuses; a
+/// question defaults to No. `doing` is "Installing" or "Uninstalling".
+fn foreign_allowed(say: &Say, root: &Path, doing: &str) -> Option<Exit> {
+    let foreign = product::foreign(root);
+    if foreign.is_empty() {
+        return None;
+    }
+    let named = product::some_of(&foreign);
+    if say.args.silent {
+        say.log(&format!(
+            "{doing} stopped: {} holds files that aren't ghost-tv's ({named}), and it would remove everything in the folder. Nothing was changed. Move them out of the folder and run it again.",
+            root.display()
+        ));
+        return Some(Exit::Foreign);
+    }
+    let text = format!(
+        "{} holds files that aren't ghost-tv's: {named}.\n\n{doing} ghost-tv removes everything in this folder, these too. Remove everything in it?\n\nChoose No to change nothing; you can move them out first.",
+        root.display()
+    );
+    if say.show(&text, false, dialog::ask) {
+        say.log(&format!("removing files that aren't ghost-tv's from {}, as asked: {named}", root.display()));
+        None
+    } else {
+        say.log("cancelled: files that aren't ghost-tv's are in the folder; nothing was changed");
+        Some(Exit::Cancelled)
+    }
+}
+
 /// `None` once nothing runs from `root`; else the exit to return. Interactive runs may retry.
 fn wait_until_closed(say: &Say, root: &Path, doing: &str) -> Option<Exit> {
     loop {
@@ -196,10 +230,13 @@ fn uninstall(say: &Say, exe: &Path) -> Exit {
     if let Some(why) = remove::refuse(&root, &win::protected_folders()) {
         return say.fail(&format!("{why}. Nothing was removed."), Exit::Failed);
     }
+    if let Some(exit) = foreign_allowed(say, &root, "Uninstalling") {
+        return exit;
+    }
     let data: Vec<PathBuf> = [win::roaming_app_data(), win::local_app_data()].into_iter().flatten().map(|base| base.join(NAME)).collect();
     let mut remove_data = say.args.remove_data;
     if !say.args.silent {
-        let text = format!("Remove ghost-tv from this Windows account?\n\nThis removes {} and its Start menu entry.", root.display());
+        let text = format!("Remove ghost-tv from this Windows account?\n\nThis removes the folder {} and everything in it, and the Start menu entry.", root.display());
         if !say.show(&text, true, dialog::confirm) {
             say.log("cancelled before anything was removed");
             return Exit::Cancelled;

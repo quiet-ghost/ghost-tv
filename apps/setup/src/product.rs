@@ -17,18 +17,70 @@ pub const UNINSTALLER: &str = "ghost-tv-uninstall.exe";
 /// Shortcuts and Apps & features show it; `ghost-tv.exe` carries no icon resource.
 pub const ICON: &str = "ghost-tv.ico";
 pub const SHORTCUT: &str = "ghost-tv.lnk";
-/// In the install folder, holding [`APP_ID`]: what tells the setup and the uninstaller that a folder
-/// is a ghost-tv install, which they may replace or delete. The update zip carries it too.
+/// In the install folder: what tells the setup and the uninstaller that a folder is a ghost-tv
+/// install, which they may replace or delete. Its first line is [`APP_ID`]; then the folder's
+/// top-level entries as packed, one per line ([`marker_listing`]). The update zip carries it too.
 pub const MARKER: &str = ".ghost-tv-install";
 
-/// What [`MARKER`] holds.
+/// A marker with no listing, as the first builds wrote it: [`foreign`] then compares against the
+/// current layout instead.
 pub fn marker_text() -> String {
     format!("{APP_ID}\n")
 }
 
+/// The marker for the folder at `root` as it is now: [`APP_ID`], then each top-level entry in it
+/// (the marker too), sorted. `ghost-tv-pack mark` writes it before the zip is made.
+pub fn marker_listing(root: &Path) -> std::io::Result<String> {
+    let mut names = vec![MARKER.to_owned()];
+    for entry in std::fs::read_dir(root)? {
+        let name = entry?.file_name().to_string_lossy().into_owned();
+        if name != MARKER {
+            names.push(name);
+        }
+    }
+    names.sort();
+    Ok(format!("{APP_ID}\n{}\n", names.join("\n")))
+}
+
+/// The entries `root`'s marker lists (empty for a marker without a listing); `None` when `root`
+/// isn't a ghost-tv install.
+fn listed(root: &Path) -> Option<Vec<String>> {
+    let text = std::fs::read_to_string(root.join(MARKER)).ok()?;
+    let mut lines = text.lines().map(str::trim);
+    if lines.next() != Some(APP_ID) {
+        return None;
+    }
+    Some(lines.filter(|l| !l.is_empty()).map(str::to_owned).collect())
+}
+
 /// Whether `root` is a ghost-tv install: it holds [`MARKER`] naming this app.
 pub fn is_install(root: &Path) -> bool {
-    std::fs::read_to_string(root.join(MARKER)).is_ok_and(|text| text.trim() == APP_ID)
+    listed(root).is_some()
+}
+
+/// The top-level entries in the install at `root` that aren't ghost-tv's: not in its marker's
+/// listing (or, for a marker without one, not in the current layout, `layout::is_packed`). Names are
+/// compared as Windows does, ignoring case. The app leaves nothing of its own at the top while it
+/// runs (Streamlink's `__pycache__` is under `tools\`). Sorted; empty when `root` isn't an install
+/// or can't be read.
+pub fn foreign(root: &Path) -> Vec<String> {
+    let Some(listed) = listed(root) else { return Vec::new() };
+    let listed: Vec<String> = listed.iter().map(|n| n.to_lowercase()).collect();
+    let ours = |name: &str| if listed.is_empty() { crate::layout::is_packed(name) } else { listed.contains(&name.to_lowercase()) };
+    let mut foreign: Vec<String> =
+        std::fs::read_dir(root).into_iter().flatten().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| !ours(n)).collect();
+    foreign.sort();
+    foreign
+}
+
+/// `names` for a message: the first few, then how many more.
+pub fn some_of(names: &[String]) -> String {
+    const SHOWN: usize = 5;
+    let first = names.iter().take(SHOWN).map(String::as_str).collect::<Vec<_>>().join(", ");
+    match names.len().saturating_sub(SHOWN) {
+        0 => first,
+        more => format!("{first} and {more} more"),
+    }
 }
 
 /// Today as `YYYYMMDD`, the uninstall entry's `InstallDate`, from the system clock (UTC).
@@ -175,6 +227,54 @@ mod tests {
         assert!(!is_install(dir.path()));
         std::fs::write(dir.path().join(MARKER), marker_text()).unwrap();
         assert!(is_install(dir.path()));
+    }
+
+    #[test]
+    fn the_listing_names_the_packed_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        crate::layout::complete(dir.path());
+        let text = marker_listing(dir.path()).unwrap();
+        assert!(text.starts_with(&format!("{APP_ID}\n.ghost-tv-install\n")), "{text}");
+        assert!(text.lines().any(|l| l == "tools") && text.lines().any(|l| l == EXE));
+        std::fs::write(dir.path().join(MARKER), &text).unwrap();
+        assert!(is_install(dir.path()));
+        assert_eq!(foreign(dir.path()), Vec::<String>::new(), "only ghost-tv's files");
+        std::fs::create_dir_all(dir.path().join("tools").join("streamlink").join("pkgs").join("__pycache__")).unwrap();
+        assert_eq!(foreign(dir.path()), Vec::<String>::new(), "written below a listed folder");
+    }
+
+    #[test]
+    fn anything_else_at_the_top_is_foreign() {
+        let dir = tempfile::tempdir().unwrap();
+        crate::layout::complete(dir.path());
+        std::fs::write(dir.path().join(MARKER), marker_listing(dir.path()).unwrap()).unwrap();
+        std::fs::create_dir_all(dir.path().join("Photos")).unwrap();
+        std::fs::write(dir.path().join("Photos").join("kid.jpg"), "x").unwrap();
+        std::fs::write(dir.path().join("notes.txt"), "x").unwrap();
+        std::fs::write(dir.path().join("GHOST-TV.EXE.bak"), "x").unwrap();
+        assert_eq!(foreign(dir.path()), ["GHOST-TV.EXE.bak", "Photos", "notes.txt"]);
+        std::fs::remove_file(dir.path().join("GHOST-TV.EXE.bak")).unwrap();
+        std::fs::rename(dir.path().join(EXE), dir.path().join("GHOST-TV.EXE")).unwrap();
+        assert_eq!(foreign(dir.path()), ["Photos", "notes.txt"], "names ignore case");
+    }
+
+    #[test]
+    fn a_marker_without_a_listing_is_held_to_the_layout() {
+        let dir = tempfile::tempdir().unwrap();
+        crate::layout::complete(dir.path());
+        std::fs::write(dir.path().join("vcruntime140.dll"), "x").unwrap();
+        assert!(is_install(dir.path()));
+        assert_eq!(foreign(dir.path()), Vec::<String>::new());
+        std::fs::write(dir.path().join("kid.jpg"), "x").unwrap();
+        std::fs::write(dir.path().join("avcodec-62.dll.old"), "x").unwrap();
+        assert_eq!(foreign(dir.path()), ["avcodec-62.dll.old", "kid.jpg"]);
+    }
+
+    #[test]
+    fn a_long_list_is_cut_short() {
+        let names: Vec<String> = (1..=8).map(|n| format!("f{n}")).collect();
+        assert_eq!(some_of(&names[..2]), "f1, f2");
+        assert_eq!(some_of(&names), "f1, f2, f3, f4, f5 and 3 more");
     }
 
     #[test]
