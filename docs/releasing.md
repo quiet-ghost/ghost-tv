@@ -299,9 +299,11 @@ https://github.com/quiet-ghost/ghost-tv/releases/download/tools-<sequence>/strea
 1. GET the pointer, reading at most 32 bytes, and parse it strictly (`pointer.rs`): ASCII digits
    and at most one final `\n`, no leading zero, 1 to 100,000,000,000. Anything else (a sign,
    spaces, CR, a byte-order mark, a second line, a larger body) is an error.
-2. Below the last sequence this install took: refused as a replay, without fetching anything
-   else. **Equal:** nothing new is fetched; the list this run already verified is applied again
-   (so a download that failed is retried), and only the first check after a start fetches it.
+2. **Equal to the last sequence this install took, or below it** (a stale cache, or the branch
+   moved back): nothing new is fetched and nothing is wrong; the list this run already verified
+   is applied again (so a download that failed for a passing reason is retried), and only the
+   first check after a start fetches it, when the pointer names it. A lower pointer is logged,
+   not shown, and doesn't count as a failed check.
 3. Higher: GET `tools-<sequence>/tools.json` and its `.minisig`, verify the signature over those
    exact bytes with the tools list keys **before** reading them, and require the list's own
    `sequence` to equal the pointer's (a mismatch is an error, never a fallback). The rest is
@@ -313,12 +315,12 @@ signature** is "not yet": checked again in 15 minutes (then with the usual backo
 one in a row isn't shown as an error (a check asked for says it will try again).
 
 **What someone who can write the pointer but has no key gets:** point it at an older sequence
-(refused as a replay), at one that doesn't exist (an error, retried with backoff), at a release
+(nothing new: ignored), at one that doesn't exist (an error, retried with backoff), at a release
 whose list carries another sequence (refused), or leave it where it is (the install keeps the
-versions it has). Never an older version or anything unsigned. The tests:
-`the_pointer_is_read_strictly`, `an_older_list_is_refused_after_a_newer_one`,
-`a_pointer_ahead_of_its_release_is_not_yet_an_error`, `the_same_pointer_fetches_nothing_new` in
-`crates/ghost-update/tests/tools.rs`.
+versions it has). Never below what an install accepted, and never anything unsigned. The tests:
+`the_pointer_is_read_strictly`, `a_pointer_below_the_taken_sequence_is_nothing_new`,
+`an_older_list_is_refused_after_a_newer_one`, `a_pointer_ahead_of_its_release_is_not_yet_an_error`,
+`the_same_pointer_fetches_nothing_new` in `crates/ghost-update/tests/tools.rs`.
 
 ```json
 {
@@ -362,6 +364,14 @@ versions it has). Never an older version or anything unsigned. The tests:
   a sequence far too high, an app release that raises the epoch starts counting anew. There is no
   expiry, as there is none on the feed: someone who can block the list can keep an install on the
   versions it has (never older ones).
+- **Whoever can write the `tools-list` branch** can also point installs at any list still
+  published that is newer than what they took, including one a later list superseded (for
+  example the list from before a rollback), and hold them there by not moving the pointer on.
+  They can't move an install below the sequence it accepted, or make it use anything unsigned.
+  Retention limits how many old lists exist to choose from: only the current and previous lists'
+  releases (and those they point into) are kept. Protect the branch with a ruleset (Settings ›
+  Rules › New branch ruleset, target `tools-list`): **Restrict deletions** and **Block force
+  pushes**, nothing that would stop the Tools workflow's own fast-forward push.
 - `version`: the upstream's own (`2026.11.23`, `8.6.3-1`), compared number by number.
 - Each `url` must be a file directly under its tool's fixed prefix, checked when the list is read:
   yt-dlp's under `https://github.com/yt-dlp/yt-dlp/releases/download/<tag>/`, Streamlink's under

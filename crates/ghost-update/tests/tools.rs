@@ -292,11 +292,17 @@ fn an_older_list_is_refused_after_a_newer_one() {
     let old_sig = sign(&w.key, &old);
     w.publish(6, "2026.12.05", false, &tool_zip("yt-dlp_linux", "2026.12.05", 0));
     assert_eq!(change(&w.check().unwrap()), &Ok(Change::Updated { version: v("2026.12.05") }));
-    // The pointer moved back to an older list, still validly signed in its release.
+    // The pointer moved back to an older list, still validly signed in its release: nothing new,
+    // and nothing fetched but the pointer.
     w.point("5\n");
     let before = w.server.hits();
-    assert_eq!(w.check(), Err(ToolsError::Replayed { got: 5, seen: 6 }));
-    assert_eq!(w.server.hits() - before, 1, "refused from the pointer alone");
+    assert_eq!(w.check(), Ok(Vec::new()));
+    assert_eq!(w.server.hits() - before, 1, "only the pointer");
+    // The older list itself, played back to the updater: refused.
+    let parsed = list::parse(&old, Transport::AllowLoopback).unwrap();
+    let cx = Context { target: TARGET, shipped: &shipped, check: &accept, passed: &|_| {} };
+    let mut no_fetch = |_: Tool, _: &Artifact, _: &Path| -> Result<(), UpdateError> { unreachable!("nothing is downloaded") };
+    assert_eq!(t::apply(&w.folder, &parsed, &cx, &mut Attempts::default(), &mut no_fetch), Err(ToolsError::Replayed { got: 5, seen: 6 }));
     // The pointer moved on, but that release holds the older list.
     w.point("7\n");
     w.server.put("/tools-7/tools.json", old);
@@ -407,9 +413,11 @@ fn a_rollback_list_moves_users_back_and_a_later_list_moves_them_on() {
     assert_eq!(change(&w.check().unwrap()), &Ok(Change::RolledBack { version: v("2026.12.01") }));
     assert!(w.ytdlp().unwrap().to_string_lossy().contains("2026.12.01"));
     assert_eq!(managed::read_pointer(w.folder.root(), Tool::YtDlp).previous, None, "no falling back onto the bad one");
-    // The bad list can't be played back to undo it, though its release is still there.
+    // Pointing back at the bad list, though its release is still there, changes nothing.
     w.point("2\n");
-    assert_eq!(w.check(), Err(ToolsError::Replayed { got: 2, seen: 3 }));
+    assert_eq!(w.check(), Ok(Vec::new()));
+    assert!(w.ytdlp().unwrap().to_string_lossy().contains("2026.12.01"));
+    w.point("3\n");
     // Even below the shipped version, then back to the shipped one.
     w.publish(4, "2026.11.01", true, &tool_zip("yt-dlp_linux", "2026.11.01", 0));
     assert_eq!(change(&w.check().unwrap()), &Ok(Change::RolledBack { version: v("2026.11.01") }));
@@ -684,17 +692,108 @@ fn the_same_pointer_fetches_nothing_new() {
 }
 
 #[test]
-fn a_failed_download_is_retried_while_the_pointer_stays() {
+fn a_failed_download_is_retried_after_a_restart() {
     let w = world();
     let zip = tool_zip("yt-dlp_linux", "2026.12.01", 0);
     w.publish(1, "2026.12.01", false, &zip);
-    w.server.lie.lock().unwrap().insert("/yt-dlp-2026.12.01.zip".into(), zip[..zip.len() / 2].to_vec());
+    let mut wrong = zip.clone();
+    let last = wrong.len() - 30;
+    wrong[last] ^= 0xff;
+    w.server.lie.lock().unwrap().insert("/yt-dlp-2026.12.01.zip".into(), wrong);
     let mut attempts = Attempts::default();
-    assert!(change(&w.check_keeping(&accept, &mut attempts).unwrap()).is_err());
+    assert!(matches!(change(&w.check_keeping(&accept, &mut attempts).unwrap()), Err((_, ToolError::Update(UpdateError::Hash)))));
     w.server.lie.lock().unwrap().clear();
+    assert!(change(&w.check_keeping(&accept, &mut attempts).unwrap()).is_err(), "a wrong archive isn't fetched again this run");
     // A restart forgets this run's failures; the list is fetched again and the download retried.
     let mut restarted = Attempts::default();
     assert_eq!(change(&w.check_keeping(&accept, &mut restarted).unwrap()), &Ok(Change::Updated { version: v("2026.12.01") }));
+}
+
+#[test]
+fn a_dropped_download_is_retried_on_the_next_check() {
+    let w = world();
+    let zip = tool_zip("yt-dlp_linux", "2026.12.01", 0);
+    w.publish(1, "2026.12.01", false, &zip);
+    // The connection drops part way: the server sends fewer bytes than the list's size.
+    w.server.lie.lock().unwrap().insert("/yt-dlp-2026.12.01.zip".into(), zip[..zip.len() / 2].to_vec());
+    let mut attempts = Attempts::default();
+    let outcomes = w.check_keeping(&accept, &mut attempts).unwrap();
+    let error = change(&outcomes).as_ref().unwrap_err().1.clone();
+    assert!(!t::repeats(&error), "{error:?}");
+    w.server.lie.lock().unwrap().clear();
+    let before = w.server.hits();
+    assert_eq!(change(&w.check_keeping(&accept, &mut attempts).unwrap()), &Ok(Change::Updated { version: v("2026.12.01") }), "same run, same Attempts");
+    assert_eq!(w.server.hits() - before, 2, "the pointer and the archive; the list stays verified in memory");
+}
+
+#[test]
+fn only_failures_that_would_repeat_are_remembered() {
+    for error in [ToolError::SelfCheck("exit 1".into()), ToolError::Update(UpdateError::Hash), ToolError::Update(UpdateError::TooLarge { fetch: Fetch::Tool, limit: 1 }), ToolError::Update(UpdateError::Archive { detail: "x".into() })] {
+        assert!(t::repeats(&error), "{error:?}");
+    }
+    for error in [
+        ToolError::Update(UpdateError::Network { fetch: Fetch::Tool, detail: "reset".into() }),
+        ToolError::Update(UpdateError::Status { fetch: Fetch::Tool, status: 503 }),
+        ToolError::Update(UpdateError::Status { fetch: Fetch::Tool, status: 429 }),
+        ToolError::Update(UpdateError::Size { expected: 10, actual: 5 }),
+        ToolError::Update(UpdateError::Io { action: "write", path: PathBuf::from("/x"), detail: "disk full".into() }),
+        ToolError::InUse,
+    ] {
+        assert!(!t::repeats(&error), "{error:?}");
+    }
+}
+
+#[test]
+fn a_pointer_below_the_taken_sequence_is_nothing_new() {
+    let w = world();
+    let zip = tool_zip("yt-dlp_linux", "2026.12.05", 0);
+    w.publish(5, "2026.12.01", false, &tool_zip("yt-dlp_linux", "2026.12.01", 0));
+    w.publish(6, "2026.12.05", false, &zip);
+    let mut attempts = Attempts::default();
+    // Sequence 6 is taken, but its download drops.
+    w.server.lie.lock().unwrap().insert("/yt-dlp-2026.12.05.zip".into(), zip[..zip.len() / 2].to_vec());
+    assert!(change(&w.check_keeping(&accept, &mut attempts).unwrap()).is_err());
+    assert_eq!(w.folder.sequence(), 6);
+    // A stale cache serves the older pointer: no error, and the list taken is applied again.
+    w.point("5\n");
+    w.server.lie.lock().unwrap().clear();
+    assert_eq!(change(&w.check_keeping(&accept, &mut attempts).unwrap()), &Ok(Change::Updated { version: v("2026.12.05") }));
+    assert_eq!(w.folder.sequence(), 6, "never lowered");
+    // After a restart there's no list in memory: nothing to do, still no error.
+    assert_eq!(w.check_keeping(&accept, &mut Attempts::default()), Ok(Vec::new()));
+}
+
+#[test]
+fn the_service_shows_no_problem_for_an_older_pointer() {
+    let w = world();
+    w.publish(6, "2026.12.05", false, &tool_zip("yt-dlp_linux", "2026.12.05", 0));
+    w.check().unwrap();
+    w.point("5\n");
+    let store = ghost_update::state::Store::new(w.folder.root().parent().unwrap().join("tools-update.json"));
+    let config = Config {
+        source: w.source(),
+        transport: Transport::AllowLoopback,
+        keys: w.keys.clone(),
+        folder: w.folder.clone(),
+        target: TARGET.into(),
+        running: Version::parse("0.1.0").unwrap(),
+        store,
+        enabled: true,
+        first_check: Duration::from_secs(3600),
+        interval: Duration::from_secs(3600),
+        retry: Duration::from_secs(3600),
+    };
+    let service = Service::start(config, || {});
+    service.send(Command::Check { manual: true });
+    let mut seen = None;
+    for _ in 0..100 {
+        std::thread::sleep(Duration::from_millis(20));
+        if let Some(e) = service.events().into_iter().find(|e| !matches!(e, Event::Checking { .. })) {
+            seen = Some(e);
+            break;
+        }
+    }
+    assert!(matches!(seen, Some(Event::Checked { ref outcomes, .. }) if outcomes.is_empty()), "{seen:?}");
 }
 
 #[test]
