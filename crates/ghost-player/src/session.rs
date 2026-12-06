@@ -157,7 +157,7 @@ mod tests {
     }
 
     fn stream(available_at: Option<f64>) -> Stream {
-        Stream { video: "https://v".into(), audio: None, user_agent: None, headers: vec![], available_at, height: 720 }
+        Stream { video: "https://v".into(), audio: None, user_agent: None, headers: vec![], available_at, height: 720, request_size: None }
     }
 
     type S = Start<()>;
