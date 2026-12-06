@@ -16,7 +16,21 @@ import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, join, relative, resolve } from "node:path";
 import { Schema } from "effect";
-import { fail, powershell, requireThrowawayMachine, run, step } from "./run.ts";
+import { fail, powershell, requireThrowawayMachine, run, runCheck, step } from "./run.ts";
+
+/** Every file and folder under `dir`. */
+function walk(dir: string): string[] {
+  return readdirSync(dir, { withFileTypes: true }).flatMap((e) => (e.isDirectory() ? [...walk(join(dir, e.name)), join(dir, e.name)] : [join(dir, e.name)]));
+}
+
+/** Only the app's own folders (and the temp folder) may be written. */
+const outside = (paths: string[]): string[] => paths.filter((p) => !/^(Roaming\/ghost-tv|Local\/ghost-tv|Temp)(\/|$)/.test(p));
+
+/** A source path as written with `/` and with `\\`. */
+const both = (path: string): string[] => [path, path.replaceAll("/", "\\")];
+
+// A failed check throws, so the listener and the app it started are ended; then it exits once.
+await runCheck(async () => {
 
 if (process.platform !== "win32") fail("release mode", "this checks the Windows build; on Linux use scripts/appimage/release-mode.sh");
 // It starts ghost-tv in this account (a second start hands over to a running one).
@@ -65,10 +79,6 @@ function newBox(): Box {
   return { dir, env };
 }
 
-/** Every file and folder under `dir`. */
-function walk(dir: string): string[] {
-  return readdirSync(dir, { withFileTypes: true }).flatMap((e) => (e.isDirectory() ? [...walk(join(dir, e.name)), join(dir, e.name)] : [join(dir, e.name)]));
-}
 
 /** What a run wrote in its box, relative, with `/`. */
 function written(box: Box): string[] {
@@ -76,8 +86,6 @@ function written(box: Box): string[] {
   return walk(box.dir).filter((p) => !base.includes(p)).map((p) => relative(box.dir, p).replaceAll("\\", "/")).toSorted();
 }
 
-/** Only the app's own folders (and the temp folder) may be written. */
-const outside = (paths: string[]): string[] => paths.filter((p) => !/^(Roaming\/ghost-tv|Local\/ghost-tv|Temp)(\/|$)/.test(p));
 
 // Files the app writes where Windows says the profile is, not where the environment says: a
 // ghost-tv folder there would mean it ignored the variables.
@@ -99,7 +107,6 @@ for (const args of [["--version"], ["--version", "--snap", join(work, "version.p
 
 step("the binary: no streamer tools, no source-tree paths");
 const binary = readFileSync(exe).toString("latin1");
-const both = (path: string): string[] => [path, path.replaceAll("/", "\\")];
 for (const path of [...both("modules/stream-legacy/"), ...both("sidecars/youtube-worker/dist")]) {
   if (binary.includes(path)) fail("binary", `ghost-tv.exe contains '${path}'`);
 }
@@ -108,7 +115,7 @@ console.log("ok");
 
 /** Starts ghost-tv in `box` with `args`, lets it run up to `seconds`, then ends it and every
  * process it started. */
-async function startFor(box: Box, args: readonly string[], seconds: number): Promise<{ exited: number | null | undefined; stdout: string; stderr: string; processes: string }> {
+async function startFor(box: Box, args: readonly string[], seconds: number): Promise<{ exited: number | null | undefined; stdout: string; stderr: string; processes: string; runtimes: string }> {
   const app = spawn(exe, args, { env: box.env, cwd: join(box.dir, "cwd"), stdio: ["ignore", "pipe", "pipe"] });
   let stdout = "";
   let stderr = "";
@@ -118,12 +125,14 @@ async function startFor(box: Box, args: readonly string[], seconds: number): Pro
   const ended = new Promise<void>((done) => app.once("exit", (code) => ((exited = code), done())));
   await Promise.race([ended, new Promise((done) => setTimeout(done, seconds * 1000))]);
   const processes = powershell(`Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -like '${installDir.replaceAll("'", "''")}\\*' } | ForEach-Object { "$($_.ProcessId) $($_.ExecutablePath)" }`);
+  // Where each of those processes loaded the Visual C++ runtime from: "<exe>|<module path>" lines.
+  const runtimes = powershell(`Get-Process | Where-Object { $_.Path -like '${installDir.replaceAll("'", "''")}\\*' } | ForEach-Object { $p = $_; $_.Modules | Where-Object { $_.ModuleName -like 'vcruntime140*' -or $_.ModuleName -like 'msvcp140*' } | ForEach-Object { "$($p.Path)|$($_.FileName)" } }`);
   if (exited === undefined) {
     run("taskkill.exe", ["/PID", String(app.pid), "/T", "/F"]);
     await ended;
-    return { exited: undefined, stdout, stderr, processes };
+    return { exited: undefined, stdout, stderr, processes, runtimes };
   }
-  return { exited, stdout, stderr, processes };
+  return { exited, stdout, stderr, processes, runtimes };
 }
 
 // A release build has no Rune tooling: Rune parses none of its flags then, so they reach the app
@@ -145,6 +154,14 @@ const box = newBox();
 const started = await startFor(box, [], 20);
 console.log(`still running after 20 s: ${started.exited === undefined}${started.exited === undefined ? "" : ` (exited ${started.exited})`}\nprocesses from the install: ${started.processes === "" ? "none" : `\n  ${started.processes.replaceAll("\n", "\n  ")}`}`);
 console.log(started.stderr.replace(/^/gm, "  stderr: "));
+// The Visual C++ runtime the app runs on is the copy it ships, not one a PC may or may not have:
+// the nearest a runner (which has one in System32) comes to a clean PC.
+console.log(`Visual C++ runtime loaded:${started.runtimes === "" ? " none" : `\n  ${started.runtimes.replaceAll("\n", "\n  ")}`}`);
+if (started.exited !== undefined) fail("start", `ghost-tv exited (${started.exited}) before its modules could be read`);
+const appRuntime = started.runtimes.split(/\r?\n/).filter((l) => l.toLowerCase().startsWith(`${exe.toLowerCase()}|`) && /\\vcruntime140\.dll$/i.test(l));
+if (appRuntime.length === 0) fail("start", "ghost-tv.exe has no vcruntime140.dll loaded");
+const outsideInstall = started.runtimes.split(/\r?\n/).filter((l) => l !== "" && !(l.split("|")[1] ?? "").toLowerCase().startsWith(`${installDir.toLowerCase()}\\`));
+if (outsideInstall.length > 0) fail("start", `a process of the install loaded the Visual C++ runtime from outside it: ${outsideInstall.join("; ")}`);
 if (/^smoke:/m.test(started.stderr)) fail("start", "a GHOST_TV_SMOKE run started");
 // The bundled libmpv has no Lua; the player must start with it anyway. On a machine without a GPU
 // driver (a CI runner: only Microsoft's basic or Hyper-V display adapter) Windows' OpenGL is GDI's
@@ -170,3 +187,4 @@ console.log(`wrote: ${written(box).join(" ") || "nothing"}`);
 
 server.close();
 console.log("\nrelease-mode: all checks passed");
+});
