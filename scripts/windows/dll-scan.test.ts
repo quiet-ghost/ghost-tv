@@ -50,6 +50,17 @@ test("an extension module Python loads by name gets Python's runtime", () => {
   assert.deepEqual(scan(otherTool, WINDOWS, VC_RUNTIME).needVc, [["tools/other/x.pyd", "VCRUNTIME140.dll"]], "only its own tool's Python");
 });
 
+test("an exe's import in another folder of its own tool isn't found", () => {
+  const files: Binary[] = [
+    { path: "tools/a/bin/a.exe", imports: ["shared.dll", "VCRUNTIME140.dll"] },
+    { path: "tools/a/lib/shared.dll", imports: [] },
+    { path: "tools/a/lib/vcruntime140.dll", imports: [] },
+  ];
+  const result = scan(files, WINDOWS, VC_RUNTIME);
+  assert.deepEqual(result.unknown, ["tools/a/bin/a.exe needs shared.dll"]);
+  assert.deepEqual(result.needVc, [["tools/a/bin/a.exe", "VCRUNTIME140.dll"]]);
+});
+
 test("a copy in another tool's folder doesn't count", () => {
   const files: Binary[] = [
     { path: "tools/a/a.exe", imports: ["shared.dll"] },

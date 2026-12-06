@@ -31,17 +31,24 @@ const groupOf = (path: string): string => (path.startsWith("tools/") ? path.spli
 /**
  * Scans `binaries`. A binary's import is satisfied by a file of that name beside it; or beside a
  * binary loaded together with it: the binaries it imports and that import it, and for a `.pyd`
- * the tool's Python DLL, within its tool's folder (Windows loads a DLL once per process, so a later import of the same name gets the copy
- * already loaded: Python's `_ssl.pyd` imports `python3xx.dll`, whose folder has `vcruntime140.dll`,
- * so the `libcrypto-3.dll` it also imports gets that one); or by Windows (`windows`, and API sets).
+ * the tool's Python DLL (Windows loads a DLL once per process, so a later import of the same name
+ * gets the copy already loaded: Python's `_ssl.pyd` imports `python3xx.dll`, whose folder has
+ * `vcruntime140.dll`, so the `libcrypto-3.dll` it also imports gets that one); or by Windows
+ * (`windows`, and API sets). Only Python's binaries find imports elsewhere in their tool's folder;
+ * an `.exe`'s and other DLLs' must be beside them, where the loader looks.
  */
 export function scan(binaries: readonly Binary[], windows: ReadonlySet<string>, vcRuntime: RegExp): Scan {
   const byName = new Map<string, Binary[]>();
   for (const b of binaries) byName.set(nameOf(b.path), [...(byName.get(nameOf(b.path)) ?? []), b]);
-  /** What `dll` imported by `from` resolves to in the package: beside it first, else in its tool. */
+  /** Loaded by Python, into a process whose Python DLL already brought its own imports: a `.pyd`
+   * or the tool's `python3xx.dll`. Only these may find an import elsewhere in their tool. */
+  const python = (b: Binary): boolean => /\.pyd$/i.test(b.path) || /^python3\d*\.dll$/.test(nameOf(b.path));
+  /** What `dll` imported by `from` resolves to in the package: beside it, as the Windows loader
+   * looks; for Python's binaries, else anywhere in its tool. */
   const resolveImport = (from: Binary, dll: string): Binary | undefined => {
     const candidates = byName.get(dll.toLowerCase()) ?? [];
-    return candidates.find((c) => dirOf(c.path) === dirOf(from.path)) ?? candidates.find((c) => groupOf(c.path) === groupOf(from.path));
+    const beside = candidates.find((c) => dirOf(c.path) === dirOf(from.path));
+    return beside ?? (python(from) ? candidates.find((c) => groupOf(c.path) === groupOf(from.path)) : undefined);
   };
   // Binaries loaded together: connected through imports that resolve in the package. An import of
   // the runtime itself joins nothing: whether a copy of it is loaded first is what's being asked.
@@ -56,9 +63,9 @@ export function scan(binaries: readonly Binary[], windows: ReadonlySet<string>, 
     // Python loads its extension modules (`.pyd`) into its own process by name, with no import of
     // its DLL needed (pycryptodome's): one is loaded with the tool's `python3xx.dll`.
     if (/\.pyd$/i.test(b.path)) {
-      for (const python of binaries.filter((p) => /^python3\d*\.dll$/.test(nameOf(p.path)) && groupOf(p.path) === groupOf(b.path))) {
-        links.get(b.path)?.add(python.path);
-        links.get(python.path)?.add(b.path);
+      for (const pythonDll of binaries.filter((p) => /^python3\d*\.dll$/.test(nameOf(p.path)) && groupOf(p.path) === groupOf(b.path))) {
+        links.get(b.path)?.add(pythonDll.path);
+        links.get(pythonDll.path)?.add(b.path);
       }
     }
   }
