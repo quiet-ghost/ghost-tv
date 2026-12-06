@@ -248,10 +248,34 @@ console.log("both exited 3; the install is untouched");
 step("silent uninstall from the install folder keeps the user's data and sign-ins");
 const credentials = ["ghost-tv.youtube-session", "ghost-tv.youtube-session.part-a1"];
 const other = "ghost-tv.smoke-not-ours";
-for (const name of [...credentials, other]) run("cmdkey.exe", [`/generic:${name}`, "/user:smoke", "/pass:smoke"]);
-// "Target: LegacyGeneric:target=<name>" for each stored entry; the listing names the filter too.
-const stored = (name: string): boolean => new RegExp(`=${name.replaceAll(".", "\\.")}\\s*$`, "m").test(run("cmdkey.exe", [`/list:${name}`]).stdout);
-if (!credentials.every(stored)) fail("credentials", "cmdkey didn't store the test entries");
+// Generic credentials as the app writes them (CRED_TYPE_GENERIC, this user, this PC).
+const CRED = `
+Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class Cred {
+  [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+  public struct CREDENTIAL { public int Flags; public int Type; public string TargetName; public string Comment; public long LastWritten; public int CredentialBlobSize; public IntPtr CredentialBlob; public int Persist; public int AttributeCount; public IntPtr Attributes; public string TargetAlias; public string UserName; }
+  [DllImport("advapi32", SetLastError = true, CharSet = CharSet.Unicode)] static extern bool CredWriteW(ref CREDENTIAL c, int flags);
+  [DllImport("advapi32", SetLastError = true, CharSet = CharSet.Unicode)] static extern bool CredReadW(string target, int type, int flags, out IntPtr c);
+  [DllImport("advapi32", SetLastError = true, CharSet = CharSet.Unicode)] static extern bool CredDeleteW(string target, int type, int flags);
+  [DllImport("advapi32")] static extern void CredFree(IntPtr c);
+  public static void Write(string target) {
+    var blob = Marshal.StringToCoTaskMemUni("smoke");
+    var c = new CREDENTIAL { Type = 1, TargetName = target, UserName = "smoke", CredentialBlob = blob, CredentialBlobSize = 10, Persist = 2 };
+    var ok = CredWriteW(ref c, 0);
+    Marshal.FreeCoTaskMem(blob);
+    if (!ok) throw new Exception("CredWriteW " + target + ": " + Marshal.GetLastWin32Error());
+  }
+  public static bool Exists(string target) { IntPtr c; if (!CredReadW(target, 1, 0, out c)) return false; CredFree(c); return true; }
+  public static void Delete(string target) { CredDeleteW(target, 1, 0); }
+}
+'@
+`;
+const credentialsDo = (call: string): string => powershell(`${CRED}\n${call}`);
+credentialsDo([...credentials, other].map((name) => `[Cred]::Write('${name}')`).join("\n"));
+const stored = (name: string): boolean => credentialsDo(`[Cred]::Exists('${name}')`) === "True";
+if (!credentials.every(stored)) fail("credentials", "the test entries weren't stored in Credential Manager");
 if (setupRun(join(root, "ghost-tv-uninstall.exe"), ["--uninstall", "--silent"]) !== 0) fail("uninstall", "the silent uninstall failed");
 const gone = (): string[] => [existsSync(root) ? root : "", entry() !== null ? KEY : "", existsSync(shortcut) ? shortcut : ""].filter((x) => x !== "");
 if (gone().length > 0) fail("uninstall", `still there: ${gone().join(", ")}`);
@@ -270,7 +294,7 @@ if (gone().length > 0) fail("uninstall", `still there: ${gone().join(", ")}`);
 if (data.some((d) => existsSync(d))) fail("uninstall", `data left: ${data.filter((d) => existsSync(d)).join(", ")}`);
 if (credentials.some(stored)) fail("uninstall", "a ghost-tv sign-in is still in Credential Manager");
 if (!stored(other)) fail("uninstall", `${other}, not one of the app's entries, was deleted`);
-run("cmdkey.exe", [`/delete:${other}`]);
+credentialsDo(`[Cred]::Delete('${other}')`);
 for (let i = 0; i < 30 && beside().length > 0; i++) await new Promise((done) => setTimeout(done, 500));
 if (beside().length > 0) fail("uninstall", `left beside the install: ${beside().join(", ")}`);
 console.log("data folders and the app's Credential Manager entries removed; another entry kept");

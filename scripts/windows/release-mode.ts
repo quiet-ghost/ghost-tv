@@ -144,6 +144,8 @@ const started = await startFor(box, [], 20);
 console.log(`still running after 20 s: ${started.exited === undefined}${started.exited === undefined ? "" : ` (exited ${started.exited})`}\nprocesses from the install: ${started.processes === "" ? "none" : `\n  ${started.processes.replaceAll("\n", "\n  ")}`}`);
 console.log(started.stderr.replace(/^/gm, "  stderr: "));
 if (/^smoke:/m.test(started.stderr)) fail("start", "a GHOST_TV_SMOKE run started");
+// The bundled libmpv has no Lua; the player must start with it anyway.
+if (/embedded playback is unavailable/.test(started.stderr)) fail("start", "the embedded player didn't start with the bundled libmpv (stderr above)");
 await new Promise((done) => setTimeout(done, 1000));
 if (requests.length > 0) fail("start", `requests reached the loopback feed or DSNs: ${requests.join(", ")}`);
 if (outside(written(box)).length > 0) fail("start", `files written outside the app's folders: ${outside(written(box)).join(", ")}`);
