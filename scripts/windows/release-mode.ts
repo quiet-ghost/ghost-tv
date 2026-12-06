@@ -195,7 +195,7 @@ console.log(`wrote: ${written(box).join(" ") || "nothing"}`);
 step("started from a console window, it outlives the window");
 // A process attached to a console is ended when the console closes (CTRL_CLOSE_EVENT): ghost-tv
 // attaches only to print --version. PowerShell in a window of its own starts it as a person would;
-// then the window is closed as its close button does (WM_CLOSE), or, with no window, Ctrl+C is sent.
+// then the window is closed as its close button does (WM_CLOSE), or, with no window, Ctrl+Break is sent.
 {
   const consoleBox = newBox();
   const pidFile = join(consoleBox.dir, "console-pid.txt");
@@ -206,6 +206,8 @@ step("started from a console window, it outlives the window");
     `Set-Location ${quote(join(consoleBox.dir, "cwd"))}`,
     `$PID | Out-File -Encoding ascii ${quote(pidFile)}`,
     `& ${quote(exe)}`,
+    // In the console's foreground: what a console event ends, so the test shows it arrived.
+    `& ${quote(join(process.env["SystemRoot"] ?? "C:\\Windows", "System32", "PING.EXE"))} -n 600 127.0.0.1`,
     "Start-Sleep -Seconds 600",
   ].join("\r\n"));
   powershell(`Start-Process powershell.exe -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-File',${quote(script)}`);
@@ -232,8 +234,12 @@ if ($window -eq [IntPtr]::Zero) { 'no window' } else { [void][GhostTv.Win]::Post
     if (!appAlive) fail("console", "ghost-tv ended when the console window it was started from closed");
     console.log(`console window closed (PowerShell ${shellPid} ended); ghost-tv ${appPid} still running 5 s later`);
   } else {
-    // No window in this session (a CI runner's): Ctrl+C to the console instead, which reaches every
-    // process attached to it the same way. The sender detaches from its own console and ignores it.
+    // No window in this session (a CI runner's): Ctrl+Break to the console instead, which reaches
+    // every process attached to it and ends one with the default handler, as closing does. The
+    // sender detaches from its own console and ignores it; ping in the console's foreground shows
+    // that it arrived.
+    const pingPid = powershell(`(Get-CimInstance Win32_Process -Filter "ParentProcessId=${shellPid} AND Name='PING.EXE'" | Select-Object -First 1).ProcessId`).trim();
+    if (pingPid === "") fail("console", "ping didn't start in the console window");
     powershell(`
 Add-Type -Namespace GhostTv -Name Con -MemberDefinition @'
 [DllImport("kernel32.dll")] public static extern bool FreeConsole();
@@ -244,17 +250,17 @@ Add-Type -Namespace GhostTv -Name Con -MemberDefinition @'
 [void][GhostTv.Con]::FreeConsole()
 if (-not [GhostTv.Con]::AttachConsole(${shellPid})) { throw "AttachConsole: $([Runtime.InteropServices.Marshal]::GetLastWin32Error())" }
 [void][GhostTv.Con]::SetConsoleCtrlHandler([IntPtr]::Zero, $true)
-if (-not [GhostTv.Con]::GenerateConsoleCtrlEvent(0, 0)) { throw "GenerateConsoleCtrlEvent: $([Runtime.InteropServices.Marshal]::GetLastWin32Error())" }
+if (-not [GhostTv.Con]::GenerateConsoleCtrlEvent(1, 0)) { throw "GenerateConsoleCtrlEvent: $([Runtime.InteropServices.Marshal]::GetLastWin32Error())" }
 Start-Sleep -Seconds 1
 [void][GhostTv.Con]::FreeConsole()`);
     await new Promise((done) => setTimeout(done, 5000));
-    const shellGone = !alive(shellPid);
+    const pingGone = !alive(pingPid);
     const appAlive = alive(appPid);
     run("taskkill.exe", ["/PID", appPid, "/T", "/F"]);
     run("taskkill.exe", ["/PID", shellPid, "/T", "/F"]);
-    if (!shellGone) fail("console", "Ctrl+C in the console didn't end its PowerShell, so this proves nothing");
-    if (!appAlive) fail("console", "ghost-tv ended on a Ctrl+C in the console it was started from");
-    console.log(`no console window in this session; Ctrl+C in the console ended PowerShell ${shellPid}; ghost-tv ${appPid} still running 5 s later`);
+    if (!pingGone) fail("console", "Ctrl+Break in the console didn't end the ping running in it, so this proves nothing");
+    if (!appAlive) fail("console", "ghost-tv ended on a Ctrl+Break in the console it was started from");
+    console.log(`no console window in this session; Ctrl+Break in the console ended ping ${pingPid}; ghost-tv ${appPid} still running 5 s later`);
   }
 }
 

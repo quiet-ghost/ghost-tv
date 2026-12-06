@@ -42,7 +42,7 @@ opens no console window beside it; a debug build keeps its console for the logs.
 it attaches to the terminal it was started from, prints and detaches
 (`ghost_sys::print_to_terminal`); redirected output goes where it was sent. A normal start never
 attaches, so closing that terminal or pressing Ctrl+C in it doesn't end the app (release mode
-checks the first). It carries the
+closes the console window, or, where the runner gives it no window, sends it Ctrl+Break). It carries the
 app icon and a manifest (`crates/win-res`: `asInvoker`, supported Windows versions, `PerMonitorV2`,
 long paths).
 
