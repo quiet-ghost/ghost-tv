@@ -452,11 +452,22 @@ run (exit 4) and never falls back to uninstalling: only `ghost-tv-uninstall.exe`
 `--uninstall` uninstalls (`apps/setup/src/cli.rs`).
 
 It installs only into a folder that doesn't exist yet, an empty folder, or a ghost-tv install,
-which it recognises by its marker file `.ghost-tv-install` (holding `dev.quietghost.ghost_tv`; the
-update zip carries it). Any other folder, a drive or share root, a link, and any folder that is or
-holds the profile, an app-data root, Windows, Program Files or the app's data folders (Windows'
-known folders, resolved: `..`, short names and links can't hide one; `apps/setup/src/paths.rs`) is
-refused with nothing changed. It unpacks beside the install (`.ghost-tv.setup-<pid>-0`) and swaps
+which it recognises by its marker file `.ghost-tv-install` (the update zip carries it): its first
+line is `dev.quietghost.ghost_tv`, then the folder's top-level entries as packed (`ghost-tv-pack
+mark`). Any other folder, a drive or share root, a link, and any folder that is or holds the
+profile, an app-data root, Desktop, Documents, Downloads, Pictures, Music, Videos, OneDrive, Public,
+ProgramData, the temp folder, Windows, Program Files or the app's data folders (Windows' known
+folders, resolved: `..`, short names and links can't hide one; `apps/setup/src/paths.rs`) is
+refused with nothing changed.
+
+**The install folder belongs to ghost-tv**: an upgrade, an update and an uninstall replace or remove
+it whole. Before an upgrade or an uninstall, the setup and the uninstaller look for top-level
+entries the marker doesn't list (for a marker without a listing, from builds before it: entries
+not in the current layout). The app adds none at the top while it runs; Streamlink's
+`__pycache__` is under `tools\`. With such entries a silent run changes nothing and exits 8; an
+interactive one names them (the first five, then how many more) and asks whether to remove
+everything in the folder, defaulting to No (exit 5). An in-app update doesn't ask: anything added to
+the install folder is removed by the next update. It unpacks beside the install (`.ghost-tv.setup-<pid>-0`) and swaps
 the folder in with the updater's own code, so an upgrade never leaves a half-written install;
 staging folders a crashed setup left are removed by the next one. Then it writes the Start menu
 shortcut and the uninstall entry. Its message boxes ask to install, say when ghost-tv is running
@@ -477,9 +488,11 @@ Both programs carry the app icon and a manifest (`crates/win-res`, written at bu
 `rc.exe`): `asInvoker` (no elevation prompt, and no installer guessing for a program named
 "setup"), the Windows versions they support (7 to 11), per-monitor DPI awareness (`PerMonitorV2`)
 and long paths; the setup's adds Common Controls 6 for its message boxes. A release `ghost-tv.exe`
-is a Windows-subsystem program (no console window) that attaches to the terminal it was started
-from, so `ghost-tv --version` and its messages show in `cmd` or PowerShell
-(`ghost_sys::attach_parent_console`).
+is a Windows-subsystem program (no console window). For `--version` only it attaches to the
+terminal it was started from, prints and detaches (`ghost_sys::print_to_terminal`), so the version
+shows in `cmd` or PowerShell. A normal start never attaches: a process attached to a console gets
+its Ctrl+C and close events, which would end the app without its shutdown when the terminal closes.
+Its other messages don't reach a terminal.
 
 **The install folder** (`apps/setup/src/layout.rs` is the list; `ghost-tv-pack check` checks it):
 
@@ -490,7 +503,7 @@ from, so `ghost-tv --version` and its messages show in `cmd` or PowerShell
 | `ghost-tv-uninstall.exe` | `ghost-tv-setup` without a payload: the uninstaller |
 | `ghost-tv-youtube-worker.exe` | the compiled worker (`npm ci && npm run build:exe`, its Bun checked against pins as below, then `exe-smoke.ts`) |
 | `libmpv-2.dll`, `av*.dll`, `sw*.dll` | runtime.yml's `runtime-windows-x64` package (`bin/`), LGPL, beside the exe under their own names so they can be replaced |
-| `vcruntime140.dll` | the Visual C++ runtime the exe imports (Rust's MSVC build; mpv-surface needs the shared C runtime), from Visual Studio's redistributable folder, 14.40 or newer; its version is in the job summary and the install's notices |
+| `vcruntime140.dll` | the Visual C++ runtime the exe imports (Rust's MSVC build; mpv-surface needs the shared C runtime), from Visual Studio's redistributable folder, 14.40 or newer; its version is in the job summary and the install's notices. Release mode checks that the running app loads this copy, not System32's |
 | `ghost-tv.ico` | `assets/ghost-tv.ico`, for the shortcut and Apps & features |
 | `LICENSE`, `THIRD_PARTY_NOTICES.md` | Settings › About reads the notices beside the exe |
 | `bun\LICENSE.md` | Bun's licence at the pinned version, for the runtime in the worker |
@@ -500,10 +513,17 @@ from, so `ghost-tv --version` and its messages show in `cmd` or PowerShell
 | `tools\qjs.exe` | QuickJS-NG |
 | `tools\versions.txt` | `<tool> <version>` per shipped tool (`yt-dlp`, `streamlink`, `qjs`), LF, written by `build.ts` from `scripts/windows/pins.txt`: what a tool update is compared against |
 
-`build.ts` reads the imports of every `.exe` and `.dll` in the folder: each must be beside it, an
-API set (`api-ms-win-*`, `ext-ms-*`), or in the list of DLLs a clean Windows 10 has
-(`scripts/windows/system-dlls.ts`); anything else fails the build. Only `ghost-tv.exe` needs the
-Visual C++ runtime; the tools bring their own.
+`build.ts` reads the imports of every `.exe`, `.dll` and `.pyd` in the folder
+(`scripts/windows/dll-scan.ts`, tested): each must be beside it; or beside a binary loaded together
+with it in the same tool (Windows loads a DLL once per process, so Streamlink's `libcrypto-3.dll`,
+which `_ssl.pyd` loads after `python315.dll`, gets the `vcruntime140.dll` Streamlink ships beside
+`python315.dll`); an API set (`api-ms-win-*`, `ext-ms-*`); or in the list of DLLs every Windows 10
+edition has (`scripts/windows/system-dlls.ts`; Media Foundation, `evr` and `dxcore` are left out,
+since N editions or older builds lack them). Anything else fails the build. The app's own
+`vcruntime140.dll` is added beside `ghost-tv.exe`; the tools bring theirs (yt-dlp's and
+Streamlink's Python). An import scan can't see DLLs loaded by name at run time (`LoadLibrary`,
+Python's extension modules as they're imported, GPU drivers), only what each shipped one imports;
+the smoke test loads Streamlink's `ssl` and release mode starts the app to cover the main ones.
 
 The tools are where `ghost_sys::tools` looks: `tools\` beside the executable. Each download is
 pinned with its SHA-256 in `scripts/windows/pins.txt` (how to update one is at its top), as is
@@ -522,7 +542,8 @@ differ only in case.
 
 **Command line** (exit codes: 0 done, 1 failed with the install as it was, 2 bad arguments,
 3 ghost-tv is running, 4 the setup file is damaged, 5 cancelled, 6 uninstalled with files left,
-7 failed with the install possibly incomplete: run the setup again):
+7 failed with the install possibly incomplete: run the setup again, 8 the install folder holds files
+that aren't ghost-tv's and a silent run changed nothing):
 
 ```text
 ghost-tv-X.Y.Z-windows-x86_64-setup.exe [--silent | /S] [--launch] [--dir <folder>] [--log <file>]
@@ -530,19 +551,28 @@ ghost-tv-uninstall.exe [--silent | /S] [--remove-data] [--dir <folder>] [--log <
 ghost-tv-X.Y.Z-windows-x86_64-setup.exe --uninstall [...]     the default install, or --dir
 ```
 
-`--dir` must be a plain full path (`C:\…` or `\\server\share\…`). `--test-dialogs <seconds>` is for
-CI: each message box waits that long and takes its default (install; keep the data; don't open the
-app), so the interactive path runs unattended.
+`--dir` must be a plain full path below a drive or share (`C:\…` or `\\server\share\…`), with no
+`.` or `..` part, no part ending in a dot or a space, and no device name (`NUL`, `COM1`, `CONIN$`…)
+as a part; anything else is refused before it's used. `--test-dialogs <seconds>` is for CI only and
+stays out of the usage text: each message box waits that long and takes its default (install; keep
+the data; No to removing files that aren't ghost-tv's; don't open the app), so the interactive path
+runs unattended.
 
 A running ghost-tv (any program running from the install folder: the app, its worker, a tool) stops
 both with exit 3 and nothing changed; the window asks to close it and Retry. `--remove-data` (or
 Yes to the uninstaller's question) also deletes `%APPDATA%\ghost-tv`, `%LOCALAPPDATA%\ghost-tv` and
 the Credential Manager entries `ghost-tv.youtube-session`, `ghost-tv.twitch-session`,
 `ghost-tv.twitch-web-session` and their `.part-*` entries, and nothing else. The uninstaller
-removes only a folder with the marker. It moves itself beside the folder before deleting it
-(Windows can rename a running program, not delete it); after its last message box it starts a
-hidden `cmd` (System32's) that deletes that copy within about 30 seconds of its exit, and the next
-setup removes any copy that stayed. Relaunching a copy from the temp folder was the alternative;
+removes only a folder with the marker, and its confirmation says the folder and everything in it
+go. Beside the folder it removes only the working entries the setup and the updater make there
+(`.<folder>.staged`, `.updates`, `.update.json`, `.update-note.json`, `.old-<pid>`,
+`.failed-<pid>`, `.probe-<pid>`, `.setup-<pid>-<n>`, `.setup-old-<pid>-<n>`, `.uninstall-<pid>-<n>`,
+`.uninstaller-<pid>-<n>.exe`; `place::working`), never another file whose name starts the same. It
+moves itself beside the folder before deleting it (Windows can rename a running program, not delete
+it); after its last message box it starts a hidden `cmd` (System32's) that deletes that copy within
+about 30 seconds of its exit, and the next setup removes any copy that stayed. Antivirus software
+may flag that hidden `cmd` deleting an `.exe` that just ran; that's all it does, and a copy left in
+`Programs` (`.ghost-tv.uninstaller-<pid>-<n>.exe`) is harmless and removed by the next install. Relaunching a copy from the temp folder was the alternative;
 it was left out because the silent uninstall then ends before the work does, so its exit code (CI,
 Apps & features' quiet uninstall, the updater's fallback) would say nothing.
 
@@ -558,14 +588,26 @@ GHOST_TV_CHANNEL=dev node scripts/windows/build.ts --runtime .runtime/windows/li
 `scripts/windows/smoke.ts` and `release-mode.ts` change the account they run in (its install, Start
 menu, registry, Credential Manager, a running ghost-tv), so they run only in CI (`CI=true`) or with
 `--on-a-throwaway-machine`, and the smoke test refuses to start where ghost-tv, its data or any
-`ghost-tv.*` credential already is. In CI the smoke test runs with a standard user's rights
-(`scripts/windows/as-standard-user.ts`, `runas /trustlevel:0x20000`: Administrators deny-only), and
-first checks that writing a key under `HKLM\Software` and a folder in `Program Files` is refused.
+`ghost-tv.*` credential already is.
+
+In CI the smoke test runs with a standard user's rights (`scripts/windows/as-standard-user.ts`,
+`runas /trustlevel:0x20000`, "Basic User"). What that gives: the Administrators group is deny-only,
+but the integrity level stays High, and the job logs both (`whoami /groups`) with the privileges
+left (`whoami /priv`). What it proves: writes to places only an administrator may write, such as
+`HKLM\Software` and `Program Files`, are refused for the whole process tree (the smoke test, the
+setup and the uninstaller it runs); the smoke test first checks both are refused. What it doesn't:
+places a standard user may write too, such as `ProgramData`, `C:\Users\Public` and new folders at a
+drive's root, would still be written unseen; the smoke test compares Program Files and ProgramData
+before and after instead. It isn't a separate standard account either.
 
 **In the release workflow**, every build job publishes the SHA-256 of the files it uploads as job
-outputs (`scripts/release/sums.sh`); the smoke jobs check their artifacts against them before they
-run anything, and `publish` checks every artifact, and the feed's hashes against them, before it
-signs or uploads. The release attaches the Linux build's `THIRD_PARTY_NOTICES.md` and the Windows
+outputs (`scripts/release/sums.sh`, tested): `runtime-windows` for the runtime zip, its
+`SHA256SUMS` and the source tar, checked by `windows` before `build.ts` uses the zip; the smoke
+jobs check their artifacts against them before they run anything; and `publish` checks every
+artifact, and the feed's hashes against them, before it signs or uploads. A check passes only when
+the folder holds exactly the listed files, at any depth, hidden or not. The site job takes
+`stable.json` and its signature from the published release and verifies them with
+`GHOST_TV_UPDATE_PUBKEY` before it writes `release.json`. The release attaches the Linux build's `THIRD_PARTY_NOTICES.md` and the Windows
 install's own as `THIRD_PARTY_NOTICES-windows.md` (it adds the Visual C++ runtime's version).
 
 **On a real Windows PC** (what CI can't show): download the `windows` artifact of a Release run
@@ -587,7 +629,18 @@ install's own as `THIRD_PARTY_NOTICES-windows.md` (it adds the Visual C++ runtim
    minute later nothing named ghost-tv is left in `%LOCALAPPDATA%\Programs`; `%APPDATA%\ghost-tv`
    stays. Reinstall, uninstall with Yes: those go too, and Credential Manager has no `ghost-tv.*`
    entries.
-7. In `cmd`, `"%LOCALAPPDATA%\Programs\ghost-tv\ghost-tv.exe" --version` prints the version.
+7. In `cmd`, `"%LOCALAPPDATA%\Programs\ghost-tv\ghost-tv.exe" --version` prints the version. Start
+   it from `cmd` without arguments, then close the `cmd` window: ghost-tv stays open.
+8. A custom folder: `setup.exe --dir C:\Apps\ghost-tv` with `C:\Apps\ghost-tv` empty installs
+   there; with a folder holding other files it refuses and they're untouched.
+9. A file of your own in the install folder (`Photos\x.jpg`): running the setup again names it and
+   asks whether to remove everything; No changes nothing.
+10. A cut-short download, made in PowerShell with
+    `$b = [IO.File]::ReadAllBytes("$PWD\setup.exe"); [IO.File]::WriteAllBytes("$PWD\short.exe", $b[0..($b.Length - 5000)])`:
+    `short.exe` says the setup file is damaged; nothing changed.
+11. Windows Sandbox (it has no Visual C++ Redistributable): install, open ghost-tv, play a video.
+    That proves the app-local runtime is enough on a clean PC.
+12. Sign in to YouTube and Twitch, restart Windows, open ghost-tv: still signed in.
 
 **Known gaps, for later issues:** signing (DEV-850); uploading the PDB to Sentry (DEV-838); a
 progress window (the setup shows nothing for the few seconds it unpacks). And the uninstall entry's
