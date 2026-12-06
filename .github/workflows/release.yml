@@ -382,7 +382,8 @@ jobs:
           curl -sSfL -o "$RUNNER_TEMP/mesa.7z" "$MESA_URL"
           echo "$MESA_SHA256  $RUNNER_TEMP/mesa.7z" | sha256sum -c -
           7z e -y -o"$dir" "$RUNNER_TEMP/mesa.7z" x64/opengl32.dll x64/libgallium_wgl.dll >/dev/null
-          ffmpeg=$(ls target/windows/runtime/*/bin/ffmpeg.exe target/windows/runtime/bin/ffmpeg.exe 2>/dev/null | head -1)
+          ffmpeg=$(find target/windows/runtime -path '*/bin/ffmpeg.exe' | head -n 1)
+          [ -n "$ffmpeg" ] || { echo "::error::no bin/ffmpeg.exe in the runtime package (target/windows/runtime)"; exit 1; }
           "$ffmpeg" -hide_banner -loglevel error -filter_complex "testsrc2=size=640x360:rate=30:duration=2[v];sine=frequency=440:duration=2[a]" \
             -map "[v]" -map "[a]" -c:v mpeg4 -q:v 5 -c:a aac "$RUNNER_TEMP/clip.mkv"
           ls "$dir"
