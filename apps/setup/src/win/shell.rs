@@ -1,5 +1,8 @@
 //! The user's shell folders and the Start menu shortcut (`.lnk`, a COM object).
 //!
+//! Adapted from opencode-rune's `crates/win-install` (`win/folders.rs`, `win/shortcut.rs`; MIT, see
+//! `LICENSE.opencode-rune`).
+//!
 //! The shortcut carries no AppUserModelID: ghost-tv sets none, so Windows identifies its window
 //! by the executable's path, which the shortcut starts; a pin and the running window share one
 //! taskbar button.
@@ -7,22 +10,65 @@
 use std::path::{Path, PathBuf};
 
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree, IPersistFile, STGM_READ};
-use windows::Win32::UI::Shell::{FOLDERID_Programs, IShellLinkW, KF_FLAG_DEFAULT, SHGetKnownFolderPath, ShellLink};
+use windows::Win32::UI::Shell::{
+    FOLDERID_Desktop, FOLDERID_Documents, FOLDERID_Downloads, FOLDERID_LocalAppData, FOLDERID_Profile, FOLDERID_ProgramFiles, FOLDERID_ProgramFilesX86,
+    FOLDERID_Programs, FOLDERID_RoamingAppData, FOLDERID_System, FOLDERID_UserProgramFiles, FOLDERID_Windows, IShellLinkW, KF_FLAG_DONT_VERIFY,
+    SHGetKnownFolderPath, ShellLink,
+};
 use windows::core::{GUID, HSTRING, Interface};
 
+/// A known folder, where Windows says it is (a policy or OneDrive may move it); not read from the
+/// environment, which the caller controls.
 fn known(id: &GUID) -> Option<PathBuf> {
     // SAFETY: the shell allocates the path, which is copied out and then freed once.
     unsafe {
-        let path = SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, None).ok()?;
+        let path = SHGetKnownFolderPath(id, KF_FLAG_DONT_VERIFY, None).ok()?;
         let out = path.to_string().ok().map(PathBuf::from);
         CoTaskMemFree(Some(path.0 as *const _));
         out
     }
 }
 
-/// The Start menu's Programs folder, where Windows says it is (a policy may move it).
+/// The Start menu's Programs folder.
 pub fn start_menu() -> Option<PathBuf> {
     known(&FOLDERID_Programs)
+}
+
+pub fn profile() -> Option<PathBuf> {
+    known(&FOLDERID_Profile)
+}
+
+pub fn local_app_data() -> Option<PathBuf> {
+    known(&FOLDERID_LocalAppData)
+}
+
+pub fn roaming_app_data() -> Option<PathBuf> {
+    known(&FOLDERID_RoamingAppData)
+}
+
+/// `System32`.
+pub fn system() -> Option<PathBuf> {
+    known(&FOLDERID_System)
+}
+
+/// The folders that hold the user's and the system's files, never installed over or deleted.
+pub fn protected() -> Vec<PathBuf> {
+    [
+        &FOLDERID_Profile,
+        &FOLDERID_LocalAppData,
+        &FOLDERID_RoamingAppData,
+        &FOLDERID_UserProgramFiles,
+        &FOLDERID_Desktop,
+        &FOLDERID_Documents,
+        &FOLDERID_Downloads,
+        &FOLDERID_Programs,
+        &FOLDERID_Windows,
+        &FOLDERID_ProgramFiles,
+        &FOLDERID_ProgramFilesX86,
+    ]
+    .into_iter()
+    .filter_map(known)
+    .collect()
 }
 
 fn com() {
@@ -63,7 +109,7 @@ pub fn shortcut_target(link: &Path) -> Option<PathBuf> {
         let shortcut: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
         let file: IPersistFile = shortcut.cast().ok()?;
         file.Load(&HSTRING::from(link.as_os_str()), STGM_READ).ok()?;
-        let mut buf = [0u16; 1024];
+        let mut buf = vec![0u16; 32_768];
         shortcut.GetPath(&mut buf, std::ptr::null_mut(), 0).ok()?;
         let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
         Some(PathBuf::from(String::from_utf16_lossy(&buf[..len])))

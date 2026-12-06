@@ -15,6 +15,7 @@ members = [
     "crates/mpv-surface",
     "crates/stream-contract",
     "crates/twitch-core",
+    "crates/win-res",
     "modules/stream-legacy",
     "modules/twitch",
     "modules/youtube",

@@ -1,4 +1,7 @@
 //! The setup's few questions and answers, as message boxes: no window of its own.
+//!
+//! Adapted from opencode-rune's `apps/installer` (its task dialogs, reduced to message boxes; MIT,
+//! see `LICENSE.opencode-rune`).
 
 use windows::Win32::UI::WindowsAndMessaging::{
     IDOK, IDRETRY, IDYES, MB_ICONERROR, MB_ICONINFORMATION, MB_ICONQUESTION, MB_ICONWARNING, MB_OK, MB_OKCANCEL, MB_RETRYCANCEL, MB_SETFOREGROUND, MB_YESNO,

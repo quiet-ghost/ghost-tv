@@ -17,6 +17,40 @@ pub const UNINSTALLER: &str = "ghost-tv-uninstall.exe";
 /// Shortcuts and Apps & features show it; `ghost-tv.exe` carries no icon resource.
 pub const ICON: &str = "ghost-tv.ico";
 pub const SHORTCUT: &str = "ghost-tv.lnk";
+/// In the install folder, holding [`APP_ID`]: what tells the setup and the uninstaller that a folder
+/// is a ghost-tv install, which they may replace or delete. The update zip carries it too.
+pub const MARKER: &str = ".ghost-tv-install";
+
+/// What [`MARKER`] holds.
+pub fn marker_text() -> String {
+    format!("{APP_ID}\n")
+}
+
+/// Whether `root` is a ghost-tv install: it holds [`MARKER`] naming this app.
+pub fn is_install(root: &Path) -> bool {
+    std::fs::read_to_string(root.join(MARKER)).is_ok_and(|text| text.trim() == APP_ID)
+}
+
+/// Today as `YYYYMMDD`, the uninstall entry's `InstallDate`, from the system clock (UTC).
+pub fn install_date(now: std::time::SystemTime) -> String {
+    let days = now.duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() / 86_400);
+    let (y, m, d) = civil(i64::try_from(days).unwrap_or(0));
+    format!("{y:04}{m:02}{d:02}")
+}
+
+/// Days since 1970-01-01 as a proleptic Gregorian date (Howard Hinnant's `civil_from_days`).
+fn civil(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = u32::try_from(doy - (153 * mp + 2) / 5 + 1).unwrap_or(1);
+    let m = u32::try_from(if mp < 10 { mp + 3 } else { mp - 9 }).unwrap_or(1);
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    (y, m, d)
+}
 
 const UNINSTALL: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall";
 
@@ -38,7 +72,7 @@ pub enum Value {
 }
 
 /// The uninstall entry for the install at `root` (Apps & features reads it).
-pub fn uninstall_entry(root: &Path, version: &str, size_kb: u32) -> Vec<(&'static str, Value)> {
+pub fn uninstall_entry(root: &Path, version: &str, size_kb: u32, date: &str) -> Vec<(&'static str, Value)> {
     let path = |file: &str| root.join(file).to_string_lossy().into_owned();
     let uninstaller = path(UNINSTALLER);
     vec![
@@ -50,6 +84,7 @@ pub fn uninstall_entry(root: &Path, version: &str, size_kb: u32) -> Vec<(&'stati
         ("UninstallString", Value::Text(format!("\"{uninstaller}\" --uninstall"))),
         ("QuietUninstallString", Value::Text(format!("\"{uninstaller}\" --uninstall --silent"))),
         ("URLInfoAbout", Value::Text(HOMEPAGE.to_owned())),
+        ("InstallDate", Value::Text(date.to_owned())),
         ("EstimatedSize", Value::Number(size_kb)),
         ("NoModify", Value::Number(1)),
         ("NoRepair", Value::Number(1)),
@@ -107,7 +142,7 @@ mod tests {
     #[test]
     fn the_uninstall_entry_names_the_uninstaller_and_the_folder() {
         let root = Path::new("/x/Programs/ghost-tv");
-        let entry = uninstall_entry(root, "0.1.0", 1234);
+        let entry = uninstall_entry(root, "0.1.0", 1234, "20261206");
         let get = |name: &str| entry.iter().find(|(n, _)| *n == name).map(|(_, v)| v.clone());
         let uninstaller = root.join(UNINSTALLER).to_string_lossy().into_owned();
         assert_eq!(get("DisplayName"), Some(Value::Text("ghost-tv".into())));
@@ -119,7 +154,27 @@ mod tests {
         assert_eq!(get("DisplayIcon"), Some(Value::Text(root.join(ICON).to_string_lossy().into_owned())));
         assert_eq!(get("EstimatedSize"), Some(Value::Number(1234)));
         assert_eq!((get("NoModify"), get("NoRepair")), (Some(Value::Number(1)), Some(Value::Number(1))));
-        assert_eq!(entry.len(), 11);
+        assert_eq!(get("InstallDate"), Some(Value::Text("20261206".into())));
+        assert_eq!(entry.len(), 12);
+    }
+
+    #[test]
+    fn install_dates_are_calendar_dates() {
+        let day = |days: u64| install_date(std::time::UNIX_EPOCH + std::time::Duration::from_secs(days * 86_400 + 3_600));
+        assert_eq!(day(0), "19700101");
+        assert_eq!(day(11_016), "20000229", "a leap day");
+        assert_eq!(day(20_793), "20261206");
+        assert_eq!(day(20_818), "20261231");
+    }
+
+    #[test]
+    fn only_a_folder_with_the_marker_is_an_install() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(!is_install(dir.path()));
+        std::fs::write(dir.path().join(MARKER), "something.else\n").unwrap();
+        assert!(!is_install(dir.path()));
+        std::fs::write(dir.path().join(MARKER), marker_text()).unwrap();
+        assert!(is_install(dir.path()));
     }
 
     #[test]

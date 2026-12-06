@@ -9,7 +9,8 @@ use std::time::Duration;
 
 use ghost_update::folder::{Folder, Tries};
 
-use crate::product::EXE;
+use crate::paths;
+use crate::product::{self, EXE};
 
 /// A virus scanner can hold a just-written file a moment: a few seconds of tries.
 const SWAP: Tries = Tries { count: 40, quick: 10, quick_wait: Duration::from_millis(20), slow_wait: Duration::from_millis(250) };
@@ -45,23 +46,67 @@ pub struct Placed {
     pub leftovers: Vec<PathBuf>,
 }
 
-/// Unpacks `zip` beside `root` and swaps it in.
+/// What's at the install folder before an install.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Target {
+    /// Nothing yet.
+    New,
+    /// An empty folder.
+    Empty,
+    /// A ghost-tv install (it has [`MARKER`]): replaced whole.
+    Install,
+}
+
+/// Whether ghost-tv may be installed at `root`, and what's there: refused when `root` is
+/// protected ([`paths::refuse`]), a file, or a folder with anything in it that isn't a ghost-tv
+/// install, since installing replaces the folder whole. Reads only.
+pub fn target(root: &Path, protected: &[PathBuf]) -> Result<Target, String> {
+    if let Some(why) = paths::refuse(root, protected) {
+        return Err(why);
+    }
+    match std::fs::symlink_metadata(root) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Target::New),
+        Err(e) => Err(format!("{} can't be read ({e})", root.display())),
+        Ok(m) if !m.is_dir() => Err(format!("{} is a file, not a folder", root.display())),
+        Ok(_) if product::is_install(root) => Ok(Target::Install),
+        Ok(_) => match std::fs::read_dir(root).map(|mut entries| entries.next().is_none()) {
+            Ok(true) => Ok(Target::Empty),
+            Ok(false) => Err(format!(
+                "{} already holds files and isn't a ghost-tv install, and installing would replace everything in it. Choose an empty or new folder (such as {}), or leave --dir out to install in the usual place",
+                root.display(),
+                root.join(product::FOLDER).display()
+            )),
+            Err(e) => Err(format!("{} can't be read ({e})", root.display())),
+        },
+    }
+}
+
+/// Unpacks `zip` beside `root` and swaps it in. Call [`target`] first: `root` must be new, empty
+/// or an install. Working folders an earlier, interrupted setup left beside it go first.
 pub fn install(zip: impl Read + Seek, root: &Path) -> Result<Placed, PlaceError> {
     let pid = std::process::id();
     let parent = root.parent().ok_or_else(|| PlaceError::Unchanged(format!("{} has no parent folder to install in", root.display())))?;
     std::fs::create_dir_all(parent).map_err(|e| PlaceError::Unchanged(format!("couldn't create {} ({e})", parent.display())))?;
-    let staging = beside(root, &format!("setup-{pid}"));
+    let mut placed = Placed::default();
+    placed.leftovers.extend(stale(root, Stale::Setup));
+    let staging = beside(root, &format!("setup-{pid}-0"));
     remove(&staging).map_err(|e| PlaceError::Unchanged(format!("couldn't clear {} ({e})", staging.display())))?;
     let unpacked = ghost_update::folder::extract_from(zip, &staging).map_err(|e| e.to_string()).and_then(|()| {
-        if staging.join(EXE).is_file() { Ok(()) } else { Err(format!("the setup's archive has no {EXE} at its top")) }
+        if !staging.join(EXE).is_file() {
+            Err(format!("the setup's archive has no {EXE} at its top"))
+        } else if !product::is_install(&staging) {
+            Err(format!("the setup's archive has no {}", product::MARKER))
+        } else {
+            Ok(())
+        }
     });
     if let Err(why) = unpacked {
         remove(&staging).ok();
         return Err(PlaceError::Unchanged(format!("couldn't unpack ghost-tv ({why})")));
     }
-    let mut placed = Placed::default();
-    if root.exists() {
-        let aside = beside(root, &format!("setup-old-{pid}"));
+    let existing = std::fs::symlink_metadata(root).is_ok();
+    if existing && product::is_install(root) {
+        let aside = beside(root, &format!("setup-old-{pid}-0"));
         if let Err(e) = Folder::new(root.to_path_buf()).swap_in(&staging, &aside, SWAP) {
             remove(&staging).ok();
             let installed = root.join(EXE).is_file();
@@ -75,9 +120,16 @@ pub fn install(zip: impl Read + Seek, root: &Path) -> Result<Placed, PlaceError>
         if remove(&aside).is_err() {
             placed.leftovers.push(aside);
         }
-    } else if let Err(e) = rename(&staging, root) {
-        remove(&staging).ok();
-        return Err(PlaceError::Unchanged(format!("couldn't move ghost-tv into {} ({e})", root.display())));
+    } else {
+        // New, or an empty folder (`target` refused anything else): only an empty one is removed.
+        if existing && let Err(e) = std::fs::remove_dir(root) {
+            remove(&staging).ok();
+            return Err(PlaceError::Unchanged(format!("couldn't use {} ({e}); it must be empty", root.display())));
+        }
+        if let Err(e) = rename(&staging, root) {
+            remove(&staging).ok();
+            return Err(PlaceError::Unchanged(format!("couldn't move ghost-tv into {} ({e})", root.display())));
+        }
     }
     // An update staged for, or a trial of, the version just replaced would undo this install on
     // the next start.
@@ -87,7 +139,31 @@ pub fn install(zip: impl Read + Seek, root: &Path) -> Result<Placed, PlaceError>
             placed.leftovers.push(left);
         }
     }
+    placed.leftovers.extend(stale(root, Stale::Uninstaller));
     Ok(placed)
+}
+
+/// What an earlier run of this program may have left beside the install.
+#[derive(Clone, Copy)]
+pub enum Stale {
+    /// A setup's staging and set-aside folders, and an uninstall's folder on its way out.
+    Setup,
+    /// An uninstaller's moved copy whose delete didn't happen.
+    Uninstaller,
+}
+
+/// Removes what `kind` names beside `root` whose process no longer runs; returns what stayed.
+pub fn stale(root: &Path, kind: Stale) -> Vec<PathBuf> {
+    let Some(parent) = root.parent() else { return Vec::new() };
+    let name = root.file_name().map_or_else(|| product::FOLDER.to_owned(), |n| n.to_string_lossy().into_owned());
+    let failed = match kind {
+        Stale::Setup => ["setup-", "setup-old-", "uninstall-"]
+            .iter()
+            .flat_map(|what| ghost_sys::remove_leftover_dirs(parent, &format!(".{name}.{what}")))
+            .collect::<Vec<_>>(),
+        Stale::Uninstaller => ghost_sys::remove_leftovers(parent, &format!(".{name}.uninstaller-"), ".exe"),
+    };
+    failed.into_iter().map(|(path, _)| path).collect()
 }
 
 fn rename(from: &Path, to: &Path) -> std::io::Result<()> {
@@ -166,6 +242,7 @@ mod tests {
         let package = dir.path().join("no-exe");
         std::fs::create_dir_all(&package).unwrap();
         std::fs::write(package.join("readme.txt"), "x").unwrap();
+        std::fs::write(package.join(product::MARKER), product::marker_text()).unwrap();
         let zip = dir.path().join("no-exe.zip");
         archive::zip_folder(&package, &zip).unwrap();
         let err = install(Cursor::new(std::fs::read(zip).unwrap()), &root).unwrap_err();
@@ -173,6 +250,59 @@ mod tests {
         assert_eq!(std::fs::read_to_string(root.join(EXE)).unwrap(), "0.1.0");
         let beside: Vec<_> = std::fs::read_dir(root.parent().unwrap()).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
         assert_eq!(beside, ["ghost-tv"]);
+    }
+
+    #[test]
+    fn only_a_new_or_empty_folder_or_an_install_is_a_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let local = dir.path().join("Local");
+        let protected = [local.clone(), local.join("ghost-tv")];
+        let docs = dir.path().join("Documents");
+        std::fs::create_dir_all(docs.join("Taxes")).unwrap();
+        std::fs::write(docs.join("Taxes").join("2025.pdf"), "keep me").unwrap();
+        let err = target(&docs, &protected).unwrap_err();
+        assert!(err.contains("isn't a ghost-tv install") && err.contains("empty or new folder"), "{err}");
+        // Even with the two programs in it, a folder without the marker isn't an install.
+        std::fs::write(docs.join(EXE), "x").unwrap();
+        std::fs::write(docs.join(product::UNINSTALLER), "x").unwrap();
+        assert!(target(&docs, &protected).is_err());
+        assert_eq!(std::fs::read_to_string(docs.join("Taxes").join("2025.pdf")).unwrap(), "keep me");
+
+        let empty = dir.path().join("Apps");
+        std::fs::create_dir_all(&empty).unwrap();
+        assert_eq!(target(&empty, &protected), Ok(Target::Empty));
+        install(zip_of(dir.path(), "0.1.0"), &empty).unwrap();
+        assert_eq!(std::fs::read_to_string(empty.join(EXE)).unwrap(), "0.1.0");
+        assert_eq!(target(&empty, &protected), Ok(Target::Install));
+        install(zip_of(dir.path(), "0.2.0"), &empty).unwrap();
+        assert_eq!(std::fs::read_to_string(empty.join(EXE)).unwrap(), "0.2.0", "an existing install upgrades");
+
+        assert_eq!(target(&local.join("Programs").join("ghost-tv"), &protected), Ok(Target::New));
+        assert!(target(&local, &protected).unwrap_err().contains("never installs over"), "a protected folder");
+        assert!(target(&local.join("ghost-tv"), &protected).is_err(), "the app's data folder");
+        assert!(target(&local.join("Programs").join("..").join("ghost-tv"), &protected).is_err(), "the data folder through ..");
+        let file = dir.path().join("file");
+        std::fs::write(&file, "x").unwrap();
+        assert!(target(&file, &protected).unwrap_err().contains("is a file"));
+    }
+
+    #[test]
+    fn an_interrupted_setup_is_cleaned_up_by_the_next() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("Programs").join("ghost-tv");
+        let programs = root.parent().unwrap().to_path_buf();
+        // A pid no system hands out: those processes have ended.
+        for name in [".ghost-tv.setup-4000000000-0", ".ghost-tv.setup-old-4000000000-0", ".ghost-tv.uninstall-4000000000-0"] {
+            std::fs::create_dir_all(programs.join(name).join("big")).unwrap();
+        }
+        std::fs::write(programs.join(".ghost-tv.uninstaller-4000000000-0.exe"), "x").unwrap();
+        let mine = format!(".ghost-tv.setup-{}-1", std::process::id());
+        std::fs::create_dir_all(programs.join(&mine)).unwrap();
+        std::fs::create_dir_all(programs.join("other-app")).unwrap();
+        install(zip_of(dir.path(), "0.1.0"), &root).unwrap();
+        let mut left: Vec<_> = std::fs::read_dir(&programs).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        left.sort();
+        assert_eq!(left, [mine, "ghost-tv".to_owned(), "other-app".to_owned()], "a running process's folder stays");
     }
 
     #[test]

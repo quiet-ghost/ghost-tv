@@ -1522,6 +1522,7 @@ dependencies = [
  "sha2",
  "twitch-core",
  "ureq",
+ "win-res",
  "zeroize",
 ]
 
@@ -1529,9 +1530,11 @@ dependencies = [
 name = "ghost-tv-setup"
 version = "0.0.1"
 dependencies = [
+ "ghost-sys",
  "ghost-update",
  "sha2",
  "tempfile",
+ "win-res",
  "windows",
  "windows-registry",
  "zip",
@@ -5882,6 +5885,10 @@ dependencies = [
  "static_assertions",
  "web-sys",
 ]
+
+[[package]]
+name = "win-res"
+version = "0.0.1"
 
 [[package]]
 name = "winapi-util"

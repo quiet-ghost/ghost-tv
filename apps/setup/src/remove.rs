@@ -3,27 +3,20 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::paths;
 use crate::place::{self, beside};
-use crate::product::{EXE, UNINSTALLER};
+use crate::product;
 
-/// Why `root` won't be deleted, if it shouldn't be: it must be an install (its program and
-/// uninstaller in it), absolute, and none of `protected` (the profile, the app data roots, the
-/// app's own data folders) nor a folder holding one of them.
+/// Why `root` won't be deleted, if it shouldn't be: it must be a ghost-tv install (it holds
+/// [`MARKER`](crate::product::MARKER)) and pass [`paths::refuse`] against `protected`.
 pub fn refuse(root: &Path, protected: &[PathBuf]) -> Option<String> {
-    if !root.is_absolute() || root.parent().is_none() {
-        return Some(format!("{} isn't a full path to an install folder", root.display()));
+    if let Some(why) = paths::refuse(root, protected) {
+        return Some(why);
     }
-    if !root.join(EXE).is_file() || !root.join(UNINSTALLER).is_file() {
-        return Some(format!("{} isn't a ghost-tv install (it has no {EXE} and {UNINSTALLER})", root.display()));
+    if !product::is_install(root) {
+        return Some(format!("{} isn't a ghost-tv install (it has no {})", root.display(), product::MARKER));
     }
-    let same = |a: &Path, b: &Path| normal(a) == normal(b);
-    let holds = |p: &Path| normal(p).starts_with(&format!("{}\\", normal(root)));
-    protected.iter().find(|p| same(p, root) || holds(p)).map(|p| format!("{} is or holds {}, which an uninstall never deletes", root.display(), p.display()))
-}
-
-/// Lowercase with `\` separators and no trailing one, for comparing Windows paths.
-fn normal(path: &Path) -> String {
-    path.to_string_lossy().replace('/', "\\").trim_end_matches('\\').to_lowercase()
+    None
 }
 
 /// What the uninstall removed and what it couldn't.
@@ -37,7 +30,7 @@ pub struct Removed {
 /// working folders the updater and the setup keep beside it (`.<folder>.*`), except `keep` (the
 /// running uninstaller, moved there). `Err` when `root` couldn't be moved: nothing was removed.
 pub fn install(root: &Path, keep: Option<&Path>) -> Result<Removed, String> {
-    let going = beside(root, &format!("uninstall-{}", std::process::id()));
+    let going = beside(root, &format!("uninstall-{}-0", std::process::id()));
     let mut tries = 0;
     while let Err(e) = std::fs::rename(root, &going) {
         tries += 1;
@@ -58,7 +51,7 @@ pub fn install(root: &Path, keep: Option<&Path>) -> Result<Removed, String> {
         let siblings: Vec<PathBuf> = std::fs::read_dir(parent).into_iter().flatten().flatten().map(|e| e.path()).collect();
         for path in siblings {
             let ours = path.file_name().is_some_and(|n| n.to_string_lossy().starts_with(&prefix));
-            if ours && keep.is_none_or(|k| normal(k) != normal(&path)) && path != going {
+            if ours && keep.is_none_or(|k| !paths::same(k, &path)) && path != going {
                 let result = remove_retrying(&path);
                 note(&mut done, path, result);
             }
@@ -101,9 +94,10 @@ mod tests {
     fn installed(dir: &Path) -> PathBuf {
         let root = dir.join("Local").join("Programs").join("ghost-tv");
         std::fs::create_dir_all(root.join("tools")).unwrap();
-        for f in [EXE, UNINSTALLER, "tools/qjs.exe"] {
+        for f in [product::EXE, product::UNINSTALLER, "tools/qjs.exe"] {
             std::fs::write(root.join(f), f).unwrap();
         }
+        std::fs::write(root.join(product::MARKER), product::marker_text()).unwrap();
         root
     }
 
@@ -115,17 +109,20 @@ mod tests {
         let data = local.join("ghost-tv");
         assert_eq!(refuse(&root, &[local.clone(), data.clone()]), None);
         assert!(refuse(Path::new("ghost-tv"), &[]).is_some(), "relative");
-        assert!(refuse(&local, &[]).is_some(), "no program in it");
+        assert!(refuse(&local, &[]).is_some(), "no marker in it");
+        let other = dir.path().join("Other");
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(other.join(product::EXE), "x").unwrap();
+        std::fs::write(other.join(product::UNINSTALLER), "x").unwrap();
+        assert!(refuse(&other, &[]).unwrap().contains("isn't a ghost-tv install"), "the two programs without the marker");
         std::fs::create_dir_all(&data).unwrap();
-        std::fs::write(data.join(EXE), "x").unwrap();
-        std::fs::write(data.join(UNINSTALLER), "x").unwrap();
-        assert!(refuse(&data, std::slice::from_ref(&data)).unwrap().contains("never deletes"), "the data folder, even with the files");
+        std::fs::write(data.join(product::MARKER), product::marker_text()).unwrap();
+        assert!(refuse(&data, std::slice::from_ref(&data)).unwrap().contains("never installs over or deletes"), "the data folder, even marked");
+        assert!(refuse(&root.join("..").join("..").join("ghost-tv"), std::slice::from_ref(&data)).is_some(), "the data folder through ..");
         let profile = dir.path().join("profile");
-        let around = profile.clone();
-        std::fs::create_dir_all(&around).unwrap();
-        std::fs::write(around.join(EXE), "x").unwrap();
-        std::fs::write(around.join(UNINSTALLER), "x").unwrap();
-        assert!(refuse(&around, &[profile.join("AppData")]).is_some(), "a folder holding a protected one");
+        std::fs::create_dir_all(profile.join("AppData")).unwrap();
+        std::fs::write(profile.join(product::MARKER), product::marker_text()).unwrap();
+        assert!(refuse(&profile, &[profile.join("AppData")]).is_some(), "a folder holding a protected one");
     }
 
     #[test]

@@ -6,8 +6,8 @@
 //! comes back through `poll`.
 
 #![forbid(unsafe_code)]
-// A release build opens no console window beside its own on Windows; a debug build keeps one for
-// its logs.
+// A release build opens no console window beside its own on Windows (it attaches to a terminal it
+// was started from); a debug build keeps one for its logs.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod app;
@@ -65,6 +65,9 @@ fn instance_id(channel: Option<&str>) -> String {
 }
 
 fn main() {
+    // A release build has no console of its own: started from a terminal, it writes there.
+    #[cfg(all(windows, not(debug_assertions)))]
+    ghost_sys::attach_parent_console();
     // First: answering it starts no update, reports or window (the smoke test runs it headless).
     if std::env::args_os().nth(1).is_some_and(|arg| arg == "--version") {
         println!("ghost-tv {}{}", env!("CARGO_PKG_VERSION"), channel().map(|c| format!(" ({c})")).unwrap_or_default());

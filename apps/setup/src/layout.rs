@@ -2,6 +2,7 @@
 //! (`ghost-tv-pack check`); the update zip and the setup carry exactly that folder.
 //!
 //! ```text
+//! .ghost-tv-install              the marker: this folder is a ghost-tv install (`product::MARKER`)
 //! ghost-tv.exe                    the viewer
 //! ghost-tv-uninstall.exe          this crate's program
 //! ghost-tv-youtube-worker.exe     the compiled worker (Bun), found beside ghost-tv.exe
@@ -20,10 +21,11 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::product::{EXE, ICON, UNINSTALLER};
+use crate::product::{EXE, ICON, MARKER, UNINSTALLER};
 
 /// Files that must be there, relative to the install folder.
 pub const REQUIRED: &[&str] = &[
+    MARKER,
     EXE,
     UNINSTALLER,
     "ghost-tv-youtube-worker.exe",
@@ -96,6 +98,9 @@ pub fn problems(root: &Path) -> Vec<String> {
             problems.push(format!("{lib}-<version>.dll is missing (FFmpeg, from the runtime package)"));
         }
     }
+    if all.iter().any(|f| f == MARKER) && !crate::product::is_install(root) {
+        problems.push(format!("{MARKER} doesn't name {}", crate::product::APP_ID));
+    }
     problems.extend(all.iter().filter_map(|f| forbidden(f).map(|why| format!("{f} is in the folder: {why}"))));
     problems
 }
@@ -118,7 +123,7 @@ pub(crate) fn complete(root: &Path) {
     })) {
         let p = path(root, f);
         std::fs::create_dir_all(p.parent().unwrap()).unwrap();
-        std::fs::write(&p, f).unwrap();
+        std::fs::write(&p, if f == MARKER { crate::product::marker_text() } else { f.to_owned() }).unwrap();
     }
 }
 

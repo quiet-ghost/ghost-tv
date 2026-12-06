@@ -23,7 +23,9 @@
 #![allow(unsafe_code)]
 
 pub mod archive;
+pub mod cli;
 pub mod layout;
+pub mod paths;
 pub mod payload;
 pub mod place;
 pub mod product;

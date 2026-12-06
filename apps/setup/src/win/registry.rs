@@ -1,4 +1,7 @@
 //! The uninstall entry, under `HKEY_CURRENT_USER` only.
+//!
+//! Adapted from opencode-rune's `crates/win-install` (`win/registry.rs`; MIT, see
+//! `LICENSE.opencode-rune`).
 
 use std::path::{Path, PathBuf};
 
@@ -6,10 +9,10 @@ use windows_registry::CURRENT_USER;
 
 use crate::product::{self, Value};
 
-pub fn write_entry(root: &Path, version: &str, size_kb: u32) -> Result<(), String> {
+pub fn write_entry(root: &Path, version: &str, size_kb: u32, date: &str) -> Result<(), String> {
     let key_name = product::uninstall_key();
     let key = CURRENT_USER.create(&key_name).map_err(|e| format!("HKCU\\{key_name}: {e}"))?;
-    for (name, value) in product::uninstall_entry(root, version, size_kb) {
+    for (name, value) in product::uninstall_entry(root, version, size_kb, date) {
         let written = match value {
             Value::Text(text) => key.set_string(name, text),
             Value::Number(n) => key.set_u32(name, n),

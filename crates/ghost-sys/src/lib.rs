@@ -38,6 +38,14 @@ compile_error!(
     "ghost-sys has no backend for this platform yet: add one beside src/unix.rs with the same functions."
 );
 
+/// A Windows GUI program started from a terminal (`cmd`, PowerShell) writes its output there: call
+/// first thing in `main`. Output already sent somewhere (a pipe, a file) stays where it goes; started
+/// from the Start menu there's no terminal, and no console window appears. Does nothing elsewhere.
+pub fn attach_parent_console() {
+    #[cfg(windows)]
+    platform::attach_parent_console();
+}
+
 /// Starts a helper process (yt-dlp, Streamlink, the YouTube worker): one with no window of its
 /// own that must never outlive ghost-tv.
 ///

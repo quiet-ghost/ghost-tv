@@ -48,5 +48,9 @@ sentry = { version = "0.49.6", default-features = false, features = ["backtrace"
 [dev-dependencies]
 ghost-images = { path = "../../crates/ghost-images", features = ["fake"] }
 
+[build-dependencies]
+# The program's icon and manifest, on Windows.
+win-res = { path = "../../crates/win-res" }
+
 [lints]
 workspace = true

@@ -67,15 +67,20 @@ fn open(path: &Path) -> Result<(Api, PathBuf), String> {
         check_client_api(unsafe { (api.mpv_client_api_version)() })?;
         Ok(api)
     });
-    if api.is_err() {
-        // SAFETY: the module loaded above, unused by anything else.
-        unsafe { FreeLibrary(module) }.ok();
-    }
-    let mut name = [0u16; 1024];
-    // SAFETY: the module loaded above; the call writes at most `name.len()` units and returns how many.
+    let api = match api {
+        Ok(api) => api,
+        Err(e) => {
+            // SAFETY: the module loaded above, unused by anything else.
+            unsafe { FreeLibrary(module) }.ok();
+            return Err(e);
+        }
+    };
+    let mut name = vec![0u16; 32_768];
+    // SAFETY: the module loaded above, which stays loaded; the call writes at most `name.len()` units
+    // and returns how many it wrote, the whole buffer's length when the name didn't fit.
     let len = unsafe { GetModuleFileNameW(Some(module), &mut name) } as usize;
-    let file = if len == 0 { path.to_path_buf() } else { PathBuf::from(String::from_utf16_lossy(&name[..len.min(name.len())])) };
-    api.map(|api| (api, file))
+    let file = if len == 0 || len >= name.len() { path.to_path_buf() } else { PathBuf::from(String::from_utf16_lossy(&name[..len])) };
+    Ok((api, file))
 }
 
 /// Declares the exports (name, arguments, return type and the value a call returns before libmpv

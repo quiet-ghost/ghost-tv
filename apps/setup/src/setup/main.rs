@@ -1,10 +1,12 @@
 //! `ghost-tv-setup.exe`: installs ghost-tv for the signed-in Windows user, with no administrator,
-//! where the updater expects it; and, without a payload (as `ghost-tv-uninstall.exe` in the
-//! install folder) or with `--uninstall`, removes it.
+//! where the updater expects it; and, as `ghost-tv-uninstall.exe` in the install folder or with
+//! `--uninstall`, removes it. Which it does is decided by its file name and
+//! that flag only: a setup whose payload is damaged refuses to run (`cli::mode`).
 //!
 //! ```text
 //! ghost-tv-setup.exe [--silent | /S] [--launch] [--dir <install folder>] [--log <file>]
-//! ghost-tv-uninstall.exe [--uninstall] [--silent | /S] [--remove-data] [--dir <install folder>] [--log <file>]
+//! ghost-tv-uninstall.exe [--silent | /S] [--remove-data] [--dir <install folder>] [--log <file>]
+//! ghost-tv-setup.exe --uninstall [...]   (the default install, or --dir)
 //! ```
 //!
 //! Exit codes ([`Exit`]): 0 done, 1 failed with the install as it was, 2 bad arguments, 3 ghost-tv
