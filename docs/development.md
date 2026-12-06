@@ -47,8 +47,8 @@ What works today, in detail.
   on Intel. Hardware decode (NVDEC/VA-API, zero-copy into GL on both) and A/V sync are mpv's. Play/pause, seek bar, mute, full screen, keyboard shortcuts. If the embedded
   renderer can't start, videos open in mpv's own window instead.
 - The seek bar shows what's loaded, as YouTube's does: a lighter fill for each range of mpv's
-  demuxer cache (`demuxer-cache-state`'s `seekable-ranges`, observed: mpv sends it at most four
-  times a second while the cache fills, never while it rests), so ranges left by seeking around
+  demuxer cache (`demuxer-cache-state`'s `seekable-ranges`, observed: mpv sends it about four
+  times a second while the cache fills, and stops once the cache is idle and playback is paused), so ranges left by seeking around
   show apart. The mini-player's bar too; not a live stream's. A change redraws only when a range
   end moves about a pixel (1/2048 of the length on the page, a point of the mini-player's bar).
 - Stream resolution is the app's own (`apps/desktop/src/resolve.rs`), not mpv's yt-dlp hook: yt-dlp's

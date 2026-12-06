@@ -425,8 +425,8 @@ const OBSERVED: &[(&str, c_int)] = &[
     ("eof-reached", MPV_FORMAT_FLAG),
     ("dwidth", MPV_FORMAT_INT64),
     ("dheight", MPV_FORMAT_INT64),
-    // Observed, not polled: mpv sends it at most four times a second while the cache fills or
-    // playback moves, and not at all while both rest.
+    // Observed, not polled: mpv sends it about four times a second while the cache fills, and
+    // stops once the cache is idle and playback is paused.
     ("demuxer-cache-state", MPV_FORMAT_NODE),
 ];
 
@@ -953,6 +953,53 @@ fn ms(d: Duration) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::{Glance, paced_frame_shows};
+
+    mod cache_state {
+        use crate::cache::tests::state;
+        use crate::ffi::{MPV_FORMAT_NODE, MPV_FORMAT_NONE, mpv_event_property, mpv_node};
+        use crate::{Buffered, Status, apply_property};
+
+        fn event(node: Option<&mpv_node>) -> mpv_event_property {
+            let (format, data) = match node {
+                Some(n) => (MPV_FORMAT_NODE, std::ptr::from_ref(n).cast_mut().cast()),
+                None => (MPV_FORMAT_NONE, std::ptr::null_mut()),
+            };
+            mpv_event_property { name: c"demuxer-cache-state".as_ptr(), format, data }
+        }
+
+        fn apply(st: &mut Status, ranges: &[[f64; 2]]) -> bool {
+            apply_property(st, &event(Some(&state(ranges))))
+        }
+
+        #[test]
+        fn cache_changes_wake_the_ui_only_when_the_bar_would_change() {
+            // 2048 s long: a step of the bar is a second.
+            let mut st = Status { duration: Some(2048.0), ..Status::default() };
+            assert!(apply(&mut st, &[[0.0, 100.2]]), "the first ranges");
+            assert_eq!(st.buffered.ranges(), &[[0.0, 100.2]]);
+            assert!(!apply(&mut st, &[[0.0, 100.4]]), "under a step");
+            assert_eq!(st.buffered.ranges(), &[[0.0, 100.4]], "still kept");
+            assert!(apply(&mut st, &[[0.0, 100.4], [500.0, 520.0]]), "a range after a seek");
+        }
+
+        #[test]
+        fn without_a_length_ranges_are_kept_but_nothing_shows() {
+            let mut st = Status::default();
+            assert!(!apply(&mut st, &[[0.0, 10.0]]));
+            assert_eq!(st.buffered.ranges(), &[[0.0, 10.0]]);
+            assert!(!apply_property(&mut st, &event(None)), "cleared, but nothing was showing");
+            assert!(st.buffered.is_empty());
+        }
+
+        #[test]
+        fn an_unavailable_property_clears_the_ranges() {
+            let mut st = Status { duration: Some(100.0), ..Status::default() };
+            apply(&mut st, &[[0.0, 50.0]]);
+            assert!(apply_property(&mut st, &event(None)), "ranges were showing");
+            assert_eq!(st.buffered, Buffered::default());
+            assert!(!apply_property(&mut st, &event(None)), "nothing left to clear");
+        }
+    }
 
     #[test]
     fn a_moving_clip_shows_a_picture_that_changes_and_doesnt_go_black() {

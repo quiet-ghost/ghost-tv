@@ -118,7 +118,7 @@ pub struct PlayerView {
 
 /// The buffered ranges as fractions of a seek bar `width` points wide (`None`: as fine as
 /// [`Buffered::STEPS`]), each end rounded to a point, so they change only when the bar would.
-/// None for a live stream: its bar spans the rewind window, not what's loaded.
+/// Empty for a live stream: its bar spans the rewind window, not what's loaded.
 pub fn buffered_bar(buffered: &Buffered, duration: Option<f64>, width: Option<f32>, live: bool) -> Vec<[f32; 2]> {
     if live {
         return Vec::new();

@@ -123,12 +123,12 @@ fn number(node: &mpv_node) -> Option<f64> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::ffi::{CString, c_int};
 
     // Nodes built here are leaked: a test's few bytes, and mpv's layout without an owner type.
-    fn double(v: f64) -> mpv_node {
+    pub(crate) fn double(v: f64) -> mpv_node {
         mpv_node { u: mpv_node_u { double_: v }, format: MPV_FORMAT_DOUBLE }
     }
 
@@ -138,17 +138,18 @@ mod tests {
         mpv_node { u: mpv_node_u { list }, format }
     }
 
-    fn array(values: Vec<mpv_node>) -> mpv_node {
+    pub(crate) fn array(values: Vec<mpv_node>) -> mpv_node {
         node_list(MPV_FORMAT_NODE_ARRAY, values, std::ptr::null_mut())
     }
 
-    fn map(entries: Vec<(&str, mpv_node)>) -> mpv_node {
+    pub(crate) fn map(entries: Vec<(&str, mpv_node)>) -> mpv_node {
         let (keys, values): (Vec<_>, Vec<_>) = entries.into_iter().unzip();
         let keys: Vec<*mut c_char> = keys.into_iter().map(|k| CString::new(k).expect("a test key").into_raw()).collect();
         node_list(MPV_FORMAT_NODE_MAP, values, keys.leak().as_mut_ptr())
     }
 
-    fn state(ranges: &[[f64; 2]]) -> mpv_node {
+    /// A `demuxer-cache-state` node with these `seekable-ranges`.
+    pub(crate) fn state(ranges: &[[f64; 2]]) -> mpv_node {
         let ranges = ranges.iter().map(|&[s, e]| map(vec![("start", double(s)), ("end", double(e))])).collect();
         map(vec![("cache-end", double(99.0)), ("bof-cached", double(1.0)), ("seekable-ranges", array(ranges))])
     }
