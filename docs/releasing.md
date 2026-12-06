@@ -442,7 +442,8 @@ The workflow has a skipped placeholder job, `windows`. When the Windows app buil
   tools' Windows builds: yt-dlp's `yt-dlp_win.zip`, Streamlink's portable zip without `ffmpeg\`,
   `qjs.exe`, and the compiled worker: `npm ci && npm run build:exe` with the Bun that
   `sidecars/package.json` pins on `PATH` makes `sidecars/youtube-worker/build/ghost-tv-youtube-worker.exe`
-  (about 117 MiB; no Node needed), which goes beside `ghost-tv.exe`. CI's Windows job already
+  (about 117 MiB; no Node needed; its Bun runtime checked against a pin, below), which goes beside
+  `ghost-tv.exe`. CI's Windows job already
   builds it and runs `node sidecars/youtube-worker/exe-smoke.ts <exe>` on it. Ship Bun's
   `LICENSE.md` from that version's tag (`bun-v<version>` in oven-sh/bun) beside it as
   `bun/LICENSE.md`: `licenses/notices.md` names it, for the LGPL code Bun links;
@@ -452,6 +453,48 @@ The workflow has a skipped placeholder job, `windows`. When the Windows app buil
   installer and the zip and list them in `SHA256SUMS`; in `sentry`: upload the PDBs; in `smoke`: add a `windows-latest` leg;
 - the site's hero line already says "for Linux and Windows"; until Windows ships, `site.js` should
   name only the platforms `release.json` lists.
+
+### The Bun runtime in the worker
+
+The compiled worker carries the runtime of the Bun `sidecars/package.json` pins (`packageManager`),
+from the npm package `@oven/bun-<target>` at that version. `build-exe.ts` downloads it itself,
+checks it against `sidecars/youtube-worker/bun-runtime-pins.txt` and hands it to Bun
+(docs/windows-port.md, "The compiled YouTube worker"). Each pin line is
+`target version integrity exe-sha256`: npm's `dist.integrity` of the tarball, and the SHA-256 of
+`package/bin/bun.exe` (`bun` on Linux) in it. The build refuses a Bun version the pins don't
+name, so the two change in the same pull request.
+
+To bump Bun to `X.Y.Z`, for each target in the pins file (`bun-windows-x64-baseline`,
+`bun-linux-x64-baseline`), in an empty folder:
+
+```sh
+v=X.Y.Z t=bun-windows-x64-baseline exe=bun.exe   # exe=bun for a Linux target
+npm view "@oven/$t@$v" dist.integrity                       # the integrity npm records
+curl -fsSLO "https://registry.npmjs.org/@oven/$t/-/$t-$v.tgz"
+echo "sha512-$(openssl dgst -sha512 -binary "$t-$v.tgz" | base64 -w0)"   # must equal it
+mkdir npm && tar -xzf "$t-$v.tgz" -C npm && sha256sum "npm/package/bin/$exe"
+# The same runtime from Bun's GitHub release, published apart from npm:
+curl -fsSLO "https://github.com/oven-sh/bun/releases/download/bun-v$v/$t.zip"
+curl -fsSLO "https://github.com/oven-sh/bun/releases/download/bun-v$v/SHASUMS256.txt"
+grep " $t.zip\$" SHASUMS256.txt | sha256sum -c -
+unzip -q "$t.zip" && sha256sum "$t/$exe"                    # must equal the npm one
+```
+
+Also compare the zip's digest with the one the release page shows for that asset. Only when npm's
+integrity, the tarball, `SHASUMS256.txt` and the two executables all agree, write the line
+(`$t $v <integrity> <sha256 of the executable>`), change `packageManager`, `setup-bun`'s
+`bun-version` in `.github/workflows/ci.yml` and the Bun you build with, and run `npm run build:exe`
+and `node sidecars/youtube-worker/exe-smoke.ts` on its output. Bun signs `SHASUMS256.txt`
+(`SHASUMS256.txt.asc`, key `F3DCC08A8572C0749B3E18888EAB4D40A7B22B59` for 1.4.5), but that key
+isn't on keys.openpgp.org or keyserver.ubuntu.com, so the signature isn't checked: with the key
+from a source you trust, `gpg --verify SHASUMS256.txt.asc` too.
+
+**The Bun that runs the build isn't checked.** CI installs it with `oven-sh/setup-bun@v2`
+(`bun-version: 1.4.5`), which downloads Bun's GitHub release zip, or restores it from an Actions
+cache keyed on its URL, and checks no checksum or signature; it has no option to (`bun-download-url`
+only changes the address). Locally it's whatever Bun is on `PATH`; build-exe.ts only checks its
+version. That Bun bundles the worker's code into the executable, so it is trusted as a build tool,
+like Node and npm.
 
 ## Checking the updater by hand
 
