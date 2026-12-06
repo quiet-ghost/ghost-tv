@@ -11,6 +11,7 @@
  *   account's own environment otherwise. It gets 50 minutes.
  */
 import { appendFileSync, closeSync, existsSync, mkdtempSync, openSync, readFileSync, readSync, statSync, writeFileSync } from "node:fs";
+import { randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fail, run, runCheck } from "./run.ts";
@@ -70,16 +71,29 @@ await runCheck(async () => {
   if (started.status !== 0) fail("standard user", "runas couldn't start the command with a standard user's rights");
   const deadline = Date.now() + DEADLINE_MS;
   let shown = 0;
-  while (!existsSync(code)) {
-    shown = stream(log, shown);
-    if (Date.now() > deadline) fail("standard user", "the command didn't finish within 50 minutes (its output so far is above)");
-    await new Promise<void>((done) => setTimeout(() => done(), 2000));
+  let timedOut = false;
+  // The command's output is shown, not obeyed: a line of it starting with `::` is no workflow
+  // command while this token's stop is in force. Resumed whatever happens, before any error here.
+  const token = randomUUID();
+  console.log(`::stop-commands::${token}`);
+  try {
+    while (!existsSync(code)) {
+      shown = stream(log, shown);
+      if (Date.now() > deadline) {
+        timedOut = true;
+        break;
+      }
+      await new Promise<void>((done) => setTimeout(() => done(), 2000));
+    }
+    // The exit code is written once the output is complete.
+    if (!timedOut) await new Promise<void>((done) => setTimeout(() => done(), 500));
+    stream(log, shown);
+  } finally {
+    process.stdout.write(`\n::${token}::\n`);
   }
-  // The exit code is written once the output is complete.
-  await new Promise<void>((done) => setTimeout(() => done(), 500));
-  stream(log, shown);
+  if (timedOut) fail("standard user", "the command didn't finish within 50 minutes (its output so far is above)");
   const jobSummary = process.env["GITHUB_STEP_SUMMARY"];
   if (jobSummary !== undefined && jobSummary !== "" && existsSync(summaryLines)) appendFileSync(jobSummary, readFileSync(summaryLines, "utf8"));
   const status = Number.parseInt(readFileSync(code, "utf8").trim(), 10);
-  if (status !== 0) fail("standard user", `the command exited ${Number.isNaN(status) ? "with no code" : status}`);
+  if (status !== 0) fail("standard user", `the command exited ${Number.isNaN(status) ? "with no code" : status}; its output above names the failed check (its ::error:: lines show as text)`);
 });
