@@ -534,10 +534,11 @@ GHOST_TV_STREAMLINK_LOG=1 cargo run -p ghost-tv     # Streamlink's log on stderr
 GHOST_TV_MPV_LOG=all=info cargo run -p ghost-tv      # mpv's log on stderr
 GHOST_TV_UPDATE_FEED=http://127.0.0.1:8000/stable.json cargo run -p ghost-tv   # debug: check a test
                                     # update feed (built with GHOST_TV_UPDATE_PUBKEY*; docs/releasing.md)
-GHOST_TV_TOOLS_LIST=http://127.0.0.1:8000/tools.json GHOST_TV_TOOLS_TEST_PUBKEY=RW… cargo run -p ghost-tv
-                                    # debug: check a test tools list signed with that key; its
-                                    # tools go to tools-test/ in the data folder, which release
-                                    # builds never read (docs/releasing.md, "The tools list")
+GHOST_TV_TOOLS_LIST=http://127.0.0.1:8000 GHOST_TV_TOOLS_TEST_PUBKEY=RW… cargo run -p ghost-tv
+                                    # debug: check test tools lists served as published (latest,
+                                    # tools-<sequence>/tools.json and .minisig), signed with that
+                                    # key; its tools go to tools-test/ in the data folder, which
+                                    # release builds never read (docs/releasing.md, "The tools list")
 ```
 
 Debug builds print Rune performance warnings (blocking the UI thread, commits during scroll,

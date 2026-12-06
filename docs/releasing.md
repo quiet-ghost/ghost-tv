@@ -274,15 +274,51 @@ the update feed's ([Tools list keys](#tools-list-keys)). The AppImage (and the W
 still ship pinned versions; the list only ever moves forward from those, unless it says
 `rollback`. QuickJS-NG and libmpv are not in it: they change only with app releases.
 
-The app reads
+**Where it is.** Every published list gets a release of its own, which nothing changes once it
+is published (so the repository can turn on GitHub's immutable releases), and one small file
+names the current one:
 
 ```text
-https://github.com/quiet-ghost/ghost-tv/releases/download/tools/tools.json
-https://github.com/quiet-ghost/ghost-tv/releases/download/tools/tools.json.minisig
+https://raw.githubusercontent.com/quiet-ghost/ghost-tv/tools-list/latest              the pointer
+https://github.com/quiet-ghost/ghost-tv/releases/download/tools-<sequence>/tools.json
+https://github.com/quiet-ghost/ghost-tv/releases/download/tools-<sequence>/tools.json.minisig
+https://github.com/quiet-ghost/ghost-tv/releases/download/tools-<sequence>/streamlink-….zip
 ```
 
-assets of a fixed **prerelease** tagged `tools` that the Tools workflow updates (a prerelease, so
-`releases/latest`, the app feed's address, never points at it).
+- **`tools-<sequence>`** (the list's `sequence`, in decimal) is a **prerelease**, never
+  "latest", so `releases/latest`, the app feed's address, never points at one. It holds the list,
+  its signature, and the Streamlink repacks this list was the first to name; a later list whose
+  repack is the same file (same SHA-256) points at the earlier release instead of uploading it
+  again. yt-dlp's archives stay on yt-dlp's own releases.
+- **The pointer** is the only thing that changes: the file `latest` on the branch `tools-list`,
+  holding the current sequence in decimal and a newline. It isn't signed and doesn't need to be:
+  it can only name a sequence, and the app only ever uses the signed list it then fetches.
+
+**How the app reads it** (`crates/ghost-update/src/tools/mod.rs`, `check`):
+
+1. GET the pointer, reading at most 32 bytes, and parse it strictly (`pointer.rs`): ASCII digits
+   and at most one final `\n`, no leading zero, 1 to 100,000,000,000. Anything else (a sign,
+   spaces, CR, a byte-order mark, a second line, a larger body) is an error.
+2. Below the last sequence this install took: refused as a replay, without fetching anything
+   else. **Equal:** nothing new is fetched; the list this run already verified is applied again
+   (so a download that failed is retried), and only the first check after a start fetches it.
+3. Higher: GET `tools-<sequence>/tools.json` and its `.minisig`, verify the signature over those
+   exact bytes with the tools list keys **before** reading them, and require the list's own
+   `sequence` to equal the pointer's (a mismatch is an error, never a fallback). The rest is
+   below.
+
+GitHub serves `raw.githubusercontent.com` from a cache that can lag a few minutes, so the pointer
+may name a release not yet served, or be missing. A **404 for the pointer, the list or its
+signature** is "not yet": checked again in 15 minutes (then with the usual backoff), and the first
+one in a row isn't shown as an error (a check asked for says it will try again).
+
+**What someone who can write the pointer but has no key gets:** point it at an older sequence
+(refused as a replay), at one that doesn't exist (an error, retried with backoff), at a release
+whose list carries another sequence (refused), or leave it where it is (the install keeps the
+versions it has). Never an older version or anything unsigned. The tests:
+`the_pointer_is_read_strictly`, `an_older_list_is_refused_after_a_newer_one`,
+`a_pointer_ahead_of_its_release_is_not_yet_an_error`, `the_same_pointer_fetches_nothing_new` in
+`crates/ghost-update/tests/tools.rs`.
 
 ```json
 {
@@ -308,8 +344,8 @@ assets of a fixed **prerelease** tagged `tools` that the Tools workflow updates 
     "streamlink": {
       "version": "8.6.3-1",
       "targets": {
-        "linux-x86_64": { "url": "https://github.com/quiet-ghost/ghost-tv/releases/download/tools/streamlink-8.6.3-1-linux-x86_64.zip", "size": …, "sha256": "…", "exe": "AppRun" },
-        "windows-x86_64": { "url": "https://github.com/quiet-ghost/ghost-tv/releases/download/tools/streamlink-8.6.3-1-windows-x86_64.zip", "size": …, "sha256": "…", "exe": "bin/streamlink.exe" }
+        "linux-x86_64": { "url": "https://github.com/quiet-ghost/ghost-tv/releases/download/tools-1796450400/streamlink-8.6.3-1-linux-x86_64-0a23f2d238da.zip", "size": …, "sha256": "…", "exe": "AppRun" },
+        "windows-x86_64": { "url": "https://github.com/quiet-ghost/ghost-tv/releases/download/tools-1796450400/streamlink-8.6.3-1-windows-x86_64-705dd53a978c.zip", "size": …, "sha256": "…", "exe": "bin/streamlink.exe" }
       }
     }
   }
@@ -329,8 +365,11 @@ assets of a fixed **prerelease** tagged `tools` that the Tools workflow updates 
 - `version`: the upstream's own (`2026.11.23`, `8.6.3-1`), compared number by number.
 - Each `url` must be a file directly under its tool's fixed prefix, checked when the list is read:
   yt-dlp's under `https://github.com/yt-dlp/yt-dlp/releases/download/<tag>/`, Streamlink's under
-  `https://github.com/quiet-ghost/ghost-tv/releases/download/tools/` (both its builds are our
-  repacks), with plain path segments only (no `..`, `%`, query or fragment). GitHub's redirect to
+  `https://github.com/quiet-ghost/ghost-tv/releases/download/tools-<sequence>/` (both its builds
+  are our repacks), where the tag is exactly `tools-` and 1 to 12 digits, no leading zero, at most
+  100,000,000,000 and at most this list's own sequence (this list's release or an earlier one).
+  All three addresses come from one constant, `REPOSITORY` in `crates/ghost-update/src/tools/mod.rs`.
+  Plain path segments only (no `..`, `%`, query or fragment). GitHub's redirect to
   its asset storage is followed over HTTPS only. `size` is at most 512 MiB and checked while
   downloading; `sha256` is checked before anything is unpacked. `exe` is the program inside the
   zip (relative, no `..`; `.exe` on Windows).
@@ -347,8 +386,9 @@ assets of a fixed **prerelease** tagged `tools` that the Tools workflow updates 
   Streamlink automatically" is on (the default): 20 s after start-up, off the UI thread, then once
   a day; after failures again in 15 minutes, doubling with each failure in a row up to once a day.
   An archive that failed in a run isn't downloaded again until the list changes (its sequence),
-  and a failed update is a toast the first time, then only in the settings row. A plain GET with
-  `User-Agent: ghost-tv/<version>`, nothing else.
+  and a failed update is a toast the first time, then only in the settings row. Plain GETs with
+  `User-Agent: ghost-tv/<version>`, nothing else: the pointer each check, the list and its
+  signature only when the pointer moves (or once after a start).
 - A version is taken only if it is newer than both the one in use and the shipped one: the
   version in `versions.txt` beside the shipped tools (`usr/lib/ghost-tv/tools/versions.txt` in the
   AppImage, written by `scripts/appimage/build.sh`; `tools\versions.txt` in the Windows install),
@@ -416,21 +456,25 @@ trusted keys are compile-time constants: no file, setting, environment variable 
 replaces one in a release build. Only a debug build testing a list takes a key at run time
 (`GHOST_TV_TOOLS_TEST_PUBKEY`, below).
 
-**Testing it by hand:** a debug build checks a test list when `GHOST_TV_TOOLS_LIST` names one
-(loopback `http://` allowed only there) and verifies it with `GHOST_TV_TOOLS_TEST_PUBKEY` if set,
-else the tools keys it was built with. Its tools go to `tools-test/` beside `tools/` in the data
-folder, which release builds never read, so nothing a test key signed reaches the installed app:
+**Testing it by hand:** a debug build checks test lists when `GHOST_TV_TOOLS_LIST` names the
+folder they are served from (loopback `http://` allowed only there), laid out as published:
+`<folder>/latest` and `<folder>/tools-<sequence>/tools.json` with its `.minisig`. It verifies them
+with `GHOST_TV_TOOLS_TEST_PUBKEY` if set, else the tools keys it was built with. Its tools go to
+`tools-test/` beside `tools/` in the data folder, which release builds never read, so nothing a
+test key signed reaches the installed app; release builds ignore both variables:
 
 ```sh
-minisign -G -W -p /tmp/t.pub -s /tmp/t.key
-# /tmp/tl/tools.json names a yt-dlp newer than pins.txt's, url http://127.0.0.1:8000/y.zip
-minisign -S -s /tmp/t.key -m /tmp/tl/tools.json && (cd /tmp/tl && python3 -m http.server 8000)
-GHOST_TV_TOOLS_LIST=http://127.0.0.1:8000/tools.json \
+minisign -G -E -W -p /tmp/t.pub -s /tmp/t.key   # -E: Ed25519, with minisign 2.0 or later
+mkdir -p /tmp/tl/tools-2
+# /tmp/tl/tools-2/tools.json: sequence 2, a yt-dlp newer than pins.txt's, url http://127.0.0.1:8000/y.zip
+minisign -S -s /tmp/t.key -m /tmp/tl/tools-2/tools.json && echo 2 > /tmp/tl/latest
+(cd /tmp/tl && python3 -m http.server 8000)
+GHOST_TV_TOOLS_LIST=http://127.0.0.1:8000 \
   GHOST_TV_TOOLS_TEST_PUBKEY="$(tail -1 /tmp/t.pub)" cargo run -p ghost-tv
 ```
-
 `cargo test -p ghost-update --test tools` covers the same path end to end on loopback: signed
-lists, stub tools in zips, a replayed list, a rollback, hostile zips, two ghost-tvs at once.
+lists behind a pointer, stub tools in zips, a pointer moved back or ahead of its release, a
+mismatched list, a rollback, hostile zips, two ghost-tvs at once.
 
 ## Sentry
 

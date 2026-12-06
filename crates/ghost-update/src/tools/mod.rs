@@ -1,15 +1,25 @@
 //! Keeps yt-dlp and Streamlink current between app releases. CI checks each upstream release
-//! (signatures, digests, a smoke test) and publishes `tools.json`, signed with the tools list's
-//! own key; the app verifies it with [`ToolsKeys`] (never the update feed's keys), refuses a list
-//! older than one it already took, downloads each newer tool over HTTPS from its fixed prefix
+//! (signatures, digests, a smoke test) and publishes each `tools.json` in a release of its own,
+//! `tools-<sequence>`, signed with the tools list's own key, then moves a small unsigned pointer
+//! ([`POINTER_URL`]) to that sequence. The app reads the pointer, fetches that list, verifies it
+//! with [`ToolsKeys`] (never the update feed's keys) and requires its sequence to be the
+//! pointer's; it refuses a list older than one it already took, downloads each newer tool over HTTPS from its fixed prefix
 //! ([`list::allowed_prefix`]), checks its size and SHA-256, unpacks it defensively, runs
 //! `--version`, and only then points the tool at it. `ghost_sys::tools` picks the version when a
 //! play starts, so a play never switches mid-way. Format and policy: docs/releasing.md, "The tools
 //! list".
 
+/// The app's repository, where the lists, their signatures and our Streamlink repacks are.
+macro_rules! repository {
+    () => {
+        "quiet-ghost/ghost-tv"
+    };
+}
+
 pub mod folder;
 pub mod list;
 pub mod plan;
+pub mod pointer;
 pub mod schedule;
 pub mod service;
 pub mod unpack;
@@ -28,24 +38,51 @@ use crate::keys::{KeyError, SignatureError, ToolsKeys};
 pub use folder::ToolsFolder;
 pub use list::{Artifact, Entry, List, ListError};
 pub use plan::Plan;
+pub use pointer::PointerError;
 
-macro_rules! tools_release {
-    () => {
-        "https://github.com/quiet-ghost/ghost-tv/releases/download/tools/"
-    };
-}
-
-/// A fixed prerelease on the app's repository that the tools workflow updates, so the address
-/// never changes (and `releases/latest`, the app feed's, never points at it). The list and the
-/// archives we repack live there.
-pub const TOOLS_RELEASE: &str = tools_release!();
-pub const LIST_URL: &str = concat!(tools_release!(), "tools.json");
-/// Debug builds only: a test list (loopback allowed), which also turns the tools updater on and
+pub const REPOSITORY: &str = repository!();
+/// Release downloads of [`REPOSITORY`]: a list is `tools-<sequence>/tools.json` under it, and
+/// a repack `tools-<sequence>/<file>` (the release of the list that first named it).
+pub const RELEASES: &str = concat!("https://github.com/", repository!(), "/releases/download/");
+/// The current list's sequence, as decimal text: a branch holding one file, which the tools
+/// workflow moves after publishing. Not signed: it can only name a sequence, and only a signed
+/// list of exactly that sequence, newer than the last one taken, is used.
+pub const POINTER_URL: &str = concat!("https://raw.githubusercontent.com/", repository!(), "/tools-list/latest");
+/// A list's release tag is this and its sequence.
+pub const TAG_PREFIX: &str = "tools-";
+/// Debug builds only: where a test list is served (loopback allowed), `<base>/latest` and
+/// `<base>/tools-<sequence>/tools.json` ([`Source::test`]). It also turns the tools updater on and
 /// keeps its tools in `tools-test` (`ghost_sys::tools::managed_root`).
 pub const LIST_OVERRIDE_VAR: &str = ghost_sys::tools::TEST_LIST_VAR;
 /// Debug builds only, with [`LIST_OVERRIDE_VAR`]: the public key the test list is signed with. A
 /// run-time variable, unlike the build-time `GHOST_TV_TOOLS_PUBKEY`, which release builds bake in.
 pub const TEST_PUBKEY_VAR: &str = "GHOST_TV_TOOLS_TEST_PUBKEY";
+
+/// Where the pointer and the lists are read from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Source {
+    pub pointer: String,
+    /// Followed by `tools-<sequence>/tools.json`.
+    releases: String,
+}
+
+impl Source {
+    /// The published lists: [`POINTER_URL`] and [`RELEASES`].
+    pub fn published() -> Self {
+        Self { pointer: POINTER_URL.to_owned(), releases: RELEASES.to_owned() }
+    }
+
+    /// A debug build's test lists, laid out as published: `<base>/latest` and
+    /// `<base>/tools-<sequence>/tools.json`.
+    pub fn test(base: &str) -> Self {
+        let base = base.trim().trim_end_matches('/');
+        Self { pointer: format!("{base}/latest"), releases: format!("{base}/") }
+    }
+
+    pub fn list_url(&self, sequence: u64) -> String {
+        format!("{}{TAG_PREFIX}{sequence}/tools.json", self.releases)
+    }
+}
 
 /// The tools the list may update; QuickJS-NG and libmpv change only with app releases.
 pub const TOOLS: [Tool; 2] = [Tool::YtDlp, Tool::Streamlink];
@@ -81,8 +118,11 @@ pub enum ToolsError {
     Signature(SignatureError),
     Keys(KeyError),
     List(ListError),
-    /// A list older than one already taken: an old signed list played back.
+    Pointer(PointerError),
+    /// The pointer, or a list, older than one already taken: an old signed list played back.
     Replayed { got: u64, seen: u64 },
+    /// The list in the release the pointer names carries another sequence.
+    Mismatch { pointer: u64, list: u64 },
     /// Another ghost-tv is updating the tools; it does the work.
     Busy,
     Folder(UpdateError),
@@ -97,7 +137,9 @@ impl fmt::Display for ToolsError {
             ToolsError::Signature(SignatureError::Invalid) => write!(f, "the tools list's signature doesn't match it, so it was ignored"),
             ToolsError::Keys(e) => write!(f, "{e}"),
             ToolsError::List(e) => write!(f, "the tools list isn't valid ({e})"),
+            ToolsError::Pointer(e) => write!(f, "the tools list pointer isn't a sequence number ({e})"),
             ToolsError::Replayed { got, seen } => write!(f, "the tools list is older than one already used (sequence {got}, after {seen}), so it was ignored"),
+            ToolsError::Mismatch { pointer, list } => write!(f, "the tools list in release {TAG_PREFIX}{pointer} says it is sequence {list}, so it was ignored"),
             ToolsError::Busy => write!(f, "another ghost-tv is updating them"),
             ToolsError::Folder(e) => write!(f, "{e}"),
         }
@@ -105,6 +147,15 @@ impl fmt::Display for ToolsError {
 }
 
 impl std::error::Error for ToolsError {}
+
+impl ToolsError {
+    /// Not there yet rather than wrong: the pointer, or the list it names, isn't served yet (a new
+    /// list is still reaching GitHub's caches, or none is published). Retried soon; the first in
+    /// a row isn't shown as an error.
+    pub fn not_yet(&self) -> bool {
+        matches!(self, ToolsError::Fetch(UpdateError::Status { fetch: Fetch::ToolsPointer | Fetch::ToolsList | Fetch::ToolsListSignature, status: 404 }))
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Change {
@@ -139,12 +190,15 @@ impl Context<'_> {
     }
 }
 
-/// Downloads that failed in this run, so a broken list entry costs one download, not one per
-/// check. Forgotten when the list's sequence changes: a new list gets a new try.
+/// What one run remembers between checks: the list verified last, applied again while the pointer
+/// still names it (so a failed download is retried without fetching the list again), and the
+/// downloads that failed, so a broken list entry costs one download, not one per check. Failures
+/// are forgotten when the list's sequence changes: a new list gets a new try.
 #[derive(Debug, Default)]
 pub struct Attempts {
     sequence: Option<u64>,
     failed: Vec<((Tool, String, String), ToolError)>,
+    list: Option<List>,
 }
 
 impl Attempts {
@@ -160,26 +214,47 @@ impl Attempts {
     }
 }
 
-/// Fetches and verifies the list, then [`apply`]s it.
+/// Reads the pointer; a sequence below the last one taken is refused, the same one re-applies the
+/// list verified earlier this run (fetched again only after a restart), and a newer one fetches
+/// that sequence's list, verifies it and requires it to carry that sequence. Then [`apply`]s it.
 #[allow(clippy::too_many_arguments)]
 pub fn check(
     client: &Client,
     keys: &ToolsKeys,
-    url: &str,
+    source: &Source,
     transport: Transport,
     folder: &ToolsFolder,
     cx: &Context,
     attempts: &mut Attempts,
     progress: &mut dyn FnMut(Tool, u64, u64),
 ) -> Result<Vec<Outcome>, ToolsError> {
-    let signed = client.fetch_signed(url, Fetch::ToolsList, Fetch::ToolsListSignature).map_err(ToolsError::Fetch)?;
-    keys.verify(&signed.feed, &signed.signature).map_err(ToolsError::Signature)?;
-    let list = list::parse(&signed.feed, transport).map_err(ToolsError::List)?;
+    let body = client.fetch_small(&source.pointer, Fetch::ToolsPointer, pointer::MAX_BYTES).map_err(ToolsError::Fetch)?;
+    let sequence = pointer::parse(&body).map_err(ToolsError::Pointer)?;
+    let seen = folder.sequence();
+    if sequence < seen {
+        return Err(ToolsError::Replayed { got: sequence, seen });
+    }
+    let list = match attempts.list.take().filter(|l| l.sequence == sequence && sequence == seen) {
+        Some(list) => list,
+        None => {
+            let signed = client.fetch_signed(&source.list_url(sequence), Fetch::ToolsList, Fetch::ToolsListSignature).map_err(ToolsError::Fetch)?;
+            keys.verify(&signed.feed, &signed.signature).map_err(ToolsError::Signature)?;
+            let list = list::parse(&signed.feed, transport).map_err(ToolsError::List)?;
+            if list.sequence != sequence {
+                return Err(ToolsError::Mismatch { pointer: sequence, list: list.sequence });
+            }
+            list
+        }
+    };
     let mut fetch = |tool: Tool, artifact: &Artifact, dest: &Path| {
         let target = Target { url: artifact.url.clone(), size: artifact.size, sha256: artifact.sha256.clone(), rollout_percent: 100, required: false };
         client.download_as(Fetch::Tool, &target, dest, &mut |done, total| progress(tool, done, total))
     };
-    apply(folder, &list, cx, attempts, &mut fetch)
+    let outcomes = apply(folder, &list, cx, attempts, &mut fetch);
+    if outcomes.is_ok() {
+        attempts.list = Some(list);
+    }
+    outcomes
 }
 
 /// Brings each tool in a verified list to the version it names, as [`plan::plan`] allows.

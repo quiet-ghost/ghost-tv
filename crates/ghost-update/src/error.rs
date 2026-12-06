@@ -11,6 +11,7 @@ pub enum Fetch {
     Feed,
     Signature,
     Download,
+    ToolsPointer,
     ToolsList,
     ToolsListSignature,
     /// A yt-dlp or Streamlink download.
@@ -23,6 +24,7 @@ impl Fetch {
             Fetch::Feed => "the update feed",
             Fetch::Signature => "the update feed's signature",
             Fetch::Download => "the update",
+            Fetch::ToolsPointer => "the tools list pointer",
             Fetch::ToolsList => "the tools list",
             Fetch::ToolsListSignature => "the tools list's signature",
             Fetch::Tool => "the download",

@@ -108,28 +108,50 @@ struct RawArtifact {
     exe: String,
 }
 
-/// Where `tool`'s files come from: yt-dlp's own releases, or the `tools` release we repack
-/// Streamlink's builds into (both its Linux and Windows builds are changed, so both are ours).
+/// Where `tool`'s files may come from, as said in errors: yt-dlp's own releases, or a
+/// `tools-<sequence>` release of ours, where we repack Streamlink's builds (both its Linux and
+/// Windows builds are changed, so both are ours).
 pub fn allowed_prefix(tool: Tool) -> &'static str {
     match tool {
         Tool::YtDlp => YTDLP_RELEASES,
-        Tool::Streamlink | Tool::Qjs => crate::tools::TOOLS_RELEASE,
+        Tool::Streamlink | Tool::Qjs => OUR_RELEASES,
     }
+}
+
+const OUR_RELEASES: &str = concat!("https://github.com/", repository!(), "/releases/download/tools-<sequence>/");
+
+/// The sequence a `tools-<sequence>` tag names: 1 to 12 digits, no leading zero, within
+/// [`MAX_SEQUENCE`].
+pub fn tag_sequence(tag: &str) -> Option<u64> {
+    let digits = tag.strip_prefix(crate::tools::TAG_PREFIX)?;
+    if digits.is_empty() || digits.len() > 12 || digits.starts_with('0') || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse().ok().filter(|n| *n <= MAX_SEQUENCE)
+}
+
+fn plain_segment(s: &str) -> bool {
+    !s.is_empty() && s != "." && s != ".." && s.len() <= 255 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"._+-".contains(&b))
 }
 
 /// `url` is a file under `tool`'s prefix (or loopback when the transport allows it): plain path
-/// segments only, so nothing (`..`, `%2e`, a query) can lead a client elsewhere.
-pub fn allowed_url(tool: Tool, url: &str, transport: Transport) -> bool {
+/// segments only, so nothing (`..`, `%2e`, a query) can lead a client elsewhere. Ours must be in
+/// the release of this list (`sequence`) or an earlier one.
+pub fn allowed_url(tool: Tool, url: &str, transport: Transport, sequence: u64) -> bool {
     if transport == Transport::AllowLoopback && loopback(url) {
         return true;
     }
-    let Some(rest) = url.strip_prefix(allowed_prefix(tool)) else { return false };
-    let segments: Vec<&str> = rest.split('/').collect();
-    let depth = if tool == Tool::YtDlp { 2 } else { 1 };
-    segments.len() == depth
-        && segments.iter().all(|s| !s.is_empty() && *s != "." && *s != ".." && s.len() <= 255 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"._+-".contains(&b)))
+    match tool {
+        Tool::YtDlp => url.strip_prefix(YTDLP_RELEASES).is_some_and(|rest| {
+            let segments: Vec<&str> = rest.split('/').collect();
+            segments.len() == 2 && segments.iter().all(|s| plain_segment(s))
+        }),
+        Tool::Streamlink | Tool::Qjs => url.strip_prefix(crate::tools::RELEASES).is_some_and(|rest| match rest.split('/').collect::<Vec<_>>()[..] {
+            [tag, file] => tag_sequence(tag).is_some_and(|n| n <= sequence) && plain_segment(file),
+            _ => false,
+        }),
+    }
 }
-
 fn tool_named(name: &str) -> Option<Tool> {
     crate::tools::TOOLS.into_iter().find(|t| t.name() == name)
 }
@@ -159,7 +181,7 @@ pub fn parse(bytes: &[u8], transport: Transport) -> Result<List, ListError> {
         let mut targets = BTreeMap::new();
         for (target, a) in entry.targets {
             let problem = |p: &str| problem(format!("target {target}: {p}"));
-            if !allowed_url(tool, &a.url, transport) {
+            if !allowed_url(tool, &a.url, transport, raw.sequence) {
                 return Err(ListError::Url { tool: name.clone(), url: a.url, allowed: allowed_prefix(tool) });
             }
             if a.size == 0 || a.size > MAX_TOOL_BYTES {
@@ -202,7 +224,7 @@ pub(crate) mod tests {
                 "streamlink": {
                     "version": "8.6.3-1",
                     "targets": {
-                        "linux-x86_64": { "url": "https://github.com/quiet-ghost/ghost-tv/releases/download/tools/streamlink-8.6.3-1-linux-x86_64.zip", "size": 10, "sha256": SHA, "exe": "AppRun" }
+                        "linux-x86_64": { "url": "https://github.com/quiet-ghost/ghost-tv/releases/download/tools-1/streamlink-8.6.3-1-linux-x86_64.zip", "size": 10, "sha256": SHA, "exe": "AppRun" }
                     }
                 }
             }
@@ -287,12 +309,13 @@ pub(crate) mod tests {
 
     #[test]
     fn each_tool_downloads_only_from_its_own_releases() {
-        let ok = |tool, url: &str| allowed_url(tool, url, Transport::HttpsOnly);
+        let ok = |tool, url: &str| allowed_url(tool, url, Transport::HttpsOnly, 1_796_472_000);
         assert!(ok(Tool::YtDlp, "https://github.com/yt-dlp/yt-dlp/releases/download/2026.11.23/yt-dlp_linux.zip"));
-        assert!(ok(Tool::Streamlink, "https://github.com/quiet-ghost/ghost-tv/releases/download/tools/streamlink-8.6.3-1-linux-x86_64.zip"));
-        assert!(crate::tools::LIST_URL.starts_with(crate::tools::TOOLS_RELEASE), "one source for the list's release");
+        assert!(ok(Tool::Streamlink, "https://github.com/quiet-ghost/ghost-tv/releases/download/tools-1796472000/streamlink-8.6.3-1-linux-x86_64-0a23f2d238da.zip"));
+        assert!(ok(Tool::Streamlink, "https://github.com/quiet-ghost/ghost-tv/releases/download/tools-1796450400/streamlink-8.6.3-1-linux-x86_64-0a23f2d238da.zip"), "an earlier list's release");
+        assert!(ok(Tool::Streamlink, "https://github.com/quiet-ghost/ghost-tv/releases/download/tools-1/s.zip"));
         for (tool, url) in [
-            (Tool::YtDlp, "https://github.com/quiet-ghost/ghost-tv/releases/download/tools/yt-dlp_linux.zip"),
+            (Tool::YtDlp, "https://github.com/quiet-ghost/ghost-tv/releases/download/tools-1/yt-dlp_linux.zip"),
             (Tool::Streamlink, "https://github.com/yt-dlp/yt-dlp/releases/download/x/streamlink.zip"),
             (Tool::Streamlink, "https://github.com/streamlink/streamlink-appimage/releases/download/8.6.3-1/s.AppImage"),
             (Tool::YtDlp, "https://github.com/attacker/yt-dlp/releases/download/x/y.zip"),
@@ -300,18 +323,53 @@ pub(crate) mod tests {
             (Tool::YtDlp, "https://github.com/yt-dlp/yt-dlp/releases/download/x/%2e%2e/y.zip"),
             (Tool::YtDlp, "https://github.com/yt-dlp/yt-dlp/releases/download/x/y.zip?redirect=1"),
             (Tool::YtDlp, "https://github.com/yt-dlp/yt-dlp/releases/download/y.zip"),
-            (Tool::Streamlink, "https://github.com/quiet-ghost/ghost-tv/releases/download/tools/a/b.zip"),
-            (Tool::Streamlink, "https://github.com/quiet-ghost/ghost-tv/releases/download/tools/"),
-            (Tool::Streamlink, "https://github.com/quiet-ghost/ghost-tv/releases/download/tools/..zip/.."),
             (Tool::YtDlp, "https://github.com/yt-dlp/yt-dlp/releases/download/x/y.zip#f"),
+            // The tag: exactly `tools-` and a sequence.
+            (Tool::Streamlink, "https://github.com/quiet-ghost/ghost-tv/releases/download/tools/s.zip"),
+            (Tool::Streamlink, "https://github.com/quiet-ghost/ghost-tv/releases/download/tools-/s.zip"),
+            (Tool::Streamlink, "https://github.com/quiet-ghost/ghost-tv/releases/download/tools-0x1/s.zip"),
+            (Tool::Streamlink, "https://github.com/quiet-ghost/ghost-tv/releases/download/tools--1/s.zip"),
+            (Tool::Streamlink, "https://github.com/quiet-ghost/ghost-tv/releases/download/tools-+1/s.zip"),
+            (Tool::Streamlink, "https://github.com/quiet-ghost/ghost-tv/releases/download/tools-0/s.zip"),
+            (Tool::Streamlink, "https://github.com/quiet-ghost/ghost-tv/releases/download/tools-01/s.zip"),
+            (Tool::Streamlink, "https://github.com/quiet-ghost/ghost-tv/releases/download/tools-1-evil/s.zip"),
+            (Tool::Streamlink, "https://github.com/quiet-ghost/ghost-tv/releases/download/tools-1%2f/s.zip"),
+            (Tool::Streamlink, "https://github.com/quiet-ghost/ghost-tv/releases/download/tools-1/../tools-2/s.zip"),
+            (Tool::Streamlink, "https://github.com/quiet-ghost/ghost-tv/releases/download/tools-1/../../../../attacker/r/releases/download/t/s.zip"),
+            (Tool::Streamlink, "https://github.com/quiet-ghost/ghost-tv/releases/download/tools-1000000000000/s.zip"),
+            (Tool::Streamlink, "https://github.com/quiet-ghost/ghost-tv/releases/download/tools-100000000001/s.zip"),
+            (Tool::Streamlink, "https://github.com/quiet-ghost/ghost-tv/releases/download/TOOLS-1/s.zip"),
+            (Tool::Streamlink, "https://github.com/quiet-ghost/ghost-tv/releases/download/tools-1796472001/s.zip"),
+            // The file.
+            (Tool::Streamlink, "https://github.com/quiet-ghost/ghost-tv/releases/download/tools-1/a/b.zip"),
+            (Tool::Streamlink, "https://github.com/quiet-ghost/ghost-tv/releases/download/tools-1/"),
+            (Tool::Streamlink, "https://github.com/quiet-ghost/ghost-tv/releases/download/tools-1/.."),
+            (Tool::Streamlink, "https://github.com/quiet-ghost/ghost-tv/releases/download/tools-1/s.zip?x=1"),
+            (Tool::Streamlink, "https://github.com/quiet-ghost/ghost-tv/releases/download/tools-1"),
+            (Tool::Streamlink, "https://github.com/quiet-ghost/ghost-tv-evil/releases/download/tools-1/s.zip"),
         ] {
             assert!(!ok(tool, url), "{url}");
         }
+        assert!(!allowed_url(Tool::Streamlink, "https://github.com/quiet-ghost/ghost-tv/releases/download/tools-6/s.zip", Transport::HttpsOnly, 5), "not from a later list's release");
         let mut v = json(1, "2026.12.01");
         v["tools"]["yt-dlp"]["targets"]["linux-x86_64"]["url"] = "https://github.com/attacker/x/releases/download/t/y.zip".into();
         assert!(matches!(parse_json(&v), Err(ListError::Url { .. })), "its own error");
     }
 
+    #[test]
+    fn every_address_comes_from_the_one_repository() {
+        use crate::tools::{POINTER_URL, RELEASES, REPOSITORY, Source};
+        assert_eq!(POINTER_URL, format!("https://raw.githubusercontent.com/{REPOSITORY}/tools-list/latest"));
+        assert_eq!(RELEASES, format!("https://github.com/{REPOSITORY}/releases/download/"));
+        assert!(allowed_prefix(Tool::Streamlink).starts_with(RELEASES));
+        let published = Source::published();
+        assert_eq!(published.pointer, POINTER_URL);
+        assert_eq!(published.list_url(1_796_472_000), format!("{RELEASES}tools-1796472000/tools.json"));
+        let test = Source::test("http://127.0.0.1:8000/lists/");
+        assert_eq!((test.pointer.as_str(), test.list_url(7).as_str()), ("http://127.0.0.1:8000/lists/latest", "http://127.0.0.1:8000/lists/tools-7/tools.json"));
+        assert_eq!(tag_sequence("tools-1796472000"), Some(1_796_472_000));
+        assert_eq!(tag_sequence(&format!("tools-{MAX_SEQUENCE}")), Some(MAX_SEQUENCE));
+    }
     #[test]
     fn a_sequence_signed_in_milliseconds_is_refused() {
         assert!(parse_json(&json(1_796_472_000, "2026.12.01")).is_ok(), "seconds");
