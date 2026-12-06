@@ -311,7 +311,8 @@ pub(crate) mod tests {
         assert_eq!(y.targets["windows-x86_64"].exe, "yt-dlp.exe");
         assert_eq!(s.targets["linux-x86_64"].exe, "AppRun");
         assert_eq!(s.targets["windows-x86_64"].exe, "bin/streamlink.exe");
-        assert!(s.targets["linux-x86_64"].url.starts_with("https://github.com/quiet-ghost/ghost-tv/releases/download/tools/"));
+        let release = format!("{}tools-{}/", crate::tools::RELEASES, list.sequence);
+        assert!(s.targets.values().all(|t| t.url.starts_with(&release)), "both repacks in the list's own release");
     }
 
     #[test]

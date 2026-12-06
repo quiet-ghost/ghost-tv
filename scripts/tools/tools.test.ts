@@ -4,7 +4,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSyn
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
-import { MAX_SEQUENCE, type ToolsList, allowedUrl, archiveProblems, buildList, changed, decodeConfig, decodeList, nextSequence, parseSums, problems, repackName, streamlinkAsset, validVersion } from "./lib.ts";
+import { MAX_SEQUENCE, POINTER_URL, RELEASES, type ToolsList, allowedUrl, archiveProblems, buildList, changed, decodeConfig, decodeList, nextSequence, parseSums, problems, repackName, retention, streamlinkAsset, tagOfUrl, tagSequence, validVersion } from "./lib.ts";
 import { type Check, classify, compare, gate, jsonError, runChecks, streamsFound, videoResolved } from "./smoke.ts";
 import { type Release, ageHours, checkRelease, chooseTag, onlyAsset, sameTag, verifySums } from "./upstream-check.ts";
 
@@ -62,7 +62,7 @@ test("versions are the app's", () => {
 
 const SHA = "a".repeat(64);
 const yt = (sha = SHA) => ({ url: `https://github.com/yt-dlp/yt-dlp/releases/download/2026.11.23/yt-dlp_linux.zip`, size: 10, sha256: sha, exe: "yt-dlp_linux" });
-const sl = (sha = SHA) => ({ url: `https://github.com/quiet-ghost/ghost-tv/releases/download/tools/streamlink-8.6.3-1-linux-x86_64-${sha.slice(0, 12)}.zip`, size: 10, sha256: sha, exe: "AppRun", upstream_sha256: "c".repeat(64) });
+const sl = (sha = SHA, tag = "tools-1") => ({ url: `https://github.com/quiet-ghost/ghost-tv/releases/download/${tag}/streamlink-8.6.3-1-linux-x86_64-${sha.slice(0, 12)}.zip`, size: 10, sha256: sha, exe: "AppRun", upstream_sha256: "c".repeat(64) });
 const entries = (ytVersion = "2026.11.23", rollback = false, slSha = SHA) => ({
   "yt-dlp": { version: ytVersion, rollback, source: "https://github.com/yt-dlp/yt-dlp/releases/tag/x", targets: { "linux-x86_64": yt() } },
   streamlink: { version: "8.6.3-1", rollback: false, source: "https://github.com/streamlink/streamlink-appimage/releases/tag/x", targets: { "linux-x86_64": sl(slSha) } },
@@ -70,24 +70,26 @@ const entries = (ytVersion = "2026.11.23", rollback = false, slSha = SHA) => ({
 
 test("the sequence only goes up, within the app's bound", () => {
   assert.equal(nextSequence(1_000.7, null), 1000);
-  const published = buildList(null, entries(), 5000);
+  const published = buildList(5000, entries(), 5000);
   assert.equal(nextSequence(4000, published), 5001, "a clock behind the published list");
   assert.equal(nextSequence(9000, published), 9000);
+  assert.equal(nextSequence(9000, published, 9500), 9501, "past every tools-* tag: a deleted one's can't be used again");
   const text = (n: number) => JSON.stringify({ ...published, sequence: n });
   assert.equal(decodeList(text(MAX_SEQUENCE)).sequence, MAX_SEQUENCE);
   assert.throws(() => decodeList(text(1_796_472_000_000)), /sequence/, "milliseconds");
 });
 
 test("a new list takes nothing from the published one but its sequence", () => {
-  const published = buildList(null, entries("2026.11.23", false, "d".repeat(64)), 100);
+  const published = buildList(100, entries("2026.11.23", false, "d".repeat(64)), 100);
   // A planted list pointing Streamlink elsewhere, same version: none of it carries over.
   const planted = { ...published, tools: { ...published.tools, streamlink: { ...entries().streamlink, targets: { "linux-x86_64": { ...sl(), url: "https://github.com/attacker/x/releases/download/t/s.zip" } } } } } satisfies ToolsList;
-  const next = buildList(planted, entries(), 200);
+  const next = buildList(nextSequence(200, planted), entries(), 200);
   assert.equal(next.tools["streamlink"]?.targets["linux-x86_64"]?.url, sl().url, "this run's URL");
   assert.equal(next.sequence, 200);
-  assert.ok(!changed(buildList(null, entries(), 1), buildList(null, entries(), 2)), "the same upstream files aren't new");
-  assert.ok(changed(published, buildList(published, entries("2026.12.01"), 300)), "a new version");
-  assert.ok(changed(published, buildList(published, entries("2026.11.23", true), 300)), "a hold");
+  assert.ok(!changed(buildList(1, entries(), 1), buildList(2, entries(), 2)), "the same upstream files aren't new");
+  assert.ok(!changed(buildList(1, entries(), 1), buildList(2, { ...entries(), streamlink: { ...entries().streamlink, targets: { "linux-x86_64": sl(SHA, "tools-2") } } }, 2)), "nor the same repack in another release");
+  assert.ok(changed(published, buildList(300, entries("2026.12.01"), 300)), "a new version");
+  assert.ok(changed(published, buildList(300, entries("2026.11.23", true), 300)), "a hold");
 });
 
 /** `l` with `tool`'s targets replaced by `a` alone. */
@@ -100,7 +102,7 @@ function withTarget(tool: "yt-dlp" | "streamlink", target: string, a: ReturnType
 }
 
 test("the app's rules for a list and its archives", () => {
-  const ok = buildList(null, entries(), 1_796_472_000);
+  const ok = buildList(1_796_472_000, entries(), 1_796_472_000);
   assert.deepEqual(problems(ok), []);
   const bad = (edit: (l: ToolsList) => ToolsList) => problems(edit(structuredClone(ok)));
   assert.equal(bad(withTarget("yt-dlp", "linux-x86_64", { ...yt(), url: "https://github.com/attacker/yt-dlp/releases/download/x/y.zip" })).length, 1, "another repository");
@@ -109,11 +111,41 @@ test("the app's rules for a list and its archives", () => {
   assert.equal(bad(withTarget("yt-dlp", "windows-x86_64", { ...yt(), exe: "yt-dlp" })).length, 1, "a Windows program without .exe");
   assert.equal(bad(withTarget("yt-dlp", "linux-x86_64", { ...yt(), exe: "../x" })).length, 1);
   assert.equal(bad((l) => ({ ...l, sequence: MAX_SEQUENCE + 1 })).length, 1);
-  assert.ok(!allowedUrl("yt-dlp", "https://github.com/yt-dlp/yt-dlp/releases/download/x/../../y.zip"));
-  assert.ok(!allowedUrl("streamlink", "https://github.com/quiet-ghost/ghost-tv/releases/download/tools/a/b.zip"));
+  assert.ok(!allowedUrl("yt-dlp", "https://github.com/yt-dlp/yt-dlp/releases/download/x/../../y.zip", 1));
+  assert.equal(bad(withTarget("streamlink", "linux-x86_64", sl(SHA, "tools-1796472001"))).length, 1, "from a later list's release");
   assert.deepEqual(archiveProblems("a.zip", 4812, 118_590_570), []);
   assert.equal(archiveProblems("a.zip", 20_001, 1).length, 1);
   assert.equal(archiveProblems("a.zip", 1, 2 * 1024 * 1024 * 1024).length, 1);
+});
+
+const ours = (url: string, sequence = 1_796_472_000) => allowedUrl("streamlink", url, sequence);
+
+test("our files come only from tools-<sequence> releases, as the app reads them", () => {
+  assert.ok(ours(`${RELEASES}tools-1796472000/s.zip`));
+  assert.ok(ours(`${RELEASES}tools-1/s.zip`), "an earlier list's release");
+  assert.ok(ours(`${RELEASES}tools-100000000000/s.zip`, MAX_SEQUENCE));
+  for (const tag of ["tools", "tools-", "tools-0x1", "tools--1", "tools-+1", "tools-0", "tools-01", "tools-1-evil", "tools-1%2f", "TOOLS-1", "tools-1000000000000", "tools-100000000001", "tools-1796472001"]) {
+    assert.ok(!ours(`${RELEASES}${tag}/s.zip`), tag);
+  }
+  for (const url of [`${RELEASES}tools-1/../tools-2/s.zip`, `${RELEASES}tools-1/a/b.zip`, `${RELEASES}tools-1/`, `${RELEASES}tools-1/..`, `${RELEASES}tools-1/s.zip?x=1`, `${RELEASES}tools-1`, "https://github.com/quiet-ghost/ghost-tv-evil/releases/download/tools-1/s.zip"]) {
+    assert.ok(!ours(url), url);
+  }
+  assert.equal(tagSequence("tools-1796472000"), 1_796_472_000);
+  assert.equal(tagOfUrl(`${RELEASES}tools-5/s.zip`), "tools-5");
+  assert.equal(tagOfUrl("https://github.com/yt-dlp/yt-dlp/releases/download/x/y.zip"), null);
+  assert.equal(POINTER_URL, "https://raw.githubusercontent.com/quiet-ghost/ghost-tv/tools-list/latest", "the app's POINTER_URL");
+});
+
+test("retention keeps the two lists and what they point into, and deletes only after a verified list", () => {
+  const list = (sequence: number, repackTag: string) => buildList(sequence, { ...entries(), streamlink: { ...entries().streamlink, targets: { "linux-x86_64": sl(SHA, repackTag) } } }, sequence);
+  const previous = list(20, "tools-10");
+  const next = list(30, "tools-10");
+  const existing = ["tools-5", "tools-10", "tools-15", "tools-20", "tools-25", "tools-x", "v0.1.0"];
+  assert.deepEqual(retention(next, previous, existing), { keep: ["tools-10", "tools-20", "tools-30"], delete: ["tools-15", "tools-25", "tools-5"] });
+  assert.deepEqual(retention(next, null, existing), { keep: ["tools-10", "tools-30"], delete: [] }, "no verified previous list: nothing deleted");
+  const moved = list(30, "tools-30");
+  assert.deepEqual(retention(moved, previous, existing).keep, ["tools-10", "tools-20", "tools-30"], "the previous list's repack release stays while it is the previous list");
+  assert.deepEqual(retention(list(40, "tools-40"), moved, ["tools-10", "tools-20", "tools-30"]).delete, ["tools-10", "tools-20"], "then goes");
 });
 
 test("the config holds the age rule's defaults", () => {
@@ -411,9 +443,27 @@ test("list.ts writes the list the app reads (fixtures/tools.json, also parsed by
   assert.equal(readFileSync(out, "utf8"), fixture, "the committed fixture is what list.ts writes");
   assert.deepEqual(problems(list), [], "and the app's rules accept it");
   const url = list.tools["streamlink"]?.targets["linux-x86_64"]?.url ?? "";
-  assert.match(url, /^https:\/\/github\.com\/quiet-ghost\/ghost-tv\/releases\/download\/tools\/streamlink-8\.6\.3-1-linux-x86_64-[0-9a-f]{12}\.zip$/);
+  assert.match(url, /^https:\/\/github\.com\/quiet-ghost\/ghost-tv\/releases\/download\/tools-1796472000\/streamlink-8\.6\.3-1-linux-x86_64-[0-9a-f]{12}\.zip$/, "in the list's own release");
   assert.deepEqual(readdirSync(assets).toSorted(), Object.values(list.tools["streamlink"]?.targets ?? {}).map((t) => t.url.split("/").at(-1)).toSorted(), "each repack under its name");
-  const again = run(process.execPath, [...args.map((a) => (a === out ? join(dir, "again.json") : a)), "--previous", out]);
-  assert.match(again.stdout, /changed=false/);
-  assert.ok(decodeList(readFileSync(join(dir, "again.json"), "utf8")).sequence > list.sequence);
+
+  // The next list: the same repacks, one confirmed in place in the previous list's release.
+  const linux = list.tools["streamlink"]?.targets["linux-x86_64"];
+  const reusable = join(dir, "reusable.json");
+  writeFileSync(reusable, JSON.stringify({ [linux?.sha256 ?? ""]: linux?.url, ["f".repeat(64)]: `${RELEASES}tools-1/elsewhere.zip` }));
+  const existing = join(dir, "existing.txt");
+  writeFileSync(existing, "tools-1796472000\ntools-1796480000\ntools-1700000000\nv0.1.0\n");
+  const outputs = join(dir, "outputs");
+  const assets2 = join(dir, "assets2");
+  const again = run(process.execPath, [...args.map((a) => (a === out ? join(dir, "again.json") : a === assets ? assets2 : a)), "--previous", out, "--reusable", reusable, "--existing", existing], { ...process.env, GITHUB_OUTPUT: outputs });
+  assert.equal(again.status, 0, again.stderr);
+  assert.match(again.stdout, /changed=false/, "the same repack in another release isn't new");
+  const next = decodeList(readFileSync(join(dir, "again.json"), "utf8"));
+  assert.equal(next.sequence, 1_796_480_001, "past every tools-* tag");
+  assert.equal(next.tools["streamlink"]?.targets["linux-x86_64"]?.url, linux?.url, "points at the earlier release");
+  assert.match(next.tools["streamlink"]?.targets["windows-x86_64"]?.url ?? "", /\/tools-1796480001\//, "the other is uploaded to the new one");
+  assert.deepEqual(readdirSync(assets2), [next.tools["streamlink"]?.targets["windows-x86_64"]?.url.split("/").at(-1)], "only the new repack is in the artifact");
+  const written = Object.fromEntries(readFileSync(outputs, "utf8").trim().split("\n").map((l) => [l.slice(0, l.indexOf("=")), l.slice(l.indexOf("=") + 1)]));
+  assert.equal(written["tag"], "tools-1796480001");
+  assert.equal(written["keep"], "tools-1796472000 tools-1796480001");
+  assert.equal(written["delete"], "tools-1700000000 tools-1796480000");
 });

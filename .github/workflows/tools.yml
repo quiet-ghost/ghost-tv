@@ -3,16 +3,19 @@
 #
 # - verify: fetches the newest stable builds and checks them as their projects publish them
 #   (yt-dlp's GPG-signed checksums; asset digests and GitHub's release attestations), repacks
-#   Streamlink's without running anything, and writes tools.json. Its outputs carry the SHA-256 of
-#   the list and of every file, and the repack names to keep, which later jobs act on.
+#   Streamlink's without running anything, and writes tools.json. Its outputs carry the list's
+#   sequence and release (tools-<sequence>), the SHA-256 of the list and of every file, and which
+#   tools-* releases to keep and delete, which later jobs act on. It only reads from GitHub.
 # - smoke: runs the downloaded programs, only inside a container with no privileges, no runner
 #   variables and no Docker socket (scripts/tools/contained.sh); the runner only reads the
 #   results file it leaves, as untrusted data: pass, inconclusive or broken.
 # - artifact: checks the artifact against verify's hashes, on every run.
-# - publish: checks the artifact again, signs with the tools list key and updates the `tools`
-#   prerelease that installed apps read: only on master, when the repository variable
-#   GHOST_TV_TOOLS_PUBLISH is `true`, the `tools` environment has the signing secret, and the
-#   smoke test passed (or was skipped by hand).
+# - publish: checks the artifact again, signs with the tools list key, publishes the release
+#   tools-<sequence> (a draft until every file is in and checked; then a prerelease, never
+#   latest, never changed again), moves the pointer that installed apps read (the tools-list
+#   branch's `latest`), and deletes old tools-* releases: only on master, when the repository
+#   variable GHOST_TV_TOOLS_PUBLISH is `true`, the `tools` environment has the signing secret,
+#   and the smoke test passed (or was skipped by hand).
 #
 # Until publishing is turned on every run is a dry run: the list is signed with a throwaway key
 # and kept as the run's artifact. Pull requests that change the workflow or scripts/tools/ always
@@ -55,9 +58,12 @@ jobs:
       publish: ${{ steps.plan.outputs.publish }}
       previous: ${{ steps.previous.outputs.state }}
       changed: ${{ steps.list.outputs.changed }}
+      sequence: ${{ steps.list.outputs.sequence }}
+      tag: ${{ steps.list.outputs.tag }}
       targets: ${{ steps.list.outputs.targets }}
       assets: ${{ steps.list.outputs.assets }}
       keep: ${{ steps.list.outputs.keep }}
+      delete: ${{ steps.list.outputs.delete }}
       pending_hours: ${{ steps.list.outputs.pending_hours }}
       list_sha256: ${{ steps.hash.outputs.list_sha256 }}
     steps:
@@ -100,6 +106,14 @@ jobs:
           scripts/tools/previous.sh .tools/previous | tee -a "$GITHUB_STEP_SUMMARY"
           echo "state=$(cat .tools/previous/state)" >> "$GITHUB_OUTPUT"
 
+      - name: The tools releases there are
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -o pipefail
+          scripts/tools/releases.sh .tools/previous .tools/releases | tee -a "$GITHUB_STEP_SUMMARY"
+
       - name: Fetch and verify the upstream builds
         env:
           GH_TOKEN: ${{ github.token }}
@@ -124,13 +138,10 @@ jobs:
         run: |
           set -o pipefail
           args=(--upstream .tools/upstream/upstream.json --assets .tools/out --out .tools/out/tools.json
-            --streamlink linux-x86_64=.tools/repack/linux.zip --streamlink windows-x86_64=.tools/repack/windows.zip)
+            --streamlink linux-x86_64=.tools/repack/linux.zip --streamlink windows-x86_64=.tools/repack/windows.zip
+            --existing .tools/releases/existing.txt --reusable .tools/releases/reusable.json)
           if [ -f .tools/previous/tools.json ]; then args+=(--previous .tools/previous/tools.json); fi
           node scripts/tools/list.ts "${args[@]}" | tee -a "$GITHUB_STEP_SUMMARY"
-          # The repacks publish keeps: the new list's, and the verified previous list's.
-          lists=(.tools/out/tools.json)
-          if [ -f .tools/previous/tools.json ]; then lists+=(.tools/previous/tools.json); fi
-          echo "keep=$(jq -r '.tools.streamlink.targets[].url | split("/") | last' "${lists[@]}" | sort -u | xargs)" >> "$GITHUB_OUTPUT"
           echo "pending_hours=$(jq .pending_hours .tools/upstream/upstream.json)" >> "$GITHUB_OUTPUT"
 
       - id: hash
@@ -144,9 +155,6 @@ jobs:
           minisign -V -p "$RUNNER_TEMP/test.pub" -m .tools/out/tools.json -x "$RUNNER_TEMP/tools.json.minisig"
 
       - name: What the smoke test runs
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
         run: |
           mkdir -p .tools/smoke/new
           cp "$(jq -r '.["yt-dlp"].files["linux-x86_64"].path' .tools/upstream/upstream.json)" .tools/smoke/new/yt-dlp.zip
@@ -249,7 +257,12 @@ jobs:
           LIST_SHA256: ${{ needs.verify.outputs.list_sha256 }}
           TARGETS: ${{ needs.verify.outputs.targets }}
           ASSETS: ${{ needs.verify.outputs.assets }}
-        run: scripts/tools/check-artifact.sh out | tee -a "$GITHUB_STEP_SUMMARY"
+          SEQUENCE: ${{ needs.verify.outputs.sequence }}
+          KEEP: ${{ needs.verify.outputs.keep }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -o pipefail
+          scripts/tools/check-artifact.sh out | tee -a "$GITHUB_STEP_SUMMARY"
 
   publish:
     name: Sign and publish
@@ -280,7 +293,12 @@ jobs:
           LIST_SHA256: ${{ needs.verify.outputs.list_sha256 }}
           TARGETS: ${{ needs.verify.outputs.targets }}
           ASSETS: ${{ needs.verify.outputs.assets }}
-        run: scripts/tools/check-artifact.sh out | tee -a "$GITHUB_STEP_SUMMARY"
+          SEQUENCE: ${{ needs.verify.outputs.sequence }}
+          KEEP: ${{ needs.verify.outputs.keep }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -o pipefail
+          scripts/tools/check-artifact.sh out | tee -a "$GITHUB_STEP_SUMMARY"
       - name: minisign
         run: sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends minisign && minisign -v
       - name: Sign the list (tools list key)
@@ -307,13 +325,32 @@ jobs:
             echo "::error::The list's signature doesn't verify with GHOST_TV_TOOLS_PUBKEY, the key built into the app. Nothing was published."
             exit 1
           fi
-      - name: Publish to the tools prerelease
+      # Draft, uploads, digests read back, published; then checked. Never touched again.
+      - name: Publish the release tools-${{ needs.verify.outputs.sequence }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          SEQUENCE: ${{ needs.verify.outputs.sequence }}
+          TARGET: ${{ github.sha }}
+        run: |
+          set -o pipefail
+          scripts/tools/publish.sh out | tee -a "$GITHUB_STEP_SUMMARY"
+      # Last: installs move only once the release is complete.
+      - name: Move the pointer (tools-list branch)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          SEQUENCE: ${{ needs.verify.outputs.sequence }}
+        run: |
+          set -o pipefail
+          scripts/tools/pointer.sh "$SEQUENCE" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Delete old tools releases
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           PREVIOUS: ${{ needs.verify.outputs.previous }}
           KEEP: ${{ needs.verify.outputs.keep }}
+          DELETE: ${{ needs.verify.outputs.delete }}
         run: |
           set -o pipefail
-          scripts/tools/publish.sh out | tee -a "$GITHUB_STEP_SUMMARY"
-          echo "Published tools.json, sequence $(jq .sequence out/tools.json)." >> "$GITHUB_STEP_SUMMARY"
+          scripts/tools/prune.sh | tee -a "$GITHUB_STEP_SUMMARY"

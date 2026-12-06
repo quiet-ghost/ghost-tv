@@ -19,9 +19,35 @@ export const MAX_ENTRIES = 20_000;
 /** Seconds since 1970 reach it in about 3,100 years; milliseconds passed it in 1973. */
 export const MAX_SEQUENCE = 100_000_000_000;
 
-/** Where each tool's files come from, as the app allows (`allowed_prefix`). */
+/** Where each tool's files come from, as the app allows (`allowed_url`), from one repository
+ * (`REPOSITORY` in crates/ghost-update/src/tools/mod.rs). */
 export const YTDLP_RELEASES = "https://github.com/yt-dlp/yt-dlp/releases/download/";
-export const TOOLS_RELEASE = "https://github.com/quiet-ghost/ghost-tv/releases/download/tools/";
+export const REPOSITORY = "quiet-ghost/ghost-tv";
+export const RELEASES = `https://github.com/${REPOSITORY}/releases/download/`;
+/** Each list's release is this and its sequence; the pointer names the current one. */
+export const TAG_PREFIX = "tools-";
+export const POINTER_BRANCH = "tools-list";
+export const POINTER_URL = `https://raw.githubusercontent.com/${REPOSITORY}/${POINTER_BRANCH}/latest`;
+
+export function tagOf(sequence: number): string {
+  return `${TAG_PREFIX}${sequence}`;
+}
+
+/** The sequence a `tools-<sequence>` tag names (1 to 12 digits, no leading zero, within
+ * MAX_SEQUENCE), as the app reads it; null for anything else. */
+export function tagSequence(tag: string): number | null {
+  const digits = tag.startsWith(TAG_PREFIX) ? tag.slice(TAG_PREFIX.length) : "";
+  if (!/^[1-9][0-9]{0,11}$/.test(digits)) return null;
+  const n = Number(digits);
+  return n <= MAX_SEQUENCE ? n : null;
+}
+
+/** The release tag of one of our files' URL, or null when it isn't one. */
+export function tagOfUrl(url: string): string | null {
+  if (!url.startsWith(RELEASES)) return null;
+  const [tag = "", ...rest] = url.slice(RELEASES.length).split("/");
+  return rest.length === 1 && tagSequence(tag) !== null ? tag : null;
+}
 
 export const Artifact = Schema.Struct({
   url: Schema.String,
@@ -111,9 +137,10 @@ export function repackName(target: TargetName, version: string, sha256: string):
 /** The programs inside Streamlink's repacks. */
 export const STREAMLINK_EXE = { "linux-x86_64": "AppRun", "windows-x86_64": "bin/streamlink.exe" } satisfies Readonly<Record<TargetName, string>>;
 
-/** Only goes up: the publishing time, and past the last published list's. */
-export function nextSequence(nowSeconds: number, previous: ToolsList | null): number {
-  return Math.max(Math.floor(nowSeconds), (previous?.sequence ?? 0) + 1);
+/** Only goes up: the publishing time, past the last published list's and past every `tools-*`
+ * tag there is (`highest`): a deleted immutable release's tag can't be used again. */
+export function nextSequence(nowSeconds: number, previous: ToolsList | null, highest = 0): number {
+  return Math.max(Math.floor(nowSeconds), (previous?.sequence ?? 0) + 1, highest + 1);
 }
 
 /** What a list offers installs: each tool's version, rollback, platforms and upstream files. */
@@ -133,8 +160,28 @@ export function changed(previous: ToolsList | null, next: ToolsList): boolean {
 
 /** The new list, entirely from what this run verified; the previous (verified) list only sets
  * the lowest sequence. */
-export function buildList(previous: ToolsList | null, tools: Readonly<Record<string, Entry>>, nowSeconds: number): ToolsList {
-  return { ...LIST, sequence: nextSequence(nowSeconds, previous), published: new Date(nowSeconds * 1000).toISOString().replace(/\.\d{3}Z$/, "Z"), tools };
+export function buildList(sequence: number, tools: Readonly<Record<string, Entry>>, nowSeconds: number): ToolsList {
+  return { ...LIST, sequence, published: new Date(nowSeconds * 1000).toISOString().replace(/\.\d{3}Z$/, "Z"), tools };
+}
+
+/** The `tools-*` releases a list needs: its own and every one its URLs point into. */
+export function tagsOf(list: ToolsList): string[] {
+  const urls = Object.values(list.tools).flatMap((e) => Object.values(e.targets).map((t) => t.url));
+  return [tagOf(list.sequence), ...urls.flatMap((u) => tagOfUrl(u) ?? [])];
+}
+
+/** Which `tools-*` releases publishing `next` keeps: the new list's and the previous list's,
+ * and every release either points into. Only with a verified previous list is anything deleted:
+ * every other release in `existing`. */
+export interface Retention {
+  readonly keep: string[];
+  readonly delete: string[];
+}
+
+export function retention(next: ToolsList, previous: ToolsList | null, existing: readonly string[]): Retention {
+  const keep = [...new Set([...tagsOf(next), ...(previous === null ? [] : tagsOf(previous))])].toSorted();
+  const remove = previous === null ? [] : [...new Set(existing)].filter((t) => tagSequence(t) !== null && !keep.includes(t)).toSorted();
+  return { keep, delete: remove };
 }
 
 /** A tool version as the app reads it: numbers separated by `.` or `-`. */
@@ -142,13 +189,20 @@ export function validVersion(version: string): boolean {
   return /^\d+([.-]\d+)*$/.test(version) && version.length <= 64;
 }
 
-/** `url` is a file directly under the tool's prefix, plain path segments only (the app's rule). */
-export function allowedUrl(tool: string, url: string): boolean {
-  const prefix = tool === "yt-dlp" ? YTDLP_RELEASES : TOOLS_RELEASE;
-  if (!url.startsWith(prefix)) return false;
-  const segments = url.slice(prefix.length).split("/");
-  const depth = tool === "yt-dlp" ? 2 : 1;
-  return segments.length === depth && segments.every((s) => s !== "" && s !== "." && s !== ".." && s.length <= 255 && /^[A-Za-z0-9._+-]+$/.test(s));
+const plainSegment = (s: string) => s !== "" && s !== "." && s !== ".." && s.length <= 255 && /^[A-Za-z0-9._+-]+$/.test(s);
+
+/** `url` is a file directly under the tool's prefix, plain path segments only; ours in the
+ * release of the list (`sequence`) or an earlier one (the app's rule). */
+export function allowedUrl(tool: string, url: string, sequence: number): boolean {
+  if (tool === "yt-dlp") {
+    if (!url.startsWith(YTDLP_RELEASES)) return false;
+    const segments = url.slice(YTDLP_RELEASES.length).split("/");
+    return segments.length === 2 && segments.every(plainSegment);
+  }
+  if (!url.startsWith(RELEASES)) return false;
+  const [tag = "", ...rest] = url.slice(RELEASES.length).split("/");
+  const n = tagSequence(tag);
+  return n !== null && n <= sequence && rest.length === 1 && plainSegment(rest[0] ?? "");
 }
 
 function safeRelative(path: string): boolean {
@@ -163,7 +217,7 @@ export function problems(list: ToolsList): string[] {
     if (!validVersion(entry.version)) found.push(`${tool}: version ${entry.version} isn't one the app reads`);
     for (const [target, a] of Object.entries(entry.targets)) {
       const at = `${tool} ${target}`;
-      if (!allowedUrl(tool, a.url)) found.push(`${at}: ${a.url} isn't under the tool's prefix`);
+      if (!allowedUrl(tool, a.url, list.sequence)) found.push(`${at}: ${a.url} isn't under the tool's prefix`);
       if (!Number.isSafeInteger(a.size) || a.size < 1 || a.size > MAX_TOOL_BYTES) found.push(`${at}: size ${a.size} is outside 1 byte to 512 MiB`);
       if (!/^[0-9a-f]{64}$/.test(a.sha256)) found.push(`${at}: sha256 isn't 64 lowercase hex digits`);
       if (!safeRelative(a.exe) || (target.startsWith("windows-") && !a.exe.endsWith(".exe"))) found.push(`${at}: exe ${a.exe} isn't a program inside the zip`);

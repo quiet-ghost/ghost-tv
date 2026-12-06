@@ -486,13 +486,20 @@ mismatched list, a rollback, hostile zips, two ghost-tvs at once.
 Tools › Run workflow), in four jobs:
 
 1. **verify** runs nothing it downloads:
-   - **The published list** (`scripts/tools/previous.sh`): `tools.json` and its signature from
-     the `tools` release, verified with `GHOST_TV_TOOLS_PUBKEY` (or the spare). No release, or
-     none with a `tools.json` (GitHub's 404): no list yet. Any other fetch failure stops the run.
-     A list that doesn't verify stops a publishing run; a dry run warns and goes on as if there
-     were none (as it does without the public key). The verified list only gives the lowest
-     `sequence`, the version to keep when a release is too new (below), the smoke test's
-     baseline, and which old repacks to keep; nothing else in it is reused.
+   - **The published list** (`scripts/tools/previous.sh`): the pointer (read through the API,
+     not the raw host's cache) and, from the release it names, `tools.json` and its signature,
+     verified with `GHOST_TV_TOOLS_PUBKEY` (or the spare), and required to carry the pointer's
+     sequence. No pointer (GitHub's 404): no list yet. Any other fetch failure stops the run. A
+     pointer that isn't a sequence, a missing release or list, a list that doesn't verify or
+     carries another sequence stops a publishing run; a dry run warns and goes on as if there
+     were none (as it does without the public key). A list without a signature stops any run.
+     The verified list only gives the lowest `sequence`, the version to keep when a release is
+     too new (below), the smoke test's baseline, and the releases to keep; nothing else in it is
+     reused.
+   - **The tools releases** (`scripts/tools/releases.sh`): every `tools-*` tag there is (a new
+     sequence goes past all of them), and which of the previous list's repacks GitHub reports in
+     a published release with their SHA-256, fully uploaded: a new list points at those instead
+     of uploading the same 45 MB again.
    - **Fetch and verify** (`scripts/tools/upstream.ts`): the newest stable release of yt-dlp
      (`yt-dlp/yt-dlp`) and of Streamlink's builds (`streamlink/streamlink-appimage`,
      `streamlink/windows-builds`, which must be at the same version), or the tags `hold` names in
@@ -525,7 +532,8 @@ Tools › Run workflow), in four jobs:
      and the app's own checks (URL prefixes, sizes, archive file counts and unpacked size,
      `.exe` names, versions, the sequence bound) or the run stops. A list that offers nothing new
      isn't published. The job's outputs carry the SHA-256 of `tools.json` and of every file it
-     names, the repack names to keep, and how long the newest unlisted release has been out; the
+     names, the list's `sequence` and `tag`, the releases to `keep` and `delete`, and how long
+     the newest unlisted release has been out; the
      list is also signed with a throwaway key, and kept as the run's `tools` artifact. The
      scripts' own tests run here first (they need minisign, gpg and squashfs-tools).
 2. **smoke** is the only job that runs the downloaded programs, and it runs them only inside a
@@ -570,21 +578,79 @@ Tools › Run workflow), in four jobs:
    when a tool is broken.
 3. **artifact** checks the `tools` artifact against verify's outputs on every run
    (`scripts/tools/check-artifact.sh`; job outputs can't be changed by a later job, an artifact
-   could): the list's SHA-256, every repack's, that the list names exactly the files verify
-   checked, and that the artifact holds nothing else.
+   could): the list's SHA-256 and sequence, every repack's SHA-256, that the list names exactly
+   the files verify checked, that its repacks in the new release are exactly the artifact's and
+   any other is in a release it keeps, and that the artifact holds nothing else.
 4. **publish**, only on master with `GHOST_TV_TOOLS_PUBLISH` set to `true` and the smoke test
    passed (or skipped by hand), checks out only `scripts/tools` and runs the same check on the
    artifact. Then it signs with the tools list key from the `tools` environment (only on
-   `refs/heads/master`), checks the signature against `GHOST_TV_TOOLS_PUBKEY`, and
-   (`scripts/tools/publish.sh`) creates the `tools` prerelease once if needed (never "latest") and
-   uploads the repacks, then `tools.json.minisig` and `tools.json`. An asset of the same name is
-   kept only if GitHub reports its SHA-256 and a finished upload; otherwise it's deleted and
-   uploaded again, and every upload's digest is read back. Repacks that neither this list nor the
-   verified previous one name (the names come from verify's outputs) are deleted; nothing is
-   deleted when there was no verified previous list.
-Pull requests that change `scripts/tools/` or the workflow run it as a dry run.
+   `refs/heads/master`), checks the signature against `GHOST_TV_TOOLS_PUBKEY`, and, in this order:
+   1. **The release** (`scripts/tools/publish.sh`): creates `tools-<sequence>` as a **draft**
+      (prerelease, "latest" off, tag on the run's commit), or reuses the draft a failed attempt
+      left; uploads the repacks it introduces, `tools.json.minisig` and `tools.json` (an asset of
+      the same name is kept only if GitHub reports its SHA-256 and a finished upload, others are
+      deleted and uploaded again, assets of no file here are deleted); reads every digest back;
+      only then **publishes** it. It then checks it is published, a prerelease, every digest,
+      and that the latest release isn't a tools one, and logs whether it is immutable (the
+      repository setting itself needs admin access, so with the workflow's token it reads the
+      release's own `immutable` flag; where the setting is readable and on, a mutable release
+      fails the run). A release already published by an earlier attempt of the same run is only
+      checked, never changed.
+   2. **The pointer** (`scripts/tools/pointer.sh`): one commit setting `latest` on the
+      `tools-list` branch to the sequence, pushed without force to `refs/heads/tools-list` only
+      (the branch is created, with no history, the first time). A pointer already at or past it
+      is left alone; a refused push fails the run with what to do.
+   3. **Old releases** (`scripts/tools/prune.sh`), only with a verified previous list: the
+      published `tools-*` releases verify listed to delete, with their tags, and drafts of
+      `tools-*` releases not kept. Kept: the new list's release, the previous list's, and every
+      release either list points into.Pull requests that change `scripts/tools/` or the workflow run it as a dry run.
 
-**Turning it on** (nothing is published until then):
+**The releases and the pointer.** Each published list is a release `tools-<sequence>`: a
+prerelease, never latest, holding `tools.json`, its signature and the repacks it introduced, and
+nothing changes it once published, so the repository can turn on immutable releases. The only
+thing that moves is the pointer, `latest` on the `tools-list` branch, whose history is one commit
+per published list. The Releases page shows **one prerelease per changed list** (a new yt-dlp or
+Streamlink version, or a rollback; four runs a day publish only when something changed), and at
+most a few at a time: everything but the current and previous lists' releases and the ones they
+point into is deleted after each publish. A deleted release's tag can't be used again once
+immutable releases are on; sequences never repeat, so that's fine.
+
+**Other workflows ignore them:** `release.yml` runs only on tags `v*.*.*`; release-please parses
+only tags with a `x.y.z` version (`tools-1796472000` doesn't parse, and is skipped) and its
+release search stays within depth because old tools releases are deleted; `site.yml` and the
+site's `release.json` come from the app release's own `stable.json`; the app feed reads
+`releases/latest`, which a prerelease never is (publish checks it); no workflow runs on release
+events or on pushes to `tools-list`.
+
+**When a run fails**, nothing an install reads changes until the pointer moves, and that is last:
+
+| Where it stopped | What is left | What the next run does |
+| --- | --- | --- |
+| verify, smoke, artifact, or signing | nothing | publishes normally |
+| creating the draft or uploading | a draft `tools-N` | Re-run failed jobs: reuses the draft and fixes its files. A new run (a new sequence): publishes `tools-M`; the draft is deleted with old releases |
+| a digest didn't read back | the draft, never published | the same |
+| after publishing, before the pointer | `tools-N` published, nothing points at it | Re-run failed jobs: checks the release is exactly its files, then moves the pointer. A new run doesn't adopt it: it publishes `tools-M` past it, and deletes `tools-N` with old releases (it's neither list's) |
+| the pointer push (refused, or the branch moved) | `tools-N` published | the same; fix the cause the error names (a ruleset on `tools-list`, the token's permissions) |
+| deleting old releases | everything published; a few old releases | the next publish deletes them |
+
+**What an install sees meanwhile:** the pointer at the old sequence (it keeps its versions), or,
+for a few minutes after a publish, a pointer ahead of what GitHub serves (the app retries in 15
+minutes without showing an error the first time).
+
+**Rolling back a tool** is a new list with a higher sequence, never moving the pointer back
+(installs refuse an older sequence): set `hold` (below) and let the next run publish, or run the
+workflow by hand.
+
+**Protecting `tools-list`:** the repository's ruleset covers only the default branch, so it doesn't
+apply to `tools-list` and doesn't block the workflow. A ruleset on `tools-list` with **Restrict
+deletions** and **Block force pushes** is safe to add: the workflow only fast-forwards. Don't use
+**Restrict updates** or **Require a pull request**: they block the workflow's own push. The
+pointer needs no more than that: it isn't trusted. Someone who can push to it, without the tools
+key, can point it at an older sequence (refused as a replay), at one that doesn't exist (an error,
+retried with backoff) or leave it where it is (installs keep their versions); never move an
+install to an older version or to anything unsigned.
+
+**Turning it on** (nothing is published until then), in this order:
 
 1. Make the [tools list keys](#tools-list-keys) and set the repository **variables**
    `GHOST_TV_TOOLS_PUBKEY` and `GHOST_TV_TOOLS_PUBKEY_SPARE` (the `RW…` lines). Releases build
@@ -595,17 +661,21 @@ Pull requests that change `scripts/tools/` or the workflow run it as a dry run.
    `ghost-tv-tools.key` file) and **`TOOLS_MINISIGN_PASSWORD`** (its passphrase). Put them **only**
    in this environment, never as repository secrets: a repository secret of the same name can be
    read by a workflow on any branch. Never the release key: the release environment keeps its own.
-3. Protect `master` (Settings › Branches: require pull requests, no force-pushes): anyone who can
+3. Protect `master` (Settings › Rules: require pull requests, no force-pushes): anyone who can
    push there can change this workflow and so use the tools key.
-4. Repository variable **`GHOST_TV_TOOLS_PUBLISH`** = `true` (anything else, or unset, keeps
+4. Turn on **immutable releases**: Settings › General › Releases › "Enable release immutability".
+   It applies to releases published from then on (app and tools alike); both workflows publish a
+   complete draft, so neither changes a release afterwards.
+5. Repository variable **`GHOST_TV_TOOLS_PUBLISH`** = `true` (anything else, or unset, keeps
    every run a dry run).
-5. Run Actions › Tools › Run workflow on master once and check the `tools` release and the
-   run's summary. Keep the repository's "immutable releases" setting off: the list and its
-   signature are replaced in place on the `tools` release.
-
+6. Run Actions › Tools › Run workflow on master once. Check the run's summary (the release
+   `tools-<sequence>` published, immutable, the pointer moved), the Releases page (a prerelease,
+   not latest), and `https://raw.githubusercontent.com/quiet-ghost/ghost-tv/tools-list/latest`.
+7. Optionally, a ruleset for `tools-list` (Settings › Rules › New branch ruleset, target
+   `tools-list`): Restrict deletions, Block force pushes; nothing else (above).
 **What a leaked key allows:** the tools key signs only the tools list, and the app takes from a
 list only yt-dlp from `github.com/yt-dlp/yt-dlp`'s releases and Streamlink from this repository's
-`tools` release. A leaked tools key lets someone move installs to any yt-dlp release that exists
+`tools-<sequence>` releases. A leaked tools key lets someone move installs to any yt-dlp release that exists
 (an old, vulnerable one), and, with write access to this repository's releases as well, to a
 Streamlink build of their own. It can't update the app (the feed has its own keys), and installs
 always start from the versions they ship. A leaked update key can't sign a tools list.
