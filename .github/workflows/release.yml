@@ -40,6 +40,8 @@ jobs:
       kind: ${{ steps.plan.outputs.kind }}
       version: ${{ steps.plan.outputs.version }}
       tag: ${{ steps.plan.outputs.tag }}
+      # Empty for a build with the update keys; else the kind, so it compiles with its updater off.
+      channel: ${{ steps.settings.outputs.channel }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -69,12 +71,40 @@ jobs:
           fi
           { echo "kind=$kind"; echo "version=$version"; echo "tag=$tag"; } >> "$GITHUB_OUTPUT"
           echo "### $kind: ghost-tv $version ($tag)" >> "$GITHUB_STEP_SUMMARY"
+      # One rule for every build job: a release needs every variable below built in; another run
+      # warns and builds with a channel (its updater off) when the update keys are missing.
+      - id: settings
+        name: Settings built into the app
+        env:
+          KIND: ${{ steps.plan.outputs.kind }}
+          GHOST_TV_SENTRY_DSN_APP: ${{ vars.GHOST_TV_SENTRY_DSN_APP }}
+          GHOST_TV_SENTRY_DSN_WORKER: ${{ vars.GHOST_TV_SENTRY_DSN_WORKER }}
+          GHOST_TV_UPDATE_PUBKEY: ${{ vars.GHOST_TV_UPDATE_PUBKEY }}
+          GHOST_TV_UPDATE_PUBKEY_SPARE: ${{ vars.GHOST_TV_UPDATE_PUBKEY_SPARE }}
+        run: |
+          # The variables a release must have; add a name here and to the env above.
+          required="GHOST_TV_SENTRY_DSN_APP GHOST_TV_SENTRY_DSN_WORKER GHOST_TV_UPDATE_PUBKEY GHOST_TV_UPDATE_PUBKEY_SPARE"
+          missing=
+          for name in $required; do [ -n "${!name}" ] || missing="$missing $name"; done
+          if [ -n "$missing" ]; then
+            if [ "$KIND" = release ]; then
+              echo "::error::Repository variables missing:$missing. A release built without them can't report crashes or check its updates. Add them (docs/releasing.md, \"What the owner sets up\") and run the release workflow again on the tag."
+              exit 1
+            fi
+            echo "::warning::Repository variables missing:$missing (fine for a $KIND run: this build has none built in)."
+          fi
+          channel=
+          if [ -z "$GHOST_TV_UPDATE_PUBKEY" ] || [ -z "$GHOST_TV_UPDATE_PUBKEY_SPARE" ]; then channel=$KIND; fi
+          echo "channel=$channel" >> "$GITHUB_OUTPUT"
 
   appimage:
     name: Linux AppImage (build)
     needs: plan
     runs-on: ubuntu-24.04
     timeout-minutes: 90
+    outputs:
+      # The SHA-256 of every file in the `appimage` artifact, checked by each job that uses it.
+      sums: ${{ steps.sums.outputs.sums }}
     steps:
       - uses: actions/checkout@v4
 
@@ -119,39 +149,16 @@ jobs:
       - name: Desktop entry and AppStream validators
         run: sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends desktop-file-utils appstream
 
-      - name: Settings built into the app
-        env:
-          KIND: ${{ needs.plan.outputs.kind }}
-          DSN_APP: ${{ vars.GHOST_TV_SENTRY_DSN_APP }}
-          DSN_WORKER: ${{ vars.GHOST_TV_SENTRY_DSN_WORKER }}
-          PUBKEY: ${{ vars.GHOST_TV_UPDATE_PUBKEY }}
-          PUBKEY_SPARE: ${{ vars.GHOST_TV_UPDATE_PUBKEY_SPARE }}
-        run: |
-          missing=
-          [ -n "$DSN_APP" ] || missing="$missing GHOST_TV_SENTRY_DSN_APP"
-          [ -n "$DSN_WORKER" ] || missing="$missing GHOST_TV_SENTRY_DSN_WORKER"
-          [ -n "$PUBKEY" ] || missing="$missing GHOST_TV_UPDATE_PUBKEY"
-          [ -n "$PUBKEY_SPARE" ] || missing="$missing GHOST_TV_UPDATE_PUBKEY_SPARE"
-          if [ -n "$missing" ]; then
-            if [ "$KIND" = release ]; then
-              echo "::error::Repository variables missing:$missing. A release built without them can't report crashes or check its updates. Add them (docs/releasing.md, \"What the owner sets up\") and run the release workflow again on the tag."
-              exit 1
-            fi
-            echo "::warning::Repository variables missing:$missing (fine for a $KIND run: this build has none built in)."
-          fi
       - name: Build the AppImage (scripts/appimage/build.sh)
         env:
-          KIND: ${{ needs.plan.outputs.kind }}
+          CHANNEL: ${{ needs.plan.outputs.channel }}
           GHOST_TV_SENTRY_DSN_APP: ${{ vars.GHOST_TV_SENTRY_DSN_APP }}
           GHOST_TV_SENTRY_DSN_WORKER: ${{ vars.GHOST_TV_SENTRY_DSN_WORKER }}
           GHOST_TV_UPDATE_PUBKEY: ${{ vars.GHOST_TV_UPDATE_PUBKEY }}
           GHOST_TV_UPDATE_PUBKEY_SPARE: ${{ vars.GHOST_TV_UPDATE_PUBKEY_SPARE }}
         run: |
-          # Any channel turns the updater off, so a release sets none; a build without the update
-          # keys needs one to compile.
-          if [ -z "$GHOST_TV_UPDATE_PUBKEY" ] || [ -z "$GHOST_TV_UPDATE_PUBKEY_SPARE" ]; then
-            export GHOST_TV_CHANNEL=$KIND
-          fi
+          # Any channel turns the updater off, so a release sets none (plan's settings step).
+          if [ -n "$CHANNEL" ]; then export GHOST_TV_CHANNEL=$CHANNEL; fi
           scripts/appimage/build.sh --runtime "$(ls .runtime/out/libmpv-*-linux-x64.tar.xz)" --out dist
           cp .runtime/out/libmpv-*-linux-x64-sources.tar dist/
       # The player as the app starts it (its own mpv options), with the libmpv and FFmpeg the AppImage
@@ -178,6 +185,9 @@ jobs:
             echo "::warning::try $try of 3 failed"
           done
           exit 1
+      - id: sums
+        run: |
+          { echo "sums<<SUMS_EOF"; scripts/release/sums.sh write dist/*.AppImage dist/THIRD_PARTY_NOTICES.md dist/*-sources.tar dist/yt-dlp-*.tar.gz; echo SUMS_EOF; } >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@v4
         with:
           name: appimage
@@ -221,11 +231,17 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          sparse-checkout: scripts/appimage
+          sparse-checkout: |
+            scripts/appimage
+            scripts/release
       - uses: actions/download-artifact@v4
         with:
           name: appimage
           path: dist
+      - name: The artifact is what the build made (its digests)
+        env:
+          EXPECTED: ${{ needs.appimage.outputs.sums }}
+        run: scripts/release/sums.sh check dist
       # A desktop's libraries (smoke.sh's list). The container has no libva, to test the fallback.
       - id: libs
         run: |
@@ -250,13 +266,10 @@ jobs:
         env:
           VERSION: ${{ needs.plan.outputs.version }}
           KIND: ${{ needs.plan.outputs.kind }}
-          PUBKEY: ${{ vars.GHOST_TV_UPDATE_PUBKEY }}
-          PUBKEY_SPARE: ${{ vars.GHOST_TV_UPDATE_PUBKEY_SPARE }}
+          CHANNEL: ${{ needs.plan.outputs.channel }}
         run: |
           [ "$KIND" = test ] && VERSION=
-          channel=
-          if [ -z "$PUBKEY" ] || [ -z "$PUBKEY_SPARE" ]; then channel=$KIND; fi
-          scripts/appimage/release-mode.sh dist/ghost-tv-*-x86_64.AppImage "$VERSION" "$channel"
+          scripts/appimage/release-mode.sh dist/ghost-tv-*-x86_64.AppImage "$VERSION" "$CHANNEL"
       - name: In a clean container (only the desktop libraries, no libva)
         env:
           LIBS: ${{ steps.libs.outputs.desktop }}
@@ -277,6 +290,9 @@ jobs:
     needs: plan
     runs-on: ubuntu-24.04
     timeout-minutes: 90
+    outputs:
+      # The SHA-256 of the source offer, checked before it's attached to the release.
+      sources: ${{ steps.sums.outputs.sources }}
     steps:
       - uses: actions/checkout@v4
       - id: package
@@ -302,6 +318,9 @@ jobs:
           scripts/runtime/build-windows.sh .runtime/sources .runtime/out
       - name: Runtime package
         run: (cd .runtime/out && sha256sum -c SHA256SUMS && ls -la)
+      - id: sums
+        run: |
+          { echo "sources<<SUMS_EOF"; scripts/release/sums.sh write .runtime/out/*-sources.tar; echo SUMS_EOF; } >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@v4
         with:
           name: runtime-windows-x64
@@ -326,6 +345,11 @@ jobs:
     defaults:
       run:
         shell: bash
+    outputs:
+      # The SHA-256 of every file in the `windows` and `windows-ci` artifacts, checked by each job
+      # that uses them.
+      sums: ${{ steps.sums.outputs.sums }}
+      ci: ${{ steps.sums.outputs.ci }}
     steps:
       # LF checkouts, as on Linux: the notices compare and embed files byte for byte.
       - run: git config --global core.autocrlf false
@@ -348,7 +372,7 @@ jobs:
           tool: cargo-about@0.9.3
       - name: Build the setup (scripts/windows/build.ts)
         env:
-          KIND: ${{ needs.plan.outputs.kind }}
+          CHANNEL: ${{ needs.plan.outputs.channel }}
           GHOST_TV_SENTRY_DSN_APP: ${{ vars.GHOST_TV_SENTRY_DSN_APP }}
           GHOST_TV_SENTRY_DSN_WORKER: ${{ vars.GHOST_TV_SENTRY_DSN_WORKER }}
           GHOST_TV_UPDATE_PUBKEY: ${{ vars.GHOST_TV_UPDATE_PUBKEY }}
@@ -357,19 +381,14 @@ jobs:
           GHOST_TV_TOOLS_PUBKEY: ${{ vars.GHOST_TV_TOOLS_PUBKEY }}
           GHOST_TV_TOOLS_PUBKEY_SPARE: ${{ vars.GHOST_TV_TOOLS_PUBKEY_SPARE }}
         run: |
-          # As the AppImage job: a release sets no channel; a build without the update keys needs one
-          # (and the AppImage job stops a release run that lacks them).
-          if [ -z "$GHOST_TV_UPDATE_PUBKEY" ] || [ -z "$GHOST_TV_UPDATE_PUBKEY_SPARE" ]; then
-            export GHOST_TV_CHANNEL=$KIND
-          fi
+          # Any channel turns the updater off, so a release sets none (plan's settings step).
+          if [ -n "$CHANNEL" ]; then export GHOST_TV_CHANNEL=$CHANNEL; fi
           node scripts/windows/build.ts --runtime "$(ls runtime/libmpv-*-windows-x64.zip)" --out dist
       # The player as the app starts it (ghost-player's options), with the libmpv and FFmpeg DLLs the
-      # install carries beside it, on Mesa's software OpenGL: the runner has no GPU, and Windows' own
-      # OpenGL 1.1 can't run the player's render path.
+      # install carries beside it, on Mesa's software OpenGL (pinned in scripts/windows/pins.txt): the
+      # runner has no GPU, and Windows' own OpenGL 1.1 can't run the player's render path.
       - name: The player starts with the packaged libmpv (headless, Mesa llvmpipe)
         env:
-          MESA_URL: https://github.com/pal1000/mesa-dist-win/releases/download/26.3.1/mesa3d-26.3.1-release-msvc.7z
-          MESA_SHA256: 64e84cf13d67dd354640bf443ed0445e6a83afd06a5729f0750b3744d633b3f1
           MPV_SURFACE_READBACK: "1"
           GALLIUM_DRIVER: llvmpipe
         run: |
@@ -379,9 +398,8 @@ jobs:
           dir="$RUNNER_TEMP/player" && rm -rf "$dir" && mkdir -p "$dir"
           cp target/windows/cargo/release/examples/headless_player.exe "$dir/"
           cp target/windows/stage/*.dll "$dir/"
-          curl -sSfL -o "$RUNNER_TEMP/mesa.7z" "$MESA_URL"
-          echo "$MESA_SHA256  $RUNNER_TEMP/mesa.7z" | sha256sum -c -
-          7z e -y -o"$dir" "$RUNNER_TEMP/mesa.7z" x64/opengl32.dll x64/libgallium_wgl.dll >/dev/null
+          node scripts/windows/pins.ts "$RUNNER_TEMP/pins" mesa
+          7z e -y -o"$dir" "$(ls "$RUNNER_TEMP"/pins/mesa-*.7z)" x64/opengl32.dll x64/libgallium_wgl.dll >/dev/null
           ffmpeg=$(find target/windows/runtime -path '*/bin/ffmpeg.exe' | head -n 1)
           [ -n "$ffmpeg" ] || { echo "::error::no bin/ffmpeg.exe in the runtime package (target/windows/runtime)"; exit 1; }
           "$ffmpeg" -hide_banner -loglevel error -filter_complex "testsrc2=size=640x360:rate=30:duration=2[v];sine=frequency=440:duration=2[a]" \
@@ -401,15 +419,22 @@ jobs:
             echo "::warning::try $try of 3 failed"
           done
           exit 1
+      - id: sums
+        run: |
+          {
+            echo "sums<<SUMS_EOF"; scripts/release/sums.sh write dist/*-setup.exe dist/*-windows-x86_64.zip dist/THIRD_PARTY_NOTICES-windows.md; echo SUMS_EOF
+            echo "ci<<SUMS_EOF"; scripts/release/sums.sh write dist/ci/*; echo SUMS_EOF
+          } >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@v4
         with:
           name: windows
           path: |
             dist/*-setup.exe
             dist/*-windows-x86_64.zip
+            dist/THIRD_PARTY_NOTICES-windows.md
           retention-days: 7
           compression-level: 0
-      # The PDB goes to Sentry (a later step); the smoke test needs the packing tool.
+      # Kept for Sentry; no job uploads it there yet. The smoke test needs the packing tool.
       - uses: actions/upload-artifact@v4
         with:
           name: debug-windows
@@ -437,7 +462,7 @@ jobs:
     name: Windows setup on windows-latest
     needs: [plan, windows]
     runs-on: windows-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
     defaults:
       run:
         shell: bash
@@ -452,6 +477,14 @@ jobs:
         with:
           name: windows-ci
           path: ci
+      # Before anything else runs on this runner: the files are the ones the build made.
+      - name: The artifacts are what the build made (their digests)
+        env:
+          EXPECTED: ${{ needs.windows.outputs.sums }}
+          EXPECTED_CI: ${{ needs.windows.outputs.ci }}
+        run: |
+          scripts/release/sums.sh check dist
+          EXPECTED=$EXPECTED_CI scripts/release/sums.sh check ci
       # The worker's smoke test (sidecars/youtube-worker/exe-smoke.ts) needs its packages and Bun.
       - uses: actions/setup-node@v4
         with:
@@ -461,21 +494,20 @@ jobs:
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: 1.4.5
-      # Installs into the runner's own profile (a throwaway machine), then uninstalls.
-      - name: Install, check, upgrade, uninstall (scripts/windows/smoke.ts)
+      # Installs into the runner's own profile (a throwaway machine), then uninstalls, with a
+      # standard user's rights: the runner's account is an administrator, which would hide a write
+      # outside the profile.
+      - name: Install, check, upgrade, uninstall, as a standard user (scripts/windows/smoke.ts)
         env:
           VERSION: ${{ needs.plan.outputs.version }}
           KIND: ${{ needs.plan.outputs.kind }}
-          PUBKEY: ${{ vars.GHOST_TV_UPDATE_PUBKEY }}
-          PUBKEY_SPARE: ${{ vars.GHOST_TV_UPDATE_PUBKEY_SPARE }}
+          CHANNEL: ${{ needs.plan.outputs.channel }}
         run: |
           # A test tag's version isn't the app's: check only that it starts.
           [ "$KIND" = test ] && VERSION=
-          channel=
-          if [ -z "$PUBKEY" ] || [ -z "$PUBKEY_SPARE" ]; then channel=$KIND; fi
-          node scripts/windows/smoke.ts --setup "$(ls dist/*-setup.exe)" --zip "$(ls dist/*-windows-x86_64.zip)" \
-            --pack ci/ghost-tv-pack.exe --version "$VERSION" --channel "$channel"
-
+          node scripts/windows/as-standard-user.ts -- "$(cygpath -w "$(command -v node)")" scripts/windows/smoke.ts \
+            --setup "$(cygpath -w "$(ls dist/*-setup.exe)")" --zip "$(cygpath -w "$(ls dist/*-windows-x86_64.zip)")" \
+            --pack "$(cygpath -w ci/ghost-tv-pack.exe)" --version "$VERSION" --channel "$CHANNEL" --standard-user
   publish:
     name: Feed, checksums, GitHub Release
     needs: [plan, appimage, smoke, windows, smoke-windows, runtime-windows]
@@ -495,18 +527,31 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 24
+      # Each artifact in a folder of its own, checked against its build job's digests before it's
+      # signed or uploaded; then the files go together.
       - uses: actions/download-artifact@v4
         with:
           name: appimage
-          path: dist
+          path: in/appimage
       - uses: actions/download-artifact@v4
         with:
           name: windows
-          path: dist
+          path: in/windows
       - uses: actions/download-artifact@v4
         with:
           name: runtime-windows-x64-sources
-          path: dist
+          path: in/runtime-windows
+      - name: The artifacts are what the builds made (their digests)
+        env:
+          APPIMAGE: ${{ needs.appimage.outputs.sums }}
+          WINDOWS: ${{ needs.windows.outputs.sums }}
+          RUNTIME_WINDOWS: ${{ needs.runtime-windows.outputs.sources }}
+        run: |
+          EXPECTED=$APPIMAGE scripts/release/sums.sh check in/appimage
+          EXPECTED=$WINDOWS scripts/release/sums.sh check in/windows
+          EXPECTED=$RUNTIME_WINDOWS scripts/release/sums.sh check in/runtime-windows
+          mkdir dist && cp in/appimage/* in/windows/* in/runtime-windows/* dist/
+          printf '%s\n%s\n%s\n' "$APPIMAGE" "$WINDOWS" "$RUNTIME_WINDOWS" | sed '/^$/d' > "$RUNNER_TEMP/built.sums"
       - name: minisign
         run: sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends minisign && minisign -v
 
@@ -515,6 +560,17 @@ jobs:
           node scripts/release/feed.ts --repo "$GITHUB_REPOSITORY" --tag "$TAG" --version "$VERSION" \
             --target linux-x86_64="$(ls dist/ghost-tv-*-x86_64.AppImage)" \
             --target windows-x86_64="$(ls dist/ghost-tv-*-windows-x86_64.zip)" --out dist/stable.json
+          # The feed must name exactly the files the builds made.
+          for target in linux-x86_64 windows-x86_64; do
+            name=$(jq -r --arg t "$target" '.targets[$t].url | split("/") | last' dist/stable.json)
+            feed=$(jq -r --arg t "$target" '.targets[$t].sha256' dist/stable.json)
+            built=$(awk -v n="$name" '$2 == n { print $1 }' "$RUNNER_TEMP/built.sums")
+            if [ -z "$built" ] || [ "$feed" != "$built" ]; then
+              echo "::error::the feed's $target ($name, $feed) isn't the file its build made (${built:-none}). Nothing was signed."
+              exit 1
+            fi
+            echo "feed $target: $name $feed, as built"
+          done
       - name: Sign the feed (release key)
         if: env.KIND == 'release'
         env:
@@ -541,8 +597,8 @@ jobs:
       - name: SHA256SUMS
         run: |
           cd dist
-          sha256sum -- *.AppImage *-windows-x86_64-setup.exe *-windows-x86_64.zip THIRD_PARTY_NOTICES.md *-sources.tar yt-dlp-*.tar.gz \
-            stable.json stable.json.minisig > SHA256SUMS
+          sha256sum -- *.AppImage *-windows-x86_64-setup.exe *-windows-x86_64.zip THIRD_PARTY_NOTICES.md THIRD_PARTY_NOTICES-windows.md \
+            *-sources.tar yt-dlp-*.tar.gz stable.json stable.json.minisig > SHA256SUMS
           { echo '```'; cat SHA256SUMS; echo '```'; echo '```json'; cat stable.json; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
         with:
@@ -577,7 +633,8 @@ jobs:
           fi
           gh release edit "$TAG" --notes-file "$RUNNER_TEMP/notes.md"
           gh release upload "$TAG" --clobber dist/*.AppImage dist/*-windows-x86_64-setup.exe dist/*-windows-x86_64.zip \
-            dist/THIRD_PARTY_NOTICES.md dist/*-sources.tar dist/yt-dlp-*.tar.gz dist/stable.json dist/stable.json.minisig dist/SHA256SUMS
+            dist/THIRD_PARTY_NOTICES.md dist/THIRD_PARTY_NOTICES-windows.md dist/*-sources.tar dist/yt-dlp-*.tar.gz dist/stable.json \
+            dist/stable.json.minisig dist/SHA256SUMS
       - name: Publish
         if: env.KIND == 'release'
         run: gh release edit "$TAG" --draft=false --latest
@@ -659,7 +716,7 @@ jobs:
 
   site:
     name: Site downloads (release.json)
-    needs: [plan, publish]
+    needs: [plan, publish, windows]
     if: needs.plan.outputs.kind == 'release'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -683,13 +740,17 @@ jobs:
           name: release-files
           path: dist
       # People download the setup on Windows, not the update zip: it's taken from the published release.
-      - name: The Windows setup, if the release has one
-        run: gh release download "v$VERSION" --repo "$GITHUB_REPOSITORY" --pattern 'ghost-tv-*-windows-x86_64-setup.exe' --dir dist || true
+      - name: The Windows setup, from the published release, as the build made it
+        env:
+          WINDOWS: ${{ needs.windows.outputs.sums }}
+        run: |
+          gh release download "v$VERSION" --repo "$GITHUB_REPOSITORY" --pattern 'ghost-tv-*-windows-x86_64-setup.exe' --dir "$RUNNER_TEMP/setup"
+          EXPECTED=$(printf '%s\n' "$WINDOWS" | grep -- '-setup\.exe$') scripts/release/sums.sh check "$RUNNER_TEMP/setup"
+          cp "$RUNNER_TEMP"/setup/*.exe dist/
       # A push with the workflow's token doesn't trigger site.yml.
       - name: Commit release.json to master
         run: |
-          setup=$(ls dist/ghost-tv-*-windows-x86_64-setup.exe 2>/dev/null || true)
-          node scripts/release/site.ts dist/stable.json apps/site/public/release.json ${setup:+--download "windows-x86_64=$setup"}
+          node scripts/release/site.ts dist/stable.json apps/site/public/release.json --download "windows-x86_64=$(ls dist/ghost-tv-*-windows-x86_64-setup.exe)"
           if git diff --quiet apps/site/public/release.json; then
             echo "release.json already names v$VERSION."
           else
