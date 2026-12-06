@@ -7,7 +7,7 @@ use crate::{Pipe, Stream};
 use mpv_surface::{Options, Player};
 use rune::{NativeSurface, Waker};
 use std::process::{Command, Stdio};
-use std::sync::mpsc;
+use std::sync::{OnceLock, mpsc};
 
 /// What to play once the player has started.
 enum Queued {
@@ -50,6 +50,25 @@ fn lacks_request_size(ffmpeg_version: &str) -> bool {
         (Some(Ok(major)), _) => major < 8,
         _ => false,
     }
+}
+
+/// The version of `mpv --version`'s first line (`mpv v0.42.0 …`, `mpv 0.38.0-…`) as
+/// (major, minor); `None` when it can't be read.
+fn parse_mpv_version(output: &str) -> Option<(u32, u32)> {
+    let word = output.lines().next()?.split_whitespace().nth(1)?;
+    let mut parts = word.trim_start_matches('v').split('.');
+    let number = |s: &str| s.split(|c: char| !c.is_ascii_digit()).next()?.parse::<u32>().ok();
+    Some((number(parts.next()?)?, number(parts.next()?)?))
+}
+
+/// Whether the `mpv` on PATH has `--curl-max-request-size` (0.42+). Asked once; an mpv that
+/// doesn't know an option refuses to start, so anything unreadable counts as no.
+fn external_mpv_has_curl_options() -> bool {
+    static ANSWER: OnceLock<bool> = OnceLock::new();
+    *ANSWER.get_or_init(|| {
+        let output = Command::new("mpv").arg("--version").stdin(Stdio::null()).stderr(Stdio::null()).output();
+        output.ok().and_then(|o| parse_mpv_version(&String::from_utf8_lossy(&o.stdout))).is_some_and(|v| v >= (0, 42))
+    })
 }
 
 enum Engine {
@@ -245,9 +264,11 @@ impl Playback {
         for header in &stream.headers {
             cmd.arg(format!("--http-header-fields-append={header}"));
         }
-        let lavf = stream.lavf_options();
-        if !lavf.is_empty() {
-            cmd.arg(format!("--stream-lavf-o={lavf}"));
+        if let Some(size) = stream.request_size {
+            cmd.arg(format!("--stream-lavf-o={}", stream.lavf_options()));
+            if external_mpv_has_curl_options() {
+                cmd.arg(format!("--curl-max-request-size={size}"));
+            }
         }
         if let Some(ua) = &stream.user_agent {
             cmd.arg(format!("--user-agent={ua}"));
@@ -291,6 +312,19 @@ mod tests {
         for new in ["n8.1", "8.1.1", "9.0.3", "n9.1", "10", "N-121234-gabcdef", "git-2026-11-01", ""] {
             assert!(!lacks_request_size(new), "{new}");
         }
+    }
+
+    #[test]
+    fn mpv_versions_are_read_from_the_first_line_of_mpv_version() {
+        assert_eq!(parse_mpv_version("mpv v0.42.0 Copyright © 2000-2026 mpv/MPlayer/mplayer2 projects\n built on …"), Some((0, 42)));
+        assert_eq!(parse_mpv_version("mpv 0.38.0-dirty Copyright"), Some((0, 38)));
+        assert_eq!(parse_mpv_version("mpv v0.40.0-512-gabcdef0 Copyright"), Some((0, 40)));
+        assert_eq!(parse_mpv_version("mpv 0.43-dev"), Some((0, 43)));
+        for unreadable in ["", "mpv", "mpv git-2026-11-01", "mpv vX.Y", "bash: mpv: command not found"] {
+            assert_eq!(parse_mpv_version(unreadable), None, "{unreadable}");
+        }
+        assert!(parse_mpv_version("mpv v0.42.0").is_some_and(|v| v >= (0, 42)));
+        assert!(!parse_mpv_version("mpv v0.41.0").is_some_and(|v| v >= (0, 42)));
     }
 
     /// The bundled libmpv has no Lua: an option that exists only with a script backend (ytdl,
