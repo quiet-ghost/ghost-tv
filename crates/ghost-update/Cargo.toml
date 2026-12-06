@@ -6,6 +6,7 @@ license.workspace = true
 description = "ghost-tv's updater: the signed release feed, its checks, downloads and in-place installs (the AppImage, the Windows install folder)."
 
 [dependencies]
+ghost-sys = { path = "../ghost-sys" }
 minisign-verify = "0.3"
 # Already in the build under rustls.
 ring = "0.17"

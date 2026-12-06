@@ -12,6 +12,7 @@ pub mod core;
 mod host;
 pub mod palette;
 pub mod settings;
+pub mod tools;
 #[cfg(feature = "streamer-tools")]
 pub mod tray;
 pub mod update;
@@ -123,11 +124,11 @@ mod tests {
         let k = &s.kernel;
         let mut modules = vec!["shell", "youtube", "twitch", "watch"];
         let mut modes = vec!["youtube", "twitch"];
-        let mut ingest = vec!["shell.update", "youtube.catalog", "youtube.sign-in", "watch.images", "watch.playback", "watch.streams", "twitch.poll", "twitch.sign-in", "shell.connect", "shell.vault"];
+        let mut ingest = vec!["shell.update", "shell.tools", "youtube.catalog", "youtube.sign-in", "watch.images", "watch.playback", "watch.streams", "twitch.poll", "twitch.sign-in", "shell.connect", "shell.vault"];
         if cfg!(feature = "streamer-tools") {
             modules.push("stream-legacy");
             modes.push("stream");
-            ingest.insert(1, "stream-legacy.service");
+            ingest.insert(2, "stream-legacy.service");
         }
         assert_eq!(k.modules(), modules);
         assert_eq!(k.modes().iter().map(|m| m.id).collect::<Vec<_>>(), modes);
