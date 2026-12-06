@@ -76,6 +76,20 @@ pub struct Options {
     pub options: Vec<(String, String)>,
 }
 
+/// Options of mpv's built-in Lua scripts, with the value that turns each off. A libmpv built without
+/// Lua (the bundled LGPL one, docs/runtime-builds.md) doesn't know them: it has no OSC to hide and
+/// no ytdl hook (ghost-tv resolves streams itself and loads their URLs). The player turns the OSC
+/// off; ghost-player turns the ytdl hook off.
+pub const LUA_OFF: &[(&str, &str)] = &[("osc", "no"), ("ytdl", "no")];
+
+/// Whether setting `name` to `value` may fail with `rc` and the player still start: only when mpv
+/// says it doesn't know the option (`MPV_ERROR_OPTION_NOT_FOUND`) and the option belongs to a Lua
+/// script and is being turned off, which a libmpv without Lua already is. Asking such a libmpv to
+/// turn one on, an option misspelt, or any other error still fails the start.
+pub fn skipped_without_lua(name: &str, value: &str, rc: c_int) -> bool {
+    rc == MPV_ERROR_OPTION_NOT_FOUND && LUA_OFF.iter().any(|(k, off)| *k == name && *off == value)
+}
+
 /// What the player is doing, for the UI.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Phase {
@@ -235,24 +249,24 @@ impl Player {
             ("input-vo-keyboard", "no"),
             ("keep-open", "yes"),
             ("hwdec", "auto-safe"),
+            // Lua's on-screen controller, where there is one (LUA_OFF).
+            ("osc", "no"),
         ];
-        // Options of mpv's built-in Lua scripts, set where they exist. The bundled LGPL libmpv is
-        // built without Lua (docs/runtime-builds.md), so it has no OSC to hide and no ytdl hook;
-        // ghost-tv resolves streams itself and loads their URLs.
-        let lua_only: &[(&str, &str)] = &[("osc", "no"), ("ytdl", "yes")];
         let set = |k: &str, v: &str| -> c_int {
             // SAFETY: a live handle and NUL-terminated strings.
             unsafe { mpv_set_option_string(mpv, cstr(k).as_ptr(), cstr(v).as_ptr()) }
         };
-        let check = |k: &str, v: &str, rc: c_int| -> Result<(), String> {
-            if rc < 0 { Err(format!("mpv option {k}={v}: {}", error_string(rc))) } else { Ok(()) }
+        let apply = |k: &str, v: &str| -> Result<(), String> {
+            match set(k, v) {
+                rc if rc >= 0 || skipped_without_lua(k, v, rc) => Ok(()),
+                rc => Err(format!("mpv option {k}={v}: {}", error_string(rc))),
+            }
         };
-        let configured = defaults.iter().try_for_each(|(k, v)| check(k, v, set(k, v)))
-            .and_then(|()| lua_only.iter().try_for_each(|(k, v)| match set(k, v) {
-                MPV_ERROR_OPTION_NOT_FOUND => Ok(()),
-                rc => check(k, v, rc),
-            }))
-            .and_then(|()| options.options.iter().try_for_each(|(k, v)| check(k, v, set(k, v))));
+        let configured = defaults
+            .iter()
+            .map(|(k, v)| (*k, *v))
+            .chain(options.options.iter().map(|(k, v)| (k.as_str(), v.as_str())))
+            .try_for_each(|(k, v)| apply(k, v));
         if let Err(e) = configured {
             // SAFETY: the handle created above, not yet shared.
             unsafe { mpv_terminate_destroy(mpv) };
@@ -932,6 +946,23 @@ fn ms(d: Duration) -> f32 {
 
 #[cfg(test)]
 mod tests {
+    use super::{LUA_OFF, MPV_ERROR_OPTION_NOT_FOUND, skipped_without_lua};
+
+    #[test]
+    fn only_a_lua_option_turned_off_may_be_missing() {
+        // A libmpv without Lua: the bundled LGPL build.
+        let missing = MPV_ERROR_OPTION_NOT_FOUND;
+        assert!(skipped_without_lua("ytdl", "no", missing), "ghost-player's ytdl=no");
+        assert!(skipped_without_lua("osc", "no", missing));
+        assert!(!skipped_without_lua("ytdl", "yes", missing), "asking for the ytdl hook it doesn't have is an error");
+        assert!(!skipped_without_lua("ydtl", "no", missing), "a misspelt option is an error");
+        assert!(!skipped_without_lua("hwdec", "auto-safe", missing), "not a Lua script's option");
+        // Any other error, for any option, still fails: here a bad value (MPV_ERROR_OPTION_FORMAT).
+        let invalid = -7;
+        assert!(!skipped_without_lua("ytdl", "no", invalid));
+        assert!(LUA_OFF.iter().all(|(_, off)| *off == "no"));
+    }
+
     use super::{Glance, paced_frame_shows};
 
     #[test]

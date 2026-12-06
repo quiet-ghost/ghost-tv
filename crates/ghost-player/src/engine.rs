@@ -36,7 +36,9 @@ pub struct Playback {
     muted: bool,
 }
 
-fn options() -> Options {
+/// The mpv options ghost-tv plays with, after mpv-surface's defaults. Public so the packaged
+/// builds' checks start the player exactly as the app does (`examples/headless_player.rs`).
+pub fn mpv_options() -> Options {
     let mut options = vec![
         ("ytdl".to_owned(), "no".to_owned()),
         ("demuxer-max-bytes".to_owned(), "96MiB".to_owned()),
@@ -54,7 +56,7 @@ impl Playback {
     pub fn start(waker: Waker, volume: f64, muted: bool) -> Self {
         let surface = NativeSurface::new();
         surface.set_waker(waker.clone());
-        let options = options();
+        let options = mpv_options();
         let (tx, rx) = mpsc::channel();
         let (thread_surface, thread_options) = (surface.clone(), options.clone());
         std::thread::spawn(move || {
@@ -218,5 +220,23 @@ impl Playback {
         if let Err(e) = spawned {
             eprintln!("ghost-tv: couldn't open mpv ({e}). Install mpv to play videos.");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use mpv_surface::{LUA_OFF, skipped_without_lua};
+
+    /// The bundled libmpv has no Lua: an option of a Lua script that the app sets must be one the
+    /// player may skip there, or no video would ever play in a packaged build.
+    #[test]
+    fn lua_script_options_are_only_turned_off() {
+        const OPTION_NOT_FOUND: i32 = -5;
+        for (k, v) in &super::mpv_options().options {
+            if LUA_OFF.iter().any(|(name, _)| name == k) {
+                assert!(skipped_without_lua(k, v, OPTION_NOT_FOUND), "{k}={v} would stop the player on a libmpv without Lua");
+            }
+        }
+        assert!(super::mpv_options().options.iter().any(|(k, v)| k == "ytdl" && v == "no"), "ghost-tv resolves streams itself");
     }
 }

@@ -82,7 +82,9 @@ mpv (`lib.sh`, `mpv`), both platforms:
   surfaceless EGL on Linux (`crates/mpv-surface`) and WGL on Windows (DEV-829).
 
 **No Lua, so no OSC and no ytdl hook.** These are Lua scripts, and their options (`osc`,
-`ytdl`) don't exist in this libmpv. mpv-surface sets them only where they exist. ghost-tv
+`ytdl`) don't exist in this libmpv. Setting one of them to its off value (`osc=no`, `ytdl=no`;
+`mpv_surface::LUA_OFF`) is skipped where mpv says it doesn't know the option; anything else that
+fails, turning one on included, still stops the player. ghost-tv
 doesn't need either: it draws its own controls and resolves streams itself
 (`modules/youtube/src/resolve.rs`, Streamlink), loading direct or `edl://` URLs. A plain
 YouTube watch URL passed to `Player::load` won't play with this build.
@@ -169,6 +171,10 @@ own libraries find each other through `RUNPATH=$ORIGIN`. From the host, `manifes
     the package, plays the clip through mpv-surface's real path (surfaceless EGL, libmpv's OpenGL
     render API, CPU readback) on Mesa's llvmpipe, and fails unless 30 frames reach the
     `NativeSurface`.
+  - **The player as the app starts it:** `cargo run -p ghost-player --example headless_player`,
+    the same clip with ghost-player's own mpv options (`ghost_player::mpv_options`), which the
+    example above doesn't use: an option this libmpv lacks stops the player before its first
+    frame. The release workflow runs it against the AppImage's own `usr/lib` too.
 - **Windows**, on `windows-latest`: the same `smoke.c` (built with llvm-mingw; `d3d11va`,
   `dxva2`, `cuda` required), and `smoke/link_check.c` built with MSVC against `mpv.lib`, as
   Rust's `#[link(name = "mpv")]` links on the MSVC target.
