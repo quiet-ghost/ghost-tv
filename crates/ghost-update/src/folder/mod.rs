@@ -49,9 +49,17 @@ const LOG: &str = "apply.log";
 const SPARE_BYTES: u64 = 256 << 20;
 
 /// The updater's working entries beside the install folder, `.<folder>.<name>`: the staged update,
-/// downloads, the trial marker and the note for the next start, and those two files as they're
-/// written (left behind only by a crash mid-write).
-pub const BESIDE: [&str; 6] = ["staged", "updates", "update.json", "update-note.json", "update.json.tmp", "update-note.json.tmp"];
+/// downloads, the trial marker and the note for the next start.
+pub const BESIDE: [&str; 4] = ["staged", "updates", "update.json", "update-note.json"];
+/// Those records as a process writes them, `.<folder>.<record>.<pid>.tmp` (`marker::temp_name`): left
+/// behind only by a crash mid-write.
+pub const BESIDE_TMP: [&str; 2] = ["update.json", "update-note.json"];
+
+/// The pid in `<record>.<pid>.tmp`, a record's temporary name.
+pub fn temp_pid(name: &str, record: &str) -> Option<u32> {
+    let pid = name.strip_prefix(record)?.strip_prefix('.')?.strip_suffix(".tmp")?;
+    (!pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit())).then(|| pid.parse().ok()).flatten().filter(|p| *p != 0)
+}
 /// And those named `.<folder>.<name>-<pid>`: the previous version set aside, a failed update's
 /// folder, the writability probe.
 pub const BESIDE_PID: [&str; 3] = ["old", "failed", "probe"];
@@ -304,6 +312,10 @@ impl Folder {
     pub fn start(&self, running: &Version) -> Start {
         let found: Option<Marker> = marker::read(&self.marker());
         match marker::verdict(found.as_ref(), running) {
+            // A ghost-tv started while an applier works on this install (a second launch): it
+            // runs the version that's in place and leaves the trial marker and the working folders
+            // to the applier; its open files make a swap still to come retry and give up.
+            Verdict::None | Verdict::Stale if self.applier_running() => Start::Normal,
             Verdict::None => {
                 self.tidy(tidy::When::Start);
                 marker::take_note(&self.note()).unwrap_or(Start::Normal)
@@ -371,7 +383,8 @@ impl Folder {
         self.advance(marker::Stage::Started, marker::Stage::Shown);
     }
 
-    /// The new version panicked during its trial: the next start takes it back.
+    /// The new version panicked during its trial, a panic that ends it: the next start takes it
+    /// back. Never brings back a trial marker a confirmation removed.
     pub fn crashed(&self) {
         if let Some(m) = marker::read::<Marker>(&self.marker()) {
             self.advance(m.stage, marker::Stage::Crashed);
@@ -384,10 +397,24 @@ impl Folder {
             && matches!(from, marker::Stage::Started | marker::Stage::Shown)
         {
             m.stage = to;
-            if let Err(e) = marker::write(&self.marker(), &m) {
+            if let Err(e) = marker::write_if_present(&self.marker(), &m) {
                 eprintln!("ghost-tv: couldn't record the update's trial ({e}).");
             }
         }
+    }
+
+    /// Whether an applier for this install is running now: its copy of the exe can't be opened for
+    /// writing while it runs (Windows: a sharing violation; Linux: "text file busy").
+    pub fn applier_running(&self) -> bool {
+        let updates = self.updates();
+        if is_link(&updates) {
+            return false;
+        }
+        std::fs::read_dir(&updates).into_iter().flatten().flatten().any(|e| {
+            let named = e.file_name().to_str().is_some_and(|n| n.starts_with(HELPER_DIR));
+            let exe = e.path().join(&self.exe);
+            named && !is_link(&e.path()) && exe.is_file() && std::fs::OpenOptions::new().write(true).open(&exe).is_err()
+        })
     }
 
     /// The new version started cleanly: the trial marker goes first (so nothing can take this
@@ -409,6 +436,9 @@ impl Folder {
 
     /// Removes what [`tidy`] plans; whatever can't go now is left for the next time.
     fn tidy(&self, when: tidy::When) {
+        if self.applier_running() {
+            return;
+        }
         let running = |pid: u32| pid == std::process::id() || !ghost_sys::wait_for_exit(pid, Duration::ZERO);
         let beside = listing(self.parent(), install_mark::is_install);
         for removal in tidy::beside(&self.name(), &beside, when, running) {
@@ -433,9 +463,14 @@ impl Folder {
         }
         self.clear(aside)?;
         let mut attempt = 0;
+        let mut cleared_again = false;
         loop {
+            // Checked before every try: a missing or replaced incoming folder ends the swap with the
+            // install untouched, never a rename of the install away and back.
+            self.check_incoming(incoming)?;
             let tried = match ghost_sys::swap_dirs_atomically(&self.root, incoming, aside) {
                 Ok(()) => return Ok(Swapped::Transacted),
+                Err(ghost_sys::SwapError::Missing(e)) => return Err(UpdateError::io("swap in", incoming, &e)),
                 Err(ghost_sys::SwapError::Unsupported(why)) => match self.swap_renaming(incoming, aside) {
                     Ok(()) => return Ok(Swapped::Renamed { why: why.to_string() }),
                     Err(Renaming::Unchanged(e)) => e,
@@ -443,12 +478,32 @@ impl Folder {
                 },
                 Err(ghost_sys::SwapError::Failed(e)) => e,
             };
+            match retry(&tried) {
+                Retry::Wait => {}
+                // The aside folder came back: waiting won't clear it; clearing it once more may.
+                Retry::Clear if !cleared_again => {
+                    cleared_again = true;
+                    self.clear(aside)?;
+                    continue;
+                }
+                Retry::Clear => return Err(UpdateError::io("move aside", aside, &tried)),
+                Retry::Stop => return Err(UpdateError::io("swap in", incoming, &tried)),
+            }
             attempt += 1;
             if attempt >= tries.count {
                 return Err(UpdateError::Busy { folder: self.root.clone(), detail: tried.to_string() });
             }
             tries.wait(attempt);
         }
+    }
+
+    /// The folder about to be swapped in is still a whole version: there, not a link, marked, with
+    /// its exe.
+    fn check_incoming(&self, incoming: &Path) -> Result<(), UpdateError> {
+        if is_link(incoming) || !incoming.is_dir() || !install_mark::is_install(incoming) || !incoming.join(&self.exe).is_file() {
+            return Err(UpdateError::Archive { detail: format!("{} is gone or isn't a whole ghost-tv any more", incoming.display()) });
+        }
+        Ok(())
     }
 
     fn swap_renaming(&self, incoming: &Path, aside: &Path) -> Result<(), Renaming> {
@@ -504,7 +559,15 @@ fn enough_space(folder: &Path, needed: u64, free: u64) -> Result<(), UpdateError
 fn remove_marked(path: &Path) -> Result<(), UpdateError> {
     let entries = std::fs::read_dir(path).map_err(|e| UpdateError::io("remove", path, &e))?;
     let mut first = None;
-    for entry in entries.flatten() {
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(e) => {
+                // Something unread may still be in there: the marker stays.
+                first.get_or_insert(UpdateError::io("list", path, &e));
+                continue;
+            }
+        };
         if entry.file_name() == install_mark::MARKER {
             continue;
         }
@@ -584,6 +647,31 @@ fn open_verified(archive: &Path, target: &Target) -> Result<std::fs::File, Updat
     }
     file.rewind().map_err(|e| UpdateError::io("read", archive, &e))?;
     Ok(file)
+}
+
+/// What a failed swap attempt calls for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Retry {
+    /// Something holds a file (a sharing violation, a transactional conflict, access refused):
+    /// waiting can clear it.
+    Wait,
+    /// The aside name is taken (already exists; not empty, as Linux says it).
+    Clear,
+    /// Anything else (a folder not found, a bad name, a full disk): waiting won't help.
+    Stop,
+}
+
+fn retry(e: &std::io::Error) -> Retry {
+    use std::io::ErrorKind;
+    const SHARING_VIOLATION: i32 = 32;
+    const TRANSACTIONAL_CONFLICT: i32 = 6800;
+    let held = cfg!(windows) && matches!(e.raw_os_error(), Some(SHARING_VIOLATION | TRANSACTIONAL_CONFLICT));
+    match e.kind() {
+        _ if held => Retry::Wait,
+        ErrorKind::PermissionDenied => Retry::Wait,
+        ErrorKind::AlreadyExists | ErrorKind::DirectoryNotEmpty => Retry::Clear,
+        _ => Retry::Stop,
+    }
 }
 
 /// A symbolic link or another reparse point (a junction): never followed, never deleted.

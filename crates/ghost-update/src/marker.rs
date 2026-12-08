@@ -42,6 +42,9 @@ pub enum Start {
     RolledBack { bad: Version },
     /// Say why once; this version still works.
     ApplyFailed { version: Version, message: String },
+    /// The new version didn't answer in time after the swap (a scan of its new files can do that),
+    /// so this one came back: say so once, and offer it again.
+    NoAnswer { version: Version },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -49,6 +52,7 @@ pub enum Start {
 pub enum Note {
     RolledBack { bad: String },
     ApplyFailed { version: String, message: String },
+    NoAnswer { version: String },
 }
 
 impl Note {
@@ -57,6 +61,7 @@ impl Note {
         match self {
             Note::RolledBack { bad } => parse(&bad).map_or(Start::Normal, |bad| Start::RolledBack { bad }),
             Note::ApplyFailed { version, message } => parse(&version).map_or(Start::Normal, |version| Start::ApplyFailed { version, message }),
+            Note::NoAnswer { version } => parse(&version).map_or(Start::Normal, |version| Start::NoAnswer { version }),
         }
     }
 }
@@ -107,15 +112,47 @@ pub fn read<T: for<'de> Deserialize<'de>>(path: &Path) -> Option<T> {
     )
 }
 
+/// Where a write of `path` goes first: `<name>.<pid>.tmp`, one per process, so two writers (the app,
+/// its panic hook, an applier) never rename each other's half-written file.
+pub fn temp_name(path: &Path) -> PathBuf {
+    let mut name = path.file_name().unwrap_or_default().to_owned();
+    name.push(format!(".{}.tmp", std::process::id()));
+    path.with_file_name(name)
+}
+
 /// Atomic: written aside and flushed to the disk, then renamed over, so a power loss leaves the old
 /// file or the new one, never an empty one.
 pub fn write<T: Serialize>(path: &Path, value: &T) -> Result<(), UpdateError> {
+    let tmp = write_aside(path, value)?;
+    rename_over(&tmp, path)
+}
+
+/// [`write`], only while `path` exists: a change to a record someone else may be removing (a trial
+/// marker being confirmed) never brings it back. `Ok(false)` when it was gone.
+pub fn write_if_present<T: Serialize>(path: &Path, value: &T) -> Result<bool, UpdateError> {
+    let tmp = write_aside(path, value)?;
+    if std::fs::symlink_metadata(path).is_err() {
+        std::fs::remove_file(&tmp).ok();
+        return Ok(false);
+    }
+    rename_over(&tmp, path).map(|()| true)
+}
+
+fn write_aside<T: Serialize>(path: &Path, value: &T) -> Result<PathBuf, UpdateError> {
     use std::io::Write as _;
     let bytes = serde_json::to_vec_pretty(value).map_err(|e| UpdateError::Io { action: "encode", path: path.to_owned(), detail: e.to_string() })?;
-    let tmp = path.with_extension("json.tmp");
+    let tmp = temp_name(path);
     std::fs::File::create(&tmp)
         .and_then(|mut f| f.write_all(&bytes).and_then(|()| f.sync_all()))
-        .map_err(|e| UpdateError::io("write", &tmp, &e))?;
+        .map_err(|e| {
+            std::fs::remove_file(&tmp).ok();
+            UpdateError::io("write", &tmp, &e)
+        })?;
+    Ok(tmp)
+}
+
+fn rename_over(tmp: &Path, path: &Path) -> Result<(), UpdateError> {
+    let tmp = tmp.to_path_buf();
     std::fs::rename(&tmp, path).map_err(|e| {
         std::fs::remove_file(&tmp).ok();
         UpdateError::io("write", path, &e)
@@ -174,5 +211,14 @@ mod tests {
         write(&note, &Note::RolledBack { bad: "0.2.0".into() }).unwrap();
         assert_eq!(take_note(&note), Some(Start::RolledBack { bad: v("0.2.0") }));
         assert_eq!(take_note(&note), None, "once");
+        write(&note, &Note::NoAnswer { version: "0.2.0".into() }).unwrap();
+        assert_eq!(take_note(&note), Some(Start::NoAnswer { version: v("0.2.0") }));
+        let gone = dir.path().join("gone.json");
+        assert_eq!(write_if_present(&gone, &marker(Stage::Shown)), Ok(false));
+        assert!(!gone.exists() && !temp_name(&gone).exists(), "a removed record isn't brought back");
+        write(&gone, &marker(Stage::Started)).unwrap();
+        assert_eq!(write_if_present(&gone, &marker(Stage::Shown)), Ok(true));
+        assert_eq!(read::<Marker>(&gone).map(|m| m.stage), Some(Stage::Shown));
+        assert_eq!(temp_name(&gone).file_name().unwrap().to_string_lossy(), format!("gone.json.{}.tmp", std::process::id()));
     }
 }

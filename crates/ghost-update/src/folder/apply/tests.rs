@@ -9,7 +9,7 @@ use crate::marker::Start;
 struct Fake {
     exits: bool,
     swap_fails: Cell<u32>,
-    probe: Result<(), String>,
+    probe: Result<(), Probe>,
     launch: Result<Launched, String>,
     profile: Option<PathBuf>,
     versions: RefCell<Vec<String>>,
@@ -40,7 +40,7 @@ impl Effects for Fake {
         self.profile.clone()
     }
 
-    fn probe(&self, _exe: &Path, _version: &Version) -> Result<(), String> {
+    fn probe(&self, _exe: &Path, _version: &Version) -> Result<(), Probe> {
         self.probe.clone()
     }
 
@@ -172,7 +172,7 @@ fn a_new_version_that_confirmed_before_failing_stays() {
         fn profile(&self) -> Option<PathBuf> {
             self.0.profile()
         }
-        fn probe(&self, exe: &Path, version: &Version) -> Result<(), String> {
+        fn probe(&self, exe: &Path, version: &Version) -> Result<(), Probe> {
             self.0.probe(exe, version)
         }
         fn swap(&self, folder: &Folder, incoming: &Path, aside: &Path) -> Result<Swapped, UpdateError> {
@@ -333,7 +333,7 @@ fn folder_names_compare_as_windows_does() {
 fn the_real_launch_tells_a_failed_start_from_a_good_one() {
     use std::os::unix::fs::PermissionsExt as _;
     let dir = tempfile::tempdir().unwrap();
-    let system = System { tries: Tries::ONCE, probe_wait: Duration::from_secs(1) };
+    let system = Retrying(System { tries: Tries::ONCE, probe_wait: Duration::from_secs(1) });
     let script = |name: &str, body: &str| {
         let path = dir.path().join(name);
         std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
@@ -351,7 +351,7 @@ fn the_real_launch_tells_a_failed_start_from_a_good_one() {
 #[test]
 fn a_new_version_that_cant_answer_its_version_is_rolled_back() {
     for (what, fake) in [
-        ("--version fails", Fake { probe: Err("--version failed (exit code: 0xc000007b)".into()), ..Fake::default() }),
+        ("--version fails", Fake { probe: Err(Probe::Failed("--version failed (exit code: 0xc000007b)".into())), ..Fake::default() }),
         ("it can't be started at all", Fake { launch: Err("not a program".into()), ..Fake::default() }),
     ] {
         let dir = tempfile::tempdir().unwrap();
@@ -366,9 +366,52 @@ fn a_new_version_that_cant_answer_its_version_is_rolled_back() {
     // Without Restart the probe runs all the same.
     let dir = tempfile::tempdir().unwrap();
     let (f, args) = staged(dir.path());
-    let fake = Fake { probe: Err("it didn't answer --version within 20 s".into()), ..Fake::default() };
+    let fake = Fake { probe: Err(Probe::Failed("it named 0.3.0".into())), ..Fake::default() };
     assert!(matches!(run(&f, &args, "0.2.0", &fake), Outcome::RolledBack(_)));
     assert!(fake.launched.borrow().is_empty(), "nothing started: the person had quit");
+    assert_eq!(read(f.exe()), "exe 0.1.0");
+}
+
+#[test]
+fn a_new_version_too_slow_to_answer_is_taken_back_but_offered_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let (f, args) = staged(dir.path());
+    let fake = Fake { probe: Err(Probe::TimedOut("it didn't answer --version within 60 s".into())), ..Fake::default() };
+    assert!(matches!(run(&f, &restart(args), "0.2.0", &fake), Outcome::RolledBack(_)));
+    assert_eq!(read(f.exe()), "exe 0.1.0", "taken back all the same");
+    assert_eq!(f.start(&v("0.1.0")), Start::NoAnswer { version: v("0.2.0") }, "not a refusal");
+    assert!(read(f.log_path()).contains("didn't answer in time"));
+}
+
+#[test]
+fn the_profile_is_judged_again_after_the_wait() {
+    let dir = tempfile::tempdir().unwrap();
+    let (f, args) = staged(dir.path());
+    // As if the folders changed while the app was closing: the profile no longer holds the install.
+    struct Moves(Fake, std::cell::Cell<u32>);
+    impl Effects for Moves {
+        fn wait_for_exit(&self, pid: u32) -> bool {
+            self.0.wait_for_exit(pid)
+        }
+        fn profile(&self) -> Option<PathBuf> {
+            self.1.set(self.1.get() + 1);
+            if self.1.get() == 1 { self.0.profile() } else { Some(PathBuf::from("/nowhere")) }
+        }
+        fn probe(&self, exe: &Path, version: &Version) -> Result<(), Probe> {
+            self.0.probe(exe, version)
+        }
+        fn swap(&self, folder: &Folder, incoming: &Path, aside: &Path) -> Result<Swapped, UpdateError> {
+            self.0.swap(folder, incoming, aside)
+        }
+        fn set_version(&self, root: &Path, version: &Version) -> Result<bool, String> {
+            self.0.set_version(root, version)
+        }
+        fn launch(&self, exe: &Path, relaunch: &Relaunch, watch: bool) -> Result<Launched, UpdateError> {
+            self.0.launch(exe, relaunch, watch)
+        }
+    }
+    let outcome = run(&f, &args, "0.2.0", &Moves(Fake::default(), std::cell::Cell::new(0)));
+    assert!(matches!(outcome, Outcome::Unchanged(ref m) if m.contains("profile")), "{outcome:?}");
     assert_eq!(read(f.exe()), "exe 0.1.0");
 }
 
@@ -399,7 +442,7 @@ fn version_answers_are_read_strictly() {
 fn the_real_probe_runs_the_exe_and_waits_for_it() {
     use std::os::unix::fs::PermissionsExt as _;
     let dir = tempfile::tempdir().unwrap();
-    let system = System { tries: Tries::ONCE, probe_wait: Duration::from_secs(1) };
+    let system = Retrying(System { tries: Tries::ONCE, probe_wait: Duration::from_secs(1) });
     let script = |name: &str, body: &str| {
         let path = dir.path().join(name);
         std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
@@ -407,10 +450,38 @@ fn the_real_probe_runs_the_exe_and_waits_for_it() {
         path
     };
     assert_eq!(system.probe(&script("good", "echo 'ghost-tv 0.2.0 (dev)'"), &v("0.2.0")), Ok(()));
-    assert!(system.probe(&script("old", "echo 'ghost-tv 0.1.0'"), &v("0.2.0")).unwrap_err().contains("not ghost-tv 0.2.0"));
-    assert!(system.probe(&script("fails", "echo 'ghost-tv 0.2.0'; exit 3"), &v("0.2.0")).unwrap_err().contains("failed"));
+    assert!(matches!(system.probe(&script("old", "echo 'ghost-tv 0.1.0'"), &v("0.2.0")), Err(Probe::Failed(m)) if m.contains("not ghost-tv 0.2.0")));
+    assert!(matches!(system.probe(&script("fails", "echo 'ghost-tv 0.2.0'; exit 3"), &v("0.2.0")), Err(Probe::Failed(m)) if m.contains("failed")));
     let started = std::time::Instant::now();
-    assert!(system.probe(&script("hangs", "exec sleep 30"), &v("0.2.0")).unwrap_err().contains("didn't answer"));
+    assert!(matches!(system.probe(&script("hangs", "exec sleep 30"), &v("0.2.0")), Err(Probe::TimedOut(_))), "slow, not broken");
     assert!(started.elapsed() < Duration::from_secs(10), "it's stopped at the limit");
-    assert!(system.probe(&dir.path().join("missing"), &v("0.2.0")).unwrap_err().contains("couldn't be started"));
+    assert!(matches!(system.probe(&dir.path().join("missing"), &v("0.2.0")), Err(Probe::Failed(m)) if m.contains("couldn't be started")));
+}
+
+/// The real system, trying again while a script just written is "text file busy" (another test
+/// thread forked while it was open for writing).
+#[cfg(unix)]
+struct Retrying(System);
+
+#[cfg(unix)]
+impl Retrying {
+    fn probe(&self, exe: &Path, version: &Version) -> Result<(), Probe> {
+        for _ in 0..50 {
+            match self.0.probe(exe, version) {
+                Err(Probe::Failed(m)) if m.contains("Text file busy") => std::thread::sleep(Duration::from_millis(20)),
+                other => return other,
+            }
+        }
+        self.0.probe(exe, version)
+    }
+
+    fn launch(&self, exe: &Path, relaunch: &Relaunch, watch: bool) -> Result<Launched, UpdateError> {
+        for _ in 0..50 {
+            match self.0.launch(exe, relaunch, watch) {
+                Err(e) if e.to_string().contains("Text file busy") => std::thread::sleep(Duration::from_millis(20)),
+                other => return other,
+            }
+        }
+        self.0.launch(exe, relaunch, watch)
+    }
 }

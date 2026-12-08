@@ -119,13 +119,16 @@ fn check_link(url: &str) -> io::Result<()> {
 /// Why [`swap_dirs_atomically`] didn't swap. Either way nothing was moved.
 #[derive(Debug)]
 pub enum SwapError {
-    /// The transaction failed for any reason but a busy file (not Windows, a volume without NTFS
+    /// The transaction failed for any reason but a busy file or a missing folder (not Windows, a volume without NTFS
     /// transactions, a network share, another error): swap with two renames instead. The error
     /// says which.
     Unsupported(io::Error),
     /// A file in either folder is in use (sharing violation, transactional conflict), access is
     /// denied, or a name is taken: try again later.
     Failed(io::Error),
+    /// One of the folders isn't there (file or path not found): neither waiting nor two renames
+    /// can help.
+    Missing(io::Error),
 }
 
 /// Renames `root` to `aside`, then `incoming` to `root`, as one change that happens whole or not

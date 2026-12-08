@@ -455,3 +455,96 @@ fn an_applier_still_running_keeps_its_folder() {
     remove_helper(&helper, EXE).unwrap();
     assert!(!helper.exists());
 }
+
+#[test]
+fn a_staged_folder_gone_before_the_swap_ends_it_with_the_install_untouched() {
+    let dir = tempfile::tempdir().unwrap();
+    let f = install(dir.path(), "0.1.0");
+    stage_zip(&f, release("0.2.0")).unwrap();
+    // A second instance's tidy (or anything else) removed it while the applier waited.
+    std::fs::remove_dir_all(f.staged()).unwrap();
+    let many = Tries { count: 168, quick: 168, quick_wait: Duration::ZERO, slow_wait: Duration::ZERO };
+    let result = f.apply(&v("0.1.0"), &v("0.2.0"), 4_000_000_000, many);
+    assert!(matches!(result, Err(UpdateError::Archive { .. })), "{result:?}");
+    assert_eq!(read(f.exe()), "exe 0.1.0");
+    assert!(!f.aside("old", 4_000_000_000).exists(), "the install was never moved aside");
+    // And gone between the check of the staged version and the swap itself:
+    stage_zip(&f, release("0.2.0")).unwrap();
+    let staged = f.staged();
+    let gone = f.swap_in(&f.parent().join(".ghost-tv.elsewhere"), &f.aside("old", 9), many);
+    assert!(gone.is_err());
+    assert_eq!(read(f.exe()), "exe 0.1.0");
+    std::fs::remove_file(staged.join(MARKER)).unwrap();
+    assert!(matches!(f.swap_in(&staged, &f.aside("old", 9), many), Err(UpdateError::Archive { .. })), "an unmarked folder isn't swapped in");
+    assert_eq!(read(f.exe()), "exe 0.1.0");
+}
+
+#[test]
+fn only_errors_waiting_can_clear_are_tried_again() {
+    use std::io::{Error, ErrorKind};
+    assert_eq!(retry(&Error::from(ErrorKind::PermissionDenied)), Retry::Wait);
+    assert_eq!(retry(&Error::from(ErrorKind::AlreadyExists)), Retry::Clear);
+    assert_eq!(retry(&Error::from(ErrorKind::DirectoryNotEmpty)), Retry::Clear);
+    assert_eq!(retry(&Error::from(ErrorKind::NotFound)), Retry::Stop);
+    assert_eq!(retry(&Error::from(ErrorKind::InvalidInput)), Retry::Stop);
+    assert_eq!(retry(&Error::from(ErrorKind::StorageFull)), Retry::Stop);
+    if cfg!(windows) {
+        assert_eq!(retry(&Error::from_raw_os_error(32)), Retry::Wait, "sharing violation");
+        assert_eq!(retry(&Error::from_raw_os_error(6800)), Retry::Wait, "transactional conflict");
+        assert_eq!(retry(&Error::from_raw_os_error(183)), Retry::Clear, "already exists");
+        assert_eq!(retry(&Error::from_raw_os_error(2)), Retry::Stop, "file not found");
+        assert_eq!(retry(&Error::from_raw_os_error(3)), Retry::Stop, "path not found");
+    }
+}
+
+#[test]
+fn a_late_panic_never_brings_a_confirmed_trial_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let f = install(dir.path(), "0.1.0");
+    stage_zip(&f, release("0.2.0")).unwrap();
+    f.apply(&v("0.1.0"), &v("0.2.0"), 4_000_000_000, Tries::ONCE).unwrap();
+    assert!(matches!(f.start(&v("0.2.0")), Start::Trial { .. }));
+    f.confirm().unwrap();
+    // The hook ran after the confirmation (or raced it): nothing is written.
+    f.crashed();
+    f.shown();
+    assert!(!f.marker().exists());
+    assert!(std::fs::read_dir(f.parent()).unwrap().flatten().all(|e| !e.file_name().to_string_lossy().ends_with(".tmp")), "no temporary file left");
+    assert_eq!(f.start(&v("0.2.0")), Start::Normal);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_start_while_an_applier_runs_leaves_its_folders_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let f = install(dir.path(), "0.1.0");
+    stage_zip(&f, release("0.2.0")).unwrap();
+    // An applier: a running program from .updates\helper-<pid> (sleep, standing in for the exe).
+    let helper = f.updates().join("helper-4000000000");
+    std::fs::create_dir_all(&helper).unwrap();
+    let exe = helper.join(EXE);
+    std::fs::copy("/bin/sleep", &exe).unwrap();
+    let mut running = None;
+    for _ in 0..50 {
+        match std::process::Command::new(&exe).arg("30").spawn() {
+            Ok(child) => {
+                running = Some(child);
+                break;
+            }
+            // "Text file busy" while another test thread forks: try again.
+            Err(_) => std::thread::sleep(Duration::from_millis(20)),
+        }
+    }
+    let mut child = running.expect("the stand-in applier starts");
+    assert!(f.applier_running());
+    // A stale trial marker and a staged folder, as mid-apply: neither is touched.
+    let m = Marker { from: "0.0.9".into(), to: "0.1.5".into(), previous: f.aside("old", 1), stage: marker::Stage::Applied };
+    marker::write(&f.marker(), &m).unwrap();
+    assert_eq!(f.start(&v("0.1.0")), Start::Normal);
+    assert!(f.staged().exists() && f.marker().exists() && exe.exists());
+    child.kill().unwrap();
+    child.wait().unwrap();
+    assert!(!f.applier_running());
+    assert_eq!(f.start(&v("0.1.0")), Start::Normal);
+    assert!(!f.staged().exists() && !f.marker().exists(), "tidied once it has ended");
+}

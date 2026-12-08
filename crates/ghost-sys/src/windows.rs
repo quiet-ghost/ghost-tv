@@ -14,8 +14,8 @@ use std::process::{Child, Command};
 use std::sync::{Mutex, MutexGuard};
 
 use windows_sys::Win32::Foundation::{
-    ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_INVALID_PARAMETER, ERROR_SHARING_VIOLATION, ERROR_TRANSACTIONAL_CONFLICT, HWND, INVALID_HANDLE_VALUE,
-    LPARAM, WAIT_OBJECT_0,
+    ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, ERROR_INVALID_PARAMETER, ERROR_PATH_NOT_FOUND, ERROR_SHARING_VIOLATION,
+    ERROR_TRANSACTIONAL_CONFLICT, HWND, INVALID_HANDLE_VALUE, LPARAM, WAIT_OBJECT_0,
 };
 use windows_sys::Win32::System::Com::CoTaskMemFree;
 use windows_sys::Win32::UI::Shell::{FOLDERID_Profile, SHGetKnownFolderPath};
@@ -240,7 +240,16 @@ pub(crate) fn swap_in_transaction(root: &Path, incoming: &Path, aside: &Path, co
         let ok = unsafe { MoveFileTransactedW(from.as_ptr(), to.as_ptr(), None, std::ptr::null(), 0, transaction.as_raw_handle()) };
         if ok == 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
     };
-    let sort = |e: io::Error| if busy(&e) { Failed(e) } else { Unsupported(e) };
+    let sort = |e: io::Error| {
+        let code = e.raw_os_error().and_then(|c| u32::try_from(c).ok());
+        if matches!(code, Some(ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND)) {
+            crate::SwapError::Missing(e)
+        } else if busy(&e) {
+            Failed(e)
+        } else {
+            Unsupported(e)
+        }
+    };
     moved(&root, &aside).map_err(sort)?;
     moved(&incoming, &root).map_err(sort)?;
     if !commit {

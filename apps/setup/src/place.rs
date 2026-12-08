@@ -53,6 +53,7 @@ pub fn working(folder: &str, entry: &str) -> bool {
     };
     let pid = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) && s.parse::<u32>().is_ok_and(|p| p != 0);
     ghost_update::folder::BESIDE.contains(&what)
+        || ghost_update::folder::BESIDE_TMP.iter().any(|record| ghost_update::folder::temp_pid(what, record).is_some())
         || ghost_update::folder::BESIDE_PID.iter().any(|name| what.strip_prefix(name).and_then(|w| w.strip_prefix('-')).is_some_and(pid))
         || SETUP_BESIDE.iter().any(|prefix| ghost_sys::leftover_pid(what, prefix, "").is_some())
         || ghost_sys::leftover_pid(what, UNINSTALLER_COPY.0, UNINSTALLER_COPY.1).is_some()
@@ -339,7 +340,7 @@ mod tests {
         for path in [folder.staged(), folder.updates(), folder.marker(), folder.note()] {
             assert!(working("ghost-tv", &path.file_name().unwrap().to_string_lossy()), "{}", path.display());
         }
-        for name in [".ghost-tv.old-1", ".ghost-tv.failed-22", ".ghost-tv.probe-3", ".ghost-tv.setup-4-0", ".ghost-tv.setup-old-5-1", ".ghost-tv.uninstall-6-0", ".ghost-tv.uninstaller-7-0.exe"] {
+        for name in [".ghost-tv.update.json.9.tmp", ".ghost-tv.update-note.json.10.tmp", ".ghost-tv.old-1", ".ghost-tv.failed-22", ".ghost-tv.probe-3", ".ghost-tv.setup-4-0", ".ghost-tv.setup-old-5-1", ".ghost-tv.uninstall-6-0", ".ghost-tv.uninstaller-7-0.exe"] {
             assert!(working("ghost-tv", name), "{name}");
         }
         assert!(working("Media", ".Media.staged"), "named after a custom folder");

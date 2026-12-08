@@ -114,6 +114,25 @@ mod tests {
         assert_eq!(judge(&profile.join("Real").join("tv"), &profile), Place::Outside, "the install itself a link out");
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn a_junction_on_the_way_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = dir.path().join("me");
+        std::fs::create_dir_all(profile.join("Real").join("ghost-tv")).unwrap();
+        std::fs::create_dir_all(dir.path().join("Shared").join("ghost-tv")).unwrap();
+        // Junctions need no administrator; `mklink` is cmd's.
+        let junction = |link: &Path, target: &Path| {
+            let made = std::process::Command::new("cmd").args(["/d", "/c", "mklink", "/J"]).arg(link).arg(target).output().unwrap();
+            assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stdout));
+        };
+        junction(&profile.join("Alias"), &profile.join("Real"));
+        junction(&profile.join("Out"), &dir.path().join("Shared"));
+        assert!(matches!(judge(&profile.join("Alias").join("ghost-tv"), &profile), Place::Linked(_)), "a junction inside the profile");
+        assert_eq!(judge(&profile.join("Out").join("ghost-tv"), &profile), Place::Outside, "a junction out of it");
+        assert!(matches!(judge(&profile.join("Real").join("ghost-tv"), &profile), Place::Inside(_)));
+    }
+
     #[test]
     fn verbatim_names_read_plainly() {
         assert_eq!(plain(Path::new(r"\\?\C:\Users\me")), PathBuf::from(r"C:\Users\me"));

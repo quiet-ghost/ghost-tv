@@ -19,8 +19,28 @@ const EXIT_WAIT: Duration = Duration::from_secs(60);
 /// A new version that fails within this long of the applier starting it is rolled back at once.
 /// Shorter than the app's own confirmation (10 s), so the applier's copy is gone by then.
 const WATCH: Duration = Duration::from_secs(8);
-/// `--version` answers before anything else in the app's `main`: this long is a hang.
-pub const PROBE_WAIT: Duration = Duration::from_secs(20);
+/// `--version` answers before anything else in the app's `main`, in well under a second; what can
+/// hold it is a virus scan of the brand-new exe (Defender, SmartScreen), which can take tens of
+/// seconds on a slow disk. The app has quit, so nobody waits on this unless they asked to Restart.
+/// Past it the update is taken back, but offered again ([`Probe::TimedOut`]).
+pub const PROBE_WAIT: Duration = Duration::from_secs(60);
+
+/// Why the new exe didn't answer `--version`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Probe {
+    /// Still running at [`PROBE_WAIT`] (ended then): maybe only slow, so it's offered again.
+    TimedOut(String),
+    /// It couldn't start, exited with an error or named another version: it's broken here.
+    Failed(String),
+}
+
+impl std::fmt::Display for Probe {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Probe::TimedOut(why) | Probe::Failed(why) => f.write_str(why),
+        }
+    }
+}
 
 /// What the app's `main` hands the applier.
 ///
@@ -143,7 +163,7 @@ pub trait Effects {
     fn profile(&self) -> Option<PathBuf>;
     /// Runs `exe --version` and waits for it (it's gone when this returns): `Err` says why it
     /// isn't `version` answering.
-    fn probe(&self, exe: &Path, version: &Version) -> Result<(), String>;
+    fn probe(&self, exe: &Path, version: &Version) -> Result<(), Probe>;
     fn swap(&self, folder: &Folder, incoming: &Path, aside: &Path) -> Result<Swapped, UpdateError>;
     /// The uninstall entry's `DisplayVersion`, if the entry names `root`; `Ok(false)` when none does.
     fn set_version(&self, root: &Path, version: &Version) -> Result<bool, String>;
@@ -176,7 +196,7 @@ impl Effects for System {
         ghost_sys::profile_dir()
     }
 
-    fn probe(&self, exe: &Path, version: &Version) -> Result<(), String> {
+    fn probe(&self, exe: &Path, version: &Version) -> Result<(), Probe> {
         use std::io::Read as _;
         use std::process::Stdio;
         let mut command = std::process::Command::new(exe);
@@ -188,7 +208,7 @@ impl Effects for System {
             const CREATE_NO_WINDOW: u32 = 0x0800_0000;
             command.creation_flags(CREATE_NO_WINDOW);
         }
-        let mut child = command.spawn().map_err(|e| format!("it couldn't be started ({e})"))?;
+        let mut child = command.spawn().map_err(|e| Probe::Failed(format!("it couldn't be started ({e})")))?;
         let started = Instant::now();
         let status = loop {
             match child.try_wait() {
@@ -199,8 +219,8 @@ impl Effects for System {
                     child.kill().ok();
                     child.wait().ok();
                     return Err(match result {
-                        Err(e) => format!("it couldn't be watched ({e})"),
-                        _ => format!("it didn't answer --version within {} s", self.probe_wait.as_secs()),
+                        Err(e) => Probe::Failed(format!("it couldn't be watched ({e})")),
+                        _ => Probe::TimedOut(format!("it didn't answer --version within {} s", self.probe_wait.as_secs())),
                     });
                 }
             }
@@ -210,9 +230,9 @@ impl Effects for System {
             out.read_to_string(&mut said).ok();
         }
         if !status.success() {
-            return Err(format!("--version failed ({status})"));
+            return Err(Probe::Failed(format!("--version failed ({status})")));
         }
-        answers(&said, version)
+        answers(&said, version).map_err(Probe::Failed)
     }
 
     fn swap(&self, folder: &Folder, incoming: &Path, aside: &Path) -> Result<Swapped, UpdateError> {
@@ -379,6 +399,10 @@ fn update(folder: &Folder, from: &Version, to: &Version, wait: u32, relaunch: Op
     if !effects.wait_for_exit(wait) {
         return give_up(format!("ghost-tv {from} was still running a minute after it was closed"), false);
     }
+    // Again, now that the swap is next: the folders may have changed during the wait.
+    if !matches!(effects.profile().map(|p| super::place::judge(folder.root(), &p)), Some(super::place::Place::Inside(_))) {
+        return give_up(format!("{} isn't inside this user's profile folder any more", folder.root().display()), false);
+    }
     let pid = std::process::id();
     let swapped = folder.apply_with(from, to, pid, |incoming, aside| effects.swap(folder, incoming, aside));
     let swapped = match swapped {
@@ -394,9 +418,16 @@ fn update(folder: &Folder, from: &Version, to: &Version, wait: u32, relaunch: Op
     }
     marker::remove(&folder.manifest()).ok();
     let previous = folder.aside(super::BESIDE_PID[0], std::process::id());
-    if let Err(why) = effects.probe(&folder.exe(), to) {
-        log.line(&format!("{to} can't start: {why}"));
-        return roll_back(folder, &previous, to, from, relaunch, effects, log);
+    match effects.probe(&folder.exe(), to) {
+        Ok(()) => {}
+        Err(Probe::TimedOut(why)) => {
+            log.line(&format!("{to} didn't answer in time: {why}; it's offered again"));
+            return roll_back_as(folder, &previous, to, from, relaunch, effects, log, Note::NoAnswer { version: to.to_string() });
+        }
+        Err(Probe::Failed(why)) => {
+            log.line(&format!("{to} can't start: {why}"));
+            return roll_back(folder, &previous, to, from, relaunch, effects, log);
+        }
     }
     log.line(&format!("{to} answers --version"));
     match effects.set_version(folder.root(), to) {
@@ -422,11 +453,18 @@ fn update(folder: &Folder, from: &Version, to: &Version, wait: u32, relaunch: Op
 /// Puts `previous` back in place of `bad`, which is kept as `.<folder>.failed-<pid>` until the
 /// next start.
 fn roll_back(folder: &Folder, previous: &Path, bad: &Version, back_to: &Version, relaunch: Option<&Relaunch>, effects: &dyn Effects, log: &Log) -> Outcome {
+    roll_back_as(folder, previous, bad, back_to, relaunch, effects, log, Note::RolledBack { bad: bad.to_string() })
+}
+
+/// [`roll_back`], leaving `note` for the previous version's next start: `RolledBack` refuses `bad`
+/// from then on, `NoAnswer` offers it again.
+#[allow(clippy::too_many_arguments)]
+fn roll_back_as(folder: &Folder, previous: &Path, bad: &Version, back_to: &Version, relaunch: Option<&Relaunch>, effects: &dyn Effects, log: &Log, note: Note) -> Outcome {
     let failed = folder.aside(super::BESIDE_PID[1], std::process::id());
     let outcome = match effects.swap(folder, previous, &failed) {
         Ok(_) => {
             marker::remove(&folder.marker()).ok();
-            marker::write(&folder.note(), &Note::RolledBack { bad: bad.to_string() }).ok();
+            marker::write(&folder.note(), &note).ok();
             if let Err(e) = effects.set_version(folder.root(), back_to) {
                 log.line(&format!("couldn't change the uninstall entry's version back ({e})"));
             }

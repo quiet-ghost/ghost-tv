@@ -100,6 +100,19 @@ struct Started {
 
 static STARTED: std::sync::OnceLock<Started> = std::sync::OnceLock::new();
 
+/// An update's trial is open: set at its start, cleared before it's confirmed, so nothing written
+/// later (a panic, a frame) can bring a confirmed trial back.
+static TRIAL_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// The trial's first drawn frame was recorded.
+static SHOWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// The UI thread: a panic there ends the app (rune doesn't catch them); one elsewhere may be
+/// survived (a worker thread's), so it says nothing about the new version.
+static MAIN: std::sync::OnceLock<std::thread::ThreadId> = std::sync::OnceLock::new();
+
+fn close_trial() {
+    TRIAL_OPEN.store(false, std::sync::atomic::Ordering::SeqCst);
+}
+
 /// First thing in `main`: may exit, starting the previous version instead of a failed update.
 pub fn startup() {
     let Gate::On { feed, transport } = gate() else { return };
@@ -110,11 +123,15 @@ pub fn startup() {
     }
     let start = install.start(&running);
     if let Start::Trial { .. } = &start {
-        // A panic during the trial takes the update back at the next start.
+        MAIN.set(std::thread::current().id()).ok();
+        TRIAL_OPEN.store(true, std::sync::atomic::Ordering::SeqCst);
+        // A panic that ends the new version during its trial takes it back at the next start.
         let trial = install.clone();
         let next = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
-            trial.crashed();
+            if panic_counts(TRIAL_OPEN.load(std::sync::atomic::Ordering::SeqCst), MAIN.get() == Some(&std::thread::current().id())) {
+                trial.crashed();
+            }
             next(info);
         }));
     }
@@ -221,11 +238,8 @@ fn setup(s: &mut Shell, waker: &rune::Waker) {
     let service = Service::start(config, move || waker());
     match &started.start {
         Start::RolledBack { bad } => service.send(Command::Refuse(bad.clone())),
-        Start::Trial { .. } => {
-            // The window is up: from here only a recorded failure takes this version back.
-            started.install.shown();
-            u.trial = Some(Instant::now());
-        }
+        Start::NoAnswer { version } => service.send(Command::NoAnswer(version.clone())),
+        Start::Trial { .. } => u.trial = Some(Instant::now()),
         Start::Normal | Start::RollingBack { .. } | Start::ApplyFailed { .. } => {}
     }
     u.service = Some(service);
@@ -250,6 +264,7 @@ fn poll(s: &mut Shell, _: f64, tx: &mut Tx) -> bool {
         let up = since.elapsed();
         if up >= CONFIRM_AFTER {
             u.trial = None;
+            close_trial();
             if let Some(service) = &u.service {
                 service.send(Command::Confirm);
             }
@@ -300,16 +315,42 @@ pub fn quit(s: &mut Shell) {
     let u = updater_mut(s);
     // A new version quitting normally started cleanly, however soon: closed by the person, or a
     // Windows logoff or shutdown, which rune passes on as a quit (WM_QUERYENDSESSION/WM_ENDSESSION).
-    if u.trial.take().is_some()
-        && let Some(started) = STARTED.get()
-        && let Err(e) = started.install.confirm()
-    {
-        eprintln!("ghost-tv: couldn't record that this version started cleanly ({e}); the next start tries again.");
+    if u.trial.take().is_some() {
+        close_trial();
+        if let Some(started) = STARTED.get()
+            && let Err(e) = started.install.confirm()
+        {
+            eprintln!("ghost-tv: couldn't record that this version started cleanly ({e}); the next start tries again.");
+        }
     }
     let Some(restart) = u.restart.take() else { return };
     let relaunch = u.restarting.then(relaunch);
     if let Err(e) = restart.run(relaunch.as_ref()) {
         eprintln!("ghost-tv: the update couldn't finish at quit ({e}); this version still works, and the next check offers it again.");
+    }
+}
+
+/// Whether a panic means the new version failed its trial: only while the trial is open, and only
+/// one on the UI thread, which ends the app.
+fn panic_counts(trial_open: bool, on_main_thread: bool) -> bool {
+    trial_open && on_main_thread
+}
+
+/// A frame was drawn (encoded and submitted): the first one during a trial records that the new
+/// version's window works, after which only a recorded failure takes it back.
+pub fn drawn() {
+    use std::sync::atomic::Ordering;
+    if !TRIAL_OPEN.load(Ordering::SeqCst) || SHOWN.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    if let Some(started) = STARTED.get() {
+        started.install.shown();
+    }
+    // Test builds only (debug assertions, which a shipped build never has): the update check's
+    // panic case. Not compiled into a release build.
+    #[cfg(debug_assertions)]
+    if std::env::var_os("GHOST_TV_UPDATE_TEST_PANIC").is_some() {
+        panic!("GHOST_TV_UPDATE_TEST_PANIC: a panic on the UI thread during the update's trial");
     }
 }
 
@@ -455,6 +496,39 @@ pub fn scene_settings(s: &mut Shell) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_panic_that_ends_the_app_during_its_trial_counts() {
+        assert!(panic_counts(true, true), "the UI thread's, while the trial is open");
+        assert!(!panic_counts(true, false), "a worker thread's may be survived");
+        assert!(!panic_counts(false, true), "after the confirmation (or before any trial)");
+    }
+
+    #[test]
+    fn a_panic_after_the_confirmation_leaves_no_trial() {
+        use ghost_update::marker::{self, Marker, Stage};
+        let dir = std::env::temp_dir().join(format!("ghost-tv-trial-{}", std::process::id()));
+        let root = dir.join("ghost-tv");
+        std::fs::create_dir_all(&root).unwrap();
+        let folder = ghost_update::folder::Folder::new(root);
+        let install = Install::Folder(folder.clone());
+        let started = Marker { from: "0.1.0".into(), to: "0.2.0".into(), previous: dir.join(".ghost-tv.old-1"), stage: Stage::Started };
+        marker::write(&folder.marker(), &started).unwrap();
+        // The order quit and the 10 s timer use: close the trial, then confirm. A panic hook that
+        // runs at any point after the close does nothing; one that raced it writes only while the
+        // marker is there, and the confirmation removes it after.
+        let open = std::sync::atomic::AtomicBool::new(true);
+        open.store(false, std::sync::atomic::Ordering::SeqCst);
+        if panic_counts(open.load(std::sync::atomic::Ordering::SeqCst), true) {
+            install.crashed();
+        }
+        install.crashed();
+        install.confirm().unwrap();
+        install.crashed();
+        install.shown();
+        assert!(!folder.marker().exists(), "nothing brings the confirmed trial back");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn tests_never_update() {

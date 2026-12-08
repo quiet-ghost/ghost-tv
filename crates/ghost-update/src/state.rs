@@ -16,6 +16,8 @@ pub struct Saved {
     /// Seconds since the Unix epoch.
     pub last_check: Option<u64>,
     pub refused: Option<String>,
+    /// A version whose start after an update timed out once: a second time refuses it.
+    pub slow: Option<String>,
 }
 
 impl Saved {

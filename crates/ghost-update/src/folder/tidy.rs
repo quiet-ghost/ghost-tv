@@ -39,10 +39,11 @@ pub enum When {
 pub fn beside(folder: &str, entries: &[Entry], when: When, running: impl Fn(u32) -> bool) -> Vec<Remove> {
     let prefix = format!(".{folder}.");
     let mut out = Vec::new();
-    // A trial marker or a note cut off mid-write by a crash.
+    // A trial marker or a note a process that has ended left mid-write.
     for e in entries.iter().filter(|e| !e.dir && !e.link) {
-        let tmp = e.name.strip_prefix(&prefix).is_some_and(|what| super::BESIDE[4..].contains(&what));
-        if tmp && when == When::Start {
+        let Some(what) = e.name.strip_prefix(&prefix) else { continue };
+        let ended = super::BESIDE_TMP.iter().filter_map(|record| super::temp_pid(what, record)).any(|p| !running(p));
+        if ended && when == When::Start {
             out.push(Remove::File(e.name.clone()));
         }
     }
@@ -77,7 +78,7 @@ pub fn updates(entries: &[Entry], staged: bool, when: When, running: impl Fn(u32
         } else {
             match name {
                 super::MANIFEST => when == When::Start || !staged,
-                "staged.json.tmp" => when == When::Start,
+                _ if when == When::Start && super::temp_pid(name, super::MANIFEST).is_some_and(|p| !running(p)) => true,
                 super::LOG => when == When::Confirmed,
                 _ => when == When::Start && name.starts_with("ghost-tv-") && name.ends_with(".zip"),
             }
@@ -122,16 +123,18 @@ mod tests {
             dir(".Media.old-17", true),
             dir("ghost-tv", true),
             file(".ghost-tv.old-18"),
+            file(".ghost-tv.update.json.40.tmp"),
+            file(".ghost-tv.update-note.json.41.tmp"),
+            file(".ghost-tv.update.json.7.tmp"),
             file(".ghost-tv.update.json.tmp"),
-            file(".ghost-tv.update-note.json.tmp"),
             file(".ghost-tv.update.json"),
         ];
         let plan = beside("ghost-tv", &entries, When::Start, |p| p == RUNNING);
         assert_eq!(
             plan,
             [
-                Remove::File(".ghost-tv.update.json.tmp".into()),
-                Remove::File(".ghost-tv.update-note.json.tmp".into()),
+                Remove::File(".ghost-tv.update.json.40.tmp".into()),
+                Remove::File(".ghost-tv.update-note.json.41.tmp".into()),
                 Remove::Folder(".ghost-tv.staged".into()),
                 Remove::Folder(".ghost-tv.old-12".into()),
                 Remove::Folder(".ghost-tv.failed-13".into()),
@@ -152,12 +155,14 @@ mod tests {
             dir("helper-7", true),
             dir("helper-13", false),
             file("staged.json"),
+            file("staged.json.50.tmp"),
+            file("staged.json.7.tmp"),
             file("apply.log"),
             file("ghost-tv-0.2.0.zip"),
             file("notes.txt"),
         ];
         let start = updates(&entries, false, When::Start, |p| p == RUNNING);
-        assert_eq!(start, [Remove::Helper("helper-12".into()), Remove::File("staged.json".into()), Remove::File("ghost-tv-0.2.0.zip".into())]);
+        assert_eq!(start, [Remove::Helper("helper-12".into()), Remove::File("staged.json".into()), Remove::File("staged.json.50.tmp".into()), Remove::File("ghost-tv-0.2.0.zip".into())]);
         let confirmed = updates(&entries, true, When::Confirmed, |p| p == RUNNING);
         assert_eq!(confirmed, [Remove::Helper("helper-12".into()), Remove::File("apply.log".into())], "a staged update's record and download stay");
         let confirmed_nothing_staged = updates(&entries, false, When::Confirmed, |_| false);
