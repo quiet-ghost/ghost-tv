@@ -16,7 +16,7 @@
  * CI (CI=true) or with --on-a-throwaway-machine, and never where ghost-tv is already installed.
  */
 import { spawn, type ChildProcess } from "node:child_process";
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
@@ -58,7 +58,9 @@ const tar = join(env("SystemRoot"), "System32", "tar.exe");
 const KEY = String.raw`HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\dev.quietghost.ghost_tv`;
 
 // A profile of its own: the install goes into its Local\Programs, and the app's data stays in it.
-const work = mkdtempSync(join(tmpdir(), "ghost-tv-update-"));
+// Resolved: the runner's temp folder is named with a short (8.3) name, which the app and the setup
+// would compare as another path.
+const work = realpathSync.native(mkdtempSync(join(tmpdir(), "ghost-tv-update-")));
 const box = { profile: join(work, "profile"), roaming: join(work, "Roaming"), local: join(work, "Local"), temp: join(work, "Temp") };
 for (const dir of Object.values(box)) mkdirSync(dir, { recursive: true });
 const programs = join(box.local, "Programs");
