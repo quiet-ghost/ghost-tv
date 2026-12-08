@@ -15,6 +15,7 @@
 //! Adapted from opencode-rune's `features/updater` (MIT, see `LICENSE.opencode-rune`).
 
 pub mod apply;
+pub mod place;
 pub mod tidy;
 mod unpack;
 
@@ -48,8 +49,9 @@ const LOG: &str = "apply.log";
 const SPARE_BYTES: u64 = 256 << 20;
 
 /// The updater's working entries beside the install folder, `.<folder>.<name>`: the staged update,
-/// downloads, the trial marker and the note for the next start.
-pub const BESIDE: [&str; 4] = ["staged", "updates", "update.json", "update-note.json"];
+/// downloads, the trial marker and the note for the next start, and those two files as they're
+/// written (left behind only by a crash mid-write).
+pub const BESIDE: [&str; 6] = ["staged", "updates", "update.json", "update-note.json", "update.json.tmp", "update-note.json.tmp"];
 /// And those named `.<folder>.<name>-<pid>`: the previous version set aside, a failed update's
 /// folder, the writability probe.
 pub const BESIDE_PID: [&str; 3] = ["old", "failed", "probe"];
@@ -177,10 +179,14 @@ impl Folder {
         self.check_install(None)?;
         self.check_space(target.size.saturating_add(dir_size(&self.root)))?;
         let updates = self.updates();
-        std::fs::create_dir_all(&updates).map_err(|e| UpdateError::io("create", &updates, &e))?;
+        own_dir(&updates)?;
         marker::remove(&self.manifest())?;
         let archive = updates.join(format!("ghost-tv-{to}.zip"));
-        let staged = fetch(&archive).and_then(|()| self.unpack(&archive));
+        marker::remove(&archive)?;
+        let staged = fetch(&archive).and_then(|()| {
+            let file = open_verified(&archive, target)?;
+            self.unpack(file)
+        });
         std::fs::remove_file(&archive).ok();
         let listing = staged?;
         let recorded = self.check_install(Some(&listing)).and_then(|()| {
@@ -194,16 +200,19 @@ impl Folder {
         recorded
     }
 
-    /// Unpacks `archive` as the staged update; on failure nothing is left of it.
-    fn unpack(&self, archive: &Path) -> Result<Vec<String>, UpdateError> {
-        self.check_space(unpack::unpacked_size(archive)?)?;
+    /// Unpacks the verified archive, from the handle it was verified through, as the staged update;
+    /// on failure nothing is left of it.
+    fn unpack(&self, mut archive: std::fs::File) -> Result<Vec<String>, UpdateError> {
+        use std::io::Seek as _;
+        self.check_space(unpack::unpacked_size(&mut archive)?)?;
+        archive.rewind().map_err(|e| UpdateError::Archive { detail: e.to_string() })?;
         let staged = self.staged();
         self.clear(&staged)?;
         std::fs::create_dir(&staged).map_err(|e| UpdateError::io("create", &staged, &e))?;
         // Marked from the start, so an interrupted unpack is still ghost-tv's to clear; the zip's
         // own marker replaces it.
         let placeholder = std::fs::write(staged.join(install_mark::MARKER), format!("{}\n", install_mark::APP_ID)).map_err(|e| UpdateError::io("write", &staged, &e));
-        let result = placeholder.and_then(|()| extract(archive, &staged)).and_then(|()| self.check_staged());
+        let result = placeholder.and_then(|()| extract_from(&mut archive, &staged)).and_then(|()| self.check_staged());
         if result.is_err() {
             self.clear(&staged).ok();
         }
@@ -254,7 +263,7 @@ impl Folder {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(e) => Err(UpdateError::io("read", path, &e)),
             Ok(_) if is_link(path) => Err(UpdateError::Listing(format!("{} is a link, so ghost-tv left it; move it away", path.display()))),
-            Ok(m) if m.is_dir() && install_mark::is_install(path) => remove_dir(path),
+            Ok(m) if m.is_dir() && install_mark::is_install(path) => remove_marked(path),
             Ok(_) => Err(UpdateError::Listing(format!("{} isn't ghost-tv's (it has no {}), so it was left; move it away", path.display(), install_mark::MARKER))),
         }
     }
@@ -266,9 +275,13 @@ impl Folder {
     }
 
     fn start_helper(&self, from_folder: &Path, args: &mut Vec<OsString>, relaunch: Option<&Relaunch>) -> Result<(), UpdateError> {
+        own_dir(&self.updates())?;
         let dir = self.updates().join(format!("{HELPER_DIR}{}", std::process::id()));
+        if is_link(&dir) {
+            return Err(found_link(&dir));
+        }
         remove_dir(&dir)?;
-        std::fs::create_dir_all(&dir).map_err(|e| UpdateError::io("create", &dir, &e))?;
+        std::fs::create_dir(&dir).map_err(|e| UpdateError::io("create", &dir, &e))?;
         for name in std::iter::once(self.exe.as_str()).chain(RUNTIME) {
             let source = from_folder.join(name);
             if name == self.exe || source.is_file() {
@@ -309,7 +322,15 @@ impl Folder {
                 }
                 Start::Trial { from, to }
             }
+            Verdict::Kept { from, to } => {
+                eprintln!("ghost-tv: {to} ended without quitting last time, after its window was up; keeping it, and {from}'s folder goes.");
+                if let Err(e) = self.confirm() {
+                    eprintln!("ghost-tv: couldn't finish the update's trial ({e}).");
+                }
+                Start::Normal
+            }
             Verdict::Failed { bad, back_to } => {
+                // Only the folder the trial marker names, and only if it's a whole version.
                 let previous = found.map(|m| m.previous).filter(|p| self.is_version_aside(p));
                 let Some(previous) = previous else {
                     eprintln!("ghost-tv: {bad} didn't start cleanly last time, and {back_to}'s folder is gone, so it can't go back.");
@@ -336,20 +357,52 @@ impl Folder {
         path.parent() == Some(self.parent()) && path.file_name().is_some_and(|n| n.to_string_lossy().starts_with(&prefix))
     }
 
-    /// A whole version set aside beside the install: `.<folder>.old-<pid>`, marked, not a link.
+    /// A whole version set aside beside the install: `.<folder>.old-<pid>` exactly, marked, not a
+    /// link.
     fn is_version_aside(&self, path: &Path) -> bool {
-        self.ours(path) && !is_link(path) && install_mark::is_install(path) && path.join(&self.exe).is_file()
+        let named = path.file_name().and_then(|n| n.to_str()).and_then(|n| n.strip_prefix(&format!(".{}.{}-", self.name(), BESIDE_PID[0]))).is_some_and(|pid| {
+            !pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit())
+        });
+        named && path.parent() == Some(self.parent()) && !is_link(path) && install_mark::is_install(path) && path.join(&self.exe).is_file()
     }
 
-    /// The new version started cleanly: the previous one, the trial marker and the update's
-    /// working files go.
-    pub fn confirm(&self) -> Result<(), UpdateError> {
-        if let Some(m) = marker::read::<Marker>(&self.marker())
-            && self.ours(&m.previous)
-        {
-            self.clear(&m.previous)?;
+    /// The new version's window is up: from now on only a recorded failure takes it back.
+    pub fn shown(&self) {
+        self.advance(marker::Stage::Started, marker::Stage::Shown);
+    }
+
+    /// The new version panicked during its trial: the next start takes it back.
+    pub fn crashed(&self) {
+        if let Some(m) = marker::read::<Marker>(&self.marker()) {
+            self.advance(m.stage, marker::Stage::Crashed);
         }
+    }
+
+    fn advance(&self, from: marker::Stage, to: marker::Stage) {
+        if let Some(mut m) = marker::read::<Marker>(&self.marker())
+            && m.stage == from
+            && matches!(from, marker::Stage::Started | marker::Stage::Shown)
+        {
+            m.stage = to;
+            if let Err(e) = marker::write(&self.marker(), &m) {
+                eprintln!("ghost-tv: couldn't record the update's trial ({e}).");
+            }
+        }
+    }
+
+    /// The new version started cleanly: the trial marker goes first (so nothing can take this
+    /// version back now), then the previous one and the update's working files, as far as they can
+    /// go now; what stays (a file a scanner or an Explorer window holds) goes at a later start.
+    /// `Err` only when the trial marker stays.
+    pub fn confirm(&self) -> Result<(), UpdateError> {
+        let found = marker::read::<Marker>(&self.marker());
         marker::remove(&self.marker())?;
+        if let Some(m) = found
+            && self.ours(&m.previous)
+            && let Err(e) = self.clear(&m.previous)
+        {
+            eprintln!("ghost-tv: the previous version stays beside the app for now ({e}); a later start removes it.");
+        }
         self.tidy(tidy::When::Confirmed);
         Ok(())
     }
@@ -359,7 +412,7 @@ impl Folder {
         let running = |pid: u32| pid == std::process::id() || !ghost_sys::wait_for_exit(pid, Duration::ZERO);
         let beside = listing(self.parent(), install_mark::is_install);
         for removal in tidy::beside(&self.name(), &beside, when, running) {
-            apply_removal(self.parent(), &removal);
+            apply_removal(self.parent(), &removal, &self.exe);
         }
         let updates = self.updates();
         if is_link(&updates) || !updates.is_dir() {
@@ -367,7 +420,7 @@ impl Folder {
         }
         let entries = listing(&updates, |path| helper_only(path, &self.exe));
         for removal in tidy::updates(&entries, self.staged().exists(), when, running) {
-            apply_removal(&updates, &removal);
+            apply_removal(&updates, &removal, &self.exe);
         }
         std::fs::remove_dir(&updates).ok();
     }
@@ -446,6 +499,93 @@ fn enough_space(folder: &Path, needed: u64, free: u64) -> Result<(), UpdateError
     if free >= needed { Ok(()) } else { Err(UpdateError::Space { folder: folder.to_owned(), needed, available: free }) }
 }
 
+/// Removes a marked folder with its marker last, so a delete that stops partway (a file held
+/// open) leaves a folder still marked as ghost-tv's, which a later start can remove.
+fn remove_marked(path: &Path) -> Result<(), UpdateError> {
+    let entries = std::fs::read_dir(path).map_err(|e| UpdateError::io("remove", path, &e))?;
+    let mut first = None;
+    for entry in entries.flatten() {
+        if entry.file_name() == install_mark::MARKER {
+            continue;
+        }
+        let p = entry.path();
+        let removed = if entry.file_type().is_ok_and(|t| t.is_dir()) { std::fs::remove_dir_all(&p) } else { std::fs::remove_file(&p) };
+        if let Err(e) = removed
+            && first.is_none()
+        {
+            first = Some(UpdateError::io("remove", &p, &e));
+        }
+    }
+    if let Some(e) = first {
+        return Err(e);
+    }
+    marker::remove(&path.join(install_mark::MARKER))?;
+    std::fs::remove_dir(path).map_err(|e| UpdateError::io("remove", path, &e))
+}
+
+/// Makes `path` a folder ghost-tv writes in: made if missing, refused if it's a link (a planted
+/// junction would send the writes elsewhere) or not a folder.
+fn own_dir(path: &Path) -> Result<(), UpdateError> {
+    match std::fs::create_dir(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            if is_link(path) {
+                Err(found_link(path))
+            } else if path.is_dir() {
+                Ok(())
+            } else {
+                Err(UpdateError::Listing(format!("{} isn't a folder, so ghost-tv left it; move it away, and the next check tries again", path.display())))
+            }
+        }
+        Err(e) => Err(UpdateError::io("create", path, &e)),
+    }
+}
+
+fn found_link(path: &Path) -> UpdateError {
+    UpdateError::Listing(format!("{} is a link (a symbolic link or a junction), so ghost-tv won't write through it; remove it, and the next check tries again", path.display()))
+}
+
+/// Opens the downloaded archive once, with nobody else allowed to write, rename or delete it while
+/// it's open, and checks its size and SHA-256 against the signed feed through that handle; returns
+/// it rewound, so what's unpacked is what was checked.
+fn open_verified(archive: &Path, target: &Target) -> Result<std::fs::File, UpdateError> {
+    use std::io::{Read as _, Seek as _};
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        const FILE_SHARE_READ: u32 = 1;
+        options.share_mode(FILE_SHARE_READ);
+    }
+    if is_link(archive) {
+        return Err(found_link(archive));
+    }
+    let mut file = options.open(archive).map_err(|e| UpdateError::io("open", archive, &e))?;
+    let mut hasher = crate::http::Sha256::new();
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut size: u64 = 0;
+    loop {
+        let n = file.read(&mut buf).map_err(|e| UpdateError::io("read", archive, &e))?;
+        if n == 0 {
+            break;
+        }
+        size += n as u64;
+        if size > target.size {
+            break;
+        }
+        hasher.update(buf.get(..n).unwrap_or_default());
+    }
+    if size != target.size {
+        return Err(UpdateError::Size { expected: target.size, actual: size });
+    }
+    if hasher.hex() != target.sha256 {
+        return Err(UpdateError::Hash);
+    }
+    file.rewind().map_err(|e| UpdateError::io("read", archive, &e))?;
+    Ok(file)
+}
+
 /// A symbolic link or another reparse point (a junction): never followed, never deleted.
 pub(crate) fn is_link(path: &Path) -> bool {
     let Ok(meta) = std::fs::symlink_metadata(path) else { return false };
@@ -484,15 +624,26 @@ fn helper_only(dir: &Path, exe: &str) -> bool {
     })
 }
 
-fn apply_removal(dir: &Path, removal: &tidy::Remove) {
+fn apply_removal(dir: &Path, removal: &tidy::Remove, exe: &str) {
     let result = match removal {
-        tidy::Remove::Folder(name) => remove_dir(&dir.join(name)).map_err(|e| e.to_string()),
+        tidy::Remove::Helper(name) => remove_helper(&dir.join(name), exe),
+        tidy::Remove::Folder(name) => remove_marked(&dir.join(name)).map_err(|e| e.to_string()),
         tidy::Remove::Empty(name) => std::fs::remove_dir(dir.join(name)).map_err(|e| e.to_string()),
         tidy::Remove::File(name) => marker::remove(&dir.join(name)).map_err(|e| e.to_string()),
     };
     if let Err(e) = result {
         eprintln!("ghost-tv: couldn't remove what an earlier update left in {} ({e}); it's tried again next time.", dir.display());
     }
+}
+
+/// An applier's folder, exe first: Windows won't delete a running program's file, so while the
+/// applier runs (whatever happened to the app that started it) its folder stays whole.
+fn remove_helper(dir: &Path, exe: &str) -> Result<(), String> {
+    match std::fs::remove_file(dir.join(exe)) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(format!("{} is in use ({e})", dir.display())),
+        _ => {}
+    }
+    remove_dir(dir).map_err(|e| e.to_string())
 }
 
 /// The size of the files under `dir`, for the free-space check.

@@ -1,7 +1,7 @@
 use std::cell::{Cell, RefCell};
 
 use super::*;
-use crate::folder::tests::{beside, install, put, read, release, target, v};
+use crate::folder::tests::{beside, install, read, release, stage_zip, v};
 use crate::folder::{BESIDE_PID, EXE};
 use crate::marker::Start;
 
@@ -9,20 +9,39 @@ use crate::marker::Start;
 struct Fake {
     exits: bool,
     swap_fails: Cell<u32>,
-    launch: Launched,
+    probe: Result<(), String>,
+    launch: Result<Launched, String>,
+    profile: Option<PathBuf>,
     versions: RefCell<Vec<String>>,
     launched: RefCell<Vec<PathBuf>>,
 }
 
 impl Default for Fake {
     fn default() -> Self {
-        Self { exits: true, swap_fails: Cell::new(0), launch: Launched::Fine, versions: RefCell::default(), launched: RefCell::default() }
+        // The tests' installs are under the temp folder: it stands in for the profile.
+        Self {
+            exits: true,
+            swap_fails: Cell::new(0),
+            probe: Ok(()),
+            launch: Ok(Launched::Fine),
+            profile: Some(std::env::temp_dir()),
+            versions: RefCell::default(),
+            launched: RefCell::default(),
+        }
     }
 }
 
 impl Effects for Fake {
     fn wait_for_exit(&self, _pid: u32) -> bool {
         self.exits
+    }
+
+    fn profile(&self) -> Option<PathBuf> {
+        self.profile.clone()
+    }
+
+    fn probe(&self, _exe: &Path, _version: &Version) -> Result<(), String> {
+        self.probe.clone()
     }
 
     fn swap(&self, folder: &Folder, incoming: &Path, aside: &Path) -> Result<Swapped, UpdateError> {
@@ -40,7 +59,7 @@ impl Effects for Fake {
 
     fn launch(&self, exe: &Path, _relaunch: &Relaunch, _watch: bool) -> Result<Launched, UpdateError> {
         self.launched.borrow_mut().push(exe.to_owned());
-        Ok(self.launch.clone())
+        self.launch.clone().map_err(UpdateError::Listing)
     }
 }
 
@@ -51,7 +70,7 @@ fn os(v: &[&str]) -> Vec<OsString> {
 /// 0.1.0 installed, 0.2.0 staged: the arguments its hand-off gives.
 fn staged(dir: &Path) -> (Folder, HelperArgs) {
     let f = install(dir, "0.1.0");
-    let token = f.stage(&v("0.1.0"), &v("0.2.0"), &target(), put(release("0.2.0"))).unwrap();
+    let token = stage_zip(&f, release("0.2.0")).unwrap();
     let args = HelperArgs { job: Job::Update { from: v("0.1.0"), to: v("0.2.0"), token }, wait: 1, relaunch: None };
     (f, args)
 }
@@ -128,7 +147,7 @@ fn a_failed_swap_restarts_the_old_version_when_asked_to_restart() {
 fn a_new_version_that_fails_to_start_is_rolled_back_at_once() {
     let dir = tempfile::tempdir().unwrap();
     let (f, args) = staged(dir.path());
-    let fake = Fake { launch: Launched::Failed("it exited at once (exit code: 0xc0000135)".into()), ..Fake::default() };
+    let fake = Fake { launch: Ok(Launched::Failed("it exited at once (exit code: 0xc0000135)".into())), ..Fake::default() };
     let outcome = run(&f, &restart(args), "0.2.0", &fake);
     assert!(matches!(outcome, Outcome::RolledBack(_)), "{outcome:?}");
     assert_eq!(read(f.exe()), "exe 0.1.0", "the previous version is back");
@@ -150,6 +169,12 @@ fn a_new_version_that_confirmed_before_failing_stays() {
         fn wait_for_exit(&self, pid: u32) -> bool {
             self.0.wait_for_exit(pid)
         }
+        fn profile(&self) -> Option<PathBuf> {
+            self.0.profile()
+        }
+        fn probe(&self, exe: &Path, version: &Version) -> Result<(), String> {
+            self.0.probe(exe, version)
+        }
         fn swap(&self, folder: &Folder, incoming: &Path, aside: &Path) -> Result<Swapped, UpdateError> {
             self.0.swap(folder, incoming, aside)
         }
@@ -163,7 +188,7 @@ fn a_new_version_that_confirmed_before_failing_stays() {
             self.0.launch(exe, relaunch, watch)
         }
     }
-    let fake = Confirms(Fake { launch: Launched::Failed("exit 1".into()), ..Fake::default() });
+    let fake = Confirms(Fake { launch: Ok(Launched::Failed("exit 1".into())), ..Fake::default() });
     assert!(matches!(run(&f, &restart(args), "0.2.0", &fake), Outcome::Applied(_)));
     assert_eq!(read(f.exe()), "exe 0.2.0");
 }
@@ -308,7 +333,7 @@ fn folder_names_compare_as_windows_does() {
 fn the_real_launch_tells_a_failed_start_from_a_good_one() {
     use std::os::unix::fs::PermissionsExt as _;
     let dir = tempfile::tempdir().unwrap();
-    let system = System { tries: Tries::ONCE };
+    let system = System { tries: Tries::ONCE, probe_wait: Duration::from_secs(1) };
     let script = |name: &str, body: &str| {
         let path = dir.path().join(name);
         std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
@@ -321,4 +346,71 @@ fn the_real_launch_tells_a_failed_start_from_a_good_one() {
     assert_eq!(system.launch(&script("quits", "exit 0"), &relaunch, true).unwrap(), Launched::Fine);
     assert_eq!(system.launch(&script("unwatched", "exit 3"), &relaunch, false).unwrap(), Launched::Fine, "not watched");
     assert!(system.launch(&dir.path().join("missing"), &relaunch, true).is_err());
+}
+
+#[test]
+fn a_new_version_that_cant_answer_its_version_is_rolled_back() {
+    for (what, fake) in [
+        ("--version fails", Fake { probe: Err("--version failed (exit code: 0xc000007b)".into()), ..Fake::default() }),
+        ("it can't be started at all", Fake { launch: Err("not a program".into()), ..Fake::default() }),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let (f, args) = staged(dir.path());
+        let outcome = run(&f, &restart(args), "0.2.0", &fake);
+        assert!(matches!(outcome, Outcome::RolledBack(_)), "{what}: {outcome:?}");
+        assert_eq!(read(f.exe()), "exe 0.1.0", "{what}");
+        assert!(!f.marker().exists(), "{what}");
+        assert_eq!(f.start(&v("0.1.0")), Start::RolledBack { bad: v("0.2.0") }, "{what}");
+        assert!(read(f.log_path()).contains("0.1.0 is back"), "{what}");
+    }
+    // Without Restart the probe runs all the same.
+    let dir = tempfile::tempdir().unwrap();
+    let (f, args) = staged(dir.path());
+    let fake = Fake { probe: Err("it didn't answer --version within 20 s".into()), ..Fake::default() };
+    assert!(matches!(run(&f, &args, "0.2.0", &fake), Outcome::RolledBack(_)));
+    assert!(fake.launched.borrow().is_empty(), "nothing started: the person had quit");
+    assert_eq!(read(f.exe()), "exe 0.1.0");
+}
+
+#[test]
+fn an_install_outside_the_profile_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let (f, args) = staged(dir.path());
+    let elsewhere = tempfile::tempdir().unwrap();
+    for profile in [Some(elsewhere.path().to_owned()), None] {
+        let fake = Fake { profile, ..Fake::default() };
+        let outcome = run(&f, &args, "0.2.0", &fake);
+        assert!(matches!(outcome, Outcome::Refused(ref m) if m.contains("profile")), "{outcome:?}");
+        assert_eq!(read(f.exe()), "exe 0.1.0");
+    }
+}
+
+#[test]
+fn version_answers_are_read_strictly() {
+    assert_eq!(answers("ghost-tv 0.2.0\r\n", &v("0.2.0")), Ok(()));
+    assert_eq!(answers("ghost-tv 0.2.0 (dev)", &v("0.2.0")), Ok(()));
+    for wrong in ["ghost-tv 0.1.0", "", "0.2.0", "something 0.2.0", "ghost-tv soon"] {
+        assert!(answers(wrong, &v("0.2.0")).is_err(), "{wrong:?}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn the_real_probe_runs_the_exe_and_waits_for_it() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = tempfile::tempdir().unwrap();
+    let system = System { tries: Tries::ONCE, probe_wait: Duration::from_secs(1) };
+    let script = |name: &str, body: &str| {
+        let path = dir.path().join(name);
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    };
+    assert_eq!(system.probe(&script("good", "echo 'ghost-tv 0.2.0 (dev)'"), &v("0.2.0")), Ok(()));
+    assert!(system.probe(&script("old", "echo 'ghost-tv 0.1.0'"), &v("0.2.0")).unwrap_err().contains("not ghost-tv 0.2.0"));
+    assert!(system.probe(&script("fails", "echo 'ghost-tv 0.2.0'; exit 3"), &v("0.2.0")).unwrap_err().contains("failed"));
+    let started = std::time::Instant::now();
+    assert!(system.probe(&script("hangs", "exec sleep 30"), &v("0.2.0")).unwrap_err().contains("didn't answer"));
+    assert!(started.elapsed() < Duration::from_secs(10), "it's stopped at the limit");
+    assert!(system.probe(&dir.path().join("missing"), &v("0.2.0")).unwrap_err().contains("couldn't be started"));
 }

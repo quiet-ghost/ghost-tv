@@ -119,10 +119,12 @@ fn check_link(url: &str) -> io::Result<()> {
 /// Why [`swap_dirs_atomically`] didn't swap. Either way nothing was moved.
 #[derive(Debug)]
 pub enum SwapError {
-    /// This system or volume can't swap in one transaction (not Windows, a volume without NTFS
-    /// transactions, a network share): swap with two renames instead.
+    /// The transaction failed for any reason but a busy file (not Windows, a volume without NTFS
+    /// transactions, a network share, another error): swap with two renames instead. The error
+    /// says which.
     Unsupported(io::Error),
-    /// A file in either folder is in use, a name is taken, or access is denied.
+    /// A file in either folder is in use (sharing violation, transactional conflict), access is
+    /// denied, or a name is taken: try again later.
     Failed(io::Error),
 }
 
@@ -137,6 +139,15 @@ pub fn swap_dirs_atomically(root: &Path, incoming: &Path, aside: &Path) -> Resul
         let _ = (root, incoming, aside);
         Err(SwapError::Unsupported(io::Error::new(io::ErrorKind::Unsupported, "only Windows swaps folders in a transaction")))
     }
+}
+
+/// The user's profile folder as the system names it (Windows: the `FOLDERID_Profile` known folder,
+/// never the environment). `None` elsewhere, and when Windows doesn't say.
+pub fn profile_dir() -> Option<PathBuf> {
+    #[cfg(windows)]
+    return platform::profile_dir();
+    #[cfg(not(windows))]
+    None
 }
 
 /// Waits up to `timeout` for the process `pid` to end; true once it has (or if none runs).

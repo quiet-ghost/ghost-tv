@@ -71,8 +71,9 @@ fn stage(root: &Path, zip: &Path) -> Result<(), String> {
         names.into_iter().filter(|n| !n.ends_with('/')).map(|n| n.into_owned()).collect()
     };
     entries.sort();
-    let size = std::fs::metadata(zip).map_err(|e| format!("couldn't read {} ({e})", zip.display()))?.len();
-    let target = ghost_update::Target { url: String::new(), size, sha256: String::new(), rollout_percent: 100, required: false };
+    let bytes = std::fs::read(zip).map_err(|e| format!("couldn't read {} ({e})", zip.display()))?;
+    let target = ghost_update::Target { url: String::new(), size: bytes.len() as u64, sha256: ghost_update::http::Sha256::of(&bytes), rollout_percent: 100, required: false };
+    drop(bytes);
     folder
         .stage(&version, &version, &target, |dest| std::fs::copy(zip, dest).map(drop).map_err(|e| ghost_update::UpdateError::io("copy", dest, &e)))
         .map_err(|e| format!("the updater couldn't stage {} beside {} ({e})", zip.display(), root.display()))?;

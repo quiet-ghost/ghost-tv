@@ -14,10 +14,11 @@ use std::process::{Child, Command};
 use std::sync::{Mutex, MutexGuard};
 
 use windows_sys::Win32::Foundation::{
-    ERROR_DIRECTORY_NOT_RM, ERROR_INVALID_FUNCTION, ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED, ERROR_OPERATION_NOT_SUPPORTED_IN_TRANSACTION,
-    ERROR_RM_METADATA_CORRUPT, ERROR_RM_NOT_ACTIVE, ERROR_TRANSACTIONAL_OPEN_NOT_ALLOWED, ERROR_TRANSACTIONS_UNSUPPORTED_REMOTE, HWND,
-    INVALID_HANDLE_VALUE, LPARAM, WAIT_OBJECT_0,
+    ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_INVALID_PARAMETER, ERROR_SHARING_VIOLATION, ERROR_TRANSACTIONAL_CONFLICT, HWND, INVALID_HANDLE_VALUE,
+    LPARAM, WAIT_OBJECT_0,
 };
+use windows_sys::Win32::System::Com::CoTaskMemFree;
+use windows_sys::Win32::UI::Shell::{FOLDERID_Profile, SHGetKnownFolderPath};
 use windows_sys::Win32::Storage::FileSystem::{CommitTransaction, CreateTransaction, GetDiskFreeSpaceExW, MoveFileTransactedW};
 use windows_sys::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole, FreeConsole};
 use windows_sys::Win32::System::JobObjects::{
@@ -175,7 +176,12 @@ fn wide(path: &Path) -> Vec<u16> {
 }
 
 pub fn available_space(dir: &Path) -> io::Result<u64> {
-    let name = wide(dir);
+    // A UNC name must end in a backslash.
+    let mut text = dir.as_os_str().to_owned();
+    if !text.to_string_lossy().ends_with('\\') {
+        text.push("\\");
+    }
+    let name = wide(Path::new(&text));
     let mut free = 0u64;
     // SAFETY: `name` is NUL-terminated and outlives the call; `free` is a writable u64; the other two
     // outputs may be null.
@@ -183,20 +189,31 @@ pub fn available_space(dir: &Path) -> io::Result<u64> {
     if ok == 0 { Err(io::Error::last_os_error()) } else { Ok(free) }
 }
 
-/// Errors that say the volume or system can't do the moves in a transaction, as opposed to a
-/// file in use or a name taken.
-fn transactions_unsupported(e: &io::Error) -> bool {
-    let codes = [
-        ERROR_INVALID_FUNCTION,
-        ERROR_NOT_SUPPORTED,
-        ERROR_RM_NOT_ACTIVE,
-        ERROR_RM_METADATA_CORRUPT,
-        ERROR_DIRECTORY_NOT_RM,
-        ERROR_TRANSACTIONS_UNSUPPORTED_REMOTE,
-        ERROR_TRANSACTIONAL_OPEN_NOT_ALLOWED,
-        ERROR_OPERATION_NOT_SUPPORTED_IN_TRANSACTION,
-    ];
+/// A file in use, access refused or a name taken: worth trying again, and two renames would fail
+/// the same way. Any other failure of the transacted moves (a volume without transactions: FAT,
+/// exFAT, ReFS, a network share; or one Windows reports otherwise) goes to the two renames.
+fn busy(e: &io::Error) -> bool {
+    let codes = [ERROR_SHARING_VIOLATION, ERROR_ACCESS_DENIED, ERROR_TRANSACTIONAL_CONFLICT, ERROR_ALREADY_EXISTS];
     e.raw_os_error().and_then(|c| u32::try_from(c).ok()).is_some_and(|c| codes.contains(&c))
+}
+
+/// The user's profile folder, where Windows says it is (`FOLDERID_Profile`), not where the
+/// environment says.
+pub fn profile_dir() -> Option<std::path::PathBuf> {
+    use std::os::windows::ffi::OsStringExt as _;
+    let mut path: *mut u16 = std::ptr::null_mut();
+    // SAFETY: the folder id is a static GUID; no flags and no token (this user). On success the
+    // shell allocates a NUL-terminated string, read up to its NUL and then freed once; on failure
+    // `path` may still be set and is freed the same way (freeing null does nothing).
+    unsafe {
+        let found = SHGetKnownFolderPath(&FOLDERID_Profile, 0, std::ptr::null_mut(), &raw mut path) >= 0;
+        let text = (found && !path.is_null()).then(|| {
+            let len = (0..).take_while(|&i| *path.add(i) != 0).count();
+            std::ffi::OsString::from_wide(std::slice::from_raw_parts(path, len))
+        });
+        CoTaskMemFree(path.cast());
+        text.map(std::path::PathBuf::from)
+    }
 }
 
 pub fn swap_dirs_atomically(root: &Path, incoming: &Path, aside: &Path) -> Result<(), crate::SwapError> {
@@ -223,14 +240,15 @@ pub(crate) fn swap_in_transaction(root: &Path, incoming: &Path, aside: &Path, co
         let ok = unsafe { MoveFileTransactedW(from.as_ptr(), to.as_ptr(), None, std::ptr::null(), 0, transaction.as_raw_handle()) };
         if ok == 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
     };
-    moved(&root, &aside).map_err(|e| if transactions_unsupported(&e) { Unsupported(e) } else { Failed(e) })?;
-    moved(&incoming, &root).map_err(Failed)?;
+    let sort = |e: io::Error| if busy(&e) { Failed(e) } else { Unsupported(e) };
+    moved(&root, &aside).map_err(sort)?;
+    moved(&incoming, &root).map_err(sort)?;
     if !commit {
         return Ok(());
     }
     // SAFETY: the transaction handle is open; committing only reads it.
     if unsafe { CommitTransaction(transaction.as_raw_handle()) } == 0 {
-        return Err(Failed(io::Error::last_os_error()));
+        return Err(sort(io::Error::last_os_error()));
     }
     Ok(())
 }
@@ -370,6 +388,13 @@ mod tests {
 
     fn read(path: &Path) -> String {
         std::fs::read_to_string(path.join("lib").join("x.dll")).expect("read")
+    }
+
+    #[test]
+    fn the_profile_is_the_known_folder() {
+        let profile = profile_dir().expect("Windows names the profile folder");
+        assert!(profile.is_absolute() && profile.is_dir(), "{}", profile.display());
+        assert!(available_space(&profile).expect("free space") > 0);
     }
 
     #[test]

@@ -136,7 +136,7 @@ impl Worker {
                 }
                 Ok(Command::Confirm) => {
                     if let Err(e) = self.config.install.confirm() {
-                        eprintln!("ghost-tv: couldn't remove the previous version after the update ({e}); it stays beside the app.");
+                        eprintln!("ghost-tv: couldn't record that this version started cleanly ({e}); the next start tries again.");
                     }
                 }
                 Ok(Command::Refuse(version)) => {

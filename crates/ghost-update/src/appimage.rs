@@ -124,6 +124,13 @@ impl AppImage {
                 Start::Trial { from, to }
             }
             Verdict::Failed { bad, back_to } => self.roll_back(bad, back_to),
+            // Only Windows records a window being up; as a confirmed start.
+            Verdict::Kept { .. } => {
+                if let Err(e) = self.confirm() {
+                    eprintln!("ghost-tv: couldn't finish the last update's trial ({e}).");
+                }
+                Start::Normal
+            }
         }
     }
 

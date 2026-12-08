@@ -50,7 +50,8 @@ mod tests {
         std::fs::write(root.join("ghost-tv.exe"), "0.1.0").unwrap();
         let folder = Folder::new(root.clone());
         let v = |s: &str| Version::parse(s).unwrap();
-        let target = ghost_update::Target { url: String::new(), size: 1, sha256: String::new(), rollout_percent: 100, required: false };
+        let bytes = std::fs::read(&zip).unwrap();
+        let target = ghost_update::Target { url: String::new(), size: bytes.len() as u64, sha256: ghost_update::http::Sha256::of(&bytes), rollout_percent: 100, required: false };
         let fetch = |dest: &std::path::Path| std::fs::copy(&zip, dest).map(drop).map_err(|e| ghost_update::UpdateError::io("copy", dest, &e));
         folder.stage(&v("0.1.0"), &v("0.2.0"), &target, fetch).unwrap();
         let staged = folder.staged();

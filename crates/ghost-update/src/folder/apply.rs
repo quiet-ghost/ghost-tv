@@ -19,6 +19,8 @@ const EXIT_WAIT: Duration = Duration::from_secs(60);
 /// A new version that fails within this long of the applier starting it is rolled back at once.
 /// Shorter than the app's own confirmation (10 s), so the applier's copy is gone by then.
 const WATCH: Duration = Duration::from_secs(8);
+/// `--version` answers before anything else in the app's `main`: this long is a hang.
+pub const PROBE_WAIT: Duration = Duration::from_secs(20);
 
 /// What the app's `main` hands the applier.
 ///
@@ -137,6 +139,11 @@ pub enum Launched {
 pub trait Effects {
     /// True once `pid` has exited, waiting a bounded time.
     fn wait_for_exit(&self, pid: u32) -> bool;
+    /// The user's profile folder, as the system names it.
+    fn profile(&self) -> Option<PathBuf>;
+    /// Runs `exe --version` and waits for it (it's gone when this returns): `Err` says why it
+    /// isn't `version` answering.
+    fn probe(&self, exe: &Path, version: &Version) -> Result<(), String>;
     fn swap(&self, folder: &Folder, incoming: &Path, aside: &Path) -> Result<Swapped, UpdateError>;
     /// The uninstall entry's `DisplayVersion`, if the entry names `root`; `Ok(false)` when none does.
     fn set_version(&self, root: &Path, version: &Version) -> Result<bool, String>;
@@ -147,11 +154,65 @@ pub trait Effects {
 /// The real system.
 pub struct System {
     pub tries: Tries,
+    pub probe_wait: Duration,
+}
+
+/// Whether `said`, what `--version` printed, is `ghost-tv <version>` (a channel may follow).
+fn answers(said: &str, version: &Version) -> Result<(), String> {
+    let line = said.trim();
+    let named = line.strip_prefix("ghost-tv ").and_then(|rest| rest.split_whitespace().next()).and_then(|v| Version::parse(v).ok());
+    match named {
+        Some(v) if v.precedence(version) == std::cmp::Ordering::Equal => Ok(()),
+        _ => Err(format!("--version printed {line:?}, not ghost-tv {version}")),
+    }
 }
 
 impl Effects for System {
     fn wait_for_exit(&self, pid: u32) -> bool {
         ghost_sys::wait_for_exit(pid, EXIT_WAIT)
+    }
+
+    fn profile(&self) -> Option<PathBuf> {
+        ghost_sys::profile_dir()
+    }
+
+    fn probe(&self, exe: &Path, version: &Version) -> Result<(), String> {
+        use std::io::Read as _;
+        use std::process::Stdio;
+        let mut command = std::process::Command::new(exe);
+        command.arg("--version").stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+        // No console window flashes for a console build; a GUI build shows none anyway.
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt as _;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            command.creation_flags(CREATE_NO_WINDOW);
+        }
+        let mut child = command.spawn().map_err(|e| format!("it couldn't be started ({e})"))?;
+        let started = Instant::now();
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) if started.elapsed() < self.probe_wait => std::thread::sleep(Duration::from_millis(50)),
+                result => {
+                    // Ended before the rollback, so it holds nothing in the folder.
+                    child.kill().ok();
+                    child.wait().ok();
+                    return Err(match result {
+                        Err(e) => format!("it couldn't be watched ({e})"),
+                        _ => format!("it didn't answer --version within {} s", self.probe_wait.as_secs()),
+                    });
+                }
+            }
+        };
+        let mut said = String::new();
+        if let Some(mut out) = child.stdout.take() {
+            out.read_to_string(&mut said).ok();
+        }
+        if !status.success() {
+            return Err(format!("--version failed ({status})"));
+        }
+        answers(&said, version)
     }
 
     fn swap(&self, folder: &Folder, incoming: &Path, aside: &Path) -> Result<Swapped, UpdateError> {
@@ -217,7 +278,7 @@ pub fn run_helper_if_asked(host: &Host<'_>) {
     }
     let folder = std::env::current_exe().ok().and_then(|exe| Folder::of_helper(&exe));
     let code = match (HelperArgs::parse(args), folder) {
-        (Some(parsed), Some(folder)) => run(&folder, &parsed, host.version, &System { tries: Tries::HELPER }).code(),
+        (Some(parsed), Some(folder)) => run(&folder, &parsed, host.version, &System { tries: Tries::HELPER, probe_wait: PROBE_WAIT }).code(),
         _ => 2,
     };
     std::process::exit(code);
@@ -226,7 +287,7 @@ pub fn run_helper_if_asked(host: &Host<'_>) {
 /// The whole run. Every path out leaves the install whole: the new version, or the previous one.
 pub fn run(folder: &Folder, args: &HelperArgs, version: &str, effects: &dyn Effects) -> Outcome {
     let log = Log(folder.log_path());
-    let paired = Version::parse(version).map_err(|e| e.to_string()).and_then(|v| pair(folder, args, &v));
+    let paired = Version::parse(version).map_err(|e| e.to_string()).and_then(|v| pair(folder, args, &v, effects.profile().as_deref()));
     let job = match paired {
         Ok(job) => job,
         Err(why) => {
@@ -255,10 +316,14 @@ enum Paired {
 /// Whether this applier, at this version, may act on `folder`: it must be a ghost-tv install, and
 /// its records must name this update: the staged update's (this install, these versions, this
 /// token), or a trial of `bad` whose previous version is this one.
-fn pair(folder: &Folder, args: &HelperArgs, version: &Version) -> Result<Paired, String> {
+fn pair(folder: &Folder, args: &HelperArgs, version: &Version, profile: Option<&Path>) -> Result<Paired, String> {
     let root = folder.root();
     if is_link(root) || !install_mark::is_install(root) {
         return Err(format!("{} isn't a ghost-tv install", root.display()));
+    }
+    match profile.map(|p| super::place::judge(root, p)) {
+        Some(super::place::Place::Inside(_)) => {}
+        _ => return Err(format!("{} isn't inside this user's profile folder", root.display())),
     }
     let same = |a: &Version, b: &str| Version::parse(b).is_ok_and(|b| a.precedence(&b) == std::cmp::Ordering::Equal);
     match &args.job {
@@ -325,25 +390,33 @@ fn update(folder: &Folder, from: &Version, to: &Version, wait: u32, relaunch: Op
     };
     match &swapped {
         Swapped::Transacted => log.line(&format!("{to} is in place (one transaction)")),
-        Swapped::Renamed { why } => log.line(&format!("{to} is in place (two renames: the volume takes no transaction, {why})")),
+        Swapped::Renamed { why } => log.line(&format!("{to} is in place (two renames: the transaction failed, {why})")),
     }
     marker::remove(&folder.manifest()).ok();
+    let previous = folder.aside(super::BESIDE_PID[0], std::process::id());
+    if let Err(why) = effects.probe(&folder.exe(), to) {
+        log.line(&format!("{to} can't start: {why}"));
+        return roll_back(folder, &previous, to, from, relaunch, effects, log);
+    }
+    log.line(&format!("{to} answers --version"));
     match effects.set_version(folder.root(), to) {
         Ok(true) => log.line(&format!("the uninstall entry says {to}")),
         Ok(false) => log.line("no uninstall entry names this folder; none was changed"),
         Err(e) => log.line(&format!("couldn't change the uninstall entry's version ({e}); Apps & features shows the old one")),
     }
     let Some(r) = relaunch else { return Outcome::Applied(swapped) };
-    match effects.launch(&folder.exe(), r, true) {
-        Ok(Launched::Failed(why)) if folder.marker().exists() => {
-            log.line(&format!("{to} failed to start ({why})"));
-            let previous = folder.aside(super::BESIDE_PID[0], pid);
-            return roll_back(folder, &previous, to, from, Some(r), effects, log);
-        }
-        Ok(_) => {}
-        Err(e) => log.line(&format!("couldn't start {to}: {e}; it starts the next time ghost-tv does")),
+    let failed = match effects.launch(&folder.exe(), r, true) {
+        Ok(Launched::Failed(why)) => why,
+        Err(e) => format!("it couldn't be started ({e})"),
+        Ok(Launched::Fine) => return Outcome::Applied(swapped),
+    };
+    if !folder.marker().exists() {
+        // It confirmed its start before it ended: that ending is its own.
+        log.line(&format!("{to} ended after confirming its start ({failed})"));
+        return Outcome::Applied(swapped);
     }
-    Outcome::Applied(swapped)
+    log.line(&format!("{to} failed to start ({failed})"));
+    roll_back(folder, &previous, to, from, Some(r), effects, log)
 }
 
 /// Puts `previous` back in place of `bad`, which is kept as `.<folder>.failed-<pid>` until the
@@ -381,9 +454,11 @@ fn roll_back(folder: &Folder, previous: &Path, bad: &Version, back_to: &Version,
 struct Log(PathBuf);
 
 impl Log {
+    /// Only into a real `.updates` folder (the applier's copy runs from inside it): never through
+    /// a link, never making folders.
     fn line(&self, line: &str) {
-        if let Some(dir) = self.0.parent() {
-            std::fs::create_dir_all(dir).ok();
+        if self.0.parent().is_none_or(|dir| is_link(dir) || !dir.is_dir()) || is_link(&self.0) {
+            return;
         }
         if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&self.0) {
             std::io::Write::write_all(&mut f, format!("[pid {}] {line}\n", std::process::id()).as_bytes()).ok();

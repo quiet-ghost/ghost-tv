@@ -105,7 +105,19 @@ pub fn startup() {
     let Gate::On { feed, transport } = gate() else { return };
     let Some(running) = running() else { return };
     let install = Install::detect();
+    if let Install::Manual(m) = &install {
+        eprintln!("ghost-tv: this copy can't update itself ({}).", m.reason());
+    }
     let start = install.start(&running);
+    if let Start::Trial { .. } = &start {
+        // A panic during the trial takes the update back at the next start.
+        let trial = install.clone();
+        let next = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            trial.crashed();
+            next(info);
+        }));
+    }
     if let Start::RollingBack { bad, back_to, relaunch } = &start {
         eprintln!("ghost-tv: {bad} didn't start cleanly last time; going back to {back_to}.");
         if let Some(path) = relaunch
@@ -209,7 +221,11 @@ fn setup(s: &mut Shell, waker: &rune::Waker) {
     let service = Service::start(config, move || waker());
     match &started.start {
         Start::RolledBack { bad } => service.send(Command::Refuse(bad.clone())),
-        Start::Trial { .. } => u.trial = Some(Instant::now()),
+        Start::Trial { .. } => {
+            // The window is up: from here only a recorded failure takes this version back.
+            started.install.shown();
+            u.trial = Some(Instant::now());
+        }
         Start::Normal | Start::RollingBack { .. } | Start::ApplyFailed { .. } => {}
     }
     u.service = Some(service);
@@ -282,12 +298,13 @@ pub fn dismiss(s: &mut Shell) {
 /// Windows swaps the folders only once this process has exited, so a staged update finishes here.
 pub fn quit(s: &mut Shell) {
     let u = updater_mut(s);
-    // A new version quitting normally started cleanly, however soon.
+    // A new version quitting normally started cleanly, however soon: closed by the person, or a
+    // Windows logoff or shutdown, which rune passes on as a quit (WM_QUERYENDSESSION/WM_ENDSESSION).
     if u.trial.take().is_some()
         && let Some(started) = STARTED.get()
         && let Err(e) = started.install.confirm()
     {
-        eprintln!("ghost-tv: couldn't remove the previous version after the update ({e}); it stays beside the app.");
+        eprintln!("ghost-tv: couldn't record that this version started cleanly ({e}); the next start tries again.");
     }
     let Some(restart) = u.restart.take() else { return };
     let relaunch = u.restarting.then(relaunch);

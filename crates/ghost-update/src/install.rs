@@ -28,6 +28,11 @@ pub enum Manual {
     /// Windows: the install folder holds top-level entries the setup didn't put there. An update
     /// replaces the folder whole, so it would take them with it.
     Foreign(Vec<String>),
+    /// Windows: installed outside this user's profile folder, where others may create the
+    /// folders the update works in beside it.
+    OutsideProfile,
+    /// Windows: a folder between the profile and the install is a link or a junction.
+    Linked(PathBuf),
     Flatpak,
     Snap,
     ReadOnly,
@@ -43,6 +48,8 @@ impl Manual {
             Manual::Foreign(names) => {
                 format!("its folder holds files ghost-tv didn't install ({}); move them out of the folder, or update with the setup", crate::install_mark::some_of(names))
             }
+            Manual::OutsideProfile => "it's installed outside your user folder, so ghost-tv won't replace it by itself; download the setup to update".into(),
+            Manual::Linked(path) => format!("{} on the way to it is a link, so ghost-tv won't replace it by itself; download the setup to update", path.display()),
             Manual::Flatpak => "Flatpak updates it".into(),
             Manual::Snap => "Snap updates it".into(),
             Manual::ReadOnly => "its folder can't be written".into(),
@@ -58,6 +65,8 @@ pub struct Facts {
     pub appimage: Option<PathBuf>,
     pub flatpak: bool,
     pub snap: bool,
+    /// Windows: the user's profile folder, as the system names it.
+    pub profile: Option<PathBuf>,
 }
 
 impl Facts {
@@ -68,6 +77,7 @@ impl Facts {
             appimage: var("APPIMAGE"),
             flatpak: var("FLATPAK_ID").is_some() || Path::new("/.flatpak-info").exists(),
             snap: var("SNAP").is_some(),
+            profile: ghost_sys::profile_dir(),
         }
     }
 }
@@ -95,10 +105,19 @@ impl Install {
                     Err(_) => Install::Manual(Manual::ReadOnly),
                 }
             }
-            // Any folder the setup made, the default one or one chosen with --dir.
+            // A folder the setup made inside this user's profile: the default one, or one chosen
+            // with --dir there.
             "windows" => {
                 let Some(root) = facts.exe.as_ref().filter(|e| e.is_absolute()).and_then(|e| e.parent()).map(Path::to_path_buf) else {
                     return Install::Manual(Manual::NotInstalled);
+                };
+                if !crate::install_mark::is_install(&root) {
+                    return Install::Manual(Manual::NotInstalled);
+                }
+                let root = match facts.profile.as_deref().map(|profile| crate::folder::place::judge(&root, profile)) {
+                    Some(crate::folder::place::Place::Inside(real)) => real,
+                    Some(crate::folder::place::Place::Linked(path)) => return Install::Manual(Manual::Linked(path)),
+                    Some(crate::folder::place::Place::Outside | crate::folder::place::Place::Unknown(_)) | None => return Install::Manual(Manual::OutsideProfile),
                 };
                 let folder = Folder::new(root);
                 match folder.check_install(None) {
@@ -128,6 +147,20 @@ impl Install {
             Install::AppImage(a) => a.start(running),
             Install::Folder(f) => f.start(running),
             Install::Manual(_) => Start::Normal,
+        }
+    }
+
+    /// The new version's window is up (Windows; nothing on Linux).
+    pub fn shown(&self) {
+        if let Install::Folder(f) = self {
+            f.shown();
+        }
+    }
+
+    /// A panic during the new version's trial (Windows; nothing on Linux).
+    pub fn crashed(&self) {
+        if let Install::Folder(f) = self {
+            f.crashed();
         }
     }
 
@@ -243,18 +276,48 @@ mod tests {
         std::fs::write(root.join(crate::install_mark::MARKER), crate::install_mark::listing(root).unwrap()).unwrap();
     }
 
+    fn real(p: &Path) -> PathBuf {
+        crate::folder::place::plain(&std::fs::canonicalize(p).unwrap())
+    }
+
     #[test]
-    fn windows_takes_a_marked_folder_wherever_the_setup_put_it() {
+    fn windows_takes_a_marked_folder_in_the_profile() {
         let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().join("AppData").join("Local").join("Programs").join("ghost-tv");
+        let profile = dir.path().join("Users").join("me");
+        let root = profile.join("AppData").join("Local").join("Programs").join("ghost-tv");
         marked(&root, &["ghost-tv.exe", "LICENSE"]);
-        let facts = Facts { exe: Some(root.join("ghost-tv.exe")), ..Facts::default() };
-        assert_eq!(Install::detect_from(&facts, "windows"), Install::Folder(Folder::new(root.clone())));
-        let custom = dir.path().join("D").join("Apps").join("TV");
+        let facts = Facts { exe: Some(root.join("ghost-tv.exe")), profile: Some(profile.clone()), ..Facts::default() };
+        assert_eq!(Install::detect_from(&facts, "windows"), Install::Folder(Folder::new(real(&root))));
+        let custom = profile.join("Apps").join("TV");
         marked(&custom, &["ghost-tv.exe"]);
-        let facts = Facts { exe: Some(custom.join("ghost-tv.exe")), ..Facts::default() };
-        assert_eq!(Install::detect_from(&facts, "windows"), Install::Folder(Folder::new(custom)), "a folder chosen with --dir");
+        let facts = Facts { exe: Some(custom.join("ghost-tv.exe")), profile: Some(profile.clone()), ..Facts::default() };
+        assert_eq!(Install::detect_from(&facts, "windows"), Install::Folder(Folder::new(real(&custom))), "a folder chosen with --dir, in the profile");
         assert_eq!(Install::detect_from(&facts, "windows").method(), Method::InPlace);
+    }
+
+    #[test]
+    fn windows_outside_the_profile_links_the_setup() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = dir.path().join("Users").join("me");
+        std::fs::create_dir_all(&profile).unwrap();
+        let shared = dir.path().join("Shared").join("ghost-tv");
+        marked(&shared, &["ghost-tv.exe"]);
+        let facts = Facts { exe: Some(shared.join("ghost-tv.exe")), profile: Some(profile.clone()), ..Facts::default() };
+        let found = Install::detect_from(&facts, "windows");
+        assert_eq!(found, Install::Manual(Manual::OutsideProfile));
+        assert_eq!(found.method(), Method::Link);
+        let Install::Manual(m) = found else { panic!() };
+        assert!(m.reason().contains("outside your user folder") && m.reason().contains("download the setup"), "{}", m.reason());
+        let unknown = Facts { profile: None, ..facts };
+        assert_eq!(Install::detect_from(&unknown, "windows"), Install::Manual(Manual::OutsideProfile), "no profile known: no in-place update");
+        #[cfg(unix)]
+        {
+            let inside = profile.join("Real").join("ghost-tv");
+            marked(&inside, &["ghost-tv.exe"]);
+            std::os::unix::fs::symlink(profile.join("Real"), profile.join("Alias")).unwrap();
+            let linked = Facts { exe: Some(profile.join("Alias").join("ghost-tv").join("ghost-tv.exe")), profile: Some(profile), ..Facts::default() };
+            assert!(matches!(Install::detect_from(&linked, "windows"), Install::Manual(Manual::Linked(_))));
+        }
     }
 
     #[test]
@@ -274,7 +337,7 @@ mod tests {
         marked(&root, &["ghost-tv.exe"]);
         std::fs::create_dir(root.join("Photos")).unwrap();
         std::fs::write(root.join("notes.txt"), "mine").unwrap();
-        let facts = Facts { exe: Some(root.join("ghost-tv.exe")), ..Facts::default() };
+        let facts = Facts { exe: Some(root.join("ghost-tv.exe")), profile: Some(dir.path().to_owned()), ..Facts::default() };
         let found = Install::detect_from(&facts, "windows");
         assert_eq!(found, Install::Manual(Manual::Foreign(vec!["Photos".into(), "notes.txt".into()])));
         assert_eq!(found.method(), Method::Link, "the setup's download instead");
@@ -286,7 +349,7 @@ mod tests {
 
     #[test]
     fn manual_installs_say_why() {
-        for m in [Manual::NotPackaged, Manual::NotInstalled, Manual::Foreign(vec!["x".into()]), Manual::Flatpak, Manual::Snap, Manual::ReadOnly, Manual::Unsupported] {
+        for m in [Manual::NotPackaged, Manual::NotInstalled, Manual::Foreign(vec!["x".into()]), Manual::OutsideProfile, Manual::Linked(PathBuf::from("x")), Manual::Flatpak, Manual::Snap, Manual::ReadOnly, Manual::Unsupported] {
             assert!(!m.reason().is_empty());
         }
         let target = Target { url: String::new(), size: 1, sha256: String::new(), rollout_percent: 100, required: false };

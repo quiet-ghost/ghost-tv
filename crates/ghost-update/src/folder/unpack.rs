@@ -65,10 +65,9 @@ pub fn extract_from(reader: impl Read + Seek, into: &Path) -> Result<(), UpdateE
 
 /// What the archive's entries add up to unpacked, as its directory says (the unpack itself stops
 /// at [`MAX_UNPACKED_BYTES`] whatever it says): for the free-space check before unpacking.
-pub(crate) fn unpacked_size(archive: &Path) -> Result<u64, UpdateError> {
+pub(crate) fn unpacked_size(reader: impl Read + Seek) -> Result<u64, UpdateError> {
     let bad = |detail: String| UpdateError::Archive { detail };
-    let file = std::fs::File::open(archive).map_err(|e| UpdateError::io("open", archive, &e))?;
-    let mut zip = zip::ZipArchive::new(file).map_err(|e| bad(e.to_string()))?;
+    let mut zip = zip::ZipArchive::new(reader).map_err(|e| bad(e.to_string()))?;
     let mut total: u64 = 0;
     for i in 0..zip.len() {
         total = total.saturating_add(zip.by_index(i).map_err(|e| bad(e.to_string()))?.size());
@@ -199,8 +198,8 @@ mod tests {
 
         let (dir, fine) = unpack(&[("ghost-tv.exe", b"exe"), ("lib/x.dll", b"dll")]);
         fine.unwrap();
-        let zip = dir.path().join("u.zip");
-        std::fs::write(&zip, zip_of(&[("a", &[0u8; 1000]), ("b", &[0u8; 24])])).unwrap();
-        assert_eq!(unpacked_size(&zip).unwrap(), 1024);
+        let zip = zip_of(&[("a", &[0u8; 1000]), ("b", &[0u8; 24])]);
+        assert_eq!(unpacked_size(std::io::Cursor::new(zip)).unwrap(), 1024);
+        drop(dir);
     }
 }

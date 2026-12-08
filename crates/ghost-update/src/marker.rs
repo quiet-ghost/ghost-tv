@@ -1,6 +1,10 @@
 //! A marker beside the install carries an update across the restart: `applied`, then `started`
-//! at the new version's first start, deleted once that start is confirmed. A start that finds
-//! `started` means the last one never got that far, so the previous version goes back.
+//! at the new version's first start, deleted once that start is confirmed (10 seconds up, or any
+//! quit the app hears, a logoff or shutdown included). A start that finds `started` means the last
+//! one ended before its window was up, so the previous version goes back. On Windows the window
+//! being up makes it `shown`, and a panic makes it `crashed`: a start that finds `shown` keeps
+//! the version (it ran, and nothing says it failed: a kill, a crash outside Rust or a shutdown that
+//! outran the quit look the same), and one that finds `crashed` goes back.
 
 use std::path::{Path, PathBuf};
 
@@ -23,6 +27,8 @@ pub struct Marker {
 pub enum Stage {
     Applied,
     Started,
+    Shown,
+    Crashed,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -62,6 +68,8 @@ pub enum Verdict {
     Stale,
     FirstStart { from: Version, to: Version },
     Failed { bad: Version, back_to: Version },
+    /// It ran with its window up and ended without a quit or a failure on record: kept.
+    Kept { from: Version, to: Version },
 }
 
 pub fn verdict(marker: Option<&Marker>, running: &Version) -> Verdict {
@@ -74,7 +82,8 @@ pub fn verdict(marker: Option<&Marker>, running: &Version) -> Verdict {
     }
     match m.stage {
         Stage::Applied => Verdict::FirstStart { from, to },
-        Stage::Started => Verdict::Failed { bad: to, back_to: from },
+        Stage::Started | Stage::Crashed => Verdict::Failed { bad: to, back_to: from },
+        Stage::Shown => Verdict::Kept { from, to },
     }
 }
 
@@ -98,11 +107,15 @@ pub fn read<T: for<'de> Deserialize<'de>>(path: &Path) -> Option<T> {
     )
 }
 
-/// Atomic: written aside, then renamed over.
+/// Atomic: written aside and flushed to the disk, then renamed over, so a power loss leaves the old
+/// file or the new one, never an empty one.
 pub fn write<T: Serialize>(path: &Path, value: &T) -> Result<(), UpdateError> {
+    use std::io::Write as _;
     let bytes = serde_json::to_vec_pretty(value).map_err(|e| UpdateError::Io { action: "encode", path: path.to_owned(), detail: e.to_string() })?;
     let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, bytes).map_err(|e| UpdateError::io("write", &tmp, &e))?;
+    std::fs::File::create(&tmp)
+        .and_then(|mut f| f.write_all(&bytes).and_then(|()| f.sync_all()))
+        .map_err(|e| UpdateError::io("write", &tmp, &e))?;
     std::fs::rename(&tmp, path).map_err(|e| {
         std::fs::remove_file(&tmp).ok();
         UpdateError::io("write", path, &e)
@@ -140,6 +153,8 @@ mod tests {
         assert_eq!(verdict(Some(&marker(Stage::Applied)), &v("0.2.0")), Verdict::FirstStart { from: v("0.1.0"), to: v("0.2.0") });
         assert_eq!(verdict(Some(&marker(Stage::Started)), &v("0.2.0")), Verdict::Failed { bad: v("0.2.0"), back_to: v("0.1.0") });
         assert_eq!(verdict(Some(&marker(Stage::Started)), &v("0.1.0")), Verdict::Stale, "the old version running: nothing to undo");
+        assert_eq!(verdict(Some(&marker(Stage::Crashed)), &v("0.2.0")), Verdict::Failed { bad: v("0.2.0"), back_to: v("0.1.0") }, "it panicked");
+        assert_eq!(verdict(Some(&marker(Stage::Shown)), &v("0.2.0")), Verdict::Kept { from: v("0.1.0"), to: v("0.2.0") }, "its window was up");
         let broken = Marker { to: "soon".into(), ..marker(Stage::Applied) };
         assert_eq!(verdict(Some(&broken), &v("0.2.0")), Verdict::Stale);
     }
