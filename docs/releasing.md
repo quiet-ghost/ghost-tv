@@ -77,9 +77,9 @@ DEV-849). Types that aren't user-facing (`docs`, `ci`, `chore`, `refactor`, `tes
 | Job | What it does |
 | --- | --- |
 | Plan | Decides the kind of run (below) and the version, and checks the settings built into both builds: a release stops here if `GHOST_TV_SENTRY_DSN_APP`, `GHOST_TV_SENTRY_DSN_WORKER`, `GHOST_TV_UPDATE_PUBKEY`, `GHOST_TV_UPDATE_PUBKEY_SPARE`, `GHOST_TV_TOOLS_PUBKEY` or `GHOST_TV_TOOLS_PUBKEY_SPARE` is missing; another run warns, and without the update keys builds with a channel. |
-| Linux AppImage (build) | Restores runtime.yml's LGPL libmpv/FFmpeg package from its cache (or builds it the same way), builds the app in the manylinux_2_28 container and the AppImage (`scripts/appimage/build.sh`), generates `THIRD_PARTY_NOTICES.md`. |
+| Linux AppImage (build) | Restores runtime.yml's LGPL libmpv/FFmpeg package from its cache (or builds it the same way; a release always builds it, see [What a release trusts](#what-a-release-trusts)), builds the app in the manylinux_2_28 container and the AppImage (`scripts/appimage/build.sh`), generates `THIRD_PARTY_NOTICES.md`. |
 | AppImage on ubuntu-22.04 / 24.04 | `scripts/appimage/smoke.sh` on each runner, and again in a clean `ubuntu` container with only the libraries a desktop has (no libva, so the bundled fallback is used); `scripts/appimage/release-mode.sh` on each runner ([Release mode](#release-mode)). |
-| Windows runtime | Restores runtime.yml's LGPL libmpv/FFmpeg package for Windows from its cache (or cross-builds it the same way, on Linux). |
+| Windows runtime | Restores runtime.yml's LGPL libmpv/FFmpeg package for Windows from its cache (or cross-builds it the same way, on Linux; a release always builds it). |
 | Windows setup (build) | On `windows-latest`: `scripts/windows/build.ts` builds the viewer, the setup, the compiled worker and the install folder, and from it the update zip and the setup ([Windows](#windows)). |
 | Windows setup on windows-latest | `scripts/windows/smoke.ts`: installs, checks, upgrades and uninstalls the setup on a clean runner, and runs `scripts/windows/release-mode.ts` on the installed app. |
 | Feed, checksums, GitHub Release | `stable.json` and its minisign signature, `SHA256SUMS`, the notes; uploads everything to the draft and publishes it. |
@@ -105,6 +105,30 @@ DEV-849). Types that aren't user-facing (`docs`, `ci`, `chore`, `refactor`, `tes
 `stable.json.minisig`, `SHA256SUMS`, `THIRD_PARTY_NOTICES.md`, the LGPL source offers
 `libmpv-<mpv>-ffmpeg-<ffmpeg>-lgpl-linux-x64-sources.tar` and `…-windows-x64-sources.tar` (the
 exact sources and build scripts), and yt-dlp's source `yt-dlp-<version>.tar.gz`.
+
+### What a release trusts
+
+Whatever can write this repository's Actions cache (a workflow run on `master`, for one) can put
+any files under a cache key, including a checksum file that agrees with them. So a release (kind
+`release`, a `vX.Y.Z` tag) restores no cache whose contents could reach what it signs unchecked.
+The Plan job's `trust-cache` output is `false` for a release and `true` for every other kind;
+the build jobs restore those caches only when it's `true`, so an empty or missing output also
+means "build from source". Skipping the restore also skips the save, so a release writes none of
+those entries for later runs.
+
+| Cache | A release | Why |
+| --- | --- | --- |
+| `runtime-linux-*`, `runtime-windows-*` (the finished libmpv/FFmpeg packages) | Not used: built from source | Checked only against the `SHA256SUMS` in the same entry. The build isn't reproducible ([runtime-builds.md](runtime-builds.md#ci-cost-and-caching)), so no digest in git could check it instead. |
+| `runtime-sources-windows-*` (the runtime's source tarballs and llvm-mingw) | Not used: downloaded | `fetch-sources.sh` checks every kept file against `sources.txt` and clones `git` entries again, so a cached copy would be safe; the release downloads them anyway, so its source offer comes straight from upstream. The Linux build never restored this cache. |
+| `runtime-ccache-*` | Not used | Only runtime.yml restores it. A poisoned ccache would change compiled code unchecked, so the release builds keep it out. |
+| Bun (`oven-sh/setup-bun`) | Not used: downloaded | The action checks a cached Bun only by the version it reports, and on Linux Bun runs (the notices' `bun install`) with nothing checking it first. On Windows, build-exe.ts checks the Bun it builds with against `bun-runtime-pins.txt` ([The Bun in the worker](#the-bun-in-the-worker-and-the-bun-that-builds-it)). |
+| npm (`actions/setup-node`, `cache: npm`) | Used | `npm ci` checks every package against its `integrity` in `package-lock.json`, cached or not. |
+| Rust (`target`, `~/.cargo`) | None restored | The release workflow has no Rust cache: each build compiles everything, and Cargo checks every crate against `Cargo.lock`. A `target` cache could change the binary unchecked, so don't add one to the release jobs. |
+| Pinned downloads (`scripts/appimage/pins.txt`, `scripts/windows/pins.txt`, `bun-runtime-pins.txt`) | No Actions cache | Downloaded in the run; `fetch.sh`, `pins.ts` and `bun-runtime.ts` check each file's SHA-256 before use, including a file already on disk. |
+
+Not cached, and trusted as they are: the actions themselves (by tag), the runner images, the
+`manylinux_2_28` image (pinned by digest in runtime.yml), rustup's toolchain, `cargo-about` from
+`taiki-e/install-action`, and apt packages.
 
 ## The Linux AppImage
 
@@ -1179,7 +1203,8 @@ but that key isn't on keys.openpgp.org or keyserver.ubuntu.com, so the signature
 with the key from a source you trust, `gpg --verify SHASUMS256.txt.asc` too.
 
 **What isn't checked.** `oven-sh/setup-bun@v2` (by tag, like every action here) downloads Bun's
-GitHub release zip, or restores it from an Actions cache, and checks nothing itself; build-exe.ts's
+GitHub release zip, or on a run other than a release restores it from an Actions cache, and checks
+nothing itself; build-exe.ts's
 host check is what catches a different Bun. Before that check, nothing of Bun's runs unless `bun` on
 `PATH` is a shim, which is then run once to ask where Bun is (the file it names is what's hashed
 and run). Node, npm and the npm packages bundled into the worker are trusted as `package-lock.json`

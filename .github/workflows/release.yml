@@ -42,6 +42,11 @@ jobs:
       tag: ${{ steps.plan.outputs.tag }}
       # Empty for a build with the update keys; else the kind, so it compiles with its updater off.
       channel: ${{ steps.settings.outputs.channel }}
+      # "false" on a release: anything that can write this repository's Actions cache could replace a
+      # cached runtime and the SHA256SUMS beside it, so a release builds the runtime from the pinned
+      # sources and restores or saves no cache that can change what it ships. Anything but "true"
+      # means the same.
+      trust-cache: ${{ steps.plan.outputs.kind != 'release' }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -110,12 +115,13 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      # runtime.yml's LGPL package: same key, so its cache hits; on a miss it's built the same way.
-      # Keep in step with runtime.yml's Linux build.
+      # runtime.yml's LGPL package: same key, so its cache hits; on a miss, and always on a release,
+      # it's built the same way. Keep in step with runtime.yml's Linux build.
       - id: image
         run: |
           echo "manylinux=$(sed -n 's/^  MANYLINUX_IMAGE: //p' .github/workflows/runtime.yml)" >> "$GITHUB_OUTPUT"
       - id: runtime
+        if: needs.plan.outputs.trust-cache == 'true'
         uses: actions/cache@v4
         with:
           path: .runtime/out
@@ -134,15 +140,27 @@ jobs:
             "$IMAGE" bash -c 'git config --global --add safe.directory /w && scripts/runtime/build-linux.sh .runtime/sources .runtime/out'
           sudo chown -R "$(id -u):$(id -g)" .runtime
       - name: Runtime package
-        run: (cd .runtime/out && sha256sum -c SHA256SUMS && ls -la)
+        env:
+          FROM_CACHE: ${{ steps.runtime.outputs.cache-hit }}
+        run: |
+          if [ "$FROM_CACHE" = true ]; then
+            echo "runtime: restored from the Actions cache (checked only against its own SHA256SUMS)"
+          else
+            echo "runtime: built in this run from the sources pinned in scripts/runtime/sources.txt"
+          fi
+          (cd .runtime/out && sha256sum -c SHA256SUMS && ls -la)
 
+      # npm's cache is safe to restore: npm ci checks every package against package-lock.json.
       - uses: actions/setup-node@v4
         with:
           node-version: 24
           cache: npm
+      # Its cache is checked only by the version Bun reports, and Bun runs here before anything
+      # checks it (the notices' bun install), so a release downloads it.
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: 1.4.5
+          no-cache: ${{ needs.plan.outputs.trust-cache != 'true' }}
       - name: Toolchain (the channel rust-toolchain.toml pins)
         run: rustup toolchain install "$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)" --profile minimal
       - uses: taiki-e/install-action@v2
@@ -288,7 +306,8 @@ jobs:
             scripts/appimage/smoke.sh dist/ghost-tv-*-x86_64.AppImage "$VERSION"'
 
   # runtime.yml's LGPL libmpv/FFmpeg for Windows, cross-built on Linux: same key, so its cache hits;
-  # on a miss it's built the same way. Keep in step with runtime.yml's Windows build.
+  # on a miss, and always on a release, it's built the same way. Keep in step with runtime.yml's
+  # Windows build.
   runtime-windows:
     name: Windows runtime (libmpv, FFmpeg)
     needs: plan
@@ -302,11 +321,13 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - id: package
+        if: needs.plan.outputs.trust-cache == 'true'
         uses: actions/cache@v4
         with:
           path: .runtime/out
           key: runtime-windows-${{ hashFiles('scripts/runtime/**', 'docs/runtime-builds.md', '.github/workflows/runtime.yml') }}
-      - if: steps.package.outputs.cache-hit != 'true'
+      # fetch-sources.sh checks every cached file against its pin, but a release downloads them all.
+      - if: steps.package.outputs.cache-hit != 'true' && needs.plan.outputs.trust-cache == 'true'
         uses: actions/cache@v4
         with:
           path: .runtime/sources
@@ -323,7 +344,15 @@ jobs:
           sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends nasm ccache zip
           scripts/runtime/build-windows.sh .runtime/sources .runtime/out
       - name: Runtime package
-        run: (cd .runtime/out && sha256sum -c SHA256SUMS && ls -la)
+        env:
+          FROM_CACHE: ${{ steps.package.outputs.cache-hit }}
+        run: |
+          if [ "$FROM_CACHE" = true ]; then
+            echo "runtime: restored from the Actions cache (checked only against its own SHA256SUMS)"
+          else
+            echo "runtime: built in this run from the sources pinned in scripts/runtime/sources.txt"
+          fi
+          (cd .runtime/out && sha256sum -c SHA256SUMS && ls -la)
       - id: sums
         run: |
           {
@@ -378,6 +407,8 @@ jobs:
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: 1.4.5
+          # As on Linux: build.ts checks this Bun's hash only once it builds the worker.
+          no-cache: ${{ needs.plan.outputs.trust-cache != 'true' }}
       - name: Toolchain (the channel rust-toolchain.toml pins)
         run: rustup toolchain install "$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)" --profile minimal
       - uses: taiki-e/install-action@v2

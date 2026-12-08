@@ -7,7 +7,8 @@
 #
 # A file already in <dir> with the right digest is kept, so <dir> can be a cache. A mismatch fails
 # the run and removes nothing else. "git" entries are cloned with their submodules at the pinned
-# commit and packed into a reproducible <name>-<version>.tar.gz.
+# commit and packed into a reproducible <name>-<version>.tar.gz, every time: only the commit is
+# pinned, so a tarball already in <dir> couldn't be checked.
 set -euo pipefail
 
 print_sha=0
@@ -78,7 +79,6 @@ while read -r name version kind platforms sha urls; do
   [[ ,$platforms, == *",$platform,"* ]] || continue
   if [[ $kind == git ]]; then
     out=$dest/$name-$version.tar.gz
-    [[ -s $out && $print_sha == 0 ]] && continue
     fetch_git "$name" "$version" "$sha" "$urls" "$out"
   else
     first=${urls%%|*}
