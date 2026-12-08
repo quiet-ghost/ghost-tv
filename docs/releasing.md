@@ -85,7 +85,7 @@ DEV-849). Types that aren't user-facing (`docs`, `ci`, `chore`, `refactor`, `tes
 | Windows setup on windows-latest | `scripts/windows/smoke.ts`: installs, checks, upgrades and uninstalls the setup on a clean runner, and runs `scripts/windows/release-mode.ts` on the installed app. |
 | Feed, checksums, GitHub Release | `stable.json` and its minisign signature, `SHA256SUMS`, the notes; uploads everything to the draft and publishes it. |
 | Sentry | Checks the debug files, then (release runs only) creates the Sentry release `ghost-tv@X.Y.Z` and uploads the app's debug info and sources and the worker's source maps ([Sentry](#sentry)). |
-| Site downloads (deploy) | Checks the published release as the site will use it, then starts the Site workflow, which deploys the site with the new downloads; nothing is committed ([The site's downloads](#the-sites-downloads)). |
+| Site downloads (deploy) | Checks the published release as the site will use it, then starts the Site workflow on master, which deploys the site with the new downloads, and waits for that run; nothing is committed ([The site's downloads](#the-sites-downloads)). |
 
 **Kinds of run:**
 
@@ -273,7 +273,7 @@ minisign -S -s ghost-tv-update.key -m stable.json -t "ghost-tv 0.1.1 stable"
 ```
 
 minisign's default (prehashed) signatures, as the app refuses legacy ones (`-l`). Before
-publishing, the workflow checks the signature against `GHOST_TV_UPDATE_PUBKEY`, the key built
+publishing, the workflow checks the signature, prehashed only (`minisign -V -H`), against `GHOST_TV_UPDATE_PUBKEY`, the key built
 into the app: a signing key that doesn't match stops the release. The site's `release.json` is
 made from the same feed ([The site's downloads](#the-sites-downloads)), so the download page and the
 updater offer the same files and checksums.
@@ -291,9 +291,12 @@ for a release (master takes changes only through pull requests): the Site workfl
 
 1. GitHub's latest release (`releases/latest`: published, not a prerelease, so never a tools list).
 2. Its `stable.json` and `stable.json.minisig`, the signature verified with
-   `GHOST_TV_UPDATE_PUBKEY` or `GHOST_TV_UPDATE_PUBKEY_SPARE`, the keys the app trusts.
+   `GHOST_TV_UPDATE_PUBKEY` or `GHOST_TV_UPDATE_PUBKEY_SPARE`, the keys the app trusts, and only a
+   prehashed one (`minisign -V -H`; a legacy `-l` signature is refused, as the app refuses it).
 3. The feed must name the release's own version (its tag is `v` and the version) and, when the
-   release workflow started the deploy, the version it published.
+   release workflow started the deploy, the version it published. GitHub can take a moment to
+   report a new release as latest, so with that version given it tries again for about a minute
+   while the latest release is another; no other failure is retried.
 4. Each download from the signed feed: the AppImage from the Linux target, the Windows setup from the
    Windows target's `download` (never the update zip). Each must be a file of that release, at the
    size, and with the SHA-256 GitHub reports for it, that the feed says.
@@ -310,12 +313,22 @@ is the placeholder committed in `apps/site/public/release.json`, `{"version": nu
 page shows "Coming soon"; no key is needed. That committed file is only ever this placeholder
 (for `wrangler dev`, and the tests check the two are the same); the deploy writes over it.
 
-**When it fails** (GitHub can't be reached, the feed doesn't verify or names another version, a
-file is missing or isn't the one the feed names, a key variable is missing), `site.ts` writes
-nothing, the job fails with the reason, and nothing is deployed: the live site keeps the downloads
-it shows. Fix the cause and run Actions › Site › Run workflow on master (or rerun the release's
-`site` job). A pull request that changes the site or these scripts runs the same steps without
-deploying.
+**When the Site workflow fails** (GitHub can't be reached, the feed doesn't verify or names
+another version, a file is missing or isn't the one the feed names, a key variable is missing),
+`site.ts` writes nothing, the run fails with the reason, and that run deploys nothing: the live
+site keeps the downloads it shows. Fix the cause and run Actions › Site › Run workflow on master.
+A pull request that changes the site or these scripts runs the same steps without deploying.
+
+**When the release's `site` job fails**, the release is already published and latest. Its checks
+(the feed against `GHOST_TV_UPDATE_PUBKEY`, the published setup and the feed's entry for it against
+the build) stop *this* run from deploying, and its error says so; they don't stop a later deploy.
+Any later Site run (a push to master that changes the site, or one by hand) builds from that
+release, trusting its signed feed, which the publish job checked against the build before signing.
+So if a check found the published files really are wrong, delete or fix the release before then:
+installed apps update from the same feed. If only the deploy failed, the job names the Site run;
+fix what it reports and run Actions › Site › Run workflow on master with `expect` set to the
+version. The job waits for the deploy (up to 20 minutes), so a release run is green only when the
+site offers the release.
 
 **After rotating the update keys** to new ones, the latest release's feed (signed with a key the
 variables no longer name) stops verifying, and site deploys fail until the next release.
@@ -1134,7 +1147,7 @@ the folder holds exactly the listed files, at any depth, hidden or not. The publ
 checks the feed's Windows `download` (the setup) against the build's digests before signing. The
 site job takes `stable.json` and its signature from the published release, verifies them with
 `GHOST_TV_UPDATE_PUBKEY`, checks the published setup and the feed's entry for it against the build's
-digests, and only then starts the site's deploy ([The site's downloads](#the-sites-downloads)). The release attaches the Linux build's `THIRD_PARTY_NOTICES.md` and the Windows
+digests, and only then starts the site's deploy and waits for it ([The site's downloads](#the-sites-downloads)). The release attaches the Linux build's `THIRD_PARTY_NOTICES.md` and the Windows
 install's own as `THIRD_PARTY_NOTICES-windows.md` (it adds the Visual C++ runtime's version).
 
 **On a real Windows PC** (what CI can't show): download the `windows` artifact of a Release run

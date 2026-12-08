@@ -13,10 +13,15 @@ import { join } from "node:path";
 import { Schema } from "effect";
 import { FEED, NEEDS_DOWNLOAD } from "./protocol.ts";
 
-export type Outcome<T> = { readonly ok: true; readonly value: T } | { readonly ok: false; readonly error: string };
+/**
+ * A result or why there is none. `notYet` marks the one failure worth waiting out: the latest
+ * release isn't the expected one yet (GitHub's API can lag a publish by a little).
+ */
+export type Outcome<T> = { readonly ok: true; readonly value: T } | { readonly ok: false; readonly error: string; readonly notYet?: true };
 
 const ok = <T>(value: T): Outcome<T> => ({ ok: true, value });
 const failed = <T>(error: string): Outcome<T> => ({ ok: false, error });
+const notYet = <T>(error: string): Outcome<T> => ({ ok: false, error, notYet: true });
 
 /** What the page shows before the first release; also the committed apps/site/public/release.json. */
 export const NO_RELEASE = { version: null, notes: null, downloads: [] } as const;
@@ -89,7 +94,7 @@ export async function siteRelease(repo: string, sources: Sources, expect?: strin
   if (!latest.ok) return latest;
   const release = latest.value;
   if (release === null) {
-    return expect === undefined ? ok(NO_RELEASE) : failed(`GitHub reports no published release, but v${expect} was expected. If it was just published, run this again in a minute.`);
+    return expect === undefined ? ok(NO_RELEASE) : notYet(`GitHub reports no published release, but v${expect} was expected. If it was just published, run this again in a minute.`);
   }
   const { tag } = release;
   const asset = (name: string) => release.assets.find((a) => a.name === name);
@@ -116,7 +121,7 @@ export async function siteRelease(repo: string, sources: Sources, expect?: strin
   const feed = decoded.value;
   if (tag !== `v${feed.version}`) return failed(`${tag}'s stable.json names version ${feed.version}; a release's feed must name its own version.`);
   if (expect !== undefined && feed.version !== expect) {
-    return failed(`the latest release is ${tag}, not v${expect}. If v${expect} was just published, GitHub may not report it as latest yet: run this again in a minute.`);
+    return notYet(`the latest release is ${tag}, not v${expect}. If v${expect} was just published, GitHub may not report it as latest yet: run this again in a minute.`);
   }
 
   const downloads: Download[] = [];
@@ -141,6 +146,28 @@ export async function siteRelease(repo: string, sources: Sources, expect?: strin
   }
   if (downloads.length === 0) return failed(`${tag}'s feed offers no download.`);
   return ok({ version: feed.version, notes: feed.notes_url, downloads });
+}
+
+/** How long `siteReleaseWhenLatest` waits out a lagging "latest". */
+export interface Patience {
+  readonly tries: number;
+  readonly delayMs: number;
+  readonly sleep: (ms: number) => Promise<void>;
+}
+
+export const PATIENCE: Patience = { tries: 4, delayMs: 20_000, sleep: (ms) => new Promise((done) => setTimeout(done, ms)) };
+
+/**
+ * `siteRelease`, tried again while the only problem is that the latest release isn't `expect` yet;
+ * any other failure (a bad signature, a missing file, GitHub unreachable) is returned at once.
+ */
+export async function siteReleaseWhenLatest(repo: string, sources: Sources, expect: string | undefined, patience: Patience = PATIENCE): Promise<Outcome<SiteRelease | typeof NO_RELEASE>> {
+  for (let attempt = 1; ; attempt += 1) {
+    const result = await siteRelease(repo, sources, expect);
+    if (result.ok || result.notYet !== true || expect === undefined || attempt >= patience.tries) return result;
+    console.error(`site: ${result.error} Trying again (${attempt + 1} of ${patience.tries}).`);
+    await patience.sleep(patience.delayMs);
+  }
 }
 
 /** At most this much of an asset is read: the feed and its signature are a few kilobytes. */
@@ -218,12 +245,28 @@ export function github(options: GithubOptions): Sources {
       return ok({ tag: release.value.tag_name, assets });
     },
     download: async (asset) => {
+      const tooLarge = failed<Uint8Array>(`${asset.name} is larger than ${MAX_ASSET} bytes; it isn't a feed or its signature.`);
+      if (asset.size > MAX_ASSET) return tooLarge;
       try {
         const response = await fetch(asset.url, { signal: AbortSignal.timeout(TIMEOUT_MS) });
         if (response.status !== 200) return failed(`downloading ${asset.name} (${asset.url}) answered ${response.status}.`);
-        const bytes = new Uint8Array(await response.arrayBuffer());
-        if (bytes.length > MAX_ASSET) return failed(`${asset.name} is larger than ${MAX_ASSET} bytes; it isn't a feed.`);
-        return ok(bytes);
+        if (Number(response.headers.get("content-length") ?? "0") > MAX_ASSET || response.body === null) {
+          await response.body?.cancel();
+          return response.body === null ? failed(`downloading ${asset.name} (${asset.url}) gave no body.`) : tooLarge;
+        }
+        // Read with a cap, so a wrong large file is never held whole.
+        const reader = response.body.getReader();
+        const chunks: Uint8Array[] = [];
+        let length = 0;
+        for (let read = await reader.read(); !read.done; read = await reader.read()) {
+          length += read.value.length;
+          if (length > MAX_ASSET) {
+            await reader.cancel();
+            return tooLarge;
+          }
+          chunks.push(read.value);
+        }
+        return ok(Buffer.concat(chunks));
       } catch (error) {
         return failed(`${asset.name} can't be downloaded (${asset.url}: ${String(error)}).`);
       }
@@ -232,15 +275,27 @@ export function github(options: GithubOptions): Sources {
   };
 }
 
-/** minisign's check of the feed's signature with each key in turn; the first that accepts it wins. */
+/** Whether a .minisig is in minisign's legacy mode: its signature line starts with the algorithm `Ed` (prehashed is `ED`). */
+export function isLegacySignature(signature: Uint8Array): boolean {
+  const line = new TextDecoder().decode(signature).split("\n")[1]?.trim() ?? "";
+  return Buffer.from(line, "base64").subarray(0, 2).toString("latin1") === "Ed";
+}
+
+/**
+ * minisign's check of the feed's signature with each key in turn; the first that accepts it wins.
+ * Prehashed signatures only (`-H`), as the app accepts.
+ */
 export function verifyWithMinisign(feed: Uint8Array, signature: Uint8Array, keys: readonly string[]): Outcome<void> {
   if (keys.length === 0) return failed("no update key to check it with: GHOST_TV_UPDATE_PUBKEY (and GHOST_TV_UPDATE_PUBKEY_SPARE) aren't set.");
+  if (isLegacySignature(signature)) {
+    return failed("it's signed in minisign's legacy mode (-l), which the app refuses. Sign it with minisign's default (prehashed) mode, as the release workflow does.");
+  }
   const dir = mkdtempSync(join(tmpdir(), "site-feed-"));
   try {
     writeFileSync(join(dir, "stable.json"), feed);
     writeFileSync(join(dir, "stable.json.minisig"), signature);
     for (const key of keys) {
-      const run = spawnSync("minisign", ["-V", "-q", "-P", key, "-m", join(dir, "stable.json"), "-x", join(dir, "stable.json.minisig")], { encoding: "utf8" });
+      const run = spawnSync("minisign", ["-V", "-H", "-q", "-P", key, "-m", join(dir, "stable.json"), "-x", join(dir, "stable.json.minisig")], { encoding: "utf8" });
       if (run.error !== undefined) return failed(`minisign can't be run (${run.error.message}); install it.`);
       if (run.status === 0) return ok(undefined);
     }

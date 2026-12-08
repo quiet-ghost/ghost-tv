@@ -7,7 +7,7 @@ import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { test } from "node:test";
-import { type Asset, type GithubRelease, NO_RELEASE, type Outcome, serialize, siteRelease, type Sources } from "./site-data.ts";
+import { type Asset, github, type GithubRelease, NO_RELEASE, type Outcome, serialize, siteRelease, siteReleaseWhenLatest, type Sources } from "./site-data.ts";
 
 const here = resolve(import.meta.dirname);
 const root = resolve(here, "../..");
@@ -127,6 +127,27 @@ test("a published file that isn't the one the signed feed names gives nothing", 
   assert.match(failure(await siteRelease(REPO, fake(withFeed(elsewhere)))), /not a file of that release/);
 });
 
+test("only a release not yet reported as latest is waited for", async () => {
+  const old = withFeed(feedJson(GOOD_TARGETS, "0.0.9"), BODIES, "v0.0.9");
+  const fresh = withFeed(feedJson(GOOD_TARGETS));
+  let calls = 0;
+  const lagging: Sources = { ...fake(fresh), latest: async () => ({ ok: true, value: (calls += 1) < 3 ? old : fresh }) };
+  const patience = { tries: 4, delayMs: 0, sleep: async () => undefined };
+  const waited = await siteReleaseWhenLatest(REPO, lagging, "0.1.0", patience);
+  assert.ok(waited.ok, JSON.stringify(waited));
+  assert.equal(calls, 3);
+
+  calls = 0;
+  const stale: Sources = { ...fake(old), latest: async () => ((calls += 1), { ok: true, value: old }) };
+  assert.match(failure(await siteReleaseWhenLatest(REPO, stale, "0.1.0", patience)), /the latest release is v0\.0\.9, not v0\.1\.0/);
+  assert.equal(calls, 4, "gives up after its tries");
+
+  let verifies = 0;
+  const badSignature: Sources = { ...fake(fresh, false), verify: async () => ((verifies += 1), { ok: false, error: "its signature doesn't verify." }) };
+  assert.match(failure(await siteReleaseWhenLatest(REPO, badSignature, "0.1.0", patience)), /doesn't verify/);
+  assert.equal(verifies, 1, "a bad signature isn't retried");
+});
+
 test("GitHub unreachable gives nothing", async () => {
   const down = { ok: false as const, error: "GitHub can't be reached (fetch failed)." };
   assert.equal(failure(await siteRelease(REPO, fake(down))), down.error);
@@ -136,6 +157,10 @@ test("GitHub unreachable gives nothing", async () => {
 
 /** Ed25519, as the app reads: minisign 2 makes another kind unless asked (`-E`). */
 const minisign = spawnSync("minisign", ["-v"]).status === 0;
+/** CI's Linux test job installs minisign, so these tests must run there; Windows CI doesn't run them. */
+const minisignRequired = process.env["CI"] !== undefined && process.platform !== "win32";
+const withMinisign = { skip: !minisign && !minisignRequired && "minisign isn't installed here; CI's Linux test job installs it and runs this" };
+const requireMinisign = () => assert.ok(minisign, "minisign isn't installed, and CI must run the real signature check: install it in this job (sudo apt-get install minisign)");
 const ed25519 = minisign && spawnSync("minisign", ["-h"], { encoding: "utf8" }).stdout.includes("-E") ? ["-E"] : [];
 
 /** A minisign key pair without a passphrase. */
@@ -154,20 +179,25 @@ function keypair(dir: string, name: string): KeyPair {
 }
 
 /** A release made as the release workflow makes it: feed.ts's feed, signed with `key`. */
-function signedRelease(dir: string, key: string): Map<string, Buffer> {
+function signedRelease(dir: string, key: string, legacy = false): Map<string, Buffer> {
   for (const [name, body] of Object.entries(BODIES)) writeFileSync(join(dir, name), body);
   const feed = spawnSync(process.execPath, [join(here, "feed.ts"), "--repo", REPO, "--tag", "v0.1.0", "--version", "0.1.0",
     "--target", `linux-x86_64=${join(dir, APPIMAGE)}`, "--target", `windows-x86_64=${join(dir, ZIP)}`,
     "--download", `windows-x86_64=${join(dir, SETUP)}`, "--out", join(dir, "stable.json")], { encoding: "utf8" });
   assert.equal(feed.status, 0, feed.stderr);
-  assert.equal(spawnSync("minisign", ["-S", "-s", key, "-m", join(dir, "stable.json")]).status, 0);
+  assert.equal(spawnSync("minisign", ["-S", ...(legacy ? ["-l"] : []), "-s", key, "-m", join(dir, "stable.json")]).status, 0);
   return new Map([...Object.keys(BODIES), "stable.json", "stable.json.minisig"].map((name) => [name, readFileSync(join(dir, name))]));
+}
+
+interface FakeGithub {
+  readonly server: Server;
+  readonly api: string;
 }
 
 const NOT_FOUND = JSON.stringify({ message: "Not Found" });
 
 /** GitHub's API and downloads for `files` as the latest release (null: no release, one tools prerelease). */
-async function fakeGithub(files: Map<string, Buffer> | null): Promise<{ server: Server; api: string }> {
+async function fakeGithub(files: Map<string, Buffer> | null): Promise<FakeGithub> {
   const server = createServer((request, response) => {
     // SAFETY: a server listening on TCP reports an AddressInfo.
     const { port } = server.address() as AddressInfo;
@@ -208,7 +238,8 @@ function runSite(api: string, out: string, env: Readonly<Record<string, string>>
   });
 }
 
-test("site.ts writes release.json from a signed release, and nothing from a bad one", { skip: !minisign && "minisign isn't installed (CI's release job covers it)" }, async () => {
+test("site.ts writes release.json from a signed release, and nothing from a bad one", withMinisign, async () => {
+  requireMinisign();
   const dir = scratch();
   const good = keypair(dir, "good");
   const other = keypair(dir, "other");
@@ -221,16 +252,60 @@ test("site.ts writes release.json from a signed release, and nothing from a bad 
     assert.equal(written.version, "0.1.0");
     assert.deepEqual(written.downloads.map((d: { file: string }) => d.file), [APPIMAGE, SETUP]);
 
+    // The variable may hold the whole .pub file, comment line and all.
+    const whole = await runSite(api, join(dir, "whole.json"), { GHOST_TV_UPDATE_PUBKEY: readFileSync(join(dir, "good.pub"), "utf8") });
+    assert.equal(whole.status, 0, whole.stderr);
+
     const kept = join(dir, "kept.json");
     writeFileSync(kept, "as it was");
     const refused = await runSite(api, kept, { GHOST_TV_UPDATE_PUBKEY: other.pub });
     assert.equal(refused.status, 1);
-    assert.match(refused.stderr, /doesn't verify with GHOST_TV_UPDATE_PUBKEY.*was not written, so nothing is deployed/);
+    assert.match(refused.stderr, /doesn't verify with GHOST_TV_UPDATE_PUBKEY.*was not written, so this run deploys nothing/);
     assert.equal(readFileSync(kept, "utf8"), "as it was");
 
     const keyless = await runSite(api, join(dir, "keyless.json"), {});
     assert.equal(keyless.status, 1);
     assert.match(keyless.stderr, /GHOST_TV_UPDATE_PUBKEY .* aren't set/);
+  } finally {
+    server.close();
+  }
+});
+
+test("site.ts refuses a feed signed in minisign's legacy mode, as the app does", withMinisign, async () => {
+  requireMinisign();
+  const dir = scratch();
+  const pair = keypair(dir, "legacy");
+  const { server, api } = await fakeGithub(signedRelease(dir, pair.key, true));
+  try {
+    const run = await runSite(api, join(dir, "release.json"), { GHOST_TV_UPDATE_PUBKEY: pair.pub });
+    assert.equal(run.status, 1);
+    assert.match(run.stderr, /signed in minisign's legacy mode \(-l\), which the app refuses/);
+    assert.equal(existsSync(join(dir, "release.json")), false);
+    // minisign itself refuses it with -H, which the check relies on past the algorithm bytes.
+    const direct = spawnSync("minisign", ["-V", "-H", "-q", "-P", pair.pub, "-m", join(dir, "stable.json")], { encoding: "utf8" });
+    assert.notEqual(direct.status, 0);
+  } finally {
+    server.close();
+  }
+});
+
+test("an asset larger than a feed is refused without reading it whole", async () => {
+  const big = Buffer.alloc(3 * 1024 * 1024, 120);
+  const server = createServer((request, response) => {
+    if (request.url === "/sized") response.writeHead(200, { "content-length": String(big.length) });
+    else response.writeHead(200);
+    response.end(big);
+  });
+  await new Promise<void>((done) => server.listen(0, "127.0.0.1", done));
+  try {
+    // SAFETY: listening on TCP.
+    const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+    const sources = github({ api: base, repo: REPO, token: undefined, keys: [] });
+    for (const path of ["/sized", "/chunked"]) {
+      const result = await sources.download({ name: "stable.json", size: 100, digest: null, url: `${base}${path}` });
+      assert.match(failure(result), /larger than 1048576 bytes/, path);
+    }
+    assert.match(failure(await sources.download({ name: "stable.json", size: big.length, digest: null, url: `${base}/sized` })), /larger than/);
   } finally {
     server.close();
   }

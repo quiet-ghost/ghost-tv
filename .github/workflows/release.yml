@@ -596,8 +596,9 @@ jobs:
           trap 'rm -f "$key"' EXIT
           ( umask 077 && printf '%s\n' "$MINISIGN_SECRET_KEY" > "$key" )
           echo "$MINISIGN_PASSWORD" | minisign -S -s "$key" -m dist/stable.json -t "ghost-tv $VERSION stable"
-          # The key the app was built with must accept it, or no install could update.
-          if ! minisign -V -P "$PUBKEY" -m dist/stable.json; then
+          # The key the app was built with must accept it, prehashed (-H) as the app requires, or no
+          # install could update.
+          if ! minisign -V -H -P "$PUBKEY" -m dist/stable.json; then
             echo "::error::The feed's signature doesn't verify with GHOST_TV_UPDATE_PUBKEY, the key built into the app: MINISIGN_SECRET_KEY is another key pair's. Nothing was published. Fix the secret or the variable (docs/releasing.md), then rerun."
             exit 1
           fi
@@ -606,7 +607,7 @@ jobs:
         run: |
           minisign -G -W -p "$RUNNER_TEMP/test.pub" -s "$RUNNER_TEMP/test.key"
           minisign -S -s "$RUNNER_TEMP/test.key" -m dist/stable.json -t "ghost-tv $VERSION stable ($KIND, throwaway key)"
-          minisign -V -p "$RUNNER_TEMP/test.pub" -m dist/stable.json
+          minisign -V -H -p "$RUNNER_TEMP/test.pub" -m dist/stable.json
           echo "The feed was signed with a throwaway key: this $KIND run publishes nothing." >> "$GITHUB_STEP_SUMMARY"
       - name: SHA256SUMS
         run: |
@@ -729,19 +730,27 @@ jobs:
           echo "Sentry: $RELEASE created with the app's debug info and sources and the worker's source maps." >> "$GITHUB_STEP_SUMMARY"
 
   # Nothing is committed: the Site workflow builds release.json from the latest published release
-  # when it deploys. This job checks that release first, then starts that deploy.
+  # when it deploys. This job checks that release, starts that deploy on master and waits for it.
   site:
     name: Site downloads (deploy)
     needs: [plan, publish, windows]
     if: needs.plan.outputs.kind == 'release'
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 30
     permissions:
       contents: read
       actions: write
     # GH_TOKEN only in the steps that call gh or GitHub's API; no install scripts (site.ts needs only effect's JS).
     env:
       VERSION: ${{ needs.plan.outputs.version }}
+      # What a failed check here means: the release is published and "latest", and the site is
+      # built from it, so a later deploy shows it.
+      AFTER: >-
+        This run didn't deploy the site. The release is published and latest, so the next Site deploy
+        (a push to master that changes the site, or Actions › Site › Run workflow) will show it: the
+        site trusts the signed feed, which was checked against the build before it was signed. If the
+        published files really are wrong, delete or fix the release before that happens; installed
+        apps update from the same feed.
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -760,12 +769,13 @@ jobs:
         run: |
           mkdir -p dist
           gh release download "v$VERSION" --repo "$GITHUB_REPOSITORY" --pattern stable.json --pattern stable.json.minisig --dir dist
-          if ! minisign -V -P "$PUBKEY" -m dist/stable.json; then
-            echo "::error::v$VERSION's published stable.json doesn't verify with GHOST_TV_UPDATE_PUBKEY. The site was not deployed and still shows the previous release. Check the release's feed and signature, then rerun this job."
+          # Prehashed only (-H), as the app requires.
+          if ! minisign -V -H -P "$PUBKEY" -m dist/stable.json; then
+            echo "::error::v$VERSION's published stable.json doesn't verify with GHOST_TV_UPDATE_PUBKEY (prehashed). $AFTER"
             exit 1
           fi
           if ! jq -e --arg v "$VERSION" '.version == $v' dist/stable.json > /dev/null; then
-            echo "::error::v$VERSION's published stable.json names version $(jq -r .version dist/stable.json). The site was not deployed and still shows the previous release."
+            echo "::error::v$VERSION's published stable.json names version $(jq -r .version dist/stable.json). $AFTER"
             exit 1
           fi
       # People download the setup on Windows, not the update zip: the one published, and the one the
@@ -777,29 +787,54 @@ jobs:
         run: |
           gh release download "v$VERSION" --repo "$GITHUB_REPOSITORY" --pattern 'ghost-tv-*-windows-x86_64-setup.exe' --dir "$RUNNER_TEMP/setup"
           built=$(printf '%s\n' "$WINDOWS" | grep -- '-setup\.exe$')
-          EXPECTED=$built scripts/release/sums.sh check "$RUNNER_TEMP/setup"
-          feed=$(jq -r '.targets["windows-x86_64"].download | "\(.sha256)  \(.url | split("/") | last)"' dist/stable.json)
-          if [ "$feed" != "$built" ]; then
-            echo "::error::v$VERSION's signed feed names the Windows setup '$feed', not the one the build made ('$built'). The site was not deployed and still shows the previous release."
+          if ! EXPECTED=$built scripts/release/sums.sh check "$RUNNER_TEMP/setup"; then
+            echo "::error::v$VERSION's published Windows setup isn't the file the build made. $AFTER"
             exit 1
           fi
-      # What the Site workflow will deploy, made here first so a problem shows in this run. GitHub may
-      # take a moment to report a just-published release as latest.
+          feed=$(jq -r '.targets["windows-x86_64"].download | "\(.sha256)  \(.url | split("/") | last)"' dist/stable.json)
+          if [ "$feed" != "$built" ]; then
+            echo "::error::v$VERSION's signed feed names the Windows setup '$feed', not the one the build made ('$built'). $AFTER"
+            exit 1
+          fi
+      # What the Site workflow will deploy, made here first so a problem shows in this run. site.ts
+      # waits about a minute for GitHub to report the release as latest, and retries nothing else.
       - name: The site's release.json (scripts/release/site.ts)
         env:
           GH_TOKEN: ${{ github.token }}
           GHOST_TV_UPDATE_PUBKEY: ${{ vars.GHOST_TV_UPDATE_PUBKEY }}
           GHOST_TV_UPDATE_PUBKEY_SPARE: ${{ vars.GHOST_TV_UPDATE_PUBKEY_SPARE }}
         run: |
-          for attempt in 1 2 3; do
-            node scripts/release/site.ts --repo "$GITHUB_REPOSITORY" --expect "$VERSION" --out "$RUNNER_TEMP/release.json" && break
-            [ "$attempt" = 3 ] && { echo "::error::The site's downloads for v$VERSION couldn't be made (above). The release is published; the site still shows the previous release. Rerun this job once the cause is fixed."; exit 1; }
-            sleep 20
-          done
+          if ! node scripts/release/site.ts --repo "$GITHUB_REPOSITORY" --expect "$VERSION" --out "$RUNNER_TEMP/release.json"; then
+            echo "::error::The site's downloads for v$VERSION couldn't be made (above). $AFTER"
+            exit 1
+          fi
           { echo '```json'; cat "$RUNNER_TEMP/release.json"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
-      - name: Deploy the site (Site workflow)
+      # master's Site workflow, run on master (not this tag's copy), and this job waits for that run.
+      - name: Deploy the site (Site workflow) and wait for it
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh workflow run site.yml --repo "$GITHUB_REPOSITORY" --ref master -f expect="$VERSION"
-          echo "Started the Site workflow on master for v$VERSION: Actions › Site shows the deploy." >> "$GITHUB_STEP_SUMMARY"
+          since=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+          # return_run_details makes GitHub answer with the run it created.
+          answer=$(gh api -X POST "repos/$GITHUB_REPOSITORY/actions/workflows/site.yml/dispatches" \
+            -f ref=master -f "inputs[expect]=$VERSION" -F return_run_details=true)
+          id=$(jq -r '.workflow_run_id // empty' <<< "${answer:-{\}}")
+          # An answer without it (GitHub may still answer 204): the first dispatch run of site.yml on
+          # master created since this step started.
+          for attempt in $(seq 1 24); do
+            [ -n "$id" ] && break
+            sleep 5
+            id=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/site.yml/runs?event=workflow_dispatch&branch=master&created=%3E%3D$since" \
+              --jq '[.workflow_runs[]] | sort_by(.created_at) | .[0].id // empty')
+          done
+          if [ -z "$id" ]; then
+            echo "::error::Started the Site workflow for v$VERSION, but no run of it appeared within 2 minutes. Check Actions › Site; if none ran, run it on master by hand. The release is published."
+            exit 1
+          fi
+          url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$id"
+          echo "Site deploy for v$VERSION: $url" >> "$GITHUB_STEP_SUMMARY"
+          if ! timeout 20m gh run watch "$id" --repo "$GITHUB_REPOSITORY" --exit-status --interval 15 > /dev/null; then
+            echo "::error::The Site deploy for v$VERSION failed or didn't finish in 20 minutes: $url. The release is published; the site shows what it showed before. Fix what that run reports, then run Actions › Site › Run workflow on master (expect: $VERSION)."
+            exit 1
+          fi
+          echo "The site now offers v$VERSION." >> "$GITHUB_STEP_SUMMARY"
