@@ -42,3 +42,10 @@ test("reads the images an event lists and picks the program's", () => {
   assert.equal(imageOf(event, "tv.exe"), undefined, "a whole file name, not its end");
   assert.equal(imageOf({}, "ghost-tv.exe"), undefined, "an event without images");
 });
+
+test("reads an image as sentry-rust writes it (name, id)", () => {
+  const { code_file: name, debug_id: id, ...rest } = IMAGE;
+  const [sent] = eventsIn(envelope([{ type: "event" }, { debug_meta: { images: [{ ...rest, name, id }] } }]));
+  if (sent === undefined) assert.fail("the event parses");
+  assert.deepEqual(imageOf(sent.event, "ghost-tv.exe"), { codeFile: name, debugId: id, codeId: IMAGE.code_id, debugFile: IMAGE.debug_file });
+});

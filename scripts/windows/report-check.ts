@@ -24,8 +24,12 @@ import { fail, requireThrowawayMachine, run, runCheck, step, summary } from "./r
 export const WORKER_STOPPED = "The YouTube worker stopped while the app was running";
 
 const ItemHeader = Schema.Struct({ type: Schema.String });
+// sentry-rust writes a symbolic image's path and debug ID as `name` and `id`, which Sentry reads
+// as `code_file` and `debug_id`; either spelling is read here.
 const ListedImage = Schema.Struct({
+  name: Schema.optional(Schema.String),
   code_file: Schema.optional(Schema.String),
+  id: Schema.optional(Schema.String),
   debug_id: Schema.optional(Schema.String),
   code_id: Schema.optional(Schema.String),
   debug_file: Schema.optional(Schema.String),
@@ -64,8 +68,10 @@ export interface Image {
 
 /** Every image `event` lists with a path. */
 export function imagesOf(event: ReportEvent): Image[] {
-  return (event.debug_meta?.images ?? []).flatMap((image) =>
-    image.code_file === undefined ? [] : [{ codeFile: image.code_file, debugId: image.debug_id, codeId: image.code_id, debugFile: image.debug_file }]);
+  return (event.debug_meta?.images ?? []).flatMap((image) => {
+    const codeFile = image.code_file ?? image.name;
+    return codeFile === undefined ? [] : [{ codeFile, debugId: image.debug_id ?? image.id, codeId: image.code_id, debugFile: image.debug_file }];
+  });
 }
 
 /** The image of the program named `exe` (any folder, any case). */
@@ -128,12 +134,12 @@ if (process.argv[1] !== undefined && resolve(process.argv[1]) === resolve(import
     app.stdout.resume();
     let exited: number | null | undefined;
     const ended = new Promise<boolean>((done) => app.once("exit", (code) => ((exited = code), done(true))));
-    const reported = (): ReportEvent | undefined => envelopes.flatMap(eventsIn).find((sent) => sent.text.includes(WORKER_STOPPED))?.event;
-    let event: ReportEvent | undefined;
+    const reported = (): Sent | undefined => envelopes.flatMap(eventsIn).find((sent) => sent.text.includes(WORKER_STOPPED));
+    let sent: Sent | undefined;
     try {
-      for (const deadline = Date.now() + 60_000; event === undefined && Date.now() < deadline; ) {
+      for (const deadline = Date.now() + 60_000; sent === undefined && Date.now() < deadline; ) {
         const gone = await Promise.race([ended, new Promise<boolean>((done) => setTimeout(() => done(false), 500))]);
-        event = reported();
+        sent = reported();
         if (gone) break;
       }
     } finally {
@@ -141,15 +147,17 @@ if (process.argv[1] !== undefined && resolve(process.argv[1]) === resolve(import
       server.close();
     }
     console.log(stderr.replace(/^/gm, "  stderr: "));
-    if (event === undefined) {
+    if (sent === undefined) {
       fail("report", `no report of the stopped worker reached the stand-in in 60 s (${exited === undefined ? "the app was still running" : `the app exited ${exited}`}; ${envelopes.length} envelopes). Is Settings' "Send crash and error reports" still read from settings.json's error_reports?`);
     }
 
     step("the report lists ghost-tv.exe with the PDB's debug ID, and no profile folder");
+    const { event } = sent;
     if (version !== "" && event.release !== `ghost-tv@${version}`) fail("report", `the report's release is ${event.release ?? "none"}, not ghost-tv@${version}: the Sentry job uploads under that name`);
     const images = imagesOf(event);
     console.log(`${images.length} images listed`);
     const image = imageOf(event, "ghost-tv.exe");
+    if (image === undefined) console.log(`the report's debug_meta: ${JSON.stringify(event.debug_meta ?? null)}`);
     if (image === undefined) fail("report", `the report lists no ghost-tv.exe image (${images.length} images: ${images.map((i) => i.codeFile).join(", ") || "none"}), so Sentry can't match its frames to any debug file. Is sentry's debug-images feature on?`);
     console.log(JSON.stringify(image));
     if (image.debugId !== record.debugId) fail("report", `the report gives ghost-tv.exe the debug ID ${image.debugId ?? "none"}, but the exe's is ${record.debugId}`);
