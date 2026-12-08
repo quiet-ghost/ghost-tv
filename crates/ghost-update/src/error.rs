@@ -46,6 +46,16 @@ pub enum UpdateError {
     Archive { detail: String },
     Io { action: &'static str, path: PathBuf, detail: String },
     NothingToInstall,
+    /// Windows: the folder has no `.ghost-tv-install`.
+    NotInstalled { folder: PathBuf },
+    /// Windows: top-level entries the install's marker doesn't list.
+    Foreign { folder: PathBuf, names: Vec<String> },
+    /// Bytes, on the volume of `folder`.
+    Space { folder: PathBuf, needed: u64, available: u64 },
+    /// Windows: a file in the install stayed in use through every try.
+    Busy { folder: PathBuf, detail: String },
+    /// A folder that can't be listed, or one that isn't ghost-tv's to remove: the whole sentence.
+    Listing(String),
 }
 
 impl UpdateError {
@@ -71,6 +81,33 @@ impl fmt::Display for UpdateError {
             UpdateError::Archive { detail } => write!(f, "the update archive can't be unpacked ({detail})"),
             UpdateError::Io { action, path, detail } => write!(f, "couldn't {action} {} ({detail})", path.display()),
             UpdateError::NothingToInstall => write!(f, "there is no update to install"),
+            UpdateError::NotInstalled { folder } => write!(
+                f,
+                "{} wasn't installed by ghost-tv's setup (it has no {}), so it can't update itself; install the new version with the setup from {}",
+                folder.display(),
+                crate::install_mark::MARKER,
+                crate::RELEASES_URL
+            ),
+            UpdateError::Foreign { folder, names } => write!(
+                f,
+                "{} holds files ghost-tv didn't install ({}), and an update replaces the whole folder; move them out, or install the new version with the setup from {}",
+                folder.display(),
+                crate::install_mark::some_of(names),
+                crate::RELEASES_URL
+            ),
+            UpdateError::Space { folder, needed, available } => write!(
+                f,
+                "there isn't enough free space on the drive of {}: the update needs {} MB and {} MB are free; free some space, and the next check tries again",
+                folder.display(),
+                needed.div_ceil(1 << 20),
+                available / (1 << 20)
+            ),
+            UpdateError::Busy { folder, detail } => write!(
+                f,
+                "a file in {} stayed in use ({detail}): another program, an antivirus scan or a window opened from the folder holds it. Nothing was changed; the next check offers the update again",
+                folder.display()
+            ),
+            UpdateError::Listing(detail) => f.write_str(detail),
         }
     }
 }

@@ -198,7 +198,7 @@ impl Worker {
                 }
             }
         };
-        let result = self.config.install.put_in_place(&self.config.running, &version, |dest| client.download(&offer.target, dest, &mut progress));
+        let result = self.config.install.put_in_place(&self.config.running, &version, &offer.target, |dest| client.download(&offer.target, dest, &mut progress));
         match result {
             Ok(restart) => {
                 self.placed = Some(version.clone());

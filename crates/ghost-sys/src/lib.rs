@@ -116,6 +116,51 @@ fn check_link(url: &str) -> io::Result<()> {
     }
 }
 
+/// Why [`swap_dirs_atomically`] didn't swap. Either way nothing was moved.
+#[derive(Debug)]
+pub enum SwapError {
+    /// This system or volume can't swap in one transaction (not Windows, a volume without NTFS
+    /// transactions, a network share): swap with two renames instead.
+    Unsupported(io::Error),
+    /// A file in either folder is in use, a name is taken, or access is denied.
+    Failed(io::Error),
+}
+
+/// Renames `root` to `aside`, then `incoming` to `root`, as one change that happens whole or not
+/// at all, a crash or a power loss included: a Kernel Transaction Manager transaction on Windows
+/// (NTFS). `aside` must not exist. Other systems return [`SwapError::Unsupported`].
+pub fn swap_dirs_atomically(root: &Path, incoming: &Path, aside: &Path) -> Result<(), SwapError> {
+    #[cfg(windows)]
+    return platform::swap_dirs_atomically(root, incoming, aside);
+    #[cfg(not(windows))]
+    {
+        let _ = (root, incoming, aside);
+        Err(SwapError::Unsupported(io::Error::new(io::ErrorKind::Unsupported, "only Windows swaps folders in a transaction")))
+    }
+}
+
+/// Waits up to `timeout` for the process `pid` to end; true once it has (or if none runs).
+pub fn wait_for_exit(pid: u32, timeout: std::time::Duration) -> bool {
+    #[cfg(windows)]
+    return platform::wait_for_exit(pid, timeout);
+    #[cfg(not(windows))]
+    {
+        let deadline = std::time::Instant::now() + timeout;
+        while platform::running(pid) {
+            if std::time::Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        true
+    }
+}
+
+/// The bytes this user may still write on the volume that holds `dir`, an existing folder.
+pub fn available_space(dir: &Path) -> io::Result<u64> {
+    platform::available_space(dir)
+}
+
 /// Deletes the files an earlier ghost-tv run left in `dir` (a crash skips their cleanup):
 /// names `<prefix><pid>-<n><suffix>`, as the secret files in [`dirs::run`] are named, whose
 /// process no longer runs. Files of this process and of any running process (another ghost-tv,
@@ -284,6 +329,22 @@ mod private_tests {
         assert_eq!(left, kept, "only the ended process's folders go; a running one's stays");
         std::fs::remove_dir_all(&dir).expect("clean up");
         assert!(remove_leftover_dirs(&dir, "signin-").is_empty(), "a missing folder has nothing to remove");
+    }
+
+    #[test]
+    fn a_folder_has_some_space_and_an_ended_process_is_waited_for() {
+        let dir = tempfile::tempdir().expect("a temp folder");
+        assert!(available_space(dir.path()).expect("free space") > 0);
+        assert!(available_space(&dir.path().join("missing")).is_err());
+        assert!(!wait_for_exit(std::process::id(), std::time::Duration::from_millis(100)), "this process runs");
+        let mut command = if cfg!(windows) { Command::new("cmd") } else { Command::new("true") };
+        if cfg!(windows) {
+            command.args(["/C", "exit 0"]);
+        }
+        let mut child = command.spawn().expect("spawn");
+        let pid = child.id();
+        child.wait().expect("wait");
+        assert!(wait_for_exit(pid, std::time::Duration::from_secs(5)));
     }
 
     #[test]

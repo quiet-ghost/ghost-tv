@@ -182,8 +182,8 @@ fn setup(s: &mut Shell, waker: &rune::Waker) {
     let store = ghost_update::state::Store::new(crate::settings::folders().1.join("update.json"));
     u.status = Status::new(store.load().last_check());
     u.status.started(&started.start, &running);
-    u.manual = match started.install {
-        Install::Manual(m) => Some(m),
+    u.manual = match &started.install {
+        Install::Manual(m) => Some(m.clone()),
         Install::AppImage(_) | Install::Folder(_) => None,
     };
     let keys = match ghost_update::Keys::built_in() {
@@ -306,7 +306,7 @@ pub fn running_version(s: &Shell) -> String {
 
 fn describe(s: &Shell) -> String {
     let u = updater(s);
-    match (&u.gate, u.manual) {
+    match (&u.gate, &u.manual) {
         (Gate::Off(Off::Development), _) => return "Off in development builds".into(),
         (Gate::Off(_), _) => return "Off in this run".into(),
         (Gate::On { .. }, Some(m)) => {

@@ -71,9 +71,14 @@ fn main() {
         ghost_sys::print_to_terminal(&format!("ghost-tv {}{}", env!("CARGO_PKG_VERSION"), channel().map(|c| format!(" ({c})")).unwrap_or_default()));
         return;
     }
-    // The Windows update helper does its job and exits here.
+    // The Windows update's applier does its job and exits here; it holds the single-instance claim
+    // while it swaps, so a launch meanwhile can't start the old files.
     #[cfg(windows)]
-    ghost_update::folder::run_helper_if_asked();
+    ghost_update::folder::run_helper_if_asked(&ghost_update::folder::Host {
+        version: env!("CARGO_PKG_VERSION"),
+        claim: &|| rune::single_instance(&instance_id(channel())),
+        release: &rune::release_instance,
+    });
     // Windows starts a process per launch: a second one brings the running window forward and
     // ends here, before it could judge the first one's update or open a window.
     #[cfg(windows)]

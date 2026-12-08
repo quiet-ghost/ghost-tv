@@ -7,6 +7,7 @@ use std::process::Command;
 use crate::appimage::AppImage;
 use crate::decide::Method;
 use crate::error::UpdateError;
+use crate::feed::Target;
 use crate::folder::Folder;
 use crate::marker::Start;
 use crate::version::Version;
@@ -18,10 +19,15 @@ pub enum Install {
     Manual(Manual),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Manual {
-    /// `cargo run`, a bare binary, a folder outside the per-user install.
+    /// Linux: `cargo run`, a bare binary.
     NotPackaged,
+    /// Windows: a folder the setup didn't make (no `.ghost-tv-install`): an unzipped copy, a build.
+    NotInstalled,
+    /// Windows: the install folder holds top-level entries the setup didn't put there. An update
+    /// replaces the folder whole, so it would take them with it.
+    Foreign(Vec<String>),
     Flatpak,
     Snap,
     ReadOnly,
@@ -29,14 +35,18 @@ pub enum Manual {
 }
 
 impl Manual {
-    /// Completes "This copy of ghost-tv can't update itself: …".
-    pub fn reason(self) -> &'static str {
+    /// Completes "This copy of ghost-tv can't update itself (…)".
+    pub fn reason(&self) -> String {
         match self {
-            Manual::NotPackaged => "it isn't the AppImage or the Windows install",
-            Manual::Flatpak => "Flatpak updates it",
-            Manual::Snap => "Snap updates it",
-            Manual::ReadOnly => "its folder can't be written",
-            Manual::Unsupported => "there's no updater for this system yet",
+            Manual::NotPackaged => "it isn't the AppImage or the Windows install".into(),
+            Manual::NotInstalled => format!("ghost-tv's setup didn't install it: its folder has no {}; the setup installs a copy that updates itself", crate::install_mark::MARKER),
+            Manual::Foreign(names) => {
+                format!("its folder holds files ghost-tv didn't install ({}); move them out of the folder, or update with the setup", crate::install_mark::some_of(names))
+            }
+            Manual::Flatpak => "Flatpak updates it".into(),
+            Manual::Snap => "Snap updates it".into(),
+            Manual::ReadOnly => "its folder can't be written".into(),
+            Manual::Unsupported => "there's no updater for this system yet".into(),
         }
     }
 }
@@ -48,7 +58,6 @@ pub struct Facts {
     pub appimage: Option<PathBuf>,
     pub flatpak: bool,
     pub snap: bool,
-    pub local_app_data: Option<PathBuf>,
 }
 
 impl Facts {
@@ -59,7 +68,6 @@ impl Facts {
             appimage: var("APPIMAGE"),
             flatpak: var("FLATPAK_ID").is_some() || Path::new("/.flatpak-info").exists(),
             snap: var("SNAP").is_some(),
-            local_app_data: var("LOCALAPPDATA"),
         }
     }
 }
@@ -87,13 +95,18 @@ impl Install {
                     Err(_) => Install::Manual(Manual::ReadOnly),
                 }
             }
+            // Any folder the setup made, the default one or one chosen with --dir.
             "windows" => {
-                let root = facts.exe.as_ref().and_then(|e| e.parent()).map(Path::to_path_buf);
-                let per_user = root.as_ref().zip(facts.local_app_data.as_ref()).is_some_and(|(r, l)| starts_with_ignore_case(r, l));
-                let Some(root) = root.filter(|_| per_user) else {
-                    return Install::Manual(Manual::NotPackaged);
+                let Some(root) = facts.exe.as_ref().filter(|e| e.is_absolute()).and_then(|e| e.parent()).map(Path::to_path_buf) else {
+                    return Install::Manual(Manual::NotInstalled);
                 };
                 let folder = Folder::new(root);
+                match folder.check_install(None) {
+                    Ok(()) => {}
+                    Err(UpdateError::NotInstalled { .. }) => return Install::Manual(Manual::NotInstalled),
+                    Err(UpdateError::Foreign { names, .. }) => return Install::Manual(Manual::Foreign(names)),
+                    Err(_) => return Install::Manual(Manual::ReadOnly),
+                }
                 match folder.writable() {
                     Ok(()) => Install::Folder(folder),
                     Err(_) => Install::Manual(Manual::ReadOnly),
@@ -127,34 +140,29 @@ impl Install {
     }
 
     /// What can't happen while the app runs is left to the [`Restart`].
-    pub fn put_in_place(&self, from: &Version, to: &Version, fetch: impl FnOnce(&Path) -> Result<(), UpdateError>) -> Result<Restart, UpdateError> {
+    /// `target` is the signed feed's entry `fetch` downloads and verifies.
+    pub fn put_in_place(&self, from: &Version, to: &Version, target: &Target, fetch: impl FnOnce(&Path) -> Result<(), UpdateError>) -> Result<Restart, UpdateError> {
         match self {
             Install::AppImage(a) => a.install(from, to, fetch).map(|()| Restart::Exec(a.path().to_owned())),
-            Install::Folder(f) => f.stage(to, fetch).map(|_| Restart::HandOff { folder: f.clone(), from: from.clone(), to: to.clone() }),
+            Install::Folder(f) => f.stage(from, to, target, fetch).map(|token| Restart::HandOff { folder: f.clone(), from: from.clone(), to: to.clone(), token }),
             Install::Manual(_) => Err(UpdateError::NothingToInstall),
         }
     }
-}
-
-fn starts_with_ignore_case(path: &Path, prefix: &Path) -> bool {
-    let (p, pre) = (path.to_string_lossy().to_lowercase().replace('/', "\\"), prefix.to_string_lossy().to_lowercase().replace('/', "\\"));
-    let pre = pre.trim_end_matches('\\');
-    p == pre || p.starts_with(&format!("{pre}\\"))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Restart {
     /// Linux: already in place.
     Exec(PathBuf),
-    /// Windows: staged; the helper swaps it in once the app has exited.
-    HandOff { folder: Folder, from: Version, to: Version },
+    /// Windows: staged; the applier swaps it in once the app has exited. `token` pairs them.
+    HandOff { folder: Folder, from: Version, to: Version, token: String },
 }
 
 impl Restart {
     pub fn run(&self, relaunch: Option<&Relaunch>) -> Result<(), UpdateError> {
         match self {
             Restart::Exec(path) => relaunch.map_or(Ok(()), |r| r.spawn(path)),
-            Restart::HandOff { folder, from, to } => folder.hand_off(from, to, relaunch),
+            Restart::HandOff { folder, from, to, token } => folder.hand_off(from, to, token, relaunch),
         }
     }
 }
@@ -173,6 +181,10 @@ impl Relaunch {
     }
 
     pub fn spawn(&self, exe: &Path) -> Result<(), UpdateError> {
+        self.spawn_child(exe).map(drop)
+    }
+
+    pub fn spawn_child(&self, exe: &Path) -> Result<std::process::Child, UpdateError> {
         let mut command = Command::new(exe);
         command.args(&self.args);
         if self.cwd.is_dir() {
@@ -183,7 +195,7 @@ impl Relaunch {
         }
         command.envs(self.env.iter().map(|(k, v)| (k, v)));
         detach(&mut command);
-        command.spawn().map(drop).map_err(|e| UpdateError::io("start", exe, &e))
+        command.spawn().map_err(|e| UpdateError::io("start", exe, &e))
     }
 }
 
@@ -223,30 +235,64 @@ mod tests {
         assert_eq!(Install::detect_from(&snap, "linux").method(), Method::Link);
     }
 
+    fn marked(root: &Path, entries: &[&str]) {
+        std::fs::create_dir_all(root).unwrap();
+        for e in entries {
+            std::fs::write(root.join(e), "x").unwrap();
+        }
+        std::fs::write(root.join(crate::install_mark::MARKER), crate::install_mark::listing(root).unwrap()).unwrap();
+    }
+
     #[test]
-    fn windows_takes_the_per_user_folder_only() {
+    fn windows_takes_a_marked_folder_wherever_the_setup_put_it() {
         let dir = tempfile::tempdir().unwrap();
-        let local = dir.path().join("AppData").join("Local");
-        let root = local.join("Programs").join("ghost-tv");
-        std::fs::create_dir_all(&root).unwrap();
-        let facts = Facts { exe: Some(root.join("ghost-tv.exe")), local_app_data: Some(local.clone()), ..Facts::default() };
-        assert_eq!(Install::detect_from(&facts, "windows"), Install::Folder(Folder::new(root)));
-        let elsewhere = Facts { exe: Some(dir.path().join("target/debug/ghost-tv.exe")), local_app_data: Some(local), ..Facts::default() };
-        assert_eq!(Install::detect_from(&elsewhere, "windows"), Install::Manual(Manual::NotPackaged), "a cargo build");
+        let root = dir.path().join("AppData").join("Local").join("Programs").join("ghost-tv");
+        marked(&root, &["ghost-tv.exe", "LICENSE"]);
+        let facts = Facts { exe: Some(root.join("ghost-tv.exe")), ..Facts::default() };
+        assert_eq!(Install::detect_from(&facts, "windows"), Install::Folder(Folder::new(root.clone())));
+        let custom = dir.path().join("D").join("Apps").join("TV");
+        marked(&custom, &["ghost-tv.exe"]);
+        let facts = Facts { exe: Some(custom.join("ghost-tv.exe")), ..Facts::default() };
+        assert_eq!(Install::detect_from(&facts, "windows"), Install::Folder(Folder::new(custom)), "a folder chosen with --dir");
+        assert_eq!(Install::detect_from(&facts, "windows").method(), Method::InPlace);
+    }
+
+    #[test]
+    fn windows_links_anything_else_to_the_setup_and_says_why() {
+        let dir = tempfile::tempdir().unwrap();
+        let unzipped = dir.path().join("Downloads").join("ghost-tv");
+        std::fs::create_dir_all(&unzipped).unwrap();
+        std::fs::write(unzipped.join("ghost-tv.exe"), "x").unwrap();
+        let portable = Facts { exe: Some(unzipped.join("ghost-tv.exe")), ..Facts::default() };
+        assert_eq!(Install::detect_from(&portable, "windows"), Install::Manual(Manual::NotInstalled), "an unzipped copy");
+        let build = Facts { exe: Some(dir.path().join("target/debug/ghost-tv.exe")), ..Facts::default() };
+        assert_eq!(Install::detect_from(&build, "windows"), Install::Manual(Manual::NotInstalled), "a cargo build");
+        let relative = Facts { exe: Some(PathBuf::from("ghost-tv.exe")), ..Facts::default() };
+        assert_eq!(Install::detect_from(&relative, "windows"), Install::Manual(Manual::NotInstalled));
+
+        let root = dir.path().join("Programs").join("ghost-tv");
+        marked(&root, &["ghost-tv.exe"]);
+        std::fs::create_dir(root.join("Photos")).unwrap();
+        std::fs::write(root.join("notes.txt"), "mine").unwrap();
+        let facts = Facts { exe: Some(root.join("ghost-tv.exe")), ..Facts::default() };
+        let found = Install::detect_from(&facts, "windows");
+        assert_eq!(found, Install::Manual(Manual::Foreign(vec!["Photos".into(), "notes.txt".into()])));
+        assert_eq!(found.method(), Method::Link, "the setup's download instead");
+        let Install::Manual(m) = found else { panic!() };
+        assert!(m.reason().contains("files ghost-tv didn't install (Photos, notes.txt)"), "{}", m.reason());
+        assert_eq!(std::fs::read_to_string(root.join("notes.txt")).unwrap(), "mine", "only read");
         assert_eq!(Install::detect_from(&Facts::default(), "macos"), Install::Manual(Manual::Unsupported));
     }
 
     #[test]
-    fn per_user_prefix_ignores_case_and_separators() {
-        assert!(starts_with_ignore_case(Path::new("C:/Users/A/AppData/Local/Programs/ghost-tv"), Path::new("c:\\users\\a\\appdata\\local")));
-        assert!(!starts_with_ignore_case(Path::new("C:/Users/A/AppData/LocalLow/x"), Path::new("C:/Users/A/AppData/Local")));
-    }
-
-    #[test]
     fn manual_installs_say_why() {
-        for m in [Manual::NotPackaged, Manual::Flatpak, Manual::Snap, Manual::ReadOnly, Manual::Unsupported] {
+        for m in [Manual::NotPackaged, Manual::NotInstalled, Manual::Foreign(vec!["x".into()]), Manual::Flatpak, Manual::Snap, Manual::ReadOnly, Manual::Unsupported] {
             assert!(!m.reason().is_empty());
         }
-        assert_eq!(Install::Manual(Manual::Snap).put_in_place(&Version::parse("0.1.0").unwrap(), &Version::parse("0.2.0").unwrap(), |_| Ok(())), Err(UpdateError::NothingToInstall));
+        let target = Target { url: String::new(), size: 1, sha256: String::new(), rollout_percent: 100, required: false };
+        assert_eq!(
+            Install::Manual(Manual::Snap).put_in_place(&Version::parse("0.1.0").unwrap(), &Version::parse("0.2.0").unwrap(), &target, |_| Ok(())),
+            Err(UpdateError::NothingToInstall)
+        );
     }
 }

@@ -39,16 +39,21 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let package = dir.path().join("stage");
         layout::complete(&package);
+        std::fs::write(package.join(crate::product::MARKER), crate::product::marker_listing(&package).unwrap()).unwrap();
         let zip = dir.path().join("ghost-tv-0.2.0-windows-x86_64.zip");
         assert_eq!(zip_folder(&package, &zip).unwrap() as usize, layout::files(&package).unwrap().len());
 
         // An installed 0.1.0, updated the way the app does it.
         let root = dir.path().join("Local").join("Programs").join("ghost-tv");
-        std::fs::create_dir_all(&root).unwrap();
+        layout::complete(&root);
+        std::fs::write(root.join(crate::product::MARKER), crate::product::marker_listing(&root).unwrap()).unwrap();
         std::fs::write(root.join("ghost-tv.exe"), "0.1.0").unwrap();
         let folder = Folder::new(root.clone());
         let v = |s: &str| Version::parse(s).unwrap();
-        let staged = folder.stage(&v("0.2.0"), |dest| std::fs::copy(&zip, dest).map(drop).map_err(|e| ghost_update::UpdateError::io("copy", dest, &e))).unwrap();
+        let target = ghost_update::Target { url: String::new(), size: 1, sha256: String::new(), rollout_percent: 100, required: false };
+        let fetch = |dest: &std::path::Path| std::fs::copy(&zip, dest).map(drop).map_err(|e| ghost_update::UpdateError::io("copy", dest, &e));
+        folder.stage(&v("0.1.0"), &v("0.2.0"), &target, fetch).unwrap();
+        let staged = folder.staged();
         assert_eq!(layout::files(&staged).unwrap(), layout::files(&package).unwrap());
         folder.apply(&v("0.1.0"), &v("0.2.0"), 1, Tries::ONCE).unwrap();
         assert_eq!(layout::files(&root).unwrap(), layout::files(&package).unwrap());

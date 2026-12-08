@@ -20,8 +20,8 @@ required checks in branch protection yet. They become required before the Window
 | media-ui | yes | 1 pass | — | — |
 | stream-contract | yes | 13 pass | — | — |
 | ghost-module-stream-legacy | yes | 352 pass, 1 ignored | — (its host service ships for Windows in 0.2.0) | DEV-845 |
-| ghost-update | yes | unit and loopback tests (the folder swap's logic; real-machine checks in docs/releasing.md) | — | DEV-837 |
-| ghost-sys | yes | pass (Job Objects, stopping a helper, folders, tool lookup) | — (below) | DEV-832 |
+| ghost-update | yes | unit and loopback tests (staging, the applier's pairing and every failure point, clean-up); the in-app update end to end in the release workflow (below) | — (real-machine checks in docs/releasing.md) | DEV-837 |
+| ghost-sys | yes | pass (Job Objects, stopping a helper, folders, tool lookup, the updater's folder swap in a KTM transaction: whole, stopped before its commit, and blocked by a held file) | — (below) | DEV-832 |
 | mpv-surface | yes | unit tests pass (with the pipe's C runtime descriptors); a test pattern and a piped clip play headless (below) | the GPU-only path needs a GPU, so CI runs only the readback path | DEV-829 (libmpv DLL: DEV-840) |
 | browser-signin | yes | unit tests, and a DPAPI round trip (`CryptProtectData`, then the import's `CryptUnprotectData`) | — (cookie import on Windows: below; not yet tried against a real browser profile). The sign-in profile is in the temp folder (`XDG_RUNTIME_DIR` on Linux) | DEV-830 |
 | twitch-core | yes | unit tests | — | DEV-830 |
@@ -91,7 +91,7 @@ an update is unpacked.
 Without those variables the folders are under `%USERPROFILE%\AppData`, then the temp folder. The
 install is elsewhere (`%LOCALAPPDATA%\Programs\ghost-tv`), so an update's folder swap never
 touches them. The app writes no log file of its own (crash reports go to Sentry); the updater keeps
-`apply.log` beside the install.
+`apply.log` in `.ghost-tv.updates\` beside the install until an update succeeds.
 
 **Secret files.** The cookie file yt-dlp reads and Streamlink's run config are mode 0600 on Linux.
 Windows has no modes, so they go in `%LOCALAPPDATA%\ghost-tv\run`: the profile's access list,
@@ -244,6 +244,23 @@ first, no scenes or headless tooling, the debug-only variables ignored, and a 20
 runner's desktop that sends nothing to the loopback update feed and crash-report addresses, writes
 only the app's folders, and loads `vcruntime140.dll` from the install (not System32) in every
 process of the install; and a start from a console window that outlives the window being closed.
+
+## The in-app update (DEV-837)
+
+An install the setup made updates itself: the new version is staged beside the install folder,
+and after the app exits a copy of the new `ghost-tv.exe` (`--apply-update`) swaps the folders in
+one NTFS transaction, keeps the old one until the new version has been up 10 seconds, and rolls
+back if it isn't. How it works, its failure cases and what `--apply-update` accepts are in
+docs/releasing.md, "How a Windows update is applied".
+
+What CI shows: the logic, unit-tested on Linux and Windows; the transacted swap on
+`windows-latest`; and, in the release workflow's `smoke-windows` job, an update from A to B
+installed by the real setup, served from a loopback feed signed with a throwaway key
+(`scripts/windows/update-smoke.ts`, with test builds that read a test feed), with its failure
+cases (a wrong hash, files that aren't ghost-tv's, a file held open, a new version that dies
+before confirming). What it doesn't: a real desktop and taskbar pin, antivirus software, a real
+signed release, SmartScreen on the applier's copy, a power loss mid-swap, and a volume without
+transactions (the two-rename fallback is tested on Linux only).
 
 ## Sessions in Credential Manager (DEV-831)
 
