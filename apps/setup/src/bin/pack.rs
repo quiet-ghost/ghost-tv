@@ -71,9 +71,13 @@ fn stage(root: &Path, zip: &Path) -> Result<(), String> {
         names.into_iter().filter(|n| !n.ends_with('/')).map(|n| n.into_owned()).collect()
     };
     entries.sort();
-    let staged = folder
-        .stage(&version, |dest| std::fs::copy(zip, dest).map(drop).map_err(|e| ghost_update::UpdateError::io("copy", dest, &e)))
+    let bytes = std::fs::read(zip).map_err(|e| format!("couldn't read {} ({e})", zip.display()))?;
+    let target = ghost_update::Target { url: String::new(), size: bytes.len() as u64, sha256: ghost_update::http::Sha256::of(&bytes), rollout_percent: 100, required: false };
+    drop(bytes);
+    folder
+        .stage(&version, &version, &target, |dest| std::fs::copy(zip, dest).map(drop).map_err(|e| ghost_update::UpdateError::io("copy", dest, &e)))
         .map_err(|e| format!("the updater couldn't stage {} beside {} ({e})", zip.display(), root.display()))?;
+    let staged = folder.staged();
     let result = (|| {
         let (installed, unpacked) = (layout::files(root).map_err(|e| e.to_string())?, layout::files(&staged).map_err(|e| e.to_string())?);
         if unpacked != entries {

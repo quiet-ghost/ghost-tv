@@ -13,6 +13,7 @@ pub mod feed;
 pub mod folder;
 pub mod http;
 pub mod install;
+pub mod install_mark;
 pub mod keys;
 pub mod marker;
 pub mod service;

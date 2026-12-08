@@ -71,8 +71,8 @@ interface Box {
   readonly env: NodeJS.ProcessEnv;
 }
 
-/** An empty profile, and the environment that points the app at it. */
-function newBox(): Box {
+/** An empty profile, and the environment that points the app at it, with `vars` set. */
+function newBox(vars: NodeJS.ProcessEnv = DEV_VARS): Box {
   const dir = mkdtempSync(join(work, "box-"));
   for (const sub of ["profile", "Roaming", "Local", "Temp", "cwd"]) mkdirSync(join(dir, sub));
   const env: NodeJS.ProcessEnv = {};
@@ -80,7 +80,7 @@ function newBox(): Box {
     if (PROFILE_VARS.includes(name.toUpperCase()) || /^(GHOST_TV_|SENTRY_|XDG_)/i.test(name)) continue;
     env[name] = value;
   }
-  Object.assign(env, DEV_VARS, {
+  Object.assign(env, vars, {
     USERPROFILE: join(dir, "profile"), APPDATA: join(dir, "Roaming"), LOCALAPPDATA: join(dir, "Local"), TEMP: join(dir, "Temp"), TMP: join(dir, "Temp"),
   });
   return { dir, env };
@@ -191,6 +191,23 @@ const realNew = realData.filter((d) => existsSync(d) && !realBefore.includes(d))
 if (realNew.length > 0) fail("start", `it wrote to the real profile, not the one the environment named: ${realNew.join(", ")}`);
 if (started.exited === undefined && !/ghost-tv-youtube-worker\.exe/i.test(started.processes)) console.log("note: the worker wasn't running at 20 s (it starts on the first YouTube request)");
 console.log(`wrote: ${written(box).join(" ") || "nothing"}`);
+
+step("a start with only the test feed set (no smoke run): no request reaches it");
+// The smoke variables above turn the updater off by themselves, so they'd hide a release build that
+// reads GHOST_TV_UPDATE_FEED. This proves something only for a shipped build (no channel): a build
+// with a channel has its updater off anyway.
+{
+  const feedOnly = newBox({ GHOST_TV_UPDATE_FEED: DEV_VARS.GHOST_TV_UPDATE_FEED });
+  const before = requests.length;
+  const ran = await startFor(feedOnly, [], 20);
+  // An exe that crashed early would also send nothing: it must still be running.
+  if (ran.exited !== undefined) fail("feed", `ghost-tv exited (${ran.exited}) before the 20 s were up, so nothing it didn't send proves anything:\n${ran.stderr}`);
+  console.log(`still running after 20 s: ${ran.exited === undefined}; channel: ${channel === "" ? "none (a shipped build)" : `${channel} (its updater is off, so this proves nothing)`}`);
+  await new Promise((done) => setTimeout(done, 1000));
+  const sent = requests.slice(before);
+  if (sent.length > 0) fail("feed", `a build that ignores GHOST_TV_UPDATE_FEED sent ${sent.join(", ")} to it`);
+  console.log("nothing reached the loopback feed");
+}
 
 step("started from a console window, it outlives the window");
 // A process attached to a console is ended when the console closes (CTRL_CLOSE_EVENT): ghost-tv

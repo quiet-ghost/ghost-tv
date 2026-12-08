@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 
 /// The uninstall entry's key, as the AppStream id (`dev.quietghost.ghost_tv`).
-pub const APP_ID: &str = "dev.quietghost.ghost_tv";
+pub const APP_ID: &str = ghost_update::install_mark::APP_ID;
 pub const NAME: &str = "ghost-tv";
 /// Who Apps & features says made it: the copyright holder in `LICENSE`.
 pub const PUBLISHER: &str = "quietghost";
@@ -17,10 +17,11 @@ pub const UNINSTALLER: &str = "ghost-tv-uninstall.exe";
 /// Shortcuts and Apps & features show it; `ghost-tv.exe` carries no icon resource.
 pub const ICON: &str = "ghost-tv.ico";
 pub const SHORTCUT: &str = "ghost-tv.lnk";
-/// In the install folder: what tells the setup and the uninstaller that a folder is a ghost-tv
-/// install, which they may replace or delete. Its first line is [`APP_ID`]; then the folder's
-/// top-level entries as packed, one per line ([`marker_listing`]). The update zip carries it too.
-pub const MARKER: &str = ".ghost-tv-install";
+/// In the install folder: what tells the setup, the uninstaller and the updater that a folder is a
+/// ghost-tv install, which they may replace or delete (`ghost_update::install_mark`). Its first
+/// line is [`APP_ID`]; then the folder's top-level entries as packed, one per line
+/// ([`marker_listing`]). The update zip carries it too.
+pub const MARKER: &str = ghost_update::install_mark::MARKER;
 
 /// A marker with no listing, as the first builds wrote it: [`foreign`] then compares against the
 /// current layout instead.
@@ -31,39 +32,12 @@ pub fn marker_text() -> String {
 /// The marker for the folder at `root` as it is now: [`APP_ID`], then each top-level entry in it
 /// (the marker too), sorted. `ghost-tv-pack mark` writes it before the zip is made.
 pub fn marker_listing(root: &Path) -> std::io::Result<String> {
-    let mut names = vec![MARKER.to_owned()];
-    for entry in std::fs::read_dir(root)? {
-        let name = entry?.file_name().to_string_lossy().into_owned();
-        if name != MARKER {
-            names.push(name);
-        }
-    }
-    names.sort();
-    Ok(format!("{APP_ID}\n{}\n", names.join("\n")))
-}
-
-/// Far above a listing's few hundred bytes; a bigger file isn't a marker.
-const MAX_MARKER_BYTES: u64 = 1 << 20;
-
-/// The entries `root`'s marker lists (empty for a marker without a listing); `None` when `root`
-/// isn't a ghost-tv install (no marker, another app's, or one over [`MAX_MARKER_BYTES`]).
-fn listed(root: &Path) -> Option<Vec<String>> {
-    use std::io::Read as _;
-    let mut text = String::new();
-    std::fs::File::open(root.join(MARKER)).ok()?.take(MAX_MARKER_BYTES + 1).read_to_string(&mut text).ok()?;
-    if text.len() as u64 > MAX_MARKER_BYTES {
-        return None;
-    }
-    let mut lines = text.lines().map(str::trim);
-    if lines.next() != Some(APP_ID) {
-        return None;
-    }
-    Some(lines.filter(|l| !l.is_empty()).map(str::to_owned).collect())
+    ghost_update::install_mark::listing(root)
 }
 
 /// Whether `root` is a ghost-tv install: it holds [`MARKER`] naming this app.
 pub fn is_install(root: &Path) -> bool {
-    listed(root).is_some()
+    ghost_update::install_mark::is_install(root)
 }
 
 /// The top-level entries in the install at `root` that aren't ghost-tv's: not in its marker's
@@ -72,29 +46,12 @@ pub fn is_install(root: &Path) -> bool {
 /// runs (Streamlink's `__pycache__` is under `tools\`). Sorted; empty when `root` isn't an install.
 /// `Err` when the folder can't be listed: nothing can be said to be ghost-tv's then.
 pub fn foreign(root: &Path) -> Result<Vec<String>, String> {
-    let Some(listed) = listed(root) else { return Ok(Vec::new()) };
-    let listed: Vec<String> = listed.iter().map(|n| n.to_lowercase()).collect();
-    let ours = |name: &str| if listed.is_empty() { crate::layout::is_packed(name) } else { listed.contains(&name.to_lowercase()) };
-    let unreadable = |e: std::io::Error| format!("{} can't be listed ({e})", root.display());
-    let mut foreign = Vec::new();
-    for entry in std::fs::read_dir(root).map_err(unreadable)? {
-        let name = entry.map_err(unreadable)?.file_name().to_string_lossy().into_owned();
-        if !ours(&name) {
-            foreign.push(name);
-        }
-    }
-    foreign.sort();
-    Ok(foreign)
+    ghost_update::install_mark::foreign(root, crate::layout::is_packed)
 }
 
 /// `names` for a message: the first few, then how many more.
 pub fn some_of(names: &[String]) -> String {
-    const SHOWN: usize = 5;
-    let first = names.iter().take(SHOWN).map(String::as_str).collect::<Vec<_>>().join(", ");
-    match names.len().saturating_sub(SHOWN) {
-        0 => first,
-        more => format!("{first} and {more} more"),
-    }
+    ghost_update::install_mark::some_of(names)
 }
 
 /// Today as `YYYYMMDD`, the uninstall entry's `InstallDate`, from the system clock (UTC).
@@ -118,15 +75,13 @@ fn civil(days: i64) -> (i64, u32, u32) {
     (y, m, d)
 }
 
-const UNINSTALL: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall";
-
 /// Under `HKEY_CURRENT_USER`.
 pub fn uninstall_key() -> String {
-    format!(r"{UNINSTALL}\{APP_ID}")
+    ghost_update::install_mark::uninstall_key()
 }
 
-/// Where the setup installs: `<%LOCALAPPDATA%>\Programs\ghost-tv`, the folder the updater
-/// recognises as the per-user install (`ghost_update::Install::detect`).
+/// Where the setup installs by default: `<%LOCALAPPDATA%>\Programs\ghost-tv`. The updater takes any
+/// folder the setup marked, this one or one chosen with `--dir` (`ghost_update::Install::detect`).
 pub fn default_root(local_app_data: &Path) -> PathBuf {
     local_app_data.join("Programs").join(FOLDER)
 }

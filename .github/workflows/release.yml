@@ -17,6 +17,13 @@ on:
       - scripts/windows/**
       - scripts/release/**
       - apps/setup/**
+      # What the in-app update depends on, which the Windows legs test end to end.
+      - crates/ghost-update/**
+      - crates/ghost-sys/src/windows.rs
+      - crates/ghost-sys/src/lib.rs
+      - crates/ghost-sys/Cargo.toml
+      - apps/desktop/src/shell/update.rs
+      - apps/desktop/src/main.rs
       - .github/workflows/release.yml
 
 concurrency:
@@ -397,6 +404,11 @@ jobs:
           # Any channel turns the updater off, so a release sets none (plan's settings step).
           if [ -n "$CHANNEL" ]; then export GHOST_TV_CHANNEL=$CHANNEL; fi
           node scripts/windows/build.ts --runtime "$(ls runtime/libmpv-*-windows-x64.zip)" --out dist
+      # For the update check only (smoke-windows): the app at this version and the next, built with a
+      # throwaway key and debug assertions on (which a shipped build never has), so they read a
+      # loopback feed. Never published: they go to the windows-ci artifact.
+      - name: Test builds for the update check (scripts/windows/update-builds.ts)
+        run: node scripts/windows/update-builds.ts --out dist/ci
       # The player as the app starts it (ghost-player's options), with the libmpv and FFmpeg DLLs the
       # install carries beside it, on Mesa's software OpenGL (pinned in scripts/windows/pins.txt): the
       # runner has no GPU, and Windows' own OpenGL 1.1 can't run the player's render path.
@@ -475,7 +487,7 @@ jobs:
     name: Windows setup on windows-latest
     needs: [plan, windows]
     runs-on: windows-latest
-    timeout-minutes: 60
+    timeout-minutes: 90
     defaults:
       run:
         shell: bash
@@ -518,9 +530,18 @@ jobs:
         run: |
           # A test tag's version isn't the app's: check only that it starts.
           [ "$KIND" = test ] && VERSION=
-          node scripts/windows/as-standard-user.ts -- "$(cygpath -w "$(command -v node)")" scripts/windows/smoke.ts \
+          node scripts/windows/as-standard-user.ts --minutes 30 -- "$(cygpath -w "$(command -v node)")" scripts/windows/smoke.ts \
             --setup "$(cygpath -w "$(ls dist/*-setup.exe)")" --zip "$(cygpath -w "$(ls dist/*-windows-x86_64.zip)")" \
             --pack "$(cygpath -w ci/ghost-tv-pack.exe)" --version "$VERSION" --channel "$CHANNEL" --standard-user
+      # After the smoke test has uninstalled: the setup installs A, A updates itself to B from a
+      # loopback feed, then the failures (a wrong hash or signature, files that aren't ghost-tv's,
+      # a file held open, a planted junction, a B that can't start, B ended before or after its
+      # window was up, an install outside the profile). The two commands' minutes (30 + 45) stay
+      # inside the job's 90. publish needs this job, so a release waits for it.
+      - name: The in-app update, end to end, as a standard user (scripts/windows/update-smoke.ts)
+        run: |
+          node scripts/windows/as-standard-user.ts --minutes 45 -- "$(cygpath -w "$(command -v node)")" scripts/windows/update-smoke.ts \
+            --zip "$(cygpath -w "$(ls dist/*-windows-x86_64.zip)")" --pack "$(cygpath -w ci/ghost-tv-pack.exe)" --builds "$(cygpath -w ci)"
   publish:
     name: Feed, checksums, GitHub Release
     needs: [plan, appimage, smoke, windows, smoke-windows, runtime-windows]
