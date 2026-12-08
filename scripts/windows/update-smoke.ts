@@ -239,6 +239,7 @@ try {
   mkdirSync(join(root, "Photos"));
   writeFileSync(join(root, "Photos", "kid.jpg"), "keep me");
   const besideBefore = beside().join();
+  requests.length = 0;
   const foreign = start();
   await until("A checks the feed", 60, () => requests.includes("/stable.json.minisig"), foreign);
   await sleep(10_000);
