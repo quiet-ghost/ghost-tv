@@ -1453,11 +1453,12 @@ what each run takes on them, for planning and for the repository's 10 GB cache, 
   minute each; the feed and release under a minute. The runtime comes from runtime.yml's cache; a
   cache miss adds its build (about 25 minutes).
 - **Release**, Windows part: the setup's build on `windows-latest` (the app's release build without a
-  Rust cache, the setup, the worker, the notices: about 14 minutes; then the update check's two
-  test builds, which compile only the app's crate and the updater again: about 10 minutes, measured
-  2026-12-08) and the smoke test (about 3 minutes), then the update check (about 4 minutes with
-  five cases, measured 2026-12-08; it has more cases now, each starting the app, which checks
-  10 seconds after it starts); the Windows runtime comes from runtime.yml's cache like the Linux one.
+  Rust cache, the setup, the worker, the notices: 9 to 15 minutes; then the update check's two
+  test builds, which compile only the app's crate (at `opt-level=1`) and the updater again: 5 to
+  8 minutes, against 10 at the release's own level) and the smoke test (about 3 minutes), then the
+  update check (about 7 minutes: each case starts the app, which checks 10 seconds after it
+  starts). Measured on dry runs on 2026-12-08. The Windows runtime comes from runtime.yml's cache
+  like the Linux one.
 - A pull request that changes `scripts/appimage/`, `scripts/windows/`, `scripts/release/`,
   `apps/setup/`, what the in-app update depends on (`crates/ghost-update/`,
   `crates/ghost-sys/src/windows.rs`, `apps/desktop/src/shell/update.rs`, `apps/desktop/src/main.rs`)
