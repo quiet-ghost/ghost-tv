@@ -46,7 +46,7 @@ jobs:
       # cached runtime and the SHA256SUMS beside it, so a release builds the runtime from the pinned
       # sources and restores or saves no cache that can change what it ships. Anything but "true"
       # means the same.
-      trust-cache: "false"
+      trust-cache: ${{ steps.plan.outputs.kind != 'release' }}
     steps:
       - uses: actions/checkout@v4
         with:
