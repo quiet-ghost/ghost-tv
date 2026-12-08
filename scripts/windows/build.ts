@@ -231,9 +231,17 @@ step("the sources the PDB names, for Sentry (sentry-cli debug-files bundle-sourc
 // else bundled would leave this machine with the debug files.
 // Imported here: it parses with Effect, which the worker's `npm ci` above installed.
 const { bundledPaths, sortByRoot } = await import("./source-bundle.ts");
-run(sentryCli, ["debug-files", "bundle-sources", pdbOut]);
+// It runs after the setup and the zip are written: every file already in --out must be as it was.
 const bundle = join(out, "debug", `${basename(pdb, ".pdb")}.src.zip`);
+const outFiles = (dir: string): string[] => readdirSync(dir, { withFileTypes: true }).flatMap((e) => (e.isDirectory() ? outFiles(join(dir, e.name)) : [join(dir, e.name)]));
+const digests = (): Map<string, string> => new Map(outFiles(out).filter((f) => f !== bundle).map((f) => [f, createHash("sha256").update(readFileSync(f)).digest("hex")]));
+const before = digests();
+run(sentryCli, ["debug-files", "bundle-sources", pdbOut]);
+const after = digests();
+const changed = [...new Set([...before.keys(), ...after.keys()])].filter((f) => before.get(f) !== after.get(f));
+if (changed.length > 0) fail(`sentry-cli changed, added or removed files beside the build while bundling sources: ${changed.join(", ")}. Nothing was uploaded; don't use this build, and check the sentry-cli pin.`);
 if (!existsSync(bundle)) fail(`sentry-cli wrote no ${basename(bundle)} beside ${basename(pdb)}`);
+console.log(`sentry-cli left the ${before.size} files already in ${out} as they were`);
 const cargoHome = process.env["CARGO_HOME"] ?? join(homedir(), ".cargo");
 const rustupHome = process.env["RUSTUP_HOME"] ?? join(homedir(), ".rustup");
 const sourceRoots = [

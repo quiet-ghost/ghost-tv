@@ -17,5 +17,7 @@ qjs-license 0.18.0 96f73f9d2a16c21a36b418f06073be26e7d6d5e7c1bc99756b21a4f2c74ef
 appimagetool 1.9.1 ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0 https://github.com/AppImage/appimagetool/releases/download/1.9.1/appimagetool-x86_64.AppImage
 appimage-runtime 20251108 2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d https://github.com/AppImage/type2-runtime/releases/download/20251108/runtime-x86_64
 # Build tool, never shipped (FSL-licensed): debug IDs and the sources bundle in build.sh, and the
-# release workflow's Sentry uploads.
+# release workflow's Sentry uploads. Its digest is the GitHub release's asset digest, and the same
+# as bin/sentry-cli's in the npm package @sentry/cli-linux-x64 of that version (the tarball checked
+# against npm's integrity hash).
 sentry-cli 3.8.2 c958865f9d4000183509ea21b1f04925d5390de6d8d87386b9e69f2b305070c3 https://github.com/getsentry/sentry-cli/releases/download/3.8.2/sentry-cli-Linux-x86_64

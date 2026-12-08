@@ -52,7 +52,13 @@ chmod 0644 "$out/ghost-tv.debug"
 # names exist; std's are left out (no rust-src).
 rm -f "$out/ghost-tv.src.zip"
 if [ -n "${SENTRY_CLI:-}" ]; then
+  # It runs beside the binary that ships, which it must leave as it was.
+  before=$(sha256sum "$out/ghost-tv" "$out/ghost-tv.debug")
   "$SENTRY_CLI" debug-files bundle-sources "$out/ghost-tv.debug"
+  if [ "$(sha256sum "$out/ghost-tv" "$out/ghost-tv.debug")" != "$before" ]; then
+    echo "build-app.sh: sentry-cli changed ghost-tv or ghost-tv.debug while bundling sources; nothing was packed. Don't use this build; check the sentry-cli pin." >&2
+    exit 1
+  fi
 fi
 
 # The fallback libva is the one FFmpeg and libmpv are built against. AppRun uses it only where the

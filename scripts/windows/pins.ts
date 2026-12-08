@@ -66,19 +66,26 @@ export function toolVersions(pins: readonly Pin[]): string {
 
 const sha256 = (bytes: Uint8Array): string => createHash("sha256").update(bytes).digest("hex");
 
+/** Whether a download that got HTTP `status` may succeed if tried again: a server error, a
+ * timeout or a rate limit may; a missing or forbidden file won't. */
+export function retryable(status: number): boolean {
+  return status >= 500 || status === 408 || status === 429;
+}
+
 /** `p`'s bytes, with three tries: a runner's connection sometimes drops mid-download. */
 async function download(p: Pin): Promise<Uint8Array> {
   for (let attempt = 1; ; attempt++) {
-    try {
-      const response = await fetch(p.url);
-      if (!response.ok) throw new Error(`HTTP ${response.status}`);
-      return new Uint8Array(await response.arrayBuffer());
-    } catch (error) {
-      const why = error instanceof Error ? error.message : String(error);
-      if (attempt === 3) throw new Error(`couldn't download ${p.name} from ${p.url} in 3 tries (${why}); nothing was built from it`, { cause: error });
-      console.log(`pins: ${p.name}: try ${attempt} of 3 failed (${why}); trying again`);
-      await new Promise((done) => setTimeout(done, attempt * 5000));
+    const got = await fetch(p.url)
+      .then(async (response) => (response.ok ? { bytes: new Uint8Array(await response.arrayBuffer()) } : { status: response.status }))
+      .catch((error: Error) => ({ error }));
+    if ("bytes" in got) return got.bytes;
+    if ("status" in got && !retryable(got.status)) {
+      throw new Error(`couldn't download ${p.name} from ${p.url} (HTTP ${got.status}); trying again wouldn't help, so check its URL in pins.txt`);
     }
+    const why = "status" in got ? `HTTP ${got.status}` : got.error.message;
+    if (attempt === 3) throw new Error(`couldn't download ${p.name} from ${p.url} in 3 tries (${why}); nothing was built from it`, { cause: "error" in got ? got.error : undefined });
+    console.log(`pins: ${p.name}: try ${attempt} of 3 failed (${why}); trying again`);
+    await new Promise((done) => setTimeout(done, attempt * 5000));
   }
 }
 
