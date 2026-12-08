@@ -1263,11 +1263,17 @@ what each run takes on them, for planning and for the repository's 10 GB cache, 
 - **Release**, Linux part: about 27 runner minutes a run (measured 2026-12-02 on a dry run and a
   test tag): the build job takes 21–23 minutes, 15 of them the app's release build in the
   container (no Rust cache, to keep the repository's 10 GB cache for CI); the two smoke jobs about a
-  minute each; the feed and release under a minute. The runtime comes from runtime.yml's cache; a
-  cache miss adds its build (about 25 minutes).
+  minute each; the feed and release under a minute. A dry run takes the runtime from runtime.yml's
+  cache. A release, or a dry run that misses the cache, builds it in the job: about 9 more minutes
+  (sources 20–30 seconds, the build in the container 7.5–9 minutes, no ccache; measured
+  2026-12-08).
 - **Release**, Windows part: the setup's build on `windows-latest` (the app's release build without a
-  Rust cache, the setup, the worker, the notices) and the smoke test; the Windows runtime comes
-  from runtime.yml's cache like the Linux one.
+  Rust cache, the setup, the worker, the notices) and the smoke test. The Windows runtime comes
+  from runtime.yml's cache like the Linux one; a release cross-builds it on Linux first, about 6.5
+  more minutes before the setup's build can start.
+- A whole release run takes about 27 minutes instead of about 20 with the cached runtimes (measured
+  on dry runs forced to build both, 2026-12-08): the Windows chain waits for its runtime, and the
+  Linux build job grows by its own.
 - A pull request that changes `scripts/appimage/`, `scripts/windows/`, `scripts/release/`,
   `apps/setup/` or `release.yml` runs the same dry run, again per push. The Sentry job adds about
   a minute to each run.
