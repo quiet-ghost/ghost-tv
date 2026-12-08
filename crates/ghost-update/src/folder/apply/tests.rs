@@ -485,3 +485,19 @@ impl Retrying {
         self.0.launch(exe, relaunch, watch)
     }
 }
+
+#[test]
+fn a_trial_that_panicked_is_taken_back_and_one_that_drew_isnt() {
+    for (stage, taken_back) in [(Stage::Crashed, true), (Stage::Shown, false), (Stage::Applied, false)] {
+        let dir = tempfile::tempdir().unwrap();
+        let (f, args) = staged(dir.path());
+        assert!(matches!(run(&f, &args, "0.2.0", &Fake::default()), Outcome::Applied(_)));
+        let mut m: Marker = marker::read(&f.marker()).unwrap();
+        m.stage = stage;
+        marker::write(&f.marker(), &m).unwrap();
+        let back = HelperArgs { job: Job::RollBack { bad: v("0.2.0") }, wait: 1, relaunch: None };
+        let outcome = run(&f, &back, "0.1.0", &Fake::default());
+        assert_eq!(matches!(outcome, Outcome::RolledBack(_)), taken_back, "{stage:?}: {outcome:?}");
+        assert_eq!(read(f.exe()), if taken_back { "exe 0.1.0" } else { "exe 0.2.0" }, "{stage:?}");
+    }
+}

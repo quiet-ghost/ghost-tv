@@ -369,7 +369,8 @@ fn pair(folder: &Folder, args: &HelperArgs, version: &Version, profile: Option<&
         }
         Job::RollBack { bad } => {
             let m: Marker = marker::read(&folder.marker()).ok_or_else(|| format!("no update of {} is on trial", root.display()))?;
-            if m.stage != Stage::Started || !same(bad, &m.to) || !same(version, &m.from) {
+            // A trial that failed: ended before its first frame, or panicked.
+            if !matches!(m.stage, Stage::Started | Stage::Crashed) || !same(bad, &m.to) || !same(version, &m.from) {
                 return Err(format!("the trial is {} to {} ({:?}), not {bad} back to {version}", m.from, m.to, m.stage));
             }
             if !folder.is_version_aside(&m.previous) {
