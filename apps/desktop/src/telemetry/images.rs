@@ -40,7 +40,7 @@ pub fn found() -> Option<&'static DebugImage> {
 
 /// The image of `exe` (the running program's path) among what `list` returns, with its path and its
 /// PDB's cut to their file names; `None` when `list` panics or doesn't have it. `windows`: paths
-/// compare in any case.
+/// compare in any case, and the size is the whole loaded image's.
 pub fn own(list: impl FnOnce() -> Vec<DebugImage> + std::panic::UnwindSafe, exe: &Path, windows: bool) -> Option<DebugImage> {
     let images = std::panic::catch_unwind(list).ok()?;
     let exe = exe.to_string_lossy();
@@ -48,10 +48,20 @@ pub fn own(list: impl FnOnce() -> Vec<DebugImage> + std::panic::UnwindSafe, exe:
         DebugImage::Symbolic(mut image) if same_path(&image.name, &exe, windows) => {
             image.name = file_name(&image.name).to_owned();
             image.debug_file = image.debug_file.as_deref().map(|pdb| file_name(pdb).to_owned());
+            // The SDK sends the module's base with a size counted from its first code section, so
+            // the end of the code would fall outside; the code ID ends with `SizeOfImage`.
+            if windows && let Some(size) = image.code_id.as_ref().and_then(|id| size_of_image(id.as_ref())) {
+                image.image_size = size;
+            }
             Some(DebugImage::Symbolic(image))
         }
         _ => None,
     })
+}
+
+/// `SizeOfImage` from a PE code ID (`<TimeDateStamp, 8 hex digits><SizeOfImage in hex>`).
+fn size_of_image(code_id: &str) -> Option<u64> {
+    code_id.get(8..).filter(|size| !size.is_empty()).and_then(|size| u64::from_str_radix(size, 16).ok())
 }
 
 fn same_path(a: &str, b: &str, windows: bool) -> bool {
@@ -83,7 +93,7 @@ mod tests {
             name: name.into(),
             arch: None,
             image_addr: 0x7ff6_1234_0000_u64.into(),
-            image_size: 0x277_a000,
+            image_size: 0x1b7_e078,
             image_vmaddr: 0_u64.into(),
             id: id.parse().expect("a debug ID"),
             code_id: Some("6b1596ca277a000".parse().expect("a code ID")),
@@ -110,6 +120,7 @@ mod tests {
             let Some(DebugImage::Symbolic(kept)) = own(list, Path::new(exe), true) else { panic!("{exe}: its image is found") };
             assert_eq!((kept.name.as_str(), kept.id.to_string(), kept.debug_file.as_deref()), ("ghost-tv.exe", ID.to_owned(), Some("ghost_tv.pdb")));
             assert_eq!(kept.image_addr, 0x7ff6_1234_0000_u64.into(), "the address Sentry symbolicates with stays");
+            assert_eq!(kept.image_size, 0x277_a000, "the whole image from its base, from the code ID: SizeOfImage");
             let sent = json(Some(&DebugImage::Symbolic(kept)));
             for leak in ["Sample", "fileserver", "Antivirus", "KERNEL32", "Downloads", "target"] {
                 assert!(!sent.contains(leak), "{leak} in {sent}");
@@ -138,6 +149,14 @@ mod tests {
         };
         let Some(DebugImage::Symbolic(kept)) = own(list, Path::new(exe), false) else { panic!("its image is found") };
         assert_eq!((kept.name.as_str(), kept.id.to_string(), kept.debug_file), ("ghost-tv", "77777777-2222-3333-4444-555555555555".to_owned(), None));
+        assert_eq!(kept.image_size, 0x1b7_e078, "an ELF image keeps the SDK's size");
+    }
+
+    #[test]
+    fn size_of_image_is_the_code_ids_tail() {
+        assert_eq!(size_of_image("6b1596ca277a000"), Some(0x277_a000));
+        assert_eq!(size_of_image("6b1596ca"), None);
+        assert_eq!(size_of_image("6b1596caxyz"), None);
     }
 
     #[test]
