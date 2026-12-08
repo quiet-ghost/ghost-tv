@@ -209,11 +209,10 @@ if (process.argv[1] !== undefined && resolve(process.argv[1]) === resolve(import
     if (leaks.length > 0) fail("report", `what the app sent still carries ${leaks.join("; ")}`);
     const base = image.imageAddr === undefined ? 0n : BigInt(image.imageAddr);
     if (base === 0n) fail("report", `the report gives ghost-tv.exe no load address (${image.imageAddr ?? "none"}): Sentry couldn't place a frame's address in it`);
-    // The SDK sends where the code ends as the size (findshlibs' `len`): every frame's address is
-    // below it. It must be that, and inside the loaded image.
+    // The whole image from its base: every code address, up to the end of the last code section.
     if (record.codeEnd === 0 || record.codeEnd > record.sizeOfImage) fail("report", `ghost-tv.exe's code ends at 0x${record.codeEnd.toString(16)}, outside its 0x${record.sizeOfImage.toString(16)}-byte image`);
-    if (image.imageSize !== record.codeEnd) fail("report", `the report gives ghost-tv.exe a size of ${image.imageSize ?? "none"}, but its code ends at ${record.codeEnd} bytes from its load address: Sentry would place frames outside it`);
-    const range = `${image.imageAddr ?? "none"} + 0x${record.codeEnd.toString(16)} (code; image 0x${record.sizeOfImage.toString(16)})`;
+    if (image.imageSize !== record.sizeOfImage) fail("report", `the report gives ghost-tv.exe a size of ${image.imageSize ?? "none"}, but its SizeOfImage is ${record.sizeOfImage} (its code ends at ${record.codeEnd}): Sentry would place frames outside it`);
+    const range = `${image.imageAddr ?? "none"} + 0x${record.sizeOfImage.toString(16)} (code ends at +0x${record.codeEnd.toString(16)})`;
     console.log(`report: ghost-tv.exe image debug ID ${image.debugId}, code ID ${image.codeId ?? "none"}, debug file ${image.debugFile}, path ${image.codeFile}, loaded at ${range}`);
     summary(`Report from the shipped ghost-tv.exe: ${images.length} image, \`${image.codeFile}\`, debug ID \`${image.debugId}\`, loaded at \`${range}\``);
     const output = process.env["GITHUB_OUTPUT"];

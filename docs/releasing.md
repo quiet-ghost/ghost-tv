@@ -810,9 +810,10 @@ loopback stand-in and starts `ghost-tv.exe` with a stand-in worker that ends at 
 reports. Its `settings.json` also turns off update checks and tool updates, so the check never
 reaches the network, even in a release run (a dry run's build has both off anyway). The event must
 list exactly one image, named `ghost-tv.exe`, with the exe's own debug ID, code ID and PDB name
-(`ghost_tv.pdb`, no build path), a non-zero load address, and as its size the end of the exe's
-code sections, within its `SizeOfImage` (the range Sentry places a frame's address in; the SDK
-sends the code's end, not the whole image's, and every frame's address is below it). Nothing the app sent, in any envelope item, may
+(`ghost_tv.pdb`, no build path), a non-zero load address, and the exe's `SizeOfImage` as its size:
+the range Sentry places a frame's address in. (The SDK on its own sends the module's base with a
+size counted from the first code section, which leaves the code's last 4 KB outside; the app sends
+`SizeOfImage`, the tail of the code ID, instead.) Nothing the app sent, in any envelope item, may
 name the temporary profile, the runner's user, a drive-letter or network-share path, a `file:`
 URL or a URL-encoded drive path. Nothing goes to Sentry. That a real frame's address falls inside
 that range and symbolicates is shown only by the check after the first release (below, step 4):
