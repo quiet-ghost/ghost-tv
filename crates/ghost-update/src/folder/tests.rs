@@ -67,7 +67,7 @@ fn stages_records_swaps_keeps_the_old_folder_and_confirms() {
     assert!(!f.updates().join("ghost-tv-0.2.0.zip").exists(), "the download is gone once unpacked");
     // What the applier does once the app has exited:
     let swapped = f.apply(&v("0.1.0"), &v("0.2.0"), 42, Tries::ONCE).unwrap();
-    assert!(matches!(swapped, Swapped::Renamed { .. }), "no transactions off Windows: {swapped:?}");
+    assert_eq!(matches!(swapped, Swapped::Transacted), cfg!(windows), "a transaction on Windows (NTFS), two renames elsewhere: {swapped:?}");
     assert_eq!(read(f.exe()), "exe 0.2.0");
     assert_eq!(read(f.root().join("lib/libmpv-2.dll")), "mpv 0.2.0");
     assert_eq!(install_mark::listed(f.root()).unwrap(), [MARKER, EXE, "lib"], "the install's marker is the new version's listing");

@@ -80,7 +80,7 @@ fn an_update_goes_in_and_says_so() {
     let (f, args) = staged(dir.path());
     let fake = Fake::default();
     let outcome = run(&f, &restart(args), "0.2.0", &fake);
-    assert!(matches!(outcome, Outcome::Applied(Swapped::Renamed { .. })), "{outcome:?}");
+    assert!(matches!(outcome, Outcome::Applied(_)), "{outcome:?}");
     assert_eq!(outcome.code(), 0);
     assert_eq!(read(f.exe()), "exe 0.2.0");
     assert_eq!(*fake.versions.borrow(), ["0.2.0"], "the uninstall entry's DisplayVersion");

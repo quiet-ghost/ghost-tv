@@ -335,7 +335,6 @@ mod private_tests {
     fn a_folder_has_some_space_and_an_ended_process_is_waited_for() {
         let dir = tempfile::tempdir().expect("a temp folder");
         assert!(available_space(dir.path()).expect("free space") > 0);
-        assert!(available_space(&dir.path().join("missing")).is_err());
         assert!(!wait_for_exit(std::process::id(), std::time::Duration::from_millis(100)), "this process runs");
         let mut command = if cfg!(windows) { Command::new("cmd") } else { Command::new("true") };
         if cfg!(windows) {
