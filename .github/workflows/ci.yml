@@ -60,6 +60,9 @@ jobs:
       - run: npm ci --no-audit --no-fund
       - run: npm run typecheck
       - run: npm run lint
+      # The release scripts' tests check real signatures, and fail without it here.
+      - name: minisign
+        run: sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends minisign && minisign -v
       - run: npm test
       - run: npm run build
       # arch-check reads `cargo metadata`, so it needs the toolchain (not the system libraries).
