@@ -1,0 +1,9 @@
+# meson and ninja for build-linux.sh and build-windows.sh, as wheels pinned by SHA-256 (pip
+# --require-hashes) so the build tools are as fixed as sources.txt's inputs. Both builds run on
+# Linux x86_64 (Windows' cross-compiles), so only that ninja wheel is pinned.
+# Bump: change the versions, download each wheel from PyPI, hash it yourself (sha256sum) and
+# compare with the digest pypi.org lists for that file before pasting it.
+meson==1.12.1 \
+    --hash=sha256:930bc7542cbd9f57009e182fd014eba48cf1a0180a7b9006d2d32d8f168d8b02
+ninja==1.13.2 \
+    --hash=sha256:65a24341b5ac09fcadcc37082660be40a94174e51a937fabf6e2cae26225fa2c

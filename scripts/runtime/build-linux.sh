@@ -29,7 +29,7 @@ dnf -y -q install nasm ccache patch hwdata libdrm-devel libva-devel mesa-libEGL-
   libglvnd-devel libxkbcommon-devel fontconfig-devel pulseaudio-libs-devel alsa-lib-devel \
   gnutls-devel zlib-devel libffi-devel expat-devel
 /opt/python/cp312-cp312/bin/python -m venv /opt/venv
-/opt/venv/bin/pip install -q --disable-pip-version-check meson==1.12.1 ninja==1.13.2
+/opt/venv/bin/pip install -q --disable-pip-version-check --require-hashes --only-binary :all: -r "$here/build-tools.txt"
 # $DEPS/bin first: our wayland-scanner, not AlmaLinux's older one.
 export PATH=$DEPS/bin:/opt/venv/bin:$PATH
 export PKG_CONFIG_PATH=$DEPS/lib/pkgconfig:$DEPS/share/pkgconfig:$PREFIX/lib/pkgconfig

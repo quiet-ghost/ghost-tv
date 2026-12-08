@@ -42,11 +42,11 @@ jobs:
       tag: ${{ steps.plan.outputs.tag }}
       # Empty for a build with the update keys; else the kind, so it compiles with its updater off.
       channel: ${{ steps.settings.outputs.channel }}
-      # "false" on a release: anything that can write this repository's Actions cache could replace a
-      # cached runtime and the SHA256SUMS beside it, so a release builds the runtime from the pinned
-      # sources and restores or saves no cache that can change what it ships. Anything but "true"
-      # means the same.
-      trust-cache: ${{ steps.plan.outputs.kind != 'release' }}
+      # "true" only for the kinds listed: anything that can write this repository's Actions cache
+      # could replace a cached runtime and the SHA256SUMS beside it, so a release (or a kind added
+      # later, or none) builds the runtime from the pinned sources and restores or saves no cache that
+      # can change what it ships or what gates it. Every job reads anything but "true" the same way.
+      trust-cache: ${{ steps.plan.outputs.kind == 'dry-run' || steps.plan.outputs.kind == 'test' }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -155,8 +155,8 @@ jobs:
         with:
           node-version: 24
           cache: npm
-      # Its cache is checked only by the version Bun reports, and Bun runs here before anything
-      # checks it (the notices' bun install), so a release downloads it.
+      # Its cache is checked only by the version Bun reports, so a release downloads it; build.sh
+      # checks it against bun-runtime-pins.txt before it first runs (check-bun.ts).
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: 1.4.5
@@ -535,9 +535,13 @@ jobs:
           node-version: 24
           cache: npm
       - run: npm ci --no-audit --no-fund
+      # The smoke test gates publishing, so a release gives it a downloaded, checked Bun too.
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: 1.4.5
+          no-cache: ${{ needs.plan.outputs.trust-cache != 'true' }}
+      - name: The Bun is the pinned official build (bun-runtime-pins.txt)
+        run: node sidecars/youtube-worker/check-bun.ts
       # Installs into the runner's own profile (a throwaway machine), then uninstalls, with a
       # standard user's rights: the runner's account is an administrator, which would hide a write
       # outside the profile.
