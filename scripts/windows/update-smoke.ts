@@ -5,8 +5,9 @@
  * verifies and stages it; closing A hands over to B's applier, which swaps the folders. Then the
  * failures: a zip with a wrong hash, files that aren't ghost-tv's in the install, a file held open,
  * a feed signed with another key, a junction planted beside the install, a new version that can't
- * start (rolled back by the applier), one ended before its window was up (rolled back) and one
- * ended after (kept), and an install outside the user's profile (only linked to the setup).
+ * start (rolled back by the applier), one that panics on its UI thread (rolled back), one ended
+ * before its first frame was drawn (rolled back) and one ended after (kept), and an install
+ * outside the user's profile (only linked to the setup).
  *
  * The builds come from update-builds.ts: A and B carry the throwaway key and read
  * GHOST_TV_UPDATE_FEED, which only a build with debug assertions does; a shipped build ignores it.
@@ -175,8 +176,8 @@ const appEnv = (): NodeJS.ProcessEnv => {
 
 interface App { readonly child: ChildProcess; output: string; exited: number | null | undefined }
 const started: App[] = [];
-function start(program = exe): App {
-  const child = spawn(program, [], { env: appEnv(), cwd: box.profile, stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
+function start(program = exe, extra: NodeJS.ProcessEnv = {}): App {
+  const child = spawn(program, [], { env: { ...appEnv(), ...extra }, cwd: box.profile, stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
   const app: App = { child, output: "", exited: undefined };
   child.stdout?.on("data", (chunk: Buffer) => (app.output += chunk.toString()));
   child.stderr?.on("data", (chunk: Buffer) => (app.output += chunk.toString()));
@@ -292,7 +293,7 @@ try {
   step("B's first start confirms after 10 s: the previous version and the working folders go");
   const second = start();
   const opened = Date.now();
-  await until("B's window is up", 60, () => trialStage() === "shown", second);
+  await until("B draws its first frame", 60, () => trialStage() === "shown", second);
   await sleep(Math.max(0, 5000 - (Date.now() - opened)));
   if (besideNamed("old-").length !== 1) fail("confirm", `the previous version went before the confirmation, ${Date.now() - opened} ms in`);
   console.log(`${Date.now() - opened} ms in: trial ${trialStage()}, ${besideNamed("old-")[0] ?? ""} still there`);
@@ -412,7 +413,23 @@ try {
   console.log(`A runs, and won't fetch ${refused()} by itself again`);
   summary(`- A B that can't start (a damaged ${broken}): the applier's \`--version\` check failed, A is back with \`DisplayVersion\` and the marker`);
 
-  step("B ended before its window was up: its next start puts A back");
+  step("B panics on its UI thread after its first frame (a test build's switch): its next start puts A back");
+  await updated();
+  const panics = start(exe, { GHOST_TV_UPDATE_TEST_PANIC: "1" });
+  await until("B panics", 60, () => panics.exited !== undefined, panics);
+  console.log(`B exited ${panics.exited} with the trial ${trialStage()}`);
+  if (trialStage() !== "crashed") fail("panic", `the trial is ${trialStage()} after a panic:\n${panics.output}`);
+  const afterPanic = start();
+  await until("A's applier puts A back", 120, () => /is back|couldn't go back|couldn't put/.test(applyLog()), afterPanic);
+  await until("A is started again", 60, () => runningFromInstall().length > 0);
+  if (!/is back/.test(applyLog()) || version() !== `ghost-tv ${versions.a} (dev)`) fail("panic", `A wasn't put back:\n${applyLog()}`);
+  console.log(applyLog().trim().split(/\r?\n/).slice(-2).join("\n"));
+  for (const pid of runningFromInstall()) run("taskkill.exe", ["/PID", pid]);
+  await sleep(5000);
+  for (const pid of runningFromInstall()) run("taskkill.exe", ["/PID", pid, "/T", "/F"]);
+  summary("- B panicked on its UI thread during its trial: recorded, and its next start put A back");
+
+  step("B ended before its first frame was drawn: its next start puts A back");
   let before = "";
   for (let attempt = 1; attempt <= 3 && before !== "started"; attempt++) {
     await updated();
@@ -428,7 +445,7 @@ try {
     before = trialStage();
     console.log(`attempt ${attempt}: ended with the trial ${before}`);
   }
-  if (before !== "started") fail("rollback", "B's window was always up before it could be ended; this proves nothing");
+  if (before !== "started") fail("rollback", "B always drew a frame before it could be ended; this proves nothing");
   const again = start();
   await until("A's applier puts A back", 120, () => /is back|couldn't go back|couldn't put/.test(applyLog()), again);
   await until("A is started again", 60, () => runningFromInstall().length > 0);
@@ -440,12 +457,12 @@ try {
   await sleep(5000);
   for (const pid of relaunched) run("taskkill.exe", ["/PID", pid, "/T", "/F"]);
   console.log(`A is back and was started again (pid ${relaunched.join(", ")})`);
-  summary("- B ended before its window was up: its next start handed over to A's applier, which put A back (`DisplayVersion` too) and started it");
+  summary("- B ended before its first frame was drawn: its next start handed over to A's applier, which put A back (`DisplayVersion` too) and started it");
 
-  step("B ended after its window was up (as a shutdown that outran its quit would): kept");
+  step("B ended after its first frame was drawn (as a shutdown that outran its quit would): kept");
   await updated();
   const shown = start();
-  await until("B's window is up", 60, () => trialStage() === "shown", shown);
+  await until("B draws its first frame", 60, () => trialStage() === "shown", shown);
   await kill(shown);
   const keeps = start();
   await until("B's next start keeps it", 60, () => trialStage() === "none" && besideNamed("old-").length === 0, keeps);
@@ -453,7 +470,7 @@ try {
   if (version() !== `ghost-tv ${versions.b} (dev)` || /is back/.test(applyLog()) || keeps.exited !== undefined) fail("kept", `B wasn't kept:\n${keeps.output}`);
   console.log(keeps.output.split(/\r?\n/).find((l) => l.includes("keeping it")) ?? "");
   await close(keeps);
-  summary("- B ended after its window was up: its next start kept it and removed the old folder");
+  summary("- B ended after its first frame was drawn: its next start kept it and removed the old folder");
 
   step("the uninstaller removes the install");
   await sleep(2000);

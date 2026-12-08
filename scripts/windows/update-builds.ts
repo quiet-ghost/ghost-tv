@@ -73,25 +73,37 @@ function build(version: string, name: string): void {
   console.log(said);
 }
 
-/** Replaces the one `from` in `file`; returns the text before. */
-function edit(file: string, from: string, to: string): string {
+/** The files edited for B, as they were: put back however this ends. */
+const edited = new Map<string, string>();
+function restore(): void {
+  for (const [file, text] of edited) writeFileSync(file, text);
+  edited.clear();
+}
+for (const signal of ["SIGINT", "SIGTERM"] as const) {
+  process.on(signal, () => {
+    restore();
+    process.exit(1);
+  });
+}
+
+/** Replaces the one `from` in `file`, keeping the text before for [`restore`]. */
+function edit(file: string, from: string, to: string): void {
   const text = readFileSync(file, "utf8");
   if (text.split(from).length !== 2) fail(`${file} should hold '${from.replaceAll("\n", "\\n")}' once`);
+  if (!edited.has(file)) edited.set(file, text);
   writeFileSync(file, text.replace(from, to));
-  return text;
 }
 
 build(a, "ghost-tv-test-a.exe");
 // B: only the app's crate gets the next version, so only it compiles again.
 const manifest = join(root, "apps", "desktop", "Cargo.toml");
 const lock = join(root, "Cargo.lock");
-const manifestBefore = edit(manifest, "\nversion.workspace = true\n", `\nversion = "${b}"\n`);
-const lockBefore = edit(lock, `name = "ghost-tv"\nversion = "${a}"\n`, `name = "ghost-tv"\nversion = "${b}"\n`);
 try {
+  edit(manifest, "\nversion.workspace = true\n", `\nversion = "${b}"\n`);
+  edit(lock, `name = "ghost-tv"\nversion = "${a}"\n`, `name = "ghost-tv"\nversion = "${b}"\n`);
   build(b, "ghost-tv-test-b.exe");
 } finally {
-  writeFileSync(manifest, manifestBefore);
-  writeFileSync(lock, lockBefore);
+  restore();
 }
 console.log(`\nupdate builds: ${a} and ${b} in ${out}`);
 

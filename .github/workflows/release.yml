@@ -20,6 +20,8 @@ on:
       # What the in-app update depends on, which the Windows legs test end to end.
       - crates/ghost-update/**
       - crates/ghost-sys/src/windows.rs
+      - crates/ghost-sys/src/lib.rs
+      - crates/ghost-sys/Cargo.toml
       - apps/desktop/src/shell/update.rs
       - apps/desktop/src/main.rs
       - .github/workflows/release.yml
