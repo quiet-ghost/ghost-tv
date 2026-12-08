@@ -810,15 +810,36 @@ loopback stand-in and starts `ghost-tv.exe` with a stand-in worker that ends at 
 reports. Its `settings.json` also turns off update checks and tool updates, so the check never
 reaches the network, even in a release run (a dry run's build has both off anyway). The event must
 list exactly one image, named `ghost-tv.exe`, with the exe's own debug ID, code ID and PDB name
-(`ghost_tv.pdb`, no build path), and nothing in it may name the temporary profile, the runner's
-user or any drive-letter path. Nothing goes to Sentry.
+(`ghost_tv.pdb`, no build path), a non-zero load address and the exe's `SizeOfImage` as its size
+(the range Sentry places a frame's address in). Nothing the app sent, in any envelope item, may
+name the temporary profile, the runner's user, a drive-letter or network-share path, a `file:`
+URL or a URL-encoded drive path. Nothing goes to Sentry. That a real frame's address falls inside
+that range and symbolicates is shown only by the check after the first release (below, step 4):
+the event caught here has no stack.
 
-`sentry-cli` runs on the build machines (`build.ts`, `build-app.sh`) beside what ships: both
-take the digests of the files already built before it runs and stop if it changed any. Its pins,
-in `scripts/windows/pins.txt` and `scripts/appimage/pins.txt`, were checked against two sources:
-the GitHub release's asset digests and the same version's npm packages (`@sentry/cli-win32-x64`,
-`@sentry/cli-linux-x64`). `build.sh`'s `sentry-cli sourcemaps inject` rewrites the worker's
-bundle by design (it adds the debug IDs), so no digest can guard that one; the pin is all there is.
+`sentry-cli` runs on the build machines beside what ships, and every run is guarded: `build.ts`
+and `build-app.sh` take the digests of the files already built before `bundle-sources` and stop
+if it changed any; `build.sh` does the same around `sourcemaps inject` for the app, its
+libraries, the AppDir so far, the runtime, the downloads and every tracked file. What stays
+unguarded is the one thing that call must change: the worker's `dist/*.js` and their maps, which
+it rewrites to add the debug IDs and which then ship in the AppImage. Only the pin stands between a
+bad `sentry-cli` and those files. (The Windows worker is compiled by Bun, and `sentry-cli` never
+touches it.)
+
+The pins, in `scripts/windows/pins.txt` and `scripts/appimage/pins.txt`, were checked against two
+sources: the GitHub release's asset digests and the same version's npm packages
+(`@sentry/cli-win32-x64`, `@sentry/cli-linux-x64`). To move them to another version:
+
+1. Change the version and URL of `sentry-cli` in both files (the same version: the build and the
+   upload must agree), and set their digests to `-`.
+2. Print the new digests (`node scripts/windows/pins.ts --print-sha <dir> sentry-cli`,
+   `scripts/appimage/fetch.sh --print-sha <dir> sentry-cli`) and compare each with the GitHub
+   release's asset digest.
+3. Compare the new binaries with the npm packages': download `@sentry/cli-win32-x64` and
+   `@sentry/cli-linux-x64` of that version (`npm pack`), check each tarball against npm's
+   `integrity` hash (`npm view <package>@<version> dist.integrity`), and check that
+   `package/bin/sentry-cli.exe` and `package/bin/sentry-cli` have the digests from step 2.
+4. Paste the digests only when all three agree, then run a dry run of the Release workflow.
 
 `build.ts` refuses a source bundle holding a file from anywhere but this repository (and its
 `target` folder), Cargo's registry and git checkouts, the Rust toolchain's debugger visualizers, and

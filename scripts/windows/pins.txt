@@ -19,7 +19,8 @@ bun-license 1.4.5 362fe32c954ec829240bd7429c53d705eef08c6bfa45ffc2d02005f857cba4
 # Not shipped (FSL-licensed build tool): bundles the sources the app's PDB names, for Sentry. The
 # same version as scripts/appimage/pins.txt's, which the release workflow uploads with. Its digest
 # is the GitHub release's asset digest, and the same as bin/sentry-cli.exe's in the npm package
-# @sentry/cli-win32-x64 of that version (the tarball checked against npm's integrity hash).
+# @sentry/cli-win32-x64 of that version (the tarball checked against npm's integrity hash). Bump it
+# as docs/releasing.md, "Sentry", says: both sources again.
 sentry-cli 3.8.2 50009f23c49d6e9ff7624204c7035855303b49c5e326708ee783c1fdf783ac83 https://github.com/getsentry/sentry-cli/releases/download/3.8.2/sentry-cli-Windows-x86_64.exe
 # Not shipped: Mesa's software OpenGL, for the release workflow's headless player check on a
 # runner without a GPU.
