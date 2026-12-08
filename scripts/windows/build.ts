@@ -79,6 +79,9 @@ const downloads = join(work, "downloads");
 const fetched = new Map<string, string>();
 for (const p of pins.filter((each) => SHIPPED.some((name) => name === each.name))) fetched.set(p.name, await fetchPin(downloads, p));
 const download = (name: string): string => fetched.get(name) ?? fail(`${name} wasn't downloaded`);
+// Not shipped: bundles the PDB's sources for Sentry, near the end. Fetched now, so a download that
+// fails stops the build before the long part.
+const sentryCli = await fetchPin(downloads, pin(pins, "sentry-cli"));
 
 step("runtime package");
 const sums = join(dirname(runtimeZip), "SHA256SUMS");
@@ -228,7 +231,6 @@ step("the sources the PDB names, for Sentry (sentry-cli debug-files bundle-sourc
 // else bundled would leave this machine with the debug files.
 // Imported here: it parses with Effect, which the worker's `npm ci` above installed.
 const { bundledPaths, sortByRoot } = await import("./source-bundle.ts");
-const sentryCli = await fetchPin(downloads, pin(pins, "sentry-cli"));
 run(sentryCli, ["debug-files", "bundle-sources", pdbOut]);
 const bundle = join(out, "debug", `${basename(pdb, ".pdb")}.src.zip`);
 if (!existsSync(bundle)) fail(`sentry-cli wrote no ${basename(bundle)} beside ${basename(pdb)}`);

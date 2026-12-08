@@ -66,15 +66,29 @@ export function toolVersions(pins: readonly Pin[]): string {
 
 const sha256 = (bytes: Uint8Array): string => createHash("sha256").update(bytes).digest("hex");
 
+/** `p`'s bytes, with three tries: a runner's connection sometimes drops mid-download. */
+async function download(p: Pin): Promise<Uint8Array> {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      const response = await fetch(p.url);
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      return new Uint8Array(await response.arrayBuffer());
+    } catch (error) {
+      const why = error instanceof Error ? error.message : String(error);
+      if (attempt === 3) throw new Error(`couldn't download ${p.name} from ${p.url} in 3 tries (${why}); nothing was built from it`, { cause: error });
+      console.log(`pins: ${p.name}: try ${attempt} of 3 failed (${why}); trying again`);
+      await new Promise((done) => setTimeout(done, attempt * 5000));
+    }
+  }
+}
+
 /** Downloads `p` into `dir` unless it's there; returns its path. Throws on a wrong digest. */
 export async function fetchPin(dir: string, p: Pin): Promise<string> {
   mkdirSync(dir, { recursive: true });
   const file = pinPath(dir, p);
   if (p.sha256 !== "-" && existsSync(file) && sha256(readFileSync(file)) === p.sha256) return file;
   console.log(`pins: ${p.name} ${p.version}`);
-  const response = await fetch(p.url);
-  if (!response.ok) throw new Error(`couldn't download ${p.name} from ${p.url} (HTTP ${response.status})`);
-  const bytes = new Uint8Array(await response.arrayBuffer());
+  const bytes = await download(p);
   const actual = sha256(bytes);
   if (p.sha256 === "-") throw new Error(`${p.name} has no sha256 in pins.txt; its download has ${actual} (check it against upstream's)`);
   if (actual !== p.sha256) {
