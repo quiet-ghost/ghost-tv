@@ -40,6 +40,8 @@ test("reads the images an event lists and picks the program's", () => {
     debugFile: IMAGE.debug_file,
   });
   assert.equal(imageOf(event, "tv.exe"), undefined, "a whole file name, not its end");
+  const [bare] = eventsIn(envelope([{ type: "event" }, { debug_meta: { images: [{ name: "ghost-tv.exe", id: IMAGE.debug_id }] } }]));
+  assert.equal(bare === undefined ? undefined : imageOf(bare.event, "ghost-tv.exe")?.codeFile, "ghost-tv.exe", "a name without a folder, as the app sends it");
   assert.equal(imageOf({}, "ghost-tv.exe"), undefined, "an event without images");
 });
 

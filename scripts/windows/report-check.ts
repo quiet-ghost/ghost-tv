@@ -76,9 +76,9 @@ export function imagesOf(event: ReportEvent): Image[] {
   });
 }
 
-/** The image of the program named `exe` (any folder, any case). */
+/** The image of the program named `exe`, alone or after a folder, in any case. */
 export function imageOf(event: ReportEvent, exe: string): Image | undefined {
-  return imagesOf(event).find((image) => image.codeFile.replaceAll("/", "\\").toLowerCase().endsWith(`\\${exe.toLowerCase()}`));
+  return imagesOf(event).find((image) => image.codeFile.split(/[\\/]/).at(-1)?.toLowerCase() === exe.toLowerCase());
 }
 
 /** What in `text` (an event as sent, JSON) names this machine: any of `folders` (in any case, with
@@ -178,7 +178,7 @@ if (process.argv[1] !== undefined && resolve(process.argv[1]) === resolve(import
     const image = imageOf(event, "ghost-tv.exe");
     console.log(`report: ${images.length} image listed: ${images.map((i) => i.codeFile).join(", ")}`);
     if (image === undefined) console.log(`the report's debug_meta: ${JSON.stringify(event.debug_meta ?? null)}`);
-    if (image === undefined) fail("report", `the report lists no ghost-tv.exe image (${images.length} images: ${images.map((i) => i.codeFile).join(", ") || "none"}), so Sentry can't match its frames to any debug file. Is sentry's debug-images feature on?`);
+    if (image === undefined) fail("report", `the report lists no ghost-tv.exe image (${images.length} images: ${images.map((i) => i.codeFile).join(", ") || "none"}), so Sentry can't match its frames to any debug file. Check apps/desktop/src/telemetry/images.rs.`);
     console.log(JSON.stringify(image));
     if (image.debugId !== record.debugId) fail("report", `the report gives ghost-tv.exe the debug ID ${image.debugId ?? "none"}, but the exe's is ${record.debugId}`);
     if (image.codeId !== undefined && image.codeId.toLowerCase() !== record.codeId) fail("report", `the report gives ghost-tv.exe the code ID ${image.codeId}, but the exe's is ${record.codeId}`);
