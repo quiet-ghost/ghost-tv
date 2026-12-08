@@ -42,10 +42,12 @@ sha2 = "0.10"
 zeroize = "1"
 ureq = "3"
 # Crash and error reports (`telemetry.rs`). The ureq transport over rustls: the app already ships
-# both, where the default reqwest + native-tls would add tokio and OpenSSL. `debug-images` lists the
-# loaded binaries and their debug IDs in each event: without it Sentry can't match a frame to the
-# debug files a release uploads, as the shipped binaries carry none.
-sentry = { version = "0.49.6", default-features = false, features = ["backtrace", "contexts", "panic", "logs", "ureq", "rustls", "debug-images"] }
+# both, where the default reqwest + native-tls would add tokio and OpenSSL.
+sentry = { version = "0.49.6", default-features = false, features = ["backtrace", "contexts", "panic", "logs", "ureq", "rustls"] }
+# The SDK's list of loaded binaries, without its integration: `telemetry/images.rs` keeps only
+# ghost-tv's own entry (its debug ID, which Sentry matches the uploaded debug files by), found once
+# reports are on.
+sentry-debug-images = "0.49.6"
 
 [dev-dependencies]
 ghost-images = { path = "../../crates/ghost-images", features = ["fake"] }
