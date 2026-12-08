@@ -1,5 +1,4 @@
 use super::*;
-use crate::marker::Note;
 use std::io::Write as _;
 
 use crate::install_mark::{APP_ID, MARKER};
@@ -545,7 +544,7 @@ fn a_start_while_an_applier_runs_leaves_its_folders_alone() {
     assert!(f.staged().exists() && f.marker().exists() && exe.exists());
     // The version the applier relaunches still hears what it did.
     marker::remove(&f.marker()).unwrap();
-    marker::write(&f.note(), &Note::RolledBack { bad: "0.2.0".into() }).unwrap();
+    marker::write(&f.note(), &marker::Note::RolledBack { bad: "0.2.0".into() }).unwrap();
     assert_eq!(f.start(&v("0.1.0")), Start::RolledBack { bad: v("0.2.0") });
     assert!(f.staged().exists(), "and still leaves the folders alone");
     marker::write(&f.marker(), &m).unwrap();
