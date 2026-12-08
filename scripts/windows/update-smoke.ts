@@ -402,8 +402,14 @@ try {
   for (let attempt = 1; attempt <= 3 && before !== "started"; attempt++) {
     await updated();
     const doomed = start();
-    await until("B starts its trial", 60, () => trialStage() !== "applied", doomed, 10);
-    await kill(doomed);
+    // Between the trial's start and the window there's well under a second: watched without
+    // yielding, and ended with TerminateProcess directly (no taskkill to start first).
+    const deadline = Date.now() + 60_000;
+    while (trialStage() === "applied" && Date.now() < deadline) {
+      // Busy on purpose.
+    }
+    doomed.child.kill();
+    await until("B is gone", 30, () => doomed.exited !== undefined, doomed, 20);
     before = trialStage();
     console.log(`attempt ${attempt}: ended with the trial ${before}`);
   }
