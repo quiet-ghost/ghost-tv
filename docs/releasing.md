@@ -17,6 +17,7 @@ pull requests (conventional titles) ─▶ master ─▶ release PR "chore(maste
 - [The Linux AppImage](#the-linux-appimage)
 - [How updates work](#how-updates-work)
 - [The feed](#the-feed)
+- [The site's downloads](#the-sites-downloads)
 - [The tools list](#the-tools-list)
 - [Sentry](#sentry)
 - [Update signing keys](#update-signing-keys)
@@ -84,7 +85,7 @@ DEV-849). Types that aren't user-facing (`docs`, `ci`, `chore`, `refactor`, `tes
 | Windows setup on windows-latest | `scripts/windows/smoke.ts`: installs, checks, upgrades and uninstalls the setup on a clean runner, and runs `scripts/windows/release-mode.ts` on the installed app. |
 | Feed, checksums, GitHub Release | `stable.json` and its minisign signature, `SHA256SUMS`, the notes; uploads everything to the draft and publishes it. |
 | Sentry | Checks the debug files, then (release runs only) creates the Sentry release `ghost-tv@X.Y.Z` and uploads the app's debug info and sources and the worker's source maps ([Sentry](#sentry)). |
-| Site downloads | Writes `apps/site/public/release.json` from the feed, commits it to master as `chore(site): downloads for vX.Y.Z`, and runs the Site workflow. |
+| Site downloads (deploy) | Checks the published release as the site will use it, then starts the Site workflow, which deploys the site with the new downloads; nothing is committed ([The site's downloads](#the-sites-downloads)). |
 
 **Kinds of run:**
 
@@ -233,7 +234,12 @@ Each release attaches `stable.json` (schema 1) and its signature `stable.json.mi
       "url": "https://github.com/quiet-ghost/ghost-tv/releases/download/v0.1.1/ghost-tv-0.1.1-windows-x86_64.zip",
       "size": 73400320,
       "sha256": "<64 hex digits>",
-      "rollout_percent": 100
+      "rollout_percent": 100,
+      "download": {
+        "url": "https://github.com/quiet-ghost/ghost-tv/releases/download/v0.1.1/ghost-tv-0.1.1-windows-x86_64-setup.exe",
+        "size": 73450000,
+        "sha256": "<64 hex digits>"
+      }
     }
   }
 }
@@ -251,6 +257,9 @@ Each release attaches `stable.json` (schema 1) and its signature `stable.json.mi
 - Unknown fields are ignored, so later releases can add some. Changing what a field means needs
   `schema: 2`, which older installs refuse (they keep running and stop updating).
 - The **Linux** target is the AppImage itself.
+- `download` (optional; the updater ignores it) is what people download for that platform from
+  the site when it isn't the updater's file: the Windows setup. It's in the feed so the site's
+  Windows download is signed like the rest. The release workflow writes it for Windows, always.
 - The **Windows** target is a zip of the install folder's contents, `ghost-tv.exe` at the
   zip's top (not inside a folder). Entries may not leave the folder (`..`, absolute paths) or be
   links. It's unpacked whole and replaces the whole folder, so it must hold everything the app
@@ -266,12 +275,50 @@ minisign -S -s ghost-tv-update.key -m stable.json -t "ghost-tv 0.1.1 stable"
 minisign's default (prehashed) signatures, as the app refuses legacy ones (`-l`). Before
 publishing, the workflow checks the signature against `GHOST_TV_UPDATE_PUBKEY`, the key built
 into the app: a signing key that doesn't match stops the release. The site's `release.json` is
-written from the same feed (`scripts/release/site.ts`), so the download page and the updater offer
-the same files and checksums.
+made from the same feed ([The site's downloads](#the-sites-downloads)), so the download page and the
+updater offer the same files and checksums.
 
 **A release build sets no `GHOST_TV_CHANNEL`**: the updater runs only in a build without one. A
 test or dry run without the update keys sets the channel to its kind, which lets it build without
 them and keeps its updater off.
+
+## The site's downloads
+
+The download table on <https://ghost-tv.quietghost.dev> reads `/release.json`. It isn't committed
+for a release (master takes changes only through pull requests): the Site workflow
+(`.github/workflows/site.yml`) makes it on every deploy, from the latest published release, with
+`scripts/release/site.ts`:
+
+1. GitHub's latest release (`releases/latest`: published, not a prerelease, so never a tools list).
+2. Its `stable.json` and `stable.json.minisig`, the signature verified with
+   `GHOST_TV_UPDATE_PUBKEY` or `GHOST_TV_UPDATE_PUBKEY_SPARE`, the keys the app trusts.
+3. The feed must name the release's own version (its tag is `v` and the version) and, when the
+   release workflow started the deploy, the version it published.
+4. Each download from the signed feed: the AppImage from the Linux target, the Windows setup from the
+   Windows target's `download` (never the update zip). Each must be a file of that release, at the
+   size, and with the SHA-256 GitHub reports for it, that the feed says.
+5. `release.json`: the version, the release notes link, and per platform the file, URL, SHA-256
+   and size. Then wrangler deploys.
+
+**Where the Windows setup's size and hash come from:** the signed feed. The publish job writes them
+from the setup it has checked against the build job's digests, signs the feed, and the site job
+checks the published setup against those digests again before it starts the deploy. So the site's
+setup hash is as trustworthy as the AppImage's. `SHA256SUMS` isn't used: it isn't signed.
+
+**Before the first release** (no published release, or only tools prereleases), `release.json`
+is the placeholder committed in `apps/site/public/release.json`, `{"version": null, …}`, and the
+page shows "Coming soon"; no key is needed. That committed file is only ever this placeholder
+(for `wrangler dev`, and the tests check the two are the same); the deploy writes over it.
+
+**When it fails** (GitHub can't be reached, the feed doesn't verify or names another version, a
+file is missing or isn't the one the feed names, a key variable is missing), `site.ts` writes
+nothing, the job fails with the reason, and nothing is deployed: the live site keeps the downloads
+it shows. Fix the cause and run Actions › Site › Run workflow on master (or rerun the release's
+`site` job). A pull request that changes the site or these scripts runs the same steps without
+deploying.
+
+**After rotating the update keys** to new ones, the latest release's feed (signed with a key the
+variables no longer name) stops verifying, and site deploys fail until the next release.
 
 ## The tools list
 
@@ -893,8 +940,8 @@ Once, in the repository's settings on GitHub:
 
    | Variable | What |
    | --- | --- |
-   | `GHOST_TV_UPDATE_PUBKEY` | the current public key, the `RW…` line of `ghost-tv-update.pub` |
-   | `GHOST_TV_UPDATE_PUBKEY_SPARE` | the spare's public key, the `RW…` line of `ghost-tv-update-spare.pub` |
+   | `GHOST_TV_UPDATE_PUBKEY` | the current public key, the `RW…` line of `ghost-tv-update.pub`; the Site workflow also checks the release's feed with it |
+   | `GHOST_TV_UPDATE_PUBKEY_SPARE` | the spare's public key, the `RW…` line of `ghost-tv-update-spare.pub`; the Site workflow accepts a feed signed with it too, as the app does |
    | `GHOST_TV_TOOLS_PUBKEY` | the tools list's current public key, the `RW…` line of `ghost-tv-tools.pub` ([Tools list keys](#tools-list-keys)); a release run stops without it (as without the update keys), since a release built without it would never update yt-dlp and Streamlink |
    | `GHOST_TV_TOOLS_PUBKEY_SPARE` | the tools list's spare public key, from `ghost-tv-tools-spare.pub`; a release run stops without it too |
    | `GHOST_TV_SENTRY_DSN_APP` | the DSN of the Sentry project `ghost-tv-app` (DEV-854) |
@@ -906,6 +953,9 @@ Once, in the repository's settings on GitHub:
    A release run stops in Plan, before either build starts, if a `GHOST_TV_*` variable above is
    missing (a release build can't compile without the update keys, DEV-824); without `SENTRY_AUTH_TOKEN` or the `SENTRY_*`
    variables it publishes and warns that nothing went to Sentry.
+
+The release needs no way past master's ruleset: nothing in it pushes to master (the site's
+downloads are made when it deploys).
 
 The keys themselves: [Update signing keys](#update-signing-keys). The tools list's own switch
 (the `tools` environment and `GHOST_TV_TOOLS_PUBLISH`): [The Tools workflow](#the-tools-workflow).
@@ -1080,9 +1130,11 @@ outputs (`scripts/release/sums.sh`, tested): `runtime-windows` for the runtime z
 `SHA256SUMS` and the source tar, checked by `windows` before `build.ts` uses the zip; the smoke
 jobs check their artifacts against them before they run anything; and `publish` checks every
 artifact, and the feed's hashes against them, before it signs or uploads. A check passes only when
-the folder holds exactly the listed files, at any depth, hidden or not. The site job takes
-`stable.json` and its signature from the published release and verifies them with
-`GHOST_TV_UPDATE_PUBKEY` before it writes `release.json`. The release attaches the Linux build's `THIRD_PARTY_NOTICES.md` and the Windows
+the folder holds exactly the listed files, at any depth, hidden or not. The publish job also
+checks the feed's Windows `download` (the setup) against the build's digests before signing. The
+site job takes `stable.json` and its signature from the published release, verifies them with
+`GHOST_TV_UPDATE_PUBKEY`, checks the published setup and the feed's entry for it against the build's
+digests, and only then starts the site's deploy ([The site's downloads](#the-sites-downloads)). The release attaches the Linux build's `THIRD_PARTY_NOTICES.md` and the Windows
 install's own as `THIRD_PARTY_NOTICES-windows.md` (it adds the Visual C++ runtime's version).
 
 **On a real Windows PC** (what CI can't show): download the `windows` artifact of a Release run
