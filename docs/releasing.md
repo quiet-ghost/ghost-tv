@@ -748,12 +748,27 @@ worker report (`release()` in `apps/desktop/src/telemetry/mod.rs`, which passes 
 | `ghost-tv.debug`, the app's DWARF line tables and symbols | `build-app.sh` (`objcopy --only-keep-debug`); the shipped binary keeps a build ID, which is the debug ID Sentry matches | `SENTRY_PROJECT_APP` |
 | `ghost-tv.src.zip`, the Rust sources that debug info names (ghost-tv's and the crates'; not std's) | `build-app.sh` (`sentry-cli debug-files bundle-sources`, where the sources are) | `SENTRY_PROJECT_APP`, as the same debug ID's sources |
 | `worker-sourcemaps/`, the worker's `dist/*.js` and their maps with the sources inlined | `build.sh` (`sentry-cli sourcemaps inject` gives each file and its map a debug ID before the worker is copied into the AppImage), then `scripts/release/sourcemaps.ts` | `SENTRY_PROJECT_WORKER`, with the release |
+| `ghost_tv.pdb`, the Windows app's line tables and symbols | `build.ts` (Cargo's PDB, `debug = "line-tables-only"`); the shipped `ghost-tv.exe` names only `ghost_tv.pdb` and its GUID and age, the debug ID Sentry matches (`/PDBALTPATH:%_PDB%`) | `SENTRY_PROJECT_APP` |
+| `ghost-tv.exe`, the very exe in the published zip (and the setup) | taken out of the zip by the `sentry` job; it carries the unwind tables Sentry uses to walk a native stack (x64 PE files do, PDBs don't), and its code ID lets Sentry find the PDB | `SENTRY_PROJECT_APP` |
+| `ghost_tv.src.zip`, the sources that PDB names (ghost-tv's and the crates'; not std's) | `build.ts` (`sentry-cli debug-files bundle-sources`, on the Windows runner where the sources are) | `SENTRY_PROJECT_APP`, as the same debug ID's sources |
 
 The worker's files are matched by debug ID, not by path, so it doesn't matter where the AppImage
 is mounted (`/tmp/.mount_…`). That's why a release build runs the worker without
 `--enable-source-maps`: Node's mapping would hide the debug IDs from Sentry. The shipped maps
 leave the sources out (the worker needs only positions); the uploaded ones have them, so Sentry
 shows the code around each frame. Our sources are public anyway, and the packages' are on npm.
+
+Sentry can only match a native frame to these files through the event's list of loaded images
+(`debug_meta.images`: each binary's path, load address, code ID and debug ID). The app builds
+`sentry` with its `debug-images` feature, which adds that list to every event; without it no
+uploaded file would ever be used, on Linux or Windows. The list's paths are scrubbed like the rest
+of a report (the home folder becomes `~`), and the IDs and addresses are kept.
+
+Only `ghost-tv.exe` reports among the Windows programs. The setup and `ghost-tv-uninstall.exe`
+(`apps/setup`) have no Sentry client; `ghost-tv-pack.exe` never ships; yt-dlp, Streamlink and
+QuickJS-NG are other projects' builds; the libmpv and FFmpeg DLLs report nothing themselves, and a
+frame inside them stays an address (their debug info isn't uploaded). The worker reports, as
+below.
 
 The Windows worker is compiled (`npm run build:exe`) and none of this applies to it: Bun maps its
 stack traces itself, from the source map built into the executable, so its reports already name
@@ -763,16 +778,40 @@ Sentry's context lines never read a file of the same relative name elsewhere.
 
 The `sentry` job does it after the release is published: `releases new` (both projects),
 `releases set-commits --auto` (needs the repository in Sentry's GitHub integration; without it,
-a warning and no commits), `debug-files upload`, `sourcemaps upload`, `releases finalize`. It needs
-the `release` environment's `SENTRY_AUTH_TOKEN` and the variables `SENTRY_ORG`,
+a warning and no commits), `debug-files upload` (Linux's files, then Windows', with `--require-all`
+on the Windows debug ID), `sourcemaps upload`, `releases finalize`. It needs the `release`
+environment's `SENTRY_AUTH_TOKEN` and the variables `SENTRY_ORG`,
 `SENTRY_PROJECT_APP` and `SENTRY_PROJECT_WORKER` ([What the owner sets up](#what-the-owner-sets-up));
 without any of them it warns and skips, and the release stays published. Rerun the job once
-they're set. Test and dry runs only check the files (a usable debug file, its sources' debug ID,
-matching debug IDs in each worker file and its map) and upload nothing; `smoke.sh` checks the
-shipped worker's debug IDs too.
+they're set. Every run checks the files before anything could be uploaded, and test and dry runs
+upload nothing ("nothing uploaded for a dry-run run" in the job summary):
+
+- Linux: a usable debug file, its sources' debug ID, matching debug IDs in each worker file and its
+  map; `smoke.sh` checks the shipped worker's debug IDs too.
+- Windows: the `windows` and `debug-windows` artifacts are what the build made (their digests,
+  through the job outputs as every artifact); the setup carries the published zip byte for byte
+  (`scripts/windows/payload.ts`); neither, nor the release's Windows files, holds a `.pdb` or a
+  source bundle; `ghost_tv.pdb`, the `ghost-tv.exe` taken from the zip and `ghost_tv.src.zip`
+  are usable (`debug`, `unwind`, `sources`) and share one debug ID; and that ID is the one the
+  shipped app reported for itself in `smoke-windows`.
+
+`smoke-windows` gets that ID from a real report: `scripts/windows/report-check.ts` unpacks the
+zip into an empty profile, turns reports on in its `settings.json`, points `SENTRY_DSN_APP` at a
+loopback stand-in and starts `ghost-tv.exe` with a stand-in worker that ends at once, which the app
+reports. The event must list `ghost-tv.exe` with the exe's own debug ID, code ID and PDB name
+(`ghost_tv.pdb`, no build path), and its path without the profile folder. Nothing goes to Sentry.
+
+`build.ts` refuses a source bundle holding a file from anywhere but this repository (and its
+`target` folder), Cargo's registry and git checkouts, the Rust toolchain's debugger visualizers, and
+the Visual C++ and Windows SDK headers. The Linux bundle has the same kinds of files (the
+container's `/w`, its Cargo home, GCC's and glibc's headers). The paths in both name only CI
+machines: `/w` in the Linux container, `D:\a\ghost-tv\ghost-tv` and the runner's own account
+(`C:\Users\runneradmin\.cargo`, `.rustup`) on Windows, plus paths that some crates' prebuilt
+objects carry from their maintainers' machines (`ring`'s); none from a person's PC, as only CI's
+builds are uploaded.
 
 **Checking a release's reports are readable** (after the first release with the token, as part of
-DEV-827's smoke test):
+the first release's smoke test on real machines):
 
 1. In Sentry, *Releases › ghost-tv@X.Y.Z* lists both projects, and *Project settings › Debug
    Files* of `ghost-tv-app` shows `ghost-tv.debug` and its sources with the debug ID the run's
@@ -787,6 +826,14 @@ DEV-827's smoke test):
    frames should name `ghost_tv::…` functions with `.rs` files, lines and the code around them.
    Addresses only, with "missing debug file", mean the uploaded debug ID isn't the binary's:
    `readelf -n` on the AppImage's `usr/bin/ghost-tv` (`--appimage-extract`) shows its build ID.
+4. On Windows: *Debug Files* of `ghost-tv-app` also lists `ghost_tv.pdb` (`debug`),
+   `ghost-tv.exe` (`unwind`) and its sources under the Windows debug ID the job summary names.
+   Turn on reports in the installed app and make an app report (a stream that fails to play). Its
+   Event JSON's *debug_meta* lists `~\AppData\Local\Programs\ghost-tv\ghost-tv.exe` with that
+   debug ID; a crash's frames name `ghost_tv::…` functions, `.rs` files and lines, with the code
+   around them. A message-only error (most app reports) has no frames to show. "Missing debug
+   file" for `ghost_tv.pdb` means the IDs differ: `sentry-cli debug-files check` on the installed
+   `ghost-tv.exe` prints the debug ID it carries.
 
 ## Update signing keys
 
@@ -971,7 +1018,7 @@ Its other messages don't reach a terminal.
 | File | From |
 | --- | --- |
 | `.ghost-tv-install` | the marker that makes the folder a ghost-tv install (`ghost-tv-pack mark`) |
-| `ghost-tv.exe` | the viewer (`--no-default-features`), release, with the same `GHOST_TV_*` settings as the AppImage; its icon and manifest built in; its PDB (line tables) goes to the `debug-windows` artifact, kept for Sentry (DEV-838 uploads it), never into the install |
+| `ghost-tv.exe` | the viewer (`--no-default-features`), release, with the same `GHOST_TV_*` settings as the AppImage; its icon and manifest built in; its PDB (line tables) and the sources it names go to the `debug-windows` artifact and from there to Sentry ([Sentry](#sentry)), never into the install |
 | `ghost-tv-uninstall.exe` | `ghost-tv-setup` without a payload: the uninstaller |
 | `ghost-tv-youtube-worker.exe` | the compiled worker (`npm ci && npm run build:exe`, its Bun checked against pins as below, then `exe-smoke.ts`) |
 | `libmpv-2.dll`, `av*.dll`, `sw*.dll` | runtime.yml's `runtime-windows-x64` package (`bin/`), LGPL, beside the exe under their own names so they can be replaced |
@@ -1078,8 +1125,9 @@ before and after instead. It isn't a separate standard account either.
 **In the release workflow**, every build job publishes the SHA-256 of the files it uploads as job
 outputs (`scripts/release/sums.sh`, tested): `runtime-windows` for the runtime zip, its
 `SHA256SUMS` and the source tar, checked by `windows` before `build.ts` uses the zip; the smoke
-jobs check their artifacts against them before they run anything; and `publish` checks every
-artifact, and the feed's hashes against them, before it signs or uploads. A check passes only when
+jobs check their artifacts against them before they run anything; `publish` checks every
+artifact, and the feed's hashes against them, before it signs or uploads; and `sentry` checks the
+`windows` and `debug-windows` artifacts before it checks or uploads the debug files. A check passes only when
 the folder holds exactly the listed files, at any depth, hidden or not. The site job takes
 `stable.json` and its signature from the published release and verifies them with
 `GHOST_TV_UPDATE_PUBKEY` before it writes `release.json`. The release attaches the Linux build's `THIRD_PARTY_NOTICES.md` and the Windows
@@ -1117,11 +1165,14 @@ install's own as `THIRD_PARTY_NOTICES-windows.md` (it adds the Visual C++ runtim
     That proves the app-local runtime is enough on a clean PC.
 12. Sign in to YouTube and Twitch, restart Windows, open ghost-tv: still signed in.
 
-**Known gaps, for later issues:** signing (DEV-850); uploading the PDB to Sentry (DEV-838); a
-progress window (the setup shows nothing for the few seconds it unpacks). And the uninstall entry's
-version after an in-app update: the updater swaps the folder but doesn't touch the registry, so
-Installed apps shows the setup's version until the next setup runs; the updater's Windows work
-(DEV-837) should write it.
+**Known gaps, for later issues:** signing the setup and the programs; a progress window (the setup
+shows nothing for the few seconds it unpacks); symbols for the libmpv and FFmpeg DLLs (frames
+inside them stay addresses in Sentry); and a Windows report symbolicated in Sentry, which no CI run
+can show (CI checks the files and the report's debug ID, not Sentry's processing). And the
+uninstall entry's version after an in-app update: the updater swaps the folder but doesn't touch
+the registry, so Installed apps shows the setup's version until the next setup runs; the updater's
+Windows work should write it.
+
 ### The Bun in the worker and the Bun that builds it
 
 The compiled worker carries the runtime of the Bun `sidecars/package.json` pins (`packageManager`),

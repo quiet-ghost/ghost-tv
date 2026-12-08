@@ -1,0 +1,44 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { eventsIn, imageOf, imagesOf, WORKER_STOPPED } from "./report-check.ts";
+
+const IMAGE = {
+  type: "symbolic",
+  code_file: "~\\AppData\\Local\\Programs\\ghost-tv\\ghost-tv.exe",
+  debug_id: "68c5c829-d5d5-4595-b98e-ec6e00660016-1",
+  code_id: "6b1596ca277a000",
+  debug_file: "ghost_tv.pdb",
+  image_addr: "0x7ff612340000",
+  image_size: 41394176,
+};
+
+/** An envelope as sentry-rust sends one: its header, then each item's header and payload. */
+function envelope(...items: Array<[header: object, payload: object]>): string {
+  return [JSON.stringify({ event_id: "1" }), ...items.flatMap(([header, payload]) => [JSON.stringify(header), JSON.stringify(payload)])].join("\n");
+}
+
+test("finds the events in an envelope, not its other items", () => {
+  const event = { message: WORKER_STOPPED, release: "ghost-tv@0.1.0", debug_meta: { images: [IMAGE] } };
+  const sent = eventsIn(envelope([{ type: "session" }, { status: "ok", release: "other" }], [{ type: "event", length: 10 }, event]));
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0]?.event.release, "ghost-tv@0.1.0");
+  assert.ok(sent[0]?.text.includes(WORKER_STOPPED));
+  assert.deepEqual(eventsIn("not json\n{}"), []);
+  assert.deepEqual(eventsIn(envelope([{ type: "event" }, { debug_meta: "not a list" }])), [], "an event of another shape isn't this one");
+});
+
+test("reads the images an event lists and picks the program's", () => {
+  const dll = { ...IMAGE, code_file: "C:\\Windows\\System32\\KERNEL32.DLL", debug_id: "11111111-2222-3333-4444-555555555555-1", debug_file: "kernel32.pdb" };
+  const [sent] = eventsIn(envelope([{ type: "event" }, { debug_meta: { images: [dll, IMAGE, { type: "symbolic" }] } }]));
+  if (sent === undefined) assert.fail("the event parses");
+  const { event } = sent;
+  assert.equal(imagesOf(event).length, 2);
+  assert.deepEqual(imageOf(event, "GHOST-TV.EXE"), {
+    codeFile: IMAGE.code_file,
+    debugId: IMAGE.debug_id,
+    codeId: IMAGE.code_id,
+    debugFile: IMAGE.debug_file,
+  });
+  assert.equal(imageOf(event, "tv.exe"), undefined, "a whole file name, not its end");
+  assert.equal(imageOf({}, "ghost-tv.exe"), undefined, "an event without images");
+});

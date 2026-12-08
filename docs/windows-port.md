@@ -245,6 +245,23 @@ runner's desktop that sends nothing to the loopback update feed and crash-report
 only the app's folders, and loads `vcruntime140.dll` from the install (not System32) in every
 process of the install; and a start from a console window that outlives the window being closed.
 
+## Crash reports from the app
+
+`ghost-tv.exe` is the one Windows program that reports to Sentry (the worker has its own Sentry,
+above; the setup, the uninstaller and the tools have none). It ships without debug info: the
+release build's PDB (`ghost_tv.pdb`, line tables) and a bundle of the sources it names
+(`ghost_tv.src.zip`, made by `build.ts` on the runner) go to the `debug-windows` artifact, and
+a release's `sentry` job uploads them with the `ghost-tv.exe` from the published zip. Each event
+lists the loaded images with their debug IDs (`sentry`'s `debug-images` feature), which is what
+lets Sentry pick the PDB for a frame. What each file is for, and how a run proves the PDB, the
+shipped exe and the exe's own reports share one debug ID: docs/releasing.md, "Sentry".
+
+In CI, `smoke-windows` catches a report from the shipped exe on a loopback stand-in
+(`scripts/windows/report-check.ts`): it lists `ghost-tv.exe` with the PDB's debug ID, names the
+PDB without a build path, and has `~` where the profile folder was. Not shown anywhere yet: a
+Windows report symbolicated by Sentry itself (the first release uploads the files), and frames
+inside the libmpv and FFmpeg DLLs, which stay addresses.
+
 ## Sessions in Credential Manager (DEV-831)
 
 The viewer keeps three secrets, in `apps/desktop/src/shell/vault.rs` (the one place their names

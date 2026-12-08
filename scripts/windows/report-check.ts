@@ -1,0 +1,169 @@
+/**
+ * Checks that a crash or error report from the shipped ghost-tv.exe lets Sentry find its debug
+ * files: the report lists ghost-tv.exe among its loaded images with the debug ID of the PDB the
+ * release uploads, and without the profile folder in its path (docs/releasing.md, "Sentry").
+ *
+ * It unpacks the update zip into an empty profile (`...\\AppData\\Local\\Programs\\ghost-tv`, as the
+ * setup installs), turns reports on in its settings, points the app's DSN at a loopback stand-in,
+ * and starts the app with a YouTube worker that ends at once: the app reports that ("The YouTube
+ * worker stopped while the app was running") as it would on a person's PC. Nothing reaches Sentry.
+ * The debug ID goes to the job's output, for the Sentry job to compare with the PDB's.
+ *
+ * Usage: node scripts/windows/report-check.ts <ghost-tv-*-windows-x86_64.zip> [version]
+ */
+import { spawn } from "node:child_process";
+import { appendFileSync, copyFileSync, mkdirSync, mkdtempSync, realpathSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
+import { homedir, tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { Option, Schema } from "effect";
+import { debugRecordOf } from "./pe.ts";
+import { fail, requireThrowawayMachine, run, runCheck, step, summary } from "./run.ts";
+
+/** What the app sends when its worker ends while it runs (`modules/youtube/src/worker.rs`). */
+export const WORKER_STOPPED = "The YouTube worker stopped while the app was running";
+
+const ItemHeader = Schema.Struct({ type: Schema.String });
+const ListedImage = Schema.Struct({
+  code_file: Schema.optional(Schema.String),
+  debug_id: Schema.optional(Schema.String),
+  code_id: Schema.optional(Schema.String),
+  debug_file: Schema.optional(Schema.String),
+});
+const ReportEvent = Schema.Struct({
+  release: Schema.optional(Schema.String),
+  debug_meta: Schema.optional(Schema.Struct({ images: Schema.Array(ListedImage) })),
+});
+type ReportEvent = typeof ReportEvent.Type;
+const decodeHeader = Schema.decodeUnknownOption(Schema.fromJsonString(ItemHeader));
+const decodeEvent = Schema.decodeUnknownOption(Schema.fromJsonString(ReportEvent));
+
+/** An event from an envelope: as parsed, and as sent (to search its text). */
+export interface Sent {
+  readonly event: ReportEvent;
+  readonly text: string;
+}
+
+/** The events in a Sentry envelope: the payload after each `{"type":"event"}` item header. */
+export function eventsIn(envelope: string): Sent[] {
+  const lines = envelope.split("\n");
+  return lines.flatMap((line, index) => {
+    const text = lines[index + 1] ?? "";
+    if (Option.getOrUndefined(decodeHeader(line))?.type !== "event") return [];
+    return Option.toArray(decodeEvent(text)).map((event) => ({ event, text }));
+  });
+}
+
+/** A loaded image as an event lists it in `debug_meta.images`. */
+export interface Image {
+  readonly codeFile: string;
+  readonly debugId: string | undefined;
+  readonly codeId: string | undefined;
+  readonly debugFile: string | undefined;
+}
+
+/** Every image `event` lists with a path. */
+export function imagesOf(event: ReportEvent): Image[] {
+  return (event.debug_meta?.images ?? []).flatMap((image) =>
+    image.code_file === undefined ? [] : [{ codeFile: image.code_file, debugId: image.debug_id, codeId: image.code_id, debugFile: image.debug_file }]);
+}
+
+/** The image of the program named `exe` (any folder, any case). */
+export function imageOf(event: ReportEvent, exe: string): Image | undefined {
+  return imagesOf(event).find((image) => image.codeFile.replaceAll("/", "\\").toLowerCase().endsWith(`\\${exe.toLowerCase()}`));
+}
+
+const PROFILE_VARS = ["USERPROFILE", "APPDATA", "LOCALAPPDATA", "TEMP", "TMP", "HOMEDRIVE", "HOMEPATH", "HOME"];
+
+if (process.argv[1] !== undefined && resolve(process.argv[1]) === resolve(import.meta.filename)) {
+  await runCheck(async () => {
+    if (process.platform !== "win32") fail("report", "this checks the Windows build's reports and runs on Windows");
+    requireThrowawayMachine("report");
+    const [zipArg, version = ""] = process.argv.slice(2).filter((a) => !a.startsWith("--"));
+    if (zipArg === undefined) fail("report", "usage: node scripts/windows/report-check.ts <ghost-tv-*-windows-x86_64.zip> [version]");
+    const system32 = join(process.env["SystemRoot"] ?? "C:\\Windows", "System32");
+
+    step("the update zip, unpacked where the setup installs, in an empty profile");
+    const work = realpathSync(mkdtempSync(join(tmpdir(), "ghost-tv-report-")));
+    const profile = join(work, "profile");
+    const [roaming, local] = [join(profile, "AppData", "Roaming"), join(profile, "AppData", "Local")];
+    const install = join(local, "Programs", "ghost-tv");
+    for (const dir of [install, join(roaming, "ghost-tv"), join(local, "Temp"), join(work, "cwd")]) mkdirSync(dir, { recursive: true });
+    const unpacked = run(join(system32, "tar.exe"), ["-xf", resolve(zipArg), "-C", install]);
+    if (unpacked.status !== 0) fail("report", `couldn't unpack ${zipArg}: ${unpacked.stderr}`);
+    const exe = join(install, "ghost-tv.exe");
+    const record = debugRecordOf(exe);
+    console.log(`ghost-tv.exe: debug ID ${record.debugId}, code ID ${record.codeId}, PDB named ${record.pdb}`);
+    // The linker writes the PDB's path here; /PDBALTPATH:%_PDB% keeps the build machine's folders out.
+    if (record.pdb !== "ghost_tv.pdb") fail("report", `ghost-tv.exe names its PDB '${record.pdb}', not 'ghost_tv.pdb': the build machine's path ships in it. Check build.ts's /PDBALTPATH.`);
+    // A worker that ends at once (where.exe, given nothing to find), so the app has something to report.
+    copyFileSync(join(system32, "where.exe"), join(install, "ghost-tv-youtube-worker.exe"));
+    writeFileSync(join(roaming, "ghost-tv", "settings.json"), JSON.stringify({ error_reports: true }));
+
+    step("a start with reports on, the DSN on a loopback stand-in");
+    const envelopes: string[] = [];
+    const server = createServer((request, response) => {
+      let body = "";
+      request.setEncoding("utf8");
+      request.on("data", (chunk: string) => (body += chunk));
+      request.on("end", () => {
+        envelopes.push(body);
+        response.writeHead(200, { "content-type": "application/json" }).end("{}");
+      });
+    });
+    await new Promise<void>((done) => server.listen(0, "127.0.0.1", done));
+    const { port } = Schema.decodeUnknownSync(Schema.Struct({ port: Schema.Number }))(server.address());
+    const env: NodeJS.ProcessEnv = {};
+    for (const [name, value] of Object.entries(process.env)) {
+      if (PROFILE_VARS.includes(name.toUpperCase()) || /^(GHOST_TV_|SENTRY_|XDG_)/i.test(name)) continue;
+      env[name] = value;
+    }
+    Object.assign(env, {
+      USERPROFILE: profile, APPDATA: roaming, LOCALAPPDATA: local, TEMP: join(local, "Temp"), TMP: join(local, "Temp"),
+      SENTRY_DSN_APP: `http://public@127.0.0.1:${port}/1`, NO_PROXY: "127.0.0.1", no_proxy: "127.0.0.1",
+    });
+    const app = spawn(exe, [], { env, cwd: join(work, "cwd"), stdio: ["ignore", "pipe", "pipe"] });
+    let stderr = "";
+    app.stderr.on("data", (chunk: Buffer) => (stderr += chunk.toString()));
+    app.stdout.resume();
+    let exited: number | null | undefined;
+    const ended = new Promise<boolean>((done) => app.once("exit", (code) => ((exited = code), done(true))));
+    const reported = (): ReportEvent | undefined => envelopes.flatMap(eventsIn).find((sent) => sent.text.includes(WORKER_STOPPED))?.event;
+    let event: ReportEvent | undefined;
+    try {
+      for (const deadline = Date.now() + 60_000; event === undefined && Date.now() < deadline; ) {
+        const gone = await Promise.race([ended, new Promise<boolean>((done) => setTimeout(() => done(false), 500))]);
+        event = reported();
+        if (gone) break;
+      }
+    } finally {
+      if (exited === undefined) run("taskkill.exe", ["/PID", String(app.pid), "/T", "/F"]);
+      server.close();
+    }
+    console.log(stderr.replace(/^/gm, "  stderr: "));
+    if (event === undefined) {
+      fail("report", `no report of the stopped worker reached the stand-in in 60 s (${exited === undefined ? "the app was still running" : `the app exited ${exited}`}; ${envelopes.length} envelopes). Is Settings' "Send crash and error reports" still read from settings.json's error_reports?`);
+    }
+
+    step("the report lists ghost-tv.exe with the PDB's debug ID, and no profile folder");
+    if (version !== "" && event.release !== `ghost-tv@${version}`) fail("report", `the report's release is ${event.release ?? "none"}, not ghost-tv@${version}: the Sentry job uploads under that name`);
+    const images = imagesOf(event);
+    console.log(`${images.length} images listed`);
+    const image = imageOf(event, "ghost-tv.exe");
+    if (image === undefined) fail("report", `the report lists no ghost-tv.exe image (${images.length} images: ${images.map((i) => i.codeFile).join(", ") || "none"}), so Sentry can't match its frames to any debug file. Is sentry's debug-images feature on?`);
+    console.log(JSON.stringify(image));
+    if (image.debugId !== record.debugId) fail("report", `the report gives ghost-tv.exe the debug ID ${image.debugId ?? "none"}, but the exe's is ${record.debugId}`);
+    if (image.codeId !== undefined && image.codeId.toLowerCase() !== record.codeId) fail("report", `the report gives ghost-tv.exe the code ID ${image.codeId}, but the exe's is ${record.codeId}`);
+    if (image.debugFile !== record.pdb) fail("report", `the report names the PDB '${image.debugFile ?? "none"}', not '${record.pdb}'`);
+    const path = image.codeFile.toLowerCase();
+    for (const folder of [profile, homedir()]) {
+      if (path.includes(folder.toLowerCase()) || path.includes(folder.toLowerCase().replaceAll("\\", "/"))) fail("report", `the report's path to ghost-tv.exe still has the profile folder in it: ${image.codeFile}`);
+    }
+    if (!path.endsWith("\\appdata\\local\\programs\\ghost-tv\\ghost-tv.exe")) fail("report", `the report's path to ghost-tv.exe lost more than the profile folder: ${image.codeFile}`);
+
+    console.log(`report: ghost-tv.exe image debug ID ${image.debugId}, code ID ${image.codeId ?? "none"}, debug file ${image.debugFile}, path ${image.codeFile}`);
+    summary(`Report from the shipped ghost-tv.exe: image debug ID \`${image.debugId}\` (${images.length} images listed), path \`${image.codeFile}\``);
+    const output = process.env["GITHUB_OUTPUT"];
+    if (output !== undefined && output !== "") appendFileSync(output, `debug-id=${image.debugId}\n`);
+  });
+}

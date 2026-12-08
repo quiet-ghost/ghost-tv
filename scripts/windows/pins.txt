@@ -16,6 +16,9 @@ qjs-license 0.18.0 96f73f9d2a16c21a36b418f06073be26e7d6d5e7c1bc99756b21a4f2c74ef
 # Bun's licence, for the runtime compiled into the worker: the version sidecars/package.json pins
 # (build.ts checks).
 bun-license 1.4.5 362fe32c954ec829240bd7429c53d705eef08c6bfa45ffc2d02005f857cba4dd https://raw.githubusercontent.com/oven-sh/bun/bun-v1.4.5/LICENSE.md
+# Not shipped (FSL-licensed build tool): bundles the sources the app's PDB names, for Sentry. The
+# same version as scripts/appimage/pins.txt's, which the release workflow uploads with.
+sentry-cli 3.8.2 50009f23c49d6e9ff7624204c7035855303b49c5e326708ee783c1fdf783ac83 https://github.com/getsentry/sentry-cli/releases/download/3.8.2/sentry-cli-Windows-x86_64.exe
 # Not shipped: Mesa's software OpenGL, for the release workflow's headless player check on a
 # runner without a GPU.
 mesa 26.3.1 64e84cf13d67dd354640bf443ed0445e6a83afd06a5729f0750b3744d633b3f1 https://github.com/pal1000/mesa-dist-win/releases/download/26.3.1/mesa3d-26.3.1-release-msvc.7z

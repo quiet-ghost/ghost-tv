@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { imports, VC_RUNTIME } from "./pe.ts";
+import { debugRecord, imports, VC_RUNTIME } from "./pe.ts";
 
 /** A PE32+ image with one section at RVA 0x1000 (file offset 0x200) holding an import table for
  * `names` and a delay-load table for `delayed`. */
@@ -52,4 +52,41 @@ test("refuses what isn't a 64-bit program", () => {
 test("knows the Visual C++ runtime from Windows' own DLLs", () => {
   assert.ok(VC_RUNTIME.test("VCRUNTIME140.dll") && VC_RUNTIME.test("vcruntime140_1.dll") && VC_RUNTIME.test("MSVCP140.dll"));
   assert.ok(!VC_RUNTIME.test("ucrtbase.dll") && !VC_RUNTIME.test("api-ms-win-crt-runtime-l1-1-0.dll") && !VC_RUNTIME.test("msvcrt.dll"));
+});
+
+/** `image` with a debug directory at 0x500 whose CodeView entry points at an `RSDS` record. */
+function withPdb(guid: number[], age: number, pdb: string, type = 2): Uint8Array {
+  const bytes = image([], []);
+  const view = new DataView(bytes.buffer);
+  const optional = 0x80 + 24;
+  view.setUint32(0x80 + 8, 0x6b1596ca, true);
+  view.setUint32(optional + 56, 0x277a000, true);
+  view.setUint32(optional + 112 + 6 * 8, rva(0x500), true);
+  view.setUint32(optional + 112 + 6 * 8 + 4, 28, true);
+  view.setUint32(0x500 + 12, type, true);
+  view.setUint32(0x500 + 24, 0x700, true);
+  bytes.set(new TextEncoder().encode("RSDS"), 0x700);
+  bytes.set(guid, 0x704);
+  view.setUint32(0x714, age, true);
+  bytes.set(new TextEncoder().encode(pdb), 0x718);
+  return bytes;
+}
+
+// The GUID's first three fields are little-endian in the file; Sentry writes them as numbers.
+const GUID = [0x29, 0xc8, 0xc5, 0x68, 0xd5, 0xd5, 0x95, 0x45, 0xb9, 0x8e, 0xec, 0x6e, 0x00, 0x66, 0x00, 0x16];
+
+test("reads the PDB's debug ID, the program's code ID and the PDB's name as sentry-cli does", () => {
+  assert.deepEqual(debugRecord(withPdb(GUID, 1, "ghost_tv.pdb")), {
+    debugId: "68c5c829-d5d5-4595-b98e-ec6e00660016-1",
+    codeId: "6b1596ca277a000",
+    pdb: "ghost_tv.pdb",
+  });
+  assert.equal(debugRecord(withPdb(GUID, 0x1a, "D:\\a\\b.pdb")).debugId, "68c5c829-d5d5-4595-b98e-ec6e00660016-1a");
+  assert.equal(debugRecord(withPdb(GUID, 0, "x.pdb")).debugId, "68c5c829-d5d5-4595-b98e-ec6e00660016");
+  assert.equal(debugRecord(withPdb(GUID, 1, "D:\\a\\b.pdb")).pdb, "D:\\a\\b.pdb");
+});
+
+test("a program without a CodeView record has no debug ID", () => {
+  assert.throws(() => debugRecord(image([], [])), /no debug directory/);
+  assert.throws(() => debugRecord(withPdb(GUID, 1, "x.pdb", 13)), /no CodeView record/);
 });
