@@ -355,10 +355,11 @@ jobs:
       run:
         shell: bash
     outputs:
-      # The SHA-256 of every file in the `windows` and `windows-ci` artifacts, checked by each job
-      # that uses them.
+      # The SHA-256 of every file in the `windows`, `windows-ci` and `debug-windows` artifacts,
+      # checked by each job that uses them.
       sums: ${{ steps.sums.outputs.sums }}
       ci: ${{ steps.sums.outputs.ci }}
+      debug: ${{ steps.sums.outputs.debug }}
     steps:
       # LF checkouts, as on Linux: the notices compare and embed files byte for byte.
       - run: git config --global core.autocrlf false
@@ -437,6 +438,7 @@ jobs:
           {
             echo "sums<<SUMS_EOF"; scripts/release/sums.sh write dist/*-setup.exe dist/*-windows-x86_64.zip dist/THIRD_PARTY_NOTICES-windows.md; echo SUMS_EOF
             echo "ci<<SUMS_EOF"; scripts/release/sums.sh write dist/ci/*; echo SUMS_EOF
+            echo "debug<<SUMS_EOF"; scripts/release/sums.sh write dist/debug/*; echo SUMS_EOF
           } >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@v4
         with:
@@ -447,12 +449,13 @@ jobs:
             dist/THIRD_PARTY_NOTICES-windows.md
           retention-days: 7
           compression-level: 0
-      # Kept for Sentry; no job uploads it there yet. The smoke test needs the packing tool.
+      # The PDB and its sources, for the sentry job; never in the setup, the zip or the release.
       - uses: actions/upload-artifact@v4
         with:
           name: debug-windows
           path: dist/debug/
           retention-days: 7
+      # The smoke test needs the packing tool.
       - uses: actions/upload-artifact@v4
         with:
           name: windows-ci
@@ -479,6 +482,10 @@ jobs:
     defaults:
       run:
         shell: bash
+    outputs:
+      # The debug ID the shipped ghost-tv.exe reports for itself, for the sentry job to compare
+      # with the PDB's.
+      debug_id: ${{ steps.report.outputs.debug-id }}
     steps:
       - run: git config --global core.autocrlf false
       - uses: actions/checkout@v4
@@ -521,6 +528,17 @@ jobs:
           node scripts/windows/as-standard-user.ts -- "$(cygpath -w "$(command -v node)")" scripts/windows/smoke.ts \
             --setup "$(cygpath -w "$(ls dist/*-setup.exe)")" --zip "$(cygpath -w "$(ls dist/*-windows-x86_64.zip)")" \
             --pack "$(cygpath -w ci/ghost-tv-pack.exe)" --version "$VERSION" --channel "$CHANNEL" --standard-user
+      # A report the shipped exe sends, caught on loopback (nothing reaches Sentry): it must list
+      # ghost-tv.exe with the debug ID the sentry job uploads the PDB under.
+      - id: report
+        name: A report from the shipped app names its PDB (scripts/windows/report-check.ts)
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
+          KIND: ${{ needs.plan.outputs.kind }}
+        run: |
+          [ "$KIND" = test ] && VERSION=
+          node scripts/windows/report-check.ts "$(cygpath -w "$(ls dist/*-windows-x86_64.zip)")" "$VERSION"
+
   publish:
     name: Feed, checksums, GitHub Release
     needs: [plan, appimage, smoke, windows, smoke-windows, runtime-windows]
@@ -655,13 +673,12 @@ jobs:
   # Every kind of run checks what would be uploaded; only a release with SENTRY_AUTH_TOKEN uploads.
   sentry:
     name: Sentry (debug info, source maps, release)
-    needs: [plan, publish]
+    needs: [plan, publish, windows, smoke-windows]
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     environment: ${{ needs.plan.outputs.kind == 'release' && 'release' || '' }}
     env:
       KIND: ${{ needs.plan.outputs.kind }}
-      SENTRY_AUTH_TOKEN: ${{ secrets.SENTRY_AUTH_TOKEN }}
       SENTRY_ORG: ${{ vars.SENTRY_ORG }}
       SENTRY_PROJECT_APP: ${{ vars.SENTRY_PROJECT_APP }}
       SENTRY_PROJECT_WORKER: ${{ vars.SENTRY_PROJECT_WORKER }}
@@ -676,13 +693,32 @@ jobs:
         with:
           name: debug-linux
           path: dist
+      # The Windows debug files, and the setup and zip as published, to prove they match.
+      - uses: actions/download-artifact@v4
+        with:
+          name: debug-windows
+          path: windows/debug
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows
+          path: windows/release
+      - name: The Windows artifacts are what the build made (their digests)
+        env:
+          WINDOWS: ${{ needs.windows.outputs.sums }}
+          DEBUG: ${{ needs.windows.outputs.debug }}
+        run: |
+          EXPECTED=$WINDOWS scripts/release/sums.sh check windows/release
+          EXPECTED=$DEBUG scripts/release/sums.sh check windows/debug
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
       - name: sentry-cli (pinned in scripts/appimage/pins.txt)
         run: |
           scripts/appimage/fetch.sh "$RUNNER_TEMP/tools" sentry-cli
           cli=$(ls "$RUNNER_TEMP"/tools/sentry-cli-*) && chmod +x "$cli"
           "$cli" --version
           echo "SENTRY_CLI=$cli" >> "$GITHUB_ENV"
-      - name: Check the files
+      - name: Check the Linux files
         run: |
           debug=$("$SENTRY_CLI" debug-files check --json dist/ghost-tv.debug)
           sources=$("$SENTRY_CLI" debug-files check --json dist/ghost-tv.src.zip)
@@ -703,10 +739,54 @@ jobs:
             fi
           done
           echo "App debug ID $id; worker files: $(ls dist/worker-sourcemaps | tr '\n' ' ')" >> "$GITHUB_STEP_SUMMARY"
+      # The PDB must be the one linked with the ghost-tv.exe people install: one from another link
+      # symbolicates nothing, silently.
+      - name: Check the Windows files
+        env:
+          REPORTED: ${{ needs.smoke-windows.outputs.debug_id }}
+        run: |
+          setup=$(ls windows/release/*-windows-x86_64-setup.exe)
+          zip=$(ls windows/release/*-windows-x86_64.zip)
+          node scripts/windows/payload.ts "$setup" "$zip"
+          shipped=$( (ls windows/release; unzip -Z1 "$zip") | grep -iE '\.(pdb|src\.zip)$' || true)
+          if [ -n "$shipped" ]; then
+            echo "::error::Debug files would ship in the release, the setup or the zip: $shipped. Nothing was uploaded; check build.ts and apps/setup/src/layout.rs."
+            exit 1
+          fi
+          echo "No .pdb or source bundle in the release's Windows files, the zip or the setup's copy of it."
+          mkdir -p windows/upload
+          unzip -p "$zip" ghost-tv.exe > windows/upload/ghost-tv.exe
+          cp windows/debug/ghost_tv.pdb windows/debug/ghost_tv.src.zip windows/upload/
+          id=
+          for each in ghost_tv.pdb:debug ghost-tv.exe:unwind ghost_tv.src.zip:sources; do
+            file=${each%%:*} feature=${each##*:}
+            check=$("$SENTRY_CLI" debug-files check --json "windows/upload/$file")
+            this=$(jq -r '.variants[0].debug_id // empty' <<< "$check")
+            echo "$file: debug ID ${this:-none}, $(jq -r .features <<< "$check")"
+            if [ "$(jq -r .is_usable <<< "$check")" != true ] || [ -z "$this" ] || ! jq -e --arg f "$feature" '.features | split(", ") | index($f)' <<< "$check" > /dev/null; then
+              echo "::error::$file isn't usable by Sentry for $feature: $check. Nothing was uploaded; check build.ts."
+              exit 1
+            fi
+            if [ -n "$id" ] && [ "$this" != "$id" ]; then
+              echo "::error::$file has debug ID $this, but ghost_tv.pdb has $id: they're from different builds, and Sentry would match nothing. Nothing was uploaded; rebuild in one run."
+              exit 1
+            fi
+            id=$this
+          done
+          if [ "$REPORTED" != "$id" ]; then
+            echo "::error::The shipped ghost-tv.exe reports the debug ID '${REPORTED:-none}' (smoke-windows), but the PDB's is $id. Nothing was uploaded; see the report check's output."
+            exit 1
+          fi
+          echo "ghost-tv.exe in the published setup and zip, its PDB, its sources and its own reports share debug ID $id"
+          echo "WINDOWS_DEBUG_ID=$id" >> "$GITHUB_ENV"
+          echo "Windows debug ID $id: ghost_tv.pdb, ghost-tv.exe (from the published zip, which the setup carries), ghost_tv.src.zip, and the shipped app's own report" >> "$GITHUB_STEP_SUMMARY"
+      # The token only here: no step before it runs with it.
       - name: Upload and finalize the release
+        env:
+          SENTRY_AUTH_TOKEN: ${{ secrets.SENTRY_AUTH_TOKEN }}
         run: |
           if [ "$KIND" != release ]; then
-            echo "Sentry: nothing uploaded for a $KIND run; a release would upload these files as $RELEASE." | tee -a "$GITHUB_STEP_SUMMARY"
+            echo "Sentry: nothing uploaded for a $KIND run; a release would upload these files as $RELEASE: ghost-tv.debug and ghost-tv.src.zip (Linux), ghost_tv.pdb, ghost-tv.exe and ghost_tv.src.zip (Windows), the worker's source maps." | tee -a "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
           missing=
@@ -723,9 +803,11 @@ jobs:
             echo "::warning::Sentry: couldn't associate commits with $RELEASE (is quiet-ghost/ghost-tv in Sentry's GitHub integration?). Symbols and source maps still upload."
           fi
           "$SENTRY_CLI" debug-files upload -p "$SENTRY_PROJECT_APP" --wait dist/ghost-tv.debug dist/ghost-tv.src.zip
+          "$SENTRY_CLI" debug-files upload -p "$SENTRY_PROJECT_APP" --wait --id "$WINDOWS_DEBUG_ID" --require-all \
+            windows/upload/ghost_tv.pdb windows/upload/ghost-tv.exe windows/upload/ghost_tv.src.zip
           "$SENTRY_CLI" sourcemaps upload -p "$SENTRY_PROJECT_WORKER" --release "$RELEASE" --strict --wait dist/worker-sourcemaps
           "$SENTRY_CLI" releases finalize "$RELEASE"
-          echo "Sentry: $RELEASE created with the app's debug info and sources and the worker's source maps." >> "$GITHUB_STEP_SUMMARY"
+          echo "Sentry: $RELEASE created with the app's debug info and sources (Linux and Windows) and the worker's source maps." >> "$GITHUB_STEP_SUMMARY"
 
   site:
     name: Site downloads (release.json)
