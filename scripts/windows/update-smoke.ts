@@ -213,8 +213,10 @@ function runSetup(program: string, dir = root): void {
 function installA(): void {
   runSetup(a.setup);
   rmSync(updates, { recursive: true, force: true });
-  // A version rolled back in an earlier case is refused there (offered, never fetched by itself).
+  // A version rolled back in an earlier case is refused there (offered, never fetched by itself),
+  // or will be once a start reads the roll-back's note.
   rmSync(updaterState, { force: true });
+  rmSync(join(programs, ".ghost-tv.update-note.json"), { force: true });
   if (version() !== `ghost-tv ${versions.a} (dev)`) fail("setup", `A's install says '${version()}'`);
   requests.length = 0;
   serve(b);
@@ -422,6 +424,7 @@ try {
   const afterPanic = start();
   await until("A's applier puts A back", 120, () => /is back|couldn't go back|couldn't put/.test(applyLog()), afterPanic);
   await until("A is started again", 60, () => runningFromInstall().length > 0);
+  await until("A refuses B from now on", 60, () => refused() === versions.b);
   if (!/is back/.test(applyLog()) || version() !== `ghost-tv ${versions.a} (dev)`) fail("panic", `A wasn't put back:\n${applyLog()}`);
   console.log(applyLog().trim().split(/\r?\n/).slice(-2).join("\n"));
   for (const pid of runningFromInstall()) run("taskkill.exe", ["/PID", pid]);
