@@ -1,20 +1,22 @@
 /**
  * Checks that a crash or error report from the shipped ghost-tv.exe lets Sentry find its debug
- * files: the report lists ghost-tv.exe among its loaded images with the debug ID of the PDB the
- * release uploads, and without the profile folder in its path (docs/releasing.md, "Sentry").
+ * files and says nothing else about the PC: it lists one loaded image, `ghost-tv.exe` by its name
+ * alone, with the debug ID of the PDB the release uploads, and no folder, user name or drive path
+ * anywhere (docs/releasing.md, "Sentry").
  *
- * It unpacks the update zip into an empty profile (`...\\AppData\\Local\\Programs\\ghost-tv`, as the
- * setup installs), turns reports on in its settings, points the app's DSN at a loopback stand-in,
- * and starts the app with a YouTube worker that ends at once: the app reports that ("The YouTube
- * worker stopped while the app was running") as it would on a person's PC. Nothing reaches Sentry.
- * The debug ID goes to the job's output, for the Sentry job to compare with the PDB's.
+ * It unpacks the update zip into an empty profile (`...\AppData\Local\Programs\ghost-tv`, as the
+ * setup installs), turns reports on and update checks off in its settings, points the app's DSN at
+ * a loopback stand-in, and starts the app with a YouTube worker that ends at once: the app reports
+ * that ("The YouTube worker stopped while the app was running") as it would on a person's PC.
+ * Nothing reaches Sentry or any other server. The debug ID goes to the job's output, for the Sentry
+ * job to compare with the PDB's.
  *
  * Usage: node scripts/windows/report-check.ts <ghost-tv-*-windows-x86_64.zip> [version]
  */
 import { spawn } from "node:child_process";
 import { appendFileSync, copyFileSync, mkdirSync, mkdtempSync, realpathSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
-import { homedir, tmpdir } from "node:os";
+import { homedir, tmpdir, userInfo } from "node:os";
 import { join, resolve } from "node:path";
 import { Option, Schema } from "effect";
 import { debugRecordOf } from "./pe.ts";
@@ -79,6 +81,22 @@ export function imageOf(event: ReportEvent, exe: string): Image | undefined {
   return imagesOf(event).find((image) => image.codeFile.replaceAll("/", "\\").toLowerCase().endsWith(`\\${exe.toLowerCase()}`));
 }
 
+/** What in `text` (an event as sent, JSON) names this machine: any of `folders` (in any case, with
+ * either slash, as JSON escapes them), its user's `name`, or a path from a drive letter. */
+export function leaksIn(text: string, folders: readonly string[], name: string): string[] {
+  const lower = text.toLowerCase();
+  const found: string[] = [];
+  for (const folder of folders) {
+    const back = folder.toLowerCase().replaceAll("/", "\\");
+    if ([JSON.stringify(back).slice(1, -1), back, back.replaceAll("\\", "/")].some((form) => lower.includes(form))) found.push(`the folder ${folder}`);
+  }
+  if (name.length >= 3 && lower.includes(name.toLowerCase())) found.push(`the user name ${name}`);
+  // Not after a letter, digit, slash or dot: `https://x.test/a:/b` is a web address's path.
+  const drive = /(?<![\w/.-])[A-Za-z]:(?:\\\\|\/)[^"]*/.exec(text);
+  if (drive !== null) found.push(`a drive path (${drive[0].slice(0, 80)})`);
+  return found;
+}
+
 const PROFILE_VARS = ["USERPROFILE", "APPDATA", "LOCALAPPDATA", "TEMP", "TMP", "HOMEDRIVE", "HOMEPATH", "HOME"];
 
 if (process.argv[1] !== undefined && resolve(process.argv[1]) === resolve(import.meta.filename)) {
@@ -104,7 +122,9 @@ if (process.argv[1] !== undefined && resolve(process.argv[1]) === resolve(import
     if (record.pdb !== "ghost_tv.pdb") fail("report", `ghost-tv.exe names its PDB '${record.pdb}', not 'ghost_tv.pdb': the build machine's path ships in it. Check build.ts's /PDBALTPATH.`);
     // A worker that ends at once (where.exe, given nothing to find), so the app has something to report.
     copyFileSync(join(system32, "where.exe"), join(install, "ghost-tv-youtube-worker.exe"));
-    writeFileSync(join(roaming, "ghost-tv", "settings.json"), JSON.stringify({ error_reports: true }));
+    // Reports on; update checks and tool updates off, so nothing here reaches the network even in a
+    // release run (a dry run's build has both off anyway).
+    writeFileSync(join(roaming, "ghost-tv", "settings.json"), JSON.stringify({ error_reports: true, check_updates: false, update_tools: false }));
 
     step("a start with reports on, the DSN on a loopback stand-in");
     const envelopes: string[] = [];
@@ -155,20 +175,18 @@ if (process.argv[1] !== undefined && resolve(process.argv[1]) === resolve(import
     const { event } = sent;
     if (version !== "" && event.release !== `ghost-tv@${version}`) fail("report", `the report's release is ${event.release ?? "none"}, not ghost-tv@${version}: the Sentry job uploads under that name`);
     const images = imagesOf(event);
-    console.log(`${images.length} images listed`);
     const image = imageOf(event, "ghost-tv.exe");
+    console.log(`report: ${images.length} image listed: ${images.map((i) => i.codeFile).join(", ")}`);
     if (image === undefined) console.log(`the report's debug_meta: ${JSON.stringify(event.debug_meta ?? null)}`);
     if (image === undefined) fail("report", `the report lists no ghost-tv.exe image (${images.length} images: ${images.map((i) => i.codeFile).join(", ") || "none"}), so Sentry can't match its frames to any debug file. Is sentry's debug-images feature on?`);
     console.log(JSON.stringify(image));
     if (image.debugId !== record.debugId) fail("report", `the report gives ghost-tv.exe the debug ID ${image.debugId ?? "none"}, but the exe's is ${record.debugId}`);
     if (image.codeId !== undefined && image.codeId.toLowerCase() !== record.codeId) fail("report", `the report gives ghost-tv.exe the code ID ${image.codeId}, but the exe's is ${record.codeId}`);
     if (image.debugFile !== record.pdb) fail("report", `the report names the PDB '${image.debugFile ?? "none"}', not '${record.pdb}'`);
-    const path = image.codeFile.toLowerCase();
-    for (const folder of [profile, homedir()]) {
-      if (path.includes(folder.toLowerCase()) || path.includes(folder.toLowerCase().replaceAll("\\", "/"))) fail("report", `the report's path to ghost-tv.exe still has the profile folder in it: ${image.codeFile}`);
-    }
-    if (!path.endsWith("\\appdata\\local\\programs\\ghost-tv\\ghost-tv.exe")) fail("report", `the report's path to ghost-tv.exe lost more than the profile folder: ${image.codeFile}`);
-
+    if (images.length !== 1) fail("report", `the report lists ${images.length} images; it must list ghost-tv.exe alone, so it says nothing about other software on the PC`);
+    if (image.codeFile !== "ghost-tv.exe") fail("report", `the report names the program '${image.codeFile}', not 'ghost-tv.exe': its folder must not leave the PC`);
+    const leaks = leaksIn(sent.text, [profile, work, homedir()], userInfo().username);
+    if (leaks.length > 0) fail("report", `the report still carries ${leaks.join("; ")}`);
     console.log(`report: ghost-tv.exe image debug ID ${image.debugId}, code ID ${image.codeId ?? "none"}, debug file ${image.debugFile}, path ${image.codeFile}`);
     summary(`Report from the shipped ghost-tv.exe: image debug ID \`${image.debugId}\` (${images.length} images listed), path \`${image.codeFile}\``);
     const output = process.env["GITHUB_OUTPUT"];

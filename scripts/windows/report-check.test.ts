@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { eventsIn, imageOf, imagesOf, WORKER_STOPPED } from "./report-check.ts";
+import { eventsIn, imageOf, imagesOf, leaksIn, WORKER_STOPPED } from "./report-check.ts";
 
 const IMAGE = {
   type: "symbolic",
@@ -48,4 +48,14 @@ test("reads an image as sentry-rust writes it (name, id)", () => {
   const [sent] = eventsIn(envelope([{ type: "event" }, { debug_meta: { images: [{ ...rest, name, id }] } }]));
   if (sent === undefined) assert.fail("the event parses");
   assert.deepEqual(imageOf(sent.event, "ghost-tv.exe"), { codeFile: name, debugId: id, codeId: IMAGE.code_id, debugFile: IMAGE.debug_file });
+});
+
+test("finds the machine's folders, its user and drive paths in an event as sent", () => {
+  const profile = "C:\\Users\\runneradmin\\AppData\\Local\\Temp\\ghost-tv-report-x\\profile";
+  const clean = JSON.stringify({ message: WORKER_STOPPED, debug_meta: { images: [{ name: "ghost-tv.exe" }] }, breadcrumbs: [{ message: "fetched https://example.test/a:/b" }] });
+  assert.deepEqual(leaksIn(clean, [profile], "runneradmin"), []);
+  const escaped = JSON.stringify({ extra: { path: `${profile}\\Roaming\\ghost-tv` } });
+  assert.match(leaksIn(escaped, [profile], "someone").join(), /the folder/);
+  assert.match(leaksIn(JSON.stringify({ x: "c:/users/RUNNERADMIN/x" }), [], "runneradmin").join(), /user name.*drive path/);
+  assert.match(leaksIn(JSON.stringify({ x: "D:\\Apps\\ghost-tv\\ghost-tv.exe" }), [], "nobody").join(), /drive path \(D:/);
 });
