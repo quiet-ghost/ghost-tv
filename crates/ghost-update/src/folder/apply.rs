@@ -21,13 +21,14 @@ const EXIT_WAIT: Duration = Duration::from_secs(60);
 const WATCH: Duration = Duration::from_secs(8);
 
 /// What the app's `main` hands the applier.
+///
+/// The applier doesn't take the app's single-instance name: a launch that reached a process
+/// holding it without running the app would be started again as that process's exe, the
+/// applier's copy. Another ghost-tv running from the install holds its files open, so the folder
+/// can't be renamed: that's how the swap finds it, retries, and gives up with nothing changed.
 pub struct Host<'a> {
     /// This exe's version: the staged update it applies must be this one.
     pub version: &'a str,
-    /// The app's single-instance claim: false when another ghost-tv runs.
-    pub claim: &'a dyn Fn() -> bool,
-    /// Lets the claim go, before the app is started.
-    pub release: &'a dyn Fn(),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -136,8 +137,6 @@ pub enum Launched {
 pub trait Effects {
     /// True once `pid` has exited, waiting a bounded time.
     fn wait_for_exit(&self, pid: u32) -> bool;
-    fn claim(&self) -> bool;
-    fn release(&self);
     fn swap(&self, folder: &Folder, incoming: &Path, aside: &Path) -> Result<Swapped, UpdateError>;
     /// The uninstall entry's `DisplayVersion`, if the entry names `root`; `Ok(false)` when none does.
     fn set_version(&self, root: &Path, version: &Version) -> Result<bool, String>;
@@ -146,22 +145,13 @@ pub trait Effects {
 }
 
 /// The real system.
-pub struct System<'a> {
-    pub host: &'a Host<'a>,
+pub struct System {
     pub tries: Tries,
 }
 
-impl Effects for System<'_> {
+impl Effects for System {
     fn wait_for_exit(&self, pid: u32) -> bool {
         ghost_sys::wait_for_exit(pid, EXIT_WAIT)
-    }
-
-    fn claim(&self) -> bool {
-        (self.host.claim)()
-    }
-
-    fn release(&self) {
-        (self.host.release)();
     }
 
     fn swap(&self, folder: &Folder, incoming: &Path, aside: &Path) -> Result<Swapped, UpdateError> {
@@ -227,7 +217,7 @@ pub fn run_helper_if_asked(host: &Host<'_>) {
     }
     let folder = std::env::current_exe().ok().and_then(|exe| Folder::of_helper(&exe));
     let code = match (HelperArgs::parse(args), folder) {
-        (Some(parsed), Some(folder)) => run(&folder, &parsed, host.version, &System { host, tries: Tries::HELPER }).code(),
+        (Some(parsed), Some(folder)) => run(&folder, &parsed, host.version, &System { tries: Tries::HELPER }).code(),
         _ => 2,
     };
     std::process::exit(code);
@@ -251,9 +241,6 @@ pub fn run(folder: &Folder, args: &HelperArgs, version: &str, effects: &dyn Effe
             log.line(&format!("{bad} didn't start cleanly; putting {back_to} back from {} once process {} has exited", previous.display(), args.wait));
             if !effects.wait_for_exit(args.wait) {
                 return Outcome::Unchanged(log.failed(&format!("ghost-tv {bad} was still running a minute later")));
-            }
-            if !effects.claim() {
-                return Outcome::Unchanged(log.failed("ghost-tv was started again first; going back is tried at its next start"));
             }
             roll_back(folder, &previous, &bad, &back_to, relaunch.as_ref(), effects, &log)
         }
@@ -317,19 +304,15 @@ fn update(folder: &Folder, from: &Version, to: &Version, wait: u32, relaunch: Op
         marker::write(&folder.note(), &Note::ApplyFailed { version: to.to_string(), message: message.clone() }).ok();
         folder.clear(&folder.staged()).ok();
         marker::remove(&folder.manifest()).ok();
-        if let Some(r) = relaunch.filter(|_| start_old) {
-            effects.release();
-            if let Err(e) = effects.launch(&folder.exe(), r, false) {
-                log.line(&format!("couldn't start {}: {e}", folder.exe().display()));
-            }
+        if let Some(r) = relaunch.filter(|_| start_old)
+            && let Err(e) = effects.launch(&folder.exe(), r, false)
+        {
+            log.line(&format!("couldn't start {}: {e}", folder.exe().display()));
         }
         Outcome::Unchanged(message)
     };
     if !effects.wait_for_exit(wait) {
         return give_up(format!("ghost-tv {from} was still running a minute after it was closed"), false);
-    }
-    if !effects.claim() {
-        return give_up(format!("ghost-tv was started again before {to} could be put in place; the next check offers it again"), false);
     }
     let pid = std::process::id();
     let swapped = folder.apply_with(from, to, pid, |incoming, aside| effects.swap(folder, incoming, aside));
@@ -350,7 +333,6 @@ fn update(folder: &Folder, from: &Version, to: &Version, wait: u32, relaunch: Op
         Ok(false) => log.line("no uninstall entry names this folder; none was changed"),
         Err(e) => log.line(&format!("couldn't change the uninstall entry's version ({e}); Apps & features shows the old one")),
     }
-    effects.release();
     let Some(r) = relaunch else { return Outcome::Applied(swapped) };
     match effects.launch(&folder.exe(), r, true) {
         Ok(Launched::Failed(why)) if folder.marker().exists() => {
@@ -387,7 +369,6 @@ fn roll_back(folder: &Folder, previous: &Path, bad: &Version, back_to: &Version,
             Outcome::Unchanged(message)
         }
     };
-    effects.release();
     if let Some(r) = relaunch
         && let Err(e) = effects.launch(&folder.exe(), r, false)
     {

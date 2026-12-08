@@ -1086,15 +1086,17 @@ setup marked is honoured, wherever it is):
 5. **Apply.** The applier takes the install from where its copy sits (`…\.<folder>.updates\helper-<pid>\`
    serves `…\<folder>`; there is no path argument) and acts only when the install is marked, the
    record names that install and this token, and the staged version is the applier's own. It waits
-   up to a minute for the app to exit and takes the app's single-instance claim (a ghost-tv started
-   meanwhile stops it, and is never killed), looks again for files that aren't ghost-tv's, writes
+   up to a minute for the app to exit, looks again for files that aren't ghost-tv's, writes
    the trial marker `.<folder>.update.json`, and swaps `<folder>` → `.<folder>.old-<pid>` and
    `.<folder>.staged` → `<folder>` in one Kernel Transaction Manager transaction (NTFS): a crash or
    a power loss leaves the old folder or the new one, whole. A volume without transactions (FAT,
    exFAT, ReFS, a network share) gets two renames instead: for a moment the install folder is absent,
    and a power loss then leaves both versions beside it and none in place, which running the setup
-   again repairs. A file in use (another program, a scan, a window opened from the folder) is
-   retried for about 30 seconds, then the update gives up with nothing changed. Then it sets the
+   again repairs. A file in use (another ghost-tv started meanwhile, another program, a scan, a
+   window opened from the folder) stops the rename: it's retried for about 30 seconds, then the
+   update gives up with nothing changed, and nothing is ever killed. The applier doesn't take the
+   app's single-instance name: rune starts a launch that reaches a process holding it, when that
+   process isn't running the app, again as that process's own exe, which would be the applier's copy. Then it sets the
    uninstall entry's `DisplayVersion` (only if that entry's `InstallLocation` is this folder) and,
    for Restart, starts the new version and watches it for 8 seconds.
 6. **First start.** The new version marks its trial started. After 10 seconds up (or a clean quit)
@@ -1120,9 +1122,9 @@ that it still works:
 | Not the setup's install, files ghost-tv didn't install at its top, a read-only folder | "available" with the release page; Settings says which, and names the files |
 | Not enough free space | "Couldn't update": how much is needed and free |
 | The download fails its size or SHA-256 check | "Couldn't update": it was discarded; the next check tries again |
-| The app is still running a minute after it quit, or a ghost-tv starts before the swap | "Couldn't put B in place", and why; the next check offers it again |
+| The app is still running a minute after it quit | "Couldn't put B in place", and why; the next check offers it again |
 | Files appear at the install's top after staging | the same, naming them; they're never moved or deleted |
-| A file stays in use through the retries | the same: which folder, and that another program holds a file |
+| A file stays in use through the retries (another ghost-tv started meanwhile, another program, a scan) | the same: which folder, and that another program holds a file |
 | The new version doesn't start, or crashes before 10 seconds | the previous version comes back and says B didn't start properly |
 | The two-rename swap fails halfway and can't be undone (no transaction) | `apply.log` says where both versions are; run the setup again |
 

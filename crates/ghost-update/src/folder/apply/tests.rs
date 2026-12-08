@@ -8,31 +8,21 @@ use crate::marker::Start;
 /// The system, with a failure wherever a test asks for one.
 struct Fake {
     exits: bool,
-    claims: bool,
     swap_fails: Cell<u32>,
     launch: Launched,
     versions: RefCell<Vec<String>>,
     launched: RefCell<Vec<PathBuf>>,
-    released: Cell<u32>,
 }
 
 impl Default for Fake {
     fn default() -> Self {
-        Self { exits: true, claims: true, swap_fails: Cell::new(0), launch: Launched::Fine, versions: RefCell::default(), launched: RefCell::default(), released: Cell::new(0) }
+        Self { exits: true, swap_fails: Cell::new(0), launch: Launched::Fine, versions: RefCell::default(), launched: RefCell::default() }
     }
 }
 
 impl Effects for Fake {
     fn wait_for_exit(&self, _pid: u32) -> bool {
         self.exits
-    }
-
-    fn claim(&self) -> bool {
-        self.claims
-    }
-
-    fn release(&self) {
-        self.released.set(self.released.get() + 1);
     }
 
     fn swap(&self, folder: &Folder, incoming: &Path, aside: &Path) -> Result<Swapped, UpdateError> {
@@ -85,7 +75,6 @@ fn an_update_goes_in_and_says_so() {
     assert_eq!(read(f.exe()), "exe 0.2.0");
     assert_eq!(*fake.versions.borrow(), ["0.2.0"], "the uninstall entry's DisplayVersion");
     assert_eq!(*fake.launched.borrow(), [f.exe()], "the new version is started");
-    assert!(fake.released.get() >= 1, "after letting the claim go");
     assert!(!f.manifest().exists() && !f.staged().exists());
     let m: Marker = marker::read(&f.marker()).unwrap();
     assert_eq!((m.stage, m.previous), (Stage::Applied, f.aside(BESIDE_PID[0], std::process::id())));
@@ -98,12 +87,11 @@ fn an_update_goes_in_and_says_so() {
 #[test]
 fn every_failure_before_the_swap_leaves_the_old_version() {
     type Setup = fn(&Folder, &mut Fake);
-    let cases: [(&str, Setup, &str); 5] = [
+    let cases: [(&str, Setup, &str); 4] = [
         ("the app never exits", |_, fake| fake.exits = false, "still running a minute after"),
-        ("another ghost-tv runs", |_, fake| fake.claims = false, "started again"),
         ("a file of the user's appeared", |f, _| std::fs::write(f.root().join("notes.txt"), "mine").unwrap(), "didn't install (notes.txt)"),
         ("the staged copy lost a file", |f, _| std::fs::remove_dir_all(f.staged().join("lib")).unwrap(), "lacks lib"),
-        ("a file stays in use", |_, fake| fake.swap_fails.set(1), "stayed in use"),
+        ("a file stays in use (another ghost-tv, a scan)", |_, fake| fake.swap_fails.set(1), "stayed in use"),
     ];
     for (what, setup, says) in cases {
         let dir = tempfile::tempdir().unwrap();
@@ -161,12 +149,6 @@ fn a_new_version_that_confirmed_before_failing_stays() {
     impl Effects for Confirms {
         fn wait_for_exit(&self, pid: u32) -> bool {
             self.0.wait_for_exit(pid)
-        }
-        fn claim(&self) -> bool {
-            self.0.claim()
-        }
-        fn release(&self) {
-            self.0.release();
         }
         fn swap(&self, folder: &Folder, incoming: &Path, aside: &Path) -> Result<Swapped, UpdateError> {
             self.0.swap(folder, incoming, aside)
@@ -237,7 +219,7 @@ fn an_applier_acts_only_on_the_update_it_was_started_for() {
         assert!(matches!(outcome, Outcome::Refused(_)), "{what}: {outcome:?}");
         assert_eq!(outcome.code(), 2);
         assert_eq!(read(f.exe()), "exe 0.1.0", "{what}");
-        assert!(fake.launched.borrow().is_empty() && fake.versions.borrow().is_empty() && fake.released.get() == 0, "{what}: nothing done");
+        assert!(fake.launched.borrow().is_empty() && fake.versions.borrow().is_empty(), "{what}: nothing done");
         assert!(note(&f).is_none(), "{what}: no note for the app");
     }
 }
@@ -326,8 +308,7 @@ fn folder_names_compare_as_windows_does() {
 fn the_real_launch_tells_a_failed_start_from_a_good_one() {
     use std::os::unix::fs::PermissionsExt as _;
     let dir = tempfile::tempdir().unwrap();
-    let host = Host { version: "0.2.0", claim: &|| true, release: &|| {} };
-    let system = System { host: &host, tries: Tries::ONCE };
+    let system = System { tries: Tries::ONCE };
     let script = |name: &str, body: &str| {
         let path = dir.path().join(name);
         std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
