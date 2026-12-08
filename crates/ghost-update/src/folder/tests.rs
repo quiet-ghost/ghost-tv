@@ -554,3 +554,51 @@ fn a_start_while_an_applier_runs_leaves_its_folders_alone() {
     assert_eq!(f.start(&v("0.1.0")), Start::Normal);
     assert!(!f.staged().exists() && !f.marker().exists(), "tidied once it has ended");
 }
+
+#[test]
+fn only_a_program_running_from_it_makes_a_helper_live() {
+    use std::io::{Error, ErrorKind};
+    let running = if cfg!(windows) { 32 } else { 26 };
+    assert!(in_use(&Error::from_raw_os_error(running)), "a sharing violation / text file busy");
+    for other in [Error::from(ErrorKind::PermissionDenied), Error::from_raw_os_error(5), Error::from_raw_os_error(13), Error::from(ErrorKind::NotFound)] {
+        assert!(!in_use(&other), "{other}: a read-only or locked stale helper isn't a running one");
+    }
+}
+
+#[test]
+fn a_busy_staged_folder_moves_the_install_aside_once_at_most() {
+    let dir = tempfile::tempdir().unwrap();
+    let f = install(dir.path(), "0.1.0");
+    stage_zip(&f, release("0.2.0")).unwrap();
+    let many = Tries { count: 168, quick: 168, quick_wait: Duration::ZERO, slow_wait: Duration::ZERO };
+    let asides = std::cell::Cell::new(0);
+    // A scanner holds a file in the staged folder: moving it into place is refused every time.
+    let held = |from: &Path, to: &Path| {
+        if from == f.staged() {
+            return Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
+        }
+        if from == f.root() {
+            asides.set(asides.get() + 1);
+        }
+        std::fs::rename(from, to)
+    };
+    let result = f.swap_in_with(&f.staged(), &f.aside("old", 3), many, held);
+    if cfg!(windows) {
+        return; // the transaction swaps first there; this is the fallback's rule
+    }
+    assert!(matches!(result, Err(UpdateError::Io { action: "move into place", .. })), "{result:?}");
+    assert_eq!(asides.get(), 1, "moved aside once, put back, then stopped");
+    assert_eq!(read(f.exe()), "exe 0.1.0");
+    assert_eq!(read(f.staged().join(EXE)), "exe 0.2.0", "the staged update stays for a later try");
+    // The install itself busy: nothing moved, so that is tried again.
+    let calls = std::cell::Cell::new(0);
+    let busy_root = |from: &Path, to: &Path| {
+        calls.set(calls.get() + 1);
+        if from == f.root() && calls.get() < 3 {
+            return Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
+        }
+        std::fs::rename(from, to)
+    };
+    assert!(matches!(f.swap_in_with(&f.staged(), &f.aside("old", 4), many, busy_root), Ok(Swapped::Renamed { .. })));
+    assert_eq!(read(f.exe()), "exe 0.2.0");
+}

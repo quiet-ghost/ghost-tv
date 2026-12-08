@@ -406,7 +406,9 @@ impl Folder {
     }
 
     /// Whether an applier for this install is running now: its copy of the exe can't be opened for
-    /// writing while it runs (Windows: a sharing violation; Linux: "text file busy").
+    /// writing while it runs (Windows: a sharing violation; Linux: "text file busy"). Any other
+    /// failure (read-only, access refused, a scanner's lock) isn't one, so a stale helper never
+    /// stops the clean-up for good.
     pub fn applier_running(&self) -> bool {
         let updates = self.updates();
         if is_link(&updates) {
@@ -415,7 +417,7 @@ impl Folder {
         std::fs::read_dir(&updates).into_iter().flatten().flatten().any(|e| {
             let named = e.file_name().to_str().is_some_and(|n| n.starts_with(HELPER_DIR));
             let exe = e.path().join(&self.exe);
-            named && !is_link(&e.path()) && exe.is_file() && std::fs::OpenOptions::new().write(true).open(&exe).is_err()
+            named && !is_link(&e.path()) && exe.is_file() && std::fs::OpenOptions::new().write(true).open(&exe).is_err_and(|e| in_use(&e))
         })
     }
 
@@ -460,6 +462,11 @@ impl Folder {
     /// Renames the install aside and `incoming` into its place, in one transaction where the volume
     /// takes one. On failure the install is as it was.
     pub fn swap_in(&self, incoming: &Path, aside: &Path, tries: Tries) -> Result<Swapped, UpdateError> {
+        self.swap_in_with(incoming, aside, tries, |from, to| std::fs::rename(from, to))
+    }
+
+    /// [`Folder::swap_in`], with the two-rename fallback's renames done by `rename`.
+    fn swap_in_with(&self, incoming: &Path, aside: &Path, tries: Tries, rename: impl Fn(&Path, &Path) -> std::io::Result<()>) -> Result<Swapped, UpdateError> {
         if !incoming.join(&self.exe).is_file() {
             return Err(UpdateError::Archive { detail: format!("{} has no {}", incoming.display(), self.exe) });
         }
@@ -473,9 +480,11 @@ impl Folder {
             let tried = match ghost_sys::swap_dirs_atomically(&self.root, incoming, aside) {
                 Ok(()) => return Ok(Swapped::Transacted),
                 Err(ghost_sys::SwapError::Missing(e)) => return Err(UpdateError::io("swap in", incoming, &e)),
-                Err(ghost_sys::SwapError::Unsupported(why)) => match self.swap_renaming(incoming, aside) {
+                Err(ghost_sys::SwapError::Unsupported(why)) => match self.swap_renaming(incoming, aside, &rename) {
                     Ok(()) => return Ok(Swapped::Renamed { why: why.to_string() }),
-                    Err(Renaming::Unchanged(e)) => e,
+                    Err(Renaming::NothingMoved(e)) => e,
+                    // The install went aside and came back: not again now; the update is offered later.
+                    Err(Renaming::PutBack(e)) => return Err(UpdateError::io("move into place", incoming, &e)),
                     Err(Renaming::Broken(e)) => return Err(e),
                 },
                 Err(ghost_sys::SwapError::Failed(e)) => e,
@@ -508,11 +517,11 @@ impl Folder {
         Ok(())
     }
 
-    fn swap_renaming(&self, incoming: &Path, aside: &Path) -> Result<(), Renaming> {
-        std::fs::rename(&self.root, aside).map_err(Renaming::Unchanged)?;
-        if let Err(e) = std::fs::rename(incoming, &self.root) {
-            return Err(match std::fs::rename(aside, &self.root) {
-                Ok(()) => Renaming::Unchanged(e),
+    fn swap_renaming(&self, incoming: &Path, aside: &Path, rename: &impl Fn(&Path, &Path) -> std::io::Result<()>) -> Result<(), Renaming> {
+        rename(&self.root, aside).map_err(Renaming::NothingMoved)?;
+        if let Err(e) = rename(incoming, &self.root) {
+            return Err(match rename(aside, &self.root) {
+                Ok(()) => Renaming::PutBack(e),
                 Err(r) => Renaming::Broken(UpdateError::Io {
                     action: "put back",
                     path: self.root.clone(),
@@ -546,7 +555,10 @@ impl Folder {
 }
 
 enum Renaming {
-    Unchanged(std::io::Error),
+    /// The install couldn't be moved aside: nothing moved.
+    NothingMoved(std::io::Error),
+    /// The install was moved aside and put back after the incoming folder couldn't go in.
+    PutBack(std::io::Error),
     Broken(UpdateError),
 }
 
@@ -661,6 +673,13 @@ enum Retry {
     Clear,
     /// Anything else (a folder not found, a bad name, a full disk): waiting won't help.
     Stop,
+}
+
+/// A file open in a running program: what writing to a running exe fails with.
+fn in_use(e: &std::io::Error) -> bool {
+    const SHARING_VIOLATION: i32 = 32;
+    const TEXT_FILE_BUSY: i32 = 26;
+    e.raw_os_error() == Some(if cfg!(windows) { SHARING_VIOLATION } else { TEXT_FILE_BUSY })
 }
 
 fn retry(e: &std::io::Error) -> Retry {

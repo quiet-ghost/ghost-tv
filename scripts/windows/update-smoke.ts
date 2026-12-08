@@ -213,10 +213,10 @@ function runSetup(program: string, dir = root): void {
 function installA(): void {
   runSetup(a.setup);
   rmSync(updates, { recursive: true, force: true });
-  // A version rolled back in an earlier case is refused there (offered, never fetched by itself),
-  // or will be once a start reads the roll-back's note.
+  // A version rolled back in an earlier case is refused there (offered, never fetched by itself).
+  // Each case checks a start read its note; the setup removes one left anyway.
   rmSync(updaterState, { force: true });
-  rmSync(join(programs, ".ghost-tv.update-note.json"), { force: true });
+  if (existsSync(noteFile)) fail("note", `the setup left the note for the next start: ${readFileSync(noteFile, "utf8")}`);
   if (version() !== `ghost-tv ${versions.a} (dev)`) fail("setup", `A's install says '${version()}'`);
   requests.length = 0;
   serve(b);
@@ -236,6 +236,12 @@ async function updated(): Promise<void> {
   if (version() !== `ghost-tv ${versions.b} (dev)`) fail("update", `the install says '${version()}':\n${applyLog()}`);
 }
 const updaterState = join(box.local, "ghost-tv", "update.json");
+const noteFile = join(programs, ".ghost-tv.update-note.json");
+/** A start of the previous version read the note the applier left it (and so said what happened). */
+async function noteRead(): Promise<void> {
+  for (let i = 0; i < 240 && existsSync(noteFile); i++) await sleep(250);
+  if (existsSync(noteFile)) fail("note", `no start read the note within 60 s: ${readFileSync(noteFile, "utf8")}`);
+}
 const refused = (): string => {
   try {
     return Schema.decodeUnknownSync(Schema.Struct({ refused: Schema.optional(Schema.NullOr(Schema.String)) }))(JSON.parse(readFileSync(updaterState, "utf8"))).refused ?? "";
@@ -360,6 +366,9 @@ try {
   if (version() !== `ghost-tv ${versions.a} (dev)` || readFileSync(join(root, "notes.txt"), "utf8") !== "keep me") fail("foreign", "the install or the file changed");
   if (!/didn't install \(notes\.txt\)/.test(applyLog())) fail("foreign", "the log doesn't name the file");
   rmSync(join(root, "notes.txt"));
+  const toldForeign = start();
+  await noteRead();
+  await close(toldForeign);
   summary("- A file that isn't ghost-tv's in the install: before staging A says why and downloads nothing; after staging the applier doesn't swap; the file untouched");
 
   step("a file held open in the install: the applier retries about 30 s, then leaves A as it was");
@@ -378,6 +387,7 @@ try {
   if (retried < 25) fail("busy", `it gave up ${retried.toFixed(1)} s after A closed, before the retries could have run`);
   if (version() !== `ghost-tv ${versions.a} (dev)` || entryValue("DisplayVersion") !== versions.a || !markerMatches()) fail("busy", "the install changed");
   const runsAfter = start();
+  await noteRead();
   await sleep(8000);
   if (runsAfter.exited !== undefined) fail("busy", `A doesn't run after the failed update (exit ${runsAfter.exited}):\n${runsAfter.output}`);
   await close(runsAfter);
@@ -410,6 +420,7 @@ try {
   if (version() !== `ghost-tv ${versions.a} (dev)` || entryValue("DisplayVersion") !== versions.a || !markerMatches()) fail("probe", `the install says '${version()}'`);
   const runsAgain = start();
   await until("A refuses B from now on", 30, () => refused() === versions.b, runsAgain);
+  await noteRead();
   if (runsAgain.exited !== undefined) fail("probe", `A doesn't run after the roll-back (exit ${runsAgain.exited}):\n${runsAgain.output}`);
   await close(runsAgain);
   console.log(`A runs, and won't fetch ${refused()} by itself again`);
@@ -425,6 +436,7 @@ try {
   await until("A's applier puts A back", 120, () => /is back|couldn't go back|couldn't put/.test(applyLog()), afterPanic);
   await until("A is started again", 60, () => runningFromInstall().length > 0);
   await until("A refuses B from now on", 60, () => refused() === versions.b);
+  await noteRead();
   if (!/is back/.test(applyLog()) || version() !== `ghost-tv ${versions.a} (dev)`) fail("panic", `A wasn't put back:\n${applyLog()}`);
   console.log(applyLog().trim().split(/\r?\n/).slice(-2).join("\n"));
   for (const pid of runningFromInstall()) run("taskkill.exe", ["/PID", pid]);
@@ -452,6 +464,7 @@ try {
   const again = start();
   await until("A's applier puts A back", 120, () => /is back|couldn't go back|couldn't put/.test(applyLog()), again);
   await until("A is started again", 60, () => runningFromInstall().length > 0);
+  await noteRead();
   console.log(applyLog().trim());
   if (!/0\.0\.\d+ didn't start cleanly/.test(applyLog()) || !/is back/.test(applyLog())) fail("rollback", "A wasn't put back");
   if (version() !== `ghost-tv ${versions.a} (dev)` || entryValue("DisplayVersion") !== versions.a) fail("rollback", `the install says '${version()}', DisplayVersion ${entryValue("DisplayVersion") ?? "missing"}`);

@@ -154,9 +154,9 @@ pub fn install(zip: impl Read + Seek, root: &Path) -> Result<Placed, PlaceError>
         }
     }
     // An update staged for, or a trial of, the version just replaced would undo this install on
-    // the next start.
+    // the next start; a note for it would show an old message or refuse a version again.
     let folder = Folder::new(root.to_path_buf());
-    for left in [folder.staged(), folder.marker()] {
+    for left in [folder.staged(), folder.marker(), folder.note()] {
         if remove(&left).is_err() {
             placed.leftovers.push(left);
         }
@@ -242,12 +242,13 @@ mod tests {
         let folder = Folder::new(root.clone());
         std::fs::create_dir_all(folder.staged()).unwrap();
         std::fs::write(folder.marker(), "{}").unwrap();
+        std::fs::write(folder.note(), r#"{"kind":"rolled_back","bad":"0.2.0"}"#).unwrap();
 
         let second = install(zip_of(dir.path(), "0.2.0"), &root).unwrap();
         assert!(second.replaced && second.leftovers.is_empty(), "{second:?}");
         assert_eq!(std::fs::read_to_string(root.join(EXE)).unwrap(), "0.2.0");
         assert!(!root.join("left-by-0.1.0.txt").exists(), "the folder is replaced whole");
-        assert!(!folder.staged().exists() && !folder.marker().exists());
+        assert!(!folder.staged().exists() && !folder.marker().exists() && !folder.note().exists());
         let beside: Vec<_> = std::fs::read_dir(root.parent().unwrap()).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
         assert_eq!(beside, ["ghost-tv"], "no staging or old folder left");
     }
