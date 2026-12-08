@@ -77,9 +77,9 @@ DEV-849). Types that aren't user-facing (`docs`, `ci`, `chore`, `refactor`, `tes
 | Job | What it does |
 | --- | --- |
 | Plan | Decides the kind of run (below) and the version, and checks the settings built into both builds: a release stops here if `GHOST_TV_SENTRY_DSN_APP`, `GHOST_TV_SENTRY_DSN_WORKER`, `GHOST_TV_UPDATE_PUBKEY`, `GHOST_TV_UPDATE_PUBKEY_SPARE`, `GHOST_TV_TOOLS_PUBKEY` or `GHOST_TV_TOOLS_PUBKEY_SPARE` is missing; another run warns, and without the update keys builds with a channel. |
-| Linux AppImage (build) | Restores runtime.yml's LGPL libmpv/FFmpeg package from its cache (or builds it the same way), builds the app in the manylinux_2_28 container and the AppImage (`scripts/appimage/build.sh`), generates `THIRD_PARTY_NOTICES.md`. |
+| Linux AppImage (build) | Restores runtime.yml's LGPL libmpv/FFmpeg package from its cache (or builds it the same way; a release always builds it, see [What a release trusts](#what-a-release-trusts)), builds the app in the manylinux_2_28 container and the AppImage (`scripts/appimage/build.sh`), generates `THIRD_PARTY_NOTICES.md`. |
 | AppImage on ubuntu-22.04 / 24.04 | `scripts/appimage/smoke.sh` on each runner, and again in a clean `ubuntu` container with only the libraries a desktop has (no libva, so the bundled fallback is used); `scripts/appimage/release-mode.sh` on each runner ([Release mode](#release-mode)). |
-| Windows runtime | Restores runtime.yml's LGPL libmpv/FFmpeg package for Windows from its cache (or cross-builds it the same way, on Linux). |
+| Windows runtime | Restores runtime.yml's LGPL libmpv/FFmpeg package for Windows from its cache (or cross-builds it the same way, on Linux; a release always builds it). |
 | Windows setup (build) | On `windows-latest`: `scripts/windows/build.ts` builds the viewer, the setup, the compiled worker and the install folder, and from it the update zip and the setup ([Windows](#windows)). |
 | Windows setup on windows-latest | `scripts/windows/smoke.ts`: installs, checks, upgrades and uninstalls the setup on a clean runner, and runs `scripts/windows/release-mode.ts` on the installed app. |
 | Feed, checksums, GitHub Release | `stable.json` and its minisign signature, `SHA256SUMS`, the notes; uploads everything to the draft and publishes it. |
@@ -105,6 +105,59 @@ DEV-849). Types that aren't user-facing (`docs`, `ci`, `chore`, `refactor`, `tes
 `stable.json.minisig`, `SHA256SUMS`, `THIRD_PARTY_NOTICES.md`, the LGPL source offers
 `libmpv-<mpv>-ffmpeg-<ffmpeg>-lgpl-linux-x64-sources.tar` and `…-windows-x64-sources.tar` (the
 exact sources and build scripts), and yt-dlp's source `yt-dlp-<version>.tar.gz`.
+
+### What a release trusts
+
+Whatever can write this repository's Actions cache (a workflow run on `master`, for one) can put
+any files under a cache key, including a checksum file that agrees with them. So a release (kind
+`release`, a `vX.Y.Z` tag) restores no cache whose contents could reach what it signs, or what
+decides whether it's published, unchecked. The Plan job's `trust-cache` output is `true` only for
+the kinds `dry-run` and `test`; for `release`, for any kind added later and for an empty value it
+isn't, and every job reads anything but `true` as "build from source, download afresh". Skipping
+a restore also skips the save, so a release writes none of those entries for later runs.
+
+| Cache | A release | Why |
+| --- | --- | --- |
+| `runtime-linux-*`, `runtime-windows-*` (the finished libmpv/FFmpeg packages) | Not used: built from source | Checked only against the `SHA256SUMS` in the same entry. The build isn't reproducible ([runtime-builds.md](runtime-builds.md#ci-cost-and-caching)), so no digest in git could check it instead. |
+| `runtime-sources-windows-*` (the runtime's source tarballs and llvm-mingw) | Not used: downloaded | `fetch-sources.sh` checks every kept file against `sources.txt` and clones `git` entries again, so a cached copy would be safe; the release downloads them anyway, so its source offer comes straight from upstream. The Linux build never restored this cache. |
+| `runtime-ccache-*` | Not used | Only runtime.yml restores it. A poisoned ccache would change compiled code unchecked, so the release builds keep it out. |
+| Bun (`oven-sh/setup-bun`), in both build jobs and the Windows smoke test | Not used: downloaded | The action checks a cached Bun only by the version it reports. Each job also checks the Bun against `bun-runtime-pins.txt` before running it (below). |
+| npm (`actions/setup-node`, `cache: npm`), in both build jobs, the Windows smoke test and the site job | Used | `npm ci` checks every package against its `integrity` in `package-lock.json`, cached or not. |
+| Rust (`target`, `~/.cargo`) | None restored | The release workflow has no Rust cache: each build compiles everything. Cargo checks every crates.io crate against its checksum in `Cargo.lock`; the `rune` crates are git dependencies, which `Cargo.lock` pins by commit. A `target` cache could change the binary unchecked, so don't add one to the release jobs. |
+| Pinned downloads (`scripts/appimage/pins.txt`, `scripts/windows/pins.txt`, `bun-runtime-pins.txt`) | No Actions cache | Downloaded in the run; `fetch.sh`, `pins.ts` and `bun-runtime.ts` check each file's SHA-256 before use, including a file already on disk. |
+
+The AppImage smoke jobs, `publish` and `sentry` restore no cache: `publish` runs `setup-node`
+without `cache`, and `sentry`'s sentry-cli comes from `pins.txt` through `fetch.sh`.
+
+**Downloaded on every run, and how each is pinned.** These reach the shipped files or the jobs
+that gate them without an Actions cache, so a release trusts them as they are:
+
+- **The runtime's sources and llvm-mingw**: SHA-256 (a commit for `git` entries) in
+  `scripts/runtime/sources.txt`.
+- **meson and ninja** for both runtime builds: wheels pinned by SHA-256 in
+  `scripts/runtime/build-tools.txt`, installed with `pip --require-hashes --only-binary :all:`.
+- **Bun**: `setup-bun` downloads the release zip from GitHub and checks nothing. Before Bun first
+  runs, `sidecars/youtube-worker/check-bun.ts` (Linux: in `build.sh`; Windows smoke test: its own
+  step) and `build-exe.ts` (Windows build) check its SHA-256 against the `host` lines in
+  `bun-runtime-pins.txt`.
+- **The manylinux_2_28 image**: pinned by digest in runtime.yml.
+- **dnf packages in that container** (`build-linux.sh`: nasm, ccache, patch, the `-devel` headers
+  and link stubs): not pinned. Whatever AlmaLinux 8's mirrors serve that day, checked by dnf
+  against AlmaLinux's package signatures. nasm assembles code that ships.
+- **apt packages on the runners** (the Windows runtime build: nasm, ccache, zip; the validators and
+  Mesa for the checks): not pinned; Ubuntu's mirrors, checked by apt against the archive
+  signatures.
+- **Toolchains and actions**: rustup's toolchain (the channel `rust-toolchain.toml` pins, checked
+  against rustup's manifest), Node from `setup-node`, `cargo-about` from `taiki-e/install-action`,
+  the actions themselves (by tag) and the runner images.
+
+**A release needs the network.** A cache hit used to hide an upstream outage; a release now
+downloads every source mirror in `sources.txt` (and clones libplacebo's tag from GitHub or
+VideoLAN), PyPI, AlmaLinux's and Ubuntu's package mirrors, and Bun's GitHub release. When one is
+down, the build job fails at that step (`fetch-sources: no mirror of … gave the pinned file`, a
+failed clone, or pip, dnf or apt's own error) and `publish` never starts, so nothing is drafted,
+signed or published. Once the mirror is back, rerun the release workflow on the tag (Re-run all
+jobs).
 
 ## The Linux AppImage
 
@@ -1179,8 +1232,10 @@ but that key isn't on keys.openpgp.org or keyserver.ubuntu.com, so the signature
 with the key from a source you trust, `gpg --verify SHASUMS256.txt.asc` too.
 
 **What isn't checked.** `oven-sh/setup-bun@v2` (by tag, like every action here) downloads Bun's
-GitHub release zip, or restores it from an Actions cache, and checks nothing itself; build-exe.ts's
-host check is what catches a different Bun. Before that check, nothing of Bun's runs unless `bun` on
+GitHub release zip, or on a run other than a release restores it from an Actions cache, and checks
+nothing itself; build-exe.ts's host check is what catches a different Bun, and check-bun.ts makes
+the same check where Bun runs without build-exe.ts (the AppImage build, the Windows smoke test).
+Before that check, nothing of Bun's runs unless `bun` on
 `PATH` is a shim, which is then run once to ask where Bun is (the file it names is what's hashed
 and run). Node, npm and the npm packages bundled into the worker are trusted as `package-lock.json`
 pins them, as for the Linux build.
@@ -1238,11 +1293,17 @@ what each run takes on them, for planning and for the repository's 10 GB cache, 
 - **Release**, Linux part: about 27 runner minutes a run (measured 2026-12-02 on a dry run and a
   test tag): the build job takes 21–23 minutes, 15 of them the app's release build in the
   container (no Rust cache, to keep the repository's 10 GB cache for CI); the two smoke jobs about a
-  minute each; the feed and release under a minute. The runtime comes from runtime.yml's cache; a
-  cache miss adds its build (about 25 minutes).
+  minute each; the feed and release under a minute. A dry run takes the runtime from runtime.yml's
+  cache. A release (or a dry run that misses the cache) builds it in the job, which adds its
+  sources (19–27 seconds) and its build in the container (7.5–9 minutes, no ccache) to the job:
+  about 8–9 minutes more (measured 2026-12-08).
 - **Release**, Windows part: the setup's build on `windows-latest` (the app's release build without a
-  Rust cache, the setup, the worker, the notices) and the smoke test; the Windows runtime comes
-  from runtime.yml's cache like the Linux one.
+  Rust cache, the setup, the worker, the notices) and the smoke test. The Windows runtime comes
+  from runtime.yml's cache like the Linux one; a release cross-builds it on Linux first (sources
+  14–17 seconds, build 5.8–6.2 minutes), so the setup's build starts about 6 minutes later.
+- On a release both chains grow at once, so the run's critical path grows by the longer of the
+  two, the Linux one's 8–9 minutes. Whole-run times vary more than that with runner queues (cached
+  dry runs on the same branch took 24 and 29 minutes).
 - A pull request that changes `scripts/appimage/`, `scripts/windows/`, `scripts/release/`,
   `apps/setup/` or `release.yml` runs the same dry run, again per push. The Sentry job adds about
   a minute to each run.

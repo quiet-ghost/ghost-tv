@@ -248,7 +248,10 @@ cores. `.runtime/` is ignored by git.
 2. Run `scripts/runtime/fetch-sources.sh --print-sha <platform> <dir>` and paste the printed
    digest (for `git` entries, the commit). Check upstream's signature where there is one (mpv,
    FFmpeg, libass and zlib sign their releases).
-3. Run the workflow on the branch (`gh workflow run runtime.yml --ref <branch>`). A patch in
+3. meson and ninja are pinned by wheel SHA-256 in `build-tools.txt` (`pip --require-hashes`);
+   bump them as its header says. Only the Linux x86_64 ninja wheel is pinned, so the builds run
+   on Linux x86_64 hosts only.
+4. Run the workflow on the branch (`gh workflow run runtime.yml --ref <branch>`). A patch in
    `patches/<name>/` that no longer applies fails the build: drop it if upstream fixed the bug.
 
 ## CI cost and caching
@@ -258,3 +261,13 @@ cores. `.runtime/` is ignored by git.
 - Cached, from cheapest: the verified sources (keyed on `sources.txt`), ccache, and the finished
   package (keyed on `scripts/runtime/**`, this file and the workflow). A run with no build change
   restores the package and only runs the smoke tests.
+- A restored package is checked only against the `SHA256SUMS` stored beside it in the same cache
+  entry, so it's only as trustworthy as whatever can write the repository's Actions cache. Pull
+  requests and dry runs of the release workflow use it; a release (a `vX.Y.Z` tag) never does: it
+  builds both packages from the pinned sources, downloaded afresh (docs/releasing.md, "What a
+  release trusts").
+- Every file `fetch-sources.sh` keeps from the source cache is checked against its pin again; a
+  `git` entry is cloned again each time (about 10 seconds), since only its commit is pinned.
+- The package isn't bit-for-bit reproducible: `manifest.json` records the build's date, commit and
+  run, and the archives' timestamps come from the commit being built. A digest committed to git
+  couldn't vouch for a cached package, so a release rebuilds instead.

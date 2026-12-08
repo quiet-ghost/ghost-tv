@@ -32,7 +32,7 @@ if [[ ! -x $toolchain/bin/$TARGET-clang ]]; then
   tar -xf "$(src_tarball llvm-mingw)" -C "$toolchain" --strip-components=1
 fi
 python3 -m venv "$WORK/venv"
-"$WORK/venv/bin/pip" install -q --disable-pip-version-check meson==1.12.1 ninja==1.13.2
+"$WORK/venv/bin/pip" install -q --disable-pip-version-check --require-hashes --only-binary :all: -r "$here/build-tools.txt"
 export PATH=$WORK/venv/bin:$toolchain/bin:$PATH
 ccache=$(command -v ccache || true)
 cc="${ccache:+$ccache }$TARGET-clang"

@@ -103,6 +103,8 @@ if command -v appstreamcli >/dev/null; then appstreamcli validate --no-net --exp
 
 # Licences: ghost-tv's own and the third-party notices.
 cp LICENSE "$licences/LICENSE"
+# Bun runs here first: the pinned official build only (bun-runtime-pins.txt).
+node sidecars/youtube-worker/check-bun.ts
 (cd sidecars && bun install --frozen-lockfile)
 node scripts/notices.ts --out "$licences/THIRD_PARTY_NOTICES.md"
 
