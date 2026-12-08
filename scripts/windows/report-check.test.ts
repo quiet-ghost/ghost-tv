@@ -9,7 +9,7 @@ const IMAGE = {
   code_id: "6b1596ca277a000",
   debug_file: "ghost_tv.pdb",
   image_addr: "0x7ff612340000",
-  image_size: 41394176,
+  image_size: 0x277a000,
 };
 
 /** An envelope as sentry-rust sends one: its header, then each item's header and payload. */
@@ -38,6 +38,8 @@ test("reads the images an event lists and picks the program's", () => {
     debugId: IMAGE.debug_id,
     codeId: IMAGE.code_id,
     debugFile: IMAGE.debug_file,
+    imageAddr: "0x7ff612340000",
+    imageSize: 0x277a000,
   });
   assert.equal(imageOf(event, "tv.exe"), undefined, "a whole file name, not its end");
   const [bare] = eventsIn(envelope([{ type: "event" }, { debug_meta: { images: [{ name: "ghost-tv.exe", id: IMAGE.debug_id }] } }]));
@@ -49,7 +51,7 @@ test("reads an image as sentry-rust writes it (name, id)", () => {
   const { code_file: name, debug_id: id, ...rest } = IMAGE;
   const [sent] = eventsIn(envelope([{ type: "event" }, { debug_meta: { images: [{ ...rest, name, id }] } }]));
   if (sent === undefined) assert.fail("the event parses");
-  assert.deepEqual(imageOf(sent.event, "ghost-tv.exe"), { codeFile: name, debugId: id, codeId: IMAGE.code_id, debugFile: IMAGE.debug_file });
+  assert.deepEqual(imageOf(sent.event, "ghost-tv.exe"), { codeFile: name, debugId: id, codeId: IMAGE.code_id, debugFile: IMAGE.debug_file, imageAddr: IMAGE.image_addr, imageSize: IMAGE.image_size });
 });
 
 test("finds the machine's folders, its user and drive paths in an event as sent", () => {
@@ -60,4 +62,16 @@ test("finds the machine's folders, its user and drive paths in an event as sent"
   assert.match(leaksIn(escaped, [profile], "someone").join(), /the folder/);
   assert.match(leaksIn(JSON.stringify({ x: "c:/users/RUNNERADMIN/x" }), [], "runneradmin").join(), /user name.*drive path/);
   assert.match(leaksIn(JSON.stringify({ x: "D:\\Apps\\ghost-tv\\ghost-tv.exe" }), [], "nobody").join(), /drive path \(D:/);
+});
+
+/** `value` in a breadcrumb, as the app sends one. */
+const sent = (value: string): string => JSON.stringify({ breadcrumbs: [{ message: value }] });
+
+test("finds file: URLs, network shares and URL-encoded drive paths too", () => {
+  assert.match(leaksIn(sent("opened file:///C:/Users/x/a.mkv"), [], "nobody").join(), /file: URL \(file:\/\/\/C:/);
+  assert.match(leaksIn(sent("opened file:///c%3A/x/a.mkv"), [], "nobody").join(), /file: URL/);
+  assert.match(leaksIn(sent("opened file://fileserver/share/a.mkv"), [], "nobody").join(), /file: URL/);
+  assert.match(leaksIn(sent("\\\\fileserver\\share\\ghost-tv\\ghost-tv.exe"), [], "nobody").join(), /network share/);
+  assert.match(leaksIn(sent("GET /open?path=C%3A%5CApps%5Cx"), [], "nobody").join(), /URL-encoded drive path/);
+  assert.deepEqual(leaksIn(sent("GET https://example.test/watch?v=abc%3A1&t=10"), [], "nobody"), [], "an encoded colon that isn't a drive's");
 });

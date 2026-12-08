@@ -80,6 +80,7 @@ test("reads the PDB's debug ID, the program's code ID and the PDB's name as sent
     debugId: "68c5c829-d5d5-4595-b98e-ec6e00660016-1",
     codeId: "6b1596ca277a000",
     pdb: "ghost_tv.pdb",
+    sizeOfImage: 0x277a000,
   });
   assert.equal(debugRecord(withPdb(GUID, 0x1a, "D:\\a\\b.pdb")).debugId, "68c5c829-d5d5-4595-b98e-ec6e00660016-1a");
   assert.equal(debugRecord(withPdb(GUID, 0, "x.pdb")).debugId, "68c5c829-d5d5-4595-b98e-ec6e00660016");

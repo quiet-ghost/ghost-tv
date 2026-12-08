@@ -80,6 +80,8 @@ export interface DebugRecord {
   readonly codeId: string;
   /** The PDB's path as the linker wrote it (just its name with `/PDBALTPATH:%_PDB%`). */
   readonly pdb: string;
+  /** `SizeOfImage`: how many bytes the program takes once loaded, from its load address. */
+  readonly sizeOfImage: number;
 }
 
 const IMAGE_DIRECTORY_ENTRY_DEBUG = 6;
@@ -101,10 +103,12 @@ export function debugRecord(bytes: Uint8Array): DebugRecord {
     const guid = at + 4;
     const age = view.getUint32(at + 20, true);
     const id = `${pad(view.getUint32(guid, true), 8)}-${pad(view.getUint16(guid + 4, true), 4)}-${pad(view.getUint16(guid + 6, true), 4)}-${hex(guid + 8, guid + 10)}-${hex(guid + 10, guid + 16)}`;
+    const sizeOfImage = view.getUint32(optional + 56, true);
     return {
       debugId: age === 0 ? id : `${id}-${age.toString(16)}`,
-      codeId: `${pad(view.getUint32(pe + 8, true), 8)}${view.getUint32(optional + 56, true).toString(16)}`,
+      codeId: `${pad(view.getUint32(pe + 8, true), 8)}${sizeOfImage.toString(16)}`,
       pdb: text(bytes, at + 24, "utf-8"),
+      sizeOfImage,
     };
   }
   throw new Error("the program has no CodeView record, so no PDB can match it");

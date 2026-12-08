@@ -35,6 +35,8 @@ const ListedImage = Schema.Struct({
   debug_id: Schema.optional(Schema.String),
   code_id: Schema.optional(Schema.String),
   debug_file: Schema.optional(Schema.String),
+  image_addr: Schema.optional(Schema.String),
+  image_size: Schema.optional(Schema.Number),
 });
 const ReportEvent = Schema.Struct({
   release: Schema.optional(Schema.String),
@@ -66,13 +68,16 @@ export interface Image {
   readonly debugId: string | undefined;
   readonly codeId: string | undefined;
   readonly debugFile: string | undefined;
+  /** Where it's loaded (`0x…`), and how many bytes from there: what Sentry maps a frame's address with. */
+  readonly imageAddr: string | undefined;
+  readonly imageSize: number | undefined;
 }
 
 /** Every image `event` lists with a path. */
 export function imagesOf(event: ReportEvent): Image[] {
   return (event.debug_meta?.images ?? []).flatMap((image) => {
     const codeFile = image.code_file ?? image.name;
-    return codeFile === undefined ? [] : [{ codeFile, debugId: image.debug_id ?? image.id, codeId: image.code_id, debugFile: image.debug_file }];
+    return codeFile === undefined ? [] : [{ codeFile, debugId: image.debug_id ?? image.id, codeId: image.code_id, debugFile: image.debug_file, imageAddr: image.image_addr, imageSize: image.image_size }];
   });
 }
 
@@ -81,8 +86,9 @@ export function imageOf(event: ReportEvent, exe: string): Image | undefined {
   return imagesOf(event).find((image) => image.codeFile.split(/[\\/]/).at(-1)?.toLowerCase() === exe.toLowerCase());
 }
 
-/** What in `text` (an event as sent, JSON) names this machine: any of `folders` (in any case, with
- * either slash, as JSON escapes them), its user's `name`, or a path from a drive letter. */
+/** What in `text` (what the app sent, JSON) names this machine: any of `folders` (in any case,
+ * with either slash, as JSON escapes them), its user's `name`, or a path from a drive letter or a
+ * network share, also as a `file:` URL or URL-encoded. */
 export function leaksIn(text: string, folders: readonly string[], name: string): string[] {
   const lower = text.toLowerCase();
   const found: string[] = [];
@@ -91,9 +97,17 @@ export function leaksIn(text: string, folders: readonly string[], name: string):
     if ([JSON.stringify(back).slice(1, -1), back, back.replaceAll("\\", "/")].some((form) => lower.includes(form))) found.push(`the folder ${folder}`);
   }
   if (name.length >= 3 && lower.includes(name.toLowerCase())) found.push(`the user name ${name}`);
-  // Not after a letter, digit, slash or dot: `https://x.test/a:/b` is a web address's path.
-  const drive = /(?<![\w/.-])[A-Za-z]:(?:\\\\|\/)[^"]*/.exec(text);
-  if (drive !== null) found.push(`a drive path (${drive[0].slice(0, 80)})`);
+  const paths: ReadonlyArray<readonly [string, RegExp]> = [
+    // Not after a letter, digit, slash or dot: `https://x.test/a:/b` is a web address's path.
+    ["a drive path", /(?<![\w/.-])[A-Za-z]:(?:\\\\|\/)[^"]*/],
+    ["a file: URL", /file:\/{2,3}(?:[A-Za-z](?::|%3A)|[^/"]+\/)[^"]*/i],
+    ["a network share", /\\\\\\\\[^\\"\s]+\\\\[^"]*/],
+    ["a URL-encoded drive path", /(?<![\w%])[A-Za-z]%3A(?:%5C|%2F|\/|\\\\)[^"]*/i],
+  ];
+  for (const [what, pattern] of paths) {
+    const match = pattern.exec(text);
+    if (match !== null) found.push(`${what} (${match[0].slice(0, 80)})`);
+  }
   return found;
 }
 
@@ -154,7 +168,9 @@ if (process.argv[1] !== undefined && resolve(process.argv[1]) === resolve(import
     app.stdout.resume();
     let exited: number | null | undefined;
     const ended = new Promise<boolean>((done) => app.once("exit", (code) => ((exited = code), done(true))));
-    const reported = (): Sent | undefined => envelopes.flatMap(eventsIn).find((sent) => sent.text.includes(WORKER_STOPPED));
+    // The image is read on a thread of its own once reports are on: an earlier event may lack it.
+    const stopped = (): Sent[] => envelopes.flatMap(eventsIn).filter((each) => each.text.includes(WORKER_STOPPED));
+    const reported = (): Sent | undefined => stopped().find((each) => imageOf(each.event, "ghost-tv.exe") !== undefined);
     let sent: Sent | undefined;
     try {
       for (const deadline = Date.now() + 60_000; sent === undefined && Date.now() < deadline; ) {
@@ -167,6 +183,9 @@ if (process.argv[1] !== undefined && resolve(process.argv[1]) === resolve(import
       server.close();
     }
     console.log(stderr.replace(/^/gm, "  stderr: "));
+    if (sent === undefined && stopped().length > 0) {
+      fail("report", `${stopped().length} report(s) of the stopped worker reached the stand-in in 60 s, none listing ghost-tv.exe's image: the app never read it, or never attached it (apps/desktop/src/telemetry/images.rs)`);
+    }
     if (sent === undefined) {
       fail("report", `no report of the stopped worker reached the stand-in in 60 s (${exited === undefined ? "the app was still running" : `the app exited ${exited}`}; ${envelopes.length} envelopes). Is Settings' "Send crash and error reports" still read from settings.json's error_reports?`);
     }
@@ -185,10 +204,15 @@ if (process.argv[1] !== undefined && resolve(process.argv[1]) === resolve(import
     if (image.debugFile !== record.pdb) fail("report", `the report names the PDB '${image.debugFile ?? "none"}', not '${record.pdb}'`);
     if (images.length !== 1) fail("report", `the report lists ${images.length} images; it must list ghost-tv.exe alone, so it says nothing about other software on the PC`);
     if (image.codeFile !== "ghost-tv.exe") fail("report", `the report names the program '${image.codeFile}', not 'ghost-tv.exe': its folder must not leave the PC`);
-    const leaks = leaksIn(sent.text, [profile, work, homedir()], userInfo().username);
-    if (leaks.length > 0) fail("report", `the report still carries ${leaks.join("; ")}`);
-    console.log(`report: ghost-tv.exe image debug ID ${image.debugId}, code ID ${image.codeId ?? "none"}, debug file ${image.debugFile}, path ${image.codeFile}`);
-    summary(`Report from the shipped ghost-tv.exe: image debug ID \`${image.debugId}\` (${images.length} images listed), path \`${image.codeFile}\``);
+    // Every item of every envelope the app sent: events, sessions, logs, traces.
+    const leaks = leaksIn(envelopes.join("\n"), [profile, work, homedir()], userInfo().username);
+    if (leaks.length > 0) fail("report", `what the app sent still carries ${leaks.join("; ")}`);
+    const base = image.imageAddr === undefined ? 0n : BigInt(image.imageAddr);
+    if (base === 0n) fail("report", `the report gives ghost-tv.exe no load address (${image.imageAddr ?? "none"}): Sentry couldn't place a frame's address in it`);
+    if (image.imageSize !== record.sizeOfImage) fail("report", `the report gives ghost-tv.exe ${image.imageSize ?? "no"} bytes, but the exe's SizeOfImage is ${record.sizeOfImage}: Sentry would place frames outside it`);
+    const range = `${image.imageAddr ?? "none"} + 0x${record.sizeOfImage.toString(16)}`;
+    console.log(`report: ghost-tv.exe image debug ID ${image.debugId}, code ID ${image.codeId ?? "none"}, debug file ${image.debugFile}, path ${image.codeFile}, loaded at ${range}`);
+    summary(`Report from the shipped ghost-tv.exe: ${images.length} image, \`${image.codeFile}\`, debug ID \`${image.debugId}\`, loaded at \`${range}\``);
     const output = process.env["GITHUB_OUTPUT"];
     if (output !== undefined && output !== "") appendFileSync(output, `debug-id=${image.debugId}\n`);
   });
