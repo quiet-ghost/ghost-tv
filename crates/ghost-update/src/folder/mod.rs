@@ -312,10 +312,12 @@ impl Folder {
     pub fn start(&self, running: &Version) -> Start {
         let found: Option<Marker> = marker::read(&self.marker());
         match marker::verdict(found.as_ref(), running) {
-            // A ghost-tv started while an applier works on this install (a second launch): it
-            // runs the version that's in place and leaves the trial marker and the working folders
-            // to the applier; its open files make a swap still to come retry and give up.
-            Verdict::None | Verdict::Stale if self.applier_running() => Start::Normal,
+            // A ghost-tv started while an applier works on this install (a second launch, or the
+            // one the applier relaunches as it finishes): it runs the version that's in place and
+            // reads the applier's note, but leaves the trial marker and the working folders to the
+            // applier; its open files make a swap still to come retry and give up.
+            Verdict::None if self.applier_running() => marker::take_note(&self.note()).unwrap_or(Start::Normal),
+            Verdict::Stale if self.applier_running() => Start::Normal,
             Verdict::None => {
                 self.tidy(tidy::When::Start);
                 marker::take_note(&self.note()).unwrap_or(Start::Normal)
