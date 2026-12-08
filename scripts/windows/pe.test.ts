@@ -64,6 +64,8 @@ function withPdb(guid: number[], age: number, pdb: string, type = 2): Uint8Array
   view.setUint32(optional + 112 + 6 * 8, rva(0x500), true);
   view.setUint32(optional + 112 + 6 * 8 + 4, 28, true);
   view.setUint32(0x500 + 12, type, true);
+  // The one section holds code (IMAGE_SCN_CNT_CODE).
+  view.setUint32(optional + 112 + 16 * 8 + 36, 0x60000020, true);
   view.setUint32(0x500 + 24, 0x700, true);
   bytes.set(new TextEncoder().encode("RSDS"), 0x700);
   bytes.set(guid, 0x704);
@@ -81,6 +83,7 @@ test("reads the PDB's debug ID, the program's code ID and the PDB's name as sent
     codeId: "6b1596ca277a000",
     pdb: "ghost_tv.pdb",
     sizeOfImage: 0x277a000,
+    codeEnd: 0x1000 + 0x600,
   });
   assert.equal(debugRecord(withPdb(GUID, 0x1a, "D:\\a\\b.pdb")).debugId, "68c5c829-d5d5-4595-b98e-ec6e00660016-1a");
   assert.equal(debugRecord(withPdb(GUID, 0, "x.pdb")).debugId, "68c5c829-d5d5-4595-b98e-ec6e00660016");
@@ -90,4 +93,10 @@ test("reads the PDB's debug ID, the program's code ID and the PDB's name as sent
 test("a program without a CodeView record has no debug ID", () => {
   assert.throws(() => debugRecord(image([], [])), /no debug directory/);
   assert.throws(() => debugRecord(withPdb(GUID, 1, "x.pdb", 13)), /no CodeView record/);
+});
+
+test("a program without code sections has no code end", () => {
+  const bytes = withPdb(GUID, 1, "x.pdb");
+  new DataView(bytes.buffer).setUint32(0x80 + 24 + 112 + 16 * 8 + 36, 0x40000040, true);
+  assert.equal(debugRecord(bytes).codeEnd, 0);
 });

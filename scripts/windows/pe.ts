@@ -10,6 +10,8 @@ interface Headers {
   /** The file offset of the PE signature. */
   readonly pe: number;
   readonly optional: number;
+  /** Each section's characteristics, address and size once loaded. */
+  readonly sections: ReadonlyArray<{ readonly characteristics: number; readonly address: number; readonly size: number }>;
   /** A data directory's RVA and size. */
   readonly directory: (index: number) => { rva: number; size: number };
   readonly offsetOf: (rva: number) => number;
@@ -32,6 +34,7 @@ function headers(bytes: Uint8Array): Headers {
     view,
     pe,
     optional,
+    sections: Array.from({ length: sections }, (_, i) => table + i * 40).map((s) => ({ characteristics: u32(s + 36), address: u32(s + 12), size: u32(s + 8) })),
     directory: (index) => ({ rva: u32(optional + 112 + index * 8), size: u32(optional + 112 + index * 8 + 4) }),
     offsetOf: (rva) => {
       for (let i = 0; i < sections; i++) {
@@ -82,16 +85,20 @@ export interface DebugRecord {
   readonly pdb: string;
   /** `SizeOfImage`: how many bytes the program takes once loaded, from its load address. */
   readonly sizeOfImage: number;
+  /** Where its code ends, from its load address: the end of its last code section. Sentry's Rust
+   * SDK sends this as the image's size, the range a frame's address is looked up in. */
+  readonly codeEnd: number;
 }
 
 const IMAGE_DIRECTORY_ENTRY_DEBUG = 6;
 const pad = (n: number, width: number): string => n.toString(16).padStart(width, "0");
 const IMAGE_DEBUG_TYPE_CODEVIEW = 2;
+const IMAGE_SCN_CNT_CODE = 0x20;
 const RSDS = 0x53445352;
 
 /** The CodeView (`RSDS`) record of `bytes`, a 64-bit PE image; throws when it has none. */
 export function debugRecord(bytes: Uint8Array): DebugRecord {
-  const { view, pe, optional, directory, offsetOf } = headers(bytes);
+  const { view, pe, optional, sections, directory, offsetOf } = headers(bytes);
   const { rva, size } = directory(IMAGE_DIRECTORY_ENTRY_DEBUG);
   if (rva === 0) throw new Error("the program has no debug directory, so no PDB can match it");
   const start = offsetOf(rva);
@@ -109,6 +116,7 @@ export function debugRecord(bytes: Uint8Array): DebugRecord {
       codeId: `${pad(view.getUint32(pe + 8, true), 8)}${sizeOfImage.toString(16)}`,
       pdb: text(bytes, at + 24, "utf-8"),
       sizeOfImage,
+      codeEnd: Math.max(0, ...sections.filter((s) => (s.characteristics & IMAGE_SCN_CNT_CODE) !== 0).map((s) => s.address + s.size)),
     };
   }
   throw new Error("the program has no CodeView record, so no PDB can match it");
