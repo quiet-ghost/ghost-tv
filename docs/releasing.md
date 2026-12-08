@@ -1401,8 +1401,8 @@ on loopback, and checks:
 - B ended before its window was up: its next start hands over to A's applier, which puts A back
   (and `DisplayVersion`) and starts it;
 - B ended after its window was up: its next start keeps it and removes the old folder;
-- an install outside the user's profile (in the repository's `target`): A says it won't update
-  itself and downloads nothing.
+- an install outside the user's profile (in `ProgramData`, where a standard user may create
+  folders, as other users can): A says it won't update itself and downloads nothing.
 
 The runner has no GPU and no one at the desktop: the app runs as in release mode, and is closed as
 its close button would (`taskkill` without `/F`). What CI can't show:

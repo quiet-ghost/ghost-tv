@@ -116,10 +116,14 @@ function packageOf(name: string, build: string, change: (dir: string) => void = 
 const a = packageOf("a", "ghost-tv-test-a.exe");
 const b = packageOf("b", "ghost-tv-test-b.exe");
 // B that can't start: a DLL it imports, damaged, beside it. Windows looks beside the exe first for a
-// DLL that isn't one of its KnownDLLs, so B's exe fails to load from the install, while its applier
-// (a copy beside the Visual C++ runtime only) runs.
+// DLL that isn't one of its KnownDLLs and isn't already loaded, so B's exe fails to load from the
+// install, while its applier (a copy beside the Visual C++ runtime only) runs. ktmw32.dll (the
+// transaction manager, which ghost-tv imports itself) is neither; Windows' own start-up loads others
+// (bcryptprimitives.dll) before the exe's imports, which would make the damaged copy go unused.
 const known = run("reg.exe", ["query", String.raw`HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\KnownDLLs`]).stdout.toLowerCase();
-const broken = importsOf(join(builds, "ghost-tv-test-b.exe")).map((d) => d.toLowerCase()).find((d) => !VC_RUNTIME.test(d) && !d.startsWith("api-ms-") && !d.startsWith("ext-ms-") && !known.includes(d));
+const preloaded = new Set(["ntdll.dll", "kernelbase.dll", "bcryptprimitives.dll", "ucrtbase.dll", "msvcrt.dll", "rpcrt4.dll", "sechost.dll", "combase.dll"]);
+const candidates = importsOf(join(builds, "ghost-tv-test-b.exe")).map((d) => d.toLowerCase()).filter((d) => !VC_RUNTIME.test(d) && !d.startsWith("api-ms-") && !d.startsWith("ext-ms-") && !known.includes(d) && !preloaded.has(d));
+const broken = candidates.includes("ktmw32.dll") ? "ktmw32.dll" : candidates[0];
 if (broken === undefined) fail("package", "B imports no DLL outside KnownDLLs to damage");
 const bad = packageOf("bad", "ghost-tv-test-b.exe", (dir) => {
   writeFileSync(join(dir, broken), "not a DLL");
@@ -446,7 +450,8 @@ try {
   if (removed.status !== 0 || existsSync(root)) fail("uninstall", `exit ${removed.status}; ${existsSync(join(work, "uninstall.log")) ? readFileSync(join(work, "uninstall.log"), "utf8") : ""}`);
 
   step("an install outside the user's profile folder: A says why it won't update itself, downloads nothing");
-  const outsideRoot = join(resolve(import.meta.dirname, "../.."), "target", "update-outside", "ghost-tv");
+  // ProgramData: outside the profile, and a standard user may create folders there (as other users can).
+  const outsideRoot = join(process.env["ProgramData"] ?? String.raw`C:\ProgramData`, "ghost-tv-update-outside", "ghost-tv");
   rmSync(dirname(outsideRoot), { recursive: true, force: true });
   runSetup(a.setup, outsideRoot);
   requests.length = 0;
@@ -459,11 +464,15 @@ try {
   console.log(far.output.split(/\r?\n/).find((l) => l.includes("outside your user folder")) ?? "");
   const removedFar = run(join(outsideRoot, "ghost-tv-uninstall.exe"), ["--silent"], { timeoutMs: 300_000 });
   if (removedFar.status !== 0) fail("outside", `its uninstall exited ${removedFar.status}`);
+  rmSync(dirname(outsideRoot), { recursive: true, force: true });
   summary("- An install outside the profile: A said it won't update itself and downloaded nothing");
   console.log("\nupdate: all checks passed");
 } finally {
   for (const app of started) if (app.exited === undefined && app.child.pid !== undefined) run("taskkill.exe", ["/PID", String(app.child.pid), "/T", "/F"]);
   server.close();
   if (existsSync(join(root, "ghost-tv-uninstall.exe"))) run(join(root, "ghost-tv-uninstall.exe"), ["--silent"], { timeoutMs: 300_000 });
+  const outside = join(process.env["ProgramData"] ?? String.raw`C:\ProgramData`, "ghost-tv-update-outside");
+  if (existsSync(join(outside, "ghost-tv", "ghost-tv-uninstall.exe"))) run(join(outside, "ghost-tv", "ghost-tv-uninstall.exe"), ["--silent"], { timeoutMs: 300_000 });
+  rmSync(outside, { recursive: true, force: true });
 }
 });
