@@ -23,10 +23,14 @@ import { newKey } from "./minisign.ts";
 
 const root = resolve(import.meta.dirname, "../..");
 
+/** A failed step: thrown, so the manifest and lock edits below are always put back. */
+class BuildFailure extends Error {}
+
 function fail(message: string): never {
-  console.error(`::error::update builds: ${message}`);
-  process.exit(1);
+  throw new BuildFailure(message);
 }
+
+try {
 
 if (process.platform !== "win32") fail("this builds the Windows app and runs on Windows");
 const { values } = parseArgs({ options: { out: { type: "string" } } });
@@ -56,7 +60,9 @@ delete env["GHOST_TV_CHANNEL"];
 function build(version: string, name: string): void {
   console.log(`\n== ${name}: ghost-tv ${version}, debug assertions on, the throwaway key`);
   try {
-    execFileSync("cargo", ["build", "--release", "--locked", "-p", "ghost-tv", "--no-default-features", "--config", "profile.release.package.ghost-tv.debug-assertions=true"], { cwd: root, stdio: "inherit", env });
+    // Optimised less than a release: the check needs the app to start and quit, not to play fast.
+    const profile = ["profile.release.package.ghost-tv.debug-assertions=true", "profile.release.package.ghost-tv.opt-level=1"].flatMap((c) => ["--config", c]);
+    execFileSync("cargo", ["build", "--release", "--locked", "-p", "ghost-tv", "--no-default-features", ...profile], { cwd: root, stdio: "inherit", env });
   } catch {
     fail(`the ${name} build failed (its output is above)`);
   }
@@ -88,3 +94,9 @@ try {
   writeFileSync(lock, lockBefore);
 }
 console.log(`\nupdate builds: ${a} and ${b} in ${out}`);
+
+} catch (error) {
+  if (!(error instanceof BuildFailure)) throw error;
+  console.error(`::error::update builds: ${error.message}`);
+  process.exitCode = 1;
+}

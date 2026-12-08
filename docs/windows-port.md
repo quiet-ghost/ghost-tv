@@ -245,9 +245,9 @@ runner's desktop that sends nothing to the loopback update feed and crash-report
 only the app's folders, and loads `vcruntime140.dll` from the install (not System32) in every
 process of the install; and a start from a console window that outlives the window being closed.
 
-## The in-app update (DEV-837)
+## The in-app update
 
-An install the setup made updates itself: the new version is staged beside the install folder,
+An install the setup made inside the user's profile folder updates itself: the new version is staged beside the install folder,
 and after the app exits a copy of the new `ghost-tv.exe` (`--apply-update`) swaps the folders in
 one NTFS transaction, keeps the old one until the new version has been up 10 seconds, and rolls
 back if it isn't. How it works, its failure cases and what `--apply-update` accepts are in
@@ -257,9 +257,12 @@ What CI shows: the logic, unit-tested on Linux and Windows; the transacted swap 
 `windows-latest`; and, in the release workflow's `smoke-windows` job, an update from A to B
 installed by the real setup, served from a loopback feed signed with a throwaway key
 (`scripts/windows/update-smoke.ts`, with test builds that read a test feed), with its failure
-cases (a wrong hash, files that aren't ghost-tv's, a file held open, a new version that dies
-before confirming). What it doesn't: a real desktop and taskbar pin, antivirus software, a real
-signed release, SmartScreen on the applier's copy, a power loss mid-swap, and a volume without
+cases (a wrong hash or signature, files that aren't ghost-tv's, a file held open, a planted
+junction, a new version that can't start, one ended before and one after its window was up, an
+install outside the profile). What it doesn't: the test builds are console-subsystem (debug
+assertions switch `windows_subsystem` off), so the GUI-subsystem applier is proven only on a real
+PC; nor a real desktop and taskbar pin, a logoff or shutdown during a trial, antivirus software, a
+real signed release, SmartScreen on the applier's copy, a power loss mid-swap, or a volume without
 transactions (the two-rename fallback is tested on Linux only).
 
 ## Sessions in Credential Manager (DEV-831)

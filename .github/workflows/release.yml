@@ -17,7 +17,11 @@ on:
       - scripts/windows/**
       - scripts/release/**
       - apps/setup/**
-      - crates/ghost-update/src/folder/**
+      # What the in-app update depends on, which the Windows legs test end to end.
+      - crates/ghost-update/**
+      - crates/ghost-sys/src/windows.rs
+      - apps/desktop/src/shell/update.rs
+      - apps/desktop/src/main.rs
       - .github/workflows/release.yml
 
 concurrency:
@@ -524,15 +528,17 @@ jobs:
         run: |
           # A test tag's version isn't the app's: check only that it starts.
           [ "$KIND" = test ] && VERSION=
-          node scripts/windows/as-standard-user.ts -- "$(cygpath -w "$(command -v node)")" scripts/windows/smoke.ts \
+          node scripts/windows/as-standard-user.ts --minutes 30 -- "$(cygpath -w "$(command -v node)")" scripts/windows/smoke.ts \
             --setup "$(cygpath -w "$(ls dist/*-setup.exe)")" --zip "$(cygpath -w "$(ls dist/*-windows-x86_64.zip)")" \
             --pack "$(cygpath -w ci/ghost-tv-pack.exe)" --version "$VERSION" --channel "$CHANNEL" --standard-user
       # After the smoke test has uninstalled: the setup installs A, A updates itself to B from a
-      # loopback feed, then the failures (wrong hash, files that aren't ghost-tv's, a file held
-      # open, a new version that dies before confirming its start).
+      # loopback feed, then the failures (a wrong hash or signature, files that aren't ghost-tv's,
+      # a file held open, a planted junction, a B that can't start, B ended before or after its
+      # window was up, an install outside the profile). The two commands' minutes (30 + 45) stay
+      # inside the job's 90. publish needs this job, so a release waits for it.
       - name: The in-app update, end to end, as a standard user (scripts/windows/update-smoke.ts)
         run: |
-          node scripts/windows/as-standard-user.ts -- "$(cygpath -w "$(command -v node)")" scripts/windows/update-smoke.ts \
+          node scripts/windows/as-standard-user.ts --minutes 45 -- "$(cygpath -w "$(command -v node)")" scripts/windows/update-smoke.ts \
             --zip "$(cygpath -w "$(ls dist/*-windows-x86_64.zip)")" --pack "$(cygpath -w ci/ghost-tv-pack.exe)" --builds "$(cygpath -w ci)"
   publish:
     name: Feed, checksums, GitHub Release

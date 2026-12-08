@@ -80,8 +80,8 @@ DEV-849). Types that aren't user-facing (`docs`, `ci`, `chore`, `refactor`, `tes
 | Linux AppImage (build) | Restores runtime.yml's LGPL libmpv/FFmpeg package from its cache (or builds it the same way), builds the app in the manylinux_2_28 container and the AppImage (`scripts/appimage/build.sh`), generates `THIRD_PARTY_NOTICES.md`. |
 | AppImage on ubuntu-22.04 / 24.04 | `scripts/appimage/smoke.sh` on each runner, and again in a clean `ubuntu` container with only the libraries a desktop has (no libva, so the bundled fallback is used); `scripts/appimage/release-mode.sh` on each runner ([Release mode](#release-mode)). |
 | Windows runtime | Restores runtime.yml's LGPL libmpv/FFmpeg package for Windows from its cache (or cross-builds it the same way, on Linux). |
-| Windows setup (build) | On `windows-latest`: `scripts/windows/build.ts` builds the viewer, the setup, the compiled worker and the install folder, and from it the update zip and the setup ([Windows](#windows)). |
-| Windows setup on windows-latest | `scripts/windows/smoke.ts`: installs, checks, upgrades and uninstalls the setup on a clean runner, and runs `scripts/windows/release-mode.ts` on the installed app. |
+| Windows setup (build) | On `windows-latest`: `scripts/windows/build.ts` builds the viewer, the setup, the compiled worker and the install folder, and from it the update zip and the setup ([Windows](#windows)); then `scripts/windows/update-builds.ts` builds the app twice more for the update check (A and B, [Checking the Windows updater](#checking-the-windows-updater)), into the `windows-ci` artifact only. |
+| Windows setup on windows-latest | `scripts/windows/smoke.ts`: installs, checks, upgrades and uninstalls the setup on a clean runner, and runs `scripts/windows/release-mode.ts` on the installed app; then `scripts/windows/update-smoke.ts` updates a setup install from A to B and through its failure cases. Both run with a standard user's rights. A release waits for this job. |
 | Feed, checksums, GitHub Release | `stable.json` and its minisign signature, `SHA256SUMS`, the notes; uploads everything to the draft and publishes it. |
 | Sentry | Checks the debug files, then (release runs only) creates the Sentry release `ghost-tv@X.Y.Z` and uploads the app's debug info and sources and the worker's source maps ([Sentry](#sentry)). |
 | Site downloads | Writes `apps/site/public/release.json` from the feed, commits it to master as `chore(site): downloads for vX.Y.Z`, and runs the Site workflow. |
@@ -93,11 +93,15 @@ DEV-849). Types that aren't user-facing (`docs`, `ci`, `chore`, `refactor`, `tes
   release that stays a draft. Sentry checks the files but uploads nothing; no site. Delete the draft and the tag afterwards
   (`gh release delete v0.0.0-test.N --cleanup-tag`).
 - **dry run**: a pull request that changes `scripts/appimage/`, `scripts/windows/`,
-  `scripts/release/`, `apps/setup/` or the workflow, or Actions › Release › Run workflow on a
-  branch. Builds and tests the AppImage and the Windows setup, writes and signs the feed with a
-  throwaway key, checks the Sentry files, and keeps it all as the run's artifacts (`appimage`,
-  `debug-linux`, `windows`, `debug-windows`, `windows-ci`, `release-files`). Nothing is
-  published or uploaded.
+  `scripts/release/`, `apps/setup/`, what the in-app update depends on (`crates/ghost-update/`,
+  `crates/ghost-sys/src/windows.rs`, `apps/desktop/src/shell/update.rs`, `apps/desktop/src/main.rs`)
+  or the workflow, or Actions › Release › Run workflow on a branch. Builds and tests the AppImage
+  and the Windows setup, writes and signs the feed with a throwaway key, checks the Sentry files,
+  and keeps it all as the run's artifacts (`appimage`, `debug-linux`, `windows`, `debug-windows`,
+  `windows-ci`, `release-files`). Nothing is published or uploaded. `windows-ci` holds
+  `ghost-tv-pack.exe` and the update check's two test builds (`ghost-tv-test-a.exe`,
+  `ghost-tv-test-b.exe`) with `update-test-key.json`: a throwaway minisign key, its secret
+  included, made per run, which only those two test builds trust; nothing shipped does.
 
 **What a release has attached:** `ghost-tv-X.Y.Z-x86_64.AppImage`,
 `ghost-tv-X.Y.Z-windows-x86_64-setup.exe` (what people download on Windows),
@@ -846,7 +850,7 @@ A shipped build is the viewer (`--no-default-features`) built in release mode wi
 | Corner badge, Settings › About | the version (`v0.1.0`, `Version 0.1.0`), never a `dev` tag | `channel_for`, `corner` and `version_label` tests |
 | `--version` | `ghost-tv 0.1.0`, answered before anything else starts | `release-mode.sh` |
 | Crash reports | off until Settings › General turns them on; nothing reaches Sentry before | `consent` test; `release-mode.sh` (a loopback DSN receives nothing) |
-| Updater | checks the signed feed; off in debug, headless, smoke and channel builds; `GHOST_TV_UPDATE_FEED` ignored | `decide` test; `release-mode.sh` |
+| Updater | checks the signed feed; off in debug, headless, smoke and channel builds; `GHOST_TV_UPDATE_FEED` ignored | at compile time: the override is read only under `cfg!(debug_assertions)` (`decide` and its test). `release-mode.ts` also starts a Windows build with only `GHOST_TV_UPDATE_FEED` set and expects nothing at the loopback feed, which proves something only for a shipped build: a dry run's build has a channel, which turns the updater off anyway, and the other release-mode starts set `GHOST_TV_SMOKE*`, which does too |
 | Tools updater | checks the signed tools list under the same rules, with its own built-in keys; `GHOST_TV_TOOLS_LIST` and `GHOST_TV_TOOLS_TEST_PUBKEY` ignored | `decide` and `tests_never_update_tools` tests |
 | Scenes (`--scene`, `--list-scenes`), `GHOST_TV_SCENE_IMAGES`, `GHOST_TV_SCENE_DEMO` | none: no scenes, and no headless tooling (Rune's `tooling` feature is off) | `scenes_in` test; `release-mode.sh` |
 | `GHOST_TV_SMOKE*` | ignored | `allowed` test (`smoke.rs`); `release-mode.sh` |
@@ -1044,7 +1048,7 @@ the Credential Manager entries `ghost-tv.youtube-session`, `ghost-tv.twitch-sess
 `ghost-tv.twitch-web-session` and their `.part-*` entries, and nothing else. The uninstaller
 removes only a folder with the marker, and its confirmation says the folder and everything in it
 go. Beside the folder it removes only the working entries the setup and the updater make there
-(`.<folder>.staged`, `.updates`, `.update.json`, `.update-note.json`, `.old-<pid>`,
+(`.<folder>.staged`, `.updates`, `.update.json`, `.update-note.json`, their `.tmp` copies, `.old-<pid>`,
 `.failed-<pid>`, `.probe-<pid>`, `.setup-<pid>-<n>`, `.setup-old-<pid>-<n>`, `.uninstall-<pid>-<n>`,
 `.uninstaller-<pid>-<n>.exe`; `place::working`), never another file whose name starts the same. It
 moves itself beside the folder before deleting it (Windows can rename a running program, not delete
@@ -1058,85 +1062,130 @@ Apps & features' quiet uninstall, the updater's fallback) would say nothing.
 ### How a Windows update is applied
 
 Windows won't replace a running program's files, so the install folder is swapped whole after
-the app exits (`crates/ghost-update/src/folder/`). With the install at `<parent>\<folder>` (the
-default `%LOCALAPPDATA%\Programs\ghost-tv`, or the folder chosen with `--dir`; any folder the
-setup marked is honoured, wherever it is):
+the app exits (`crates/ghost-update/src/folder/`). With the install at `<parent>\<folder>`:
 
-1. **Which copies update themselves.** One whose folder holds the setup's marker, with nothing at
-   its top the marker doesn't list, in a folder this user can write. Any other copy shows
-   "available" with the release page, and Settings › General › Updates says why: the setup didn't
-   install it (no `.ghost-tv-install`: an unzipped copy, a build), its folder holds files ghost-tv
-   didn't install (the first five named; move them out or use the setup), or its folder can't be
-   written.
+1. **Which copies update themselves.** One the setup made (its folder holds the marker, with
+   nothing at its top the marker doesn't list), inside this user's own profile folder, which this
+   user can write. "Inside the profile" is decided by the file system: the profile is Windows'
+   `FOLDERID_Profile` known folder (never `%USERPROFILE%`), both it and the install are resolved
+   (links, junctions and short names followed), the install must be strictly inside, and no folder
+   from the profile down to the install may be a link or a junction, as named or as resolved. The
+   default `%LOCALAPPDATA%\Programs\ghost-tv` qualifies, as does a `--dir` folder inside the profile.
+   Outside it, other users may be able to create folders beside the install (in a folder like
+   `D:\Shared`), and the update works in folders beside it, so such a copy doesn't update itself.
+   The setup still installs anywhere. Any other copy shows "available" with the release page, and
+   Settings › General › Updates (and a line at start) says why: the setup didn't install it (no
+   `.ghost-tv-install`: an unzipped copy, a build); it's installed outside your user folder; a
+   folder on the way to it is a link; its folder holds files ghost-tv didn't install (the first
+   five named); or its folder can't be written.
 2. **Download and check**, with the Linux code: the signed feed, then the zip's size and SHA-256
-   while it streams into `.<folder>.updates\`. Free space is checked first (the zip and the
-   install's size, with 256 MB to spare) and again before unpacking (the zip's unpacked size); short
-   of it, the notice says how much is needed and free. A zip that fails a check is deleted before
-   anything in it is unpacked or run.
+   while it streams into `.<folder>.updates\`. The zip is then opened once, with no one else
+   allowed to write, rename or delete it while it's open, checked again (size and SHA-256) through
+   that handle, and unpacked from the same handle, so what's unpacked is what was checked. Free
+   space is checked first (the zip and the install's size, with 256 MB to spare) and again before
+   unpacking (the zip's unpacked size); short of it, the notice says how much is needed and free.
+   A zip that fails a check is deleted before anything in it is unpacked or run.
 3. **Stage.** It unpacks into `.<folder>.staged` beside the install: the same volume, so the swap is
    a rename, and in the user's own folder, not the shared temp folder. The unpacker's rules are the
    setup's (above). The staged folder must hold `ghost-tv.exe` and exactly the top-level entries its
    marker lists. `.<folder>.updates\staged.json` then records the install's path, both versions,
    the zip's SHA-256 and a random token. The notice says the update is ready.
 4. **Hand-off as the app quits** (Restart, or closing it with an update ready): the new
-   `ghost-tv.exe` and the Visual C++ runtime beside it are copied to
+   `ghost-tv.exe` and the Visual C++ runtime beside it are copied to a new
    `.<folder>.updates\helper-<pid>\` and started as `ghost-tv.exe --apply-update update --from A --to B
    --token T --wait <pid>` (with `--relaunch` for Restart). From that copy it holds no file in either
-   folder it renames, and it starts on a PC without the Visual C++ runtime.
+   folder it renames, and it starts on a PC without the Visual C++ runtime. `.updates` and the
+   helper folder are created as new folders; if one exists as a link or a junction, the update
+   stops and says so, and nothing is written through it (likewise for `.staged` and the previous
+   version's folder).
 5. **Apply.** The applier takes the install from where its copy sits (`…\.<folder>.updates\helper-<pid>\`
-   serves `…\<folder>`; there is no path argument) and acts only when the install is marked, the
-   record names that install and this token, and the staged version is the applier's own. It waits
-   up to a minute for the app to exit, looks again for files that aren't ghost-tv's, writes
-   the trial marker `.<folder>.update.json`, and swaps `<folder>` → `.<folder>.old-<pid>` and
-   `.<folder>.staged` → `<folder>` in one Kernel Transaction Manager transaction (NTFS): a crash or
-   a power loss leaves the old folder or the new one, whole. A volume without transactions (FAT,
-   exFAT, ReFS, a network share) gets two renames instead: for a moment the install folder is absent,
-   and a power loss then leaves both versions beside it and none in place, which running the setup
-   again repairs. A file in use (another ghost-tv started meanwhile, another program, a scan, a
-   window opened from the folder) stops the rename: it's retried for about 30 seconds, then the
-   update gives up with nothing changed, and nothing is ever killed. The applier doesn't take the
-   app's single-instance name: rune starts a launch that reaches a process holding it, when that
-   process isn't running the app, again as that process's own exe, which would be the applier's copy. Then it sets the
+   serves `…\<folder>`; there is no path argument) and acts only when the install is marked and
+   inside the profile, the record names that install and this token, and the staged version is the
+   applier's own. It waits up to a minute for the app to exit, looks again for files that aren't
+   ghost-tv's, writes the trial marker `.<folder>.update.json` (flushed to the disk before it's
+   renamed into place), and swaps `<folder>` → `.<folder>.old-<pid>` and `.<folder>.staged` →
+   `<folder>` in one Kernel Transaction Manager transaction (NTFS): a crash or a power loss leaves
+   the old folder or the new one, whole. A file in use, access refused or a name taken (sharing
+   violation, access denied, a transactional conflict, already exists) stops it: it's retried for
+   about 30 seconds, then the update gives up with nothing changed; nothing is ever killed. Any
+   other failure of the transaction (FAT, exFAT, ReFS including a Dev Drive, a network share)
+   falls back to two renames, and `apply.log` names the error: for a moment the install folder is
+   absent, and a power loss then leaves both versions beside it and none in place, which running
+   the setup again repairs. The applier doesn't take the app's single-instance name: rune starts a
+   launch that reaches a process holding it, when that process isn't running the app, again as that
+   process's own exe, which would be the applier's copy; another ghost-tv started meanwhile holds
+   its files open, so the swap finds it. Then it runs the new `<folder>\ghost-tv.exe --version`
+   (no window, at most 20 seconds, ended before anything else happens): an exe that can't load, a
+   hang, an error or another version puts the previous one back at once. Then it sets the
    uninstall entry's `DisplayVersion` (only if that entry's `InstallLocation` is this folder) and,
-   for Restart, starts the new version and watches it for 8 seconds.
-6. **First start.** The new version marks its trial started. After 10 seconds up (or a clean quit)
-   it removes `.old-<pid>`, the trial marker and `.updates`. A start that finds the trial already
-   started (the last one crashed or was ended before then) hands a roll-back to the previous
-   version's exe the same way (`--apply-update roll-back --bad B`): it swaps `.old-<pid>` back,
-   restores `DisplayVersion`, starts the previous version, and that says the update didn't start
-   and doesn't fetch that version by itself again. A new version that exits with an error within
-   the applier's watch is rolled back at once.
+   for Restart, starts the new version and watches it for 8 seconds: one that can't be started or
+   exits with an error before confirming is put back too.
+6. **The trial.** The trial marker goes `applied` (swapped) → `started` (the new version's first
+   start reached its updater) → `shown` (its window is up); a panic during the trial makes it
+   `crashed`. How each ending is told:
+   - a quit the app hears confirms the trial at once: the person closing it, and a Windows logoff
+     or shutdown, which rune hands to the app as a quit (`WM_QUERYENDSESSION`/`WM_ENDSESSION` run
+     `App::on_quit` before Windows ends the process);
+   - 10 seconds up confirms it too;
+   - the next start finds `started` (it ended before its window was up) or `crashed` (a panic): the
+     previous version goes back;
+   - the next start finds `shown` (its window was up, and it ended with no quit and no panic on
+     record: killed, a crash outside Rust, or a shutdown that outran the quit; these look the same
+     afterwards): the version is kept, as confirmed;
+   - a new version the applier started (Restart) that exits with an error within its watch is put
+     back at once.
+   Confirming removes the trial marker first, so nothing can take that version back afterwards; then
+   `.old-<pid>` and `.updates` go as far as they can (a file an indexer or an Explorer window holds
+   may keep part of the old folder; a later start removes it). A roll-back is handed to the
+   previous version's exe (`--apply-update roll-back --bad B`), which swaps back exactly the
+   `.old-<pid>` folder the trial marker names (marked, not a link), restores `DisplayVersion` and
+   starts it; that says the update didn't start and doesn't fetch that version by itself again.
 7. **Clean-up.** A start with no update in flight removes what earlier runs left beside the install:
    a staged update or download never applied, `.old-` and `.failed-` folders whose process has
-   ended, appliers' copies. Never a link, never a folder without ghost-tv's marker in it, never
-   anything else (`place::working` names the entries), and never anything under
-   `%LOCALAPPDATA%\ghost-tv` or `%APPDATA%\ghost-tv`. `.updates\apply.log` says what each applier
-   did; it stays until an update succeeds.
+   ended, applier folders (the exe first: while an applier still runs, Windows won't delete its
+   exe, so its folder stays), and a trial marker or note cut off mid-write
+   (`.<folder>.update.json.tmp`, `.update-note.json.tmp`). A folder is deleted with its marker last,
+   so a delete that stops partway leaves it still ghost-tv's to finish later. Never a link, never a
+   folder without ghost-tv's marker in it, never anything else (`place::working` names the entries),
+   and never anything under `%LOCALAPPDATA%\ghost-tv` or `%APPDATA%\ghost-tv`. `.updates\apply.log`
+   says what each applier did; it stays until an update succeeds.
 
 The Start menu shortcut and a taskbar pin name `<folder>\ghost-tv.exe`, the same path after the
-swap. Every failure leaves the installed version in place, and the next start says what failed and
-that it still works:
+swap. Files a person puts *inside* ghost-tv's own subfolders (`tools\`, `licenses\`, …) aren't
+detected: they're replaced with the old version's folder and go when it's removed. Only the
+install's top level is checked. Every failure leaves the installed version in place, and the next
+start says what failed and that it still works:
 
 | What happened | What the user sees |
 | --- | --- |
-| Not the setup's install, files ghost-tv didn't install at its top, a read-only folder | "available" with the release page; Settings says which, and names the files |
+| Not the setup's install, outside the user's profile folder, a link on the way to it, files ghost-tv didn't install at its top, a read-only folder | "available" with the release page; Settings says which, and names the files |
+| A link or junction where `.updates`, `.staged` or a helper folder goes | "Couldn't update": which one, and to remove it |
 | Not enough free space | "Couldn't update": how much is needed and free |
-| The download fails its size or SHA-256 check | "Couldn't update": it was discarded; the next check tries again |
+| The download fails its size or SHA-256 check (while downloading, or again before unpacking) | "Couldn't update": it was discarded; the next check tries again |
 | The app is still running a minute after it quit | "Couldn't put B in place", and why; the next check offers it again |
 | Files appear at the install's top after staging | the same, naming them; they're never moved or deleted |
 | A file stays in use through the retries (another ghost-tv started meanwhile, another program, a scan) | the same: which folder, and that another program holds a file |
-| The new version doesn't start, or crashes before 10 seconds | the previous version comes back and says B didn't start properly |
+| The new version can't answer `--version`, or can't start, or ends before its window is up, or panics during its trial | the previous version comes back and says B didn't start properly |
 | The two-rename swap fails halfway and can't be undone (no transaction) | `apply.log` says where both versions are; run the setup again |
 
-**What `--apply-update` can't be made to do.** It takes no path, so it can't be pointed at another
-folder: the install is the folder its copy sits beside, and it must carry ghost-tv's marker; it
-swaps in only the staged folder beside it, only when the record written by the verified download
-names that install, those versions and the token it was given, and only when the staged version
-is the applier's own; a roll-back is done only by the version the trial marker names as the
-previous one, from a marked `.old-<pid>` folder. It deletes only ghost-tv's working entries, and
-writes only `HKCU`. Someone who can already write this user's profile can replace
-`ghost-tv.exe` itself, so the applier adds nothing for them; it runs as this user, with this user's
-rights, so it gives nothing over another user's files or the machine, and needs no administrator.
+**What `--apply-update` can't be made to do.** It takes no path: the install is the folder its copy
+sits beside, which must carry ghost-tv's marker and lie inside this user's profile folder. It swaps
+in only the staged folder beside that install, only when the record the verified download wrote
+names that install, those versions and the token it was given, and only when the staged version is
+its own; a roll-back swaps back only the exact `.old-<pid>` folder the trial marker names, and only
+by that previous version's exe. It deletes only ghost-tv's working entries and writes only `HKCU`.
+What this holds against, and what it doesn't:
+
+- **Another user on the same PC:** can't take part. The update runs only inside this user's profile,
+  where no one else can create the folders it works in, and it never writes through a link or
+  junction it finds there. An install outside the profile (where another user might plant
+  `.ghost-tv.updates`, `.staged`, a helper folder or an `.old-<pid>`) isn't updated in place at all.
+- **This user's own programs:** anything running as this user can already replace `ghost-tv.exe`,
+  its records or its folders, so the applier gives them nothing they don't have.
+- **Elevation:** none. It runs as this user, with this user's rights, needs no administrator, and
+  touches nothing machine-wide.
+- **Not covered:** a profile whose access list was loosened by hand (other users allowed to create
+  folders in it). The updater doesn't read access lists.
 
 **Building it by hand**, on Windows with the pinned Rust toolchain, Visual Studio's C++ tools,
 Node 24, Bun 1.4.5 and cargo-about 0.9.3:
@@ -1203,19 +1252,33 @@ install's own as `THIRD_PARTY_NOTICES-windows.md` (it adds the Visual C++ runtim
 11. Windows Sandbox (it has no Visual C++ Redistributable): install, open ghost-tv, play a video.
     That proves the app-local runtime is enough on a clean PC.
 12. Sign in to YouTube and Twitch, restart Windows, open ghost-tv: still signed in.
-13. Update from one version to the next: install version N, publish N+1 to a test feed (Checking
-    the Windows updater, below) or wait for a real release. Settings › General › Updates says
+13. Update from one version to the next, in the default folder (CI uses `--dir`): install version
+    N, publish N+1 to a test feed (Checking the Windows updater, below) or wait for a real release. Settings › General › Updates says
     N+1 is available; Update, then Restart: N+1 opens within a few seconds, with settings and
     sign-ins kept. Settings › Apps › Installed apps shows N+1. The Start menu entry starts N+1.
     `.ghost-tv.old-<pid>` beside the install is gone 10 seconds later, and so is everything named
     `.ghost-tv.*` there.
 14. The same with the app pinned to the taskbar: after the update the pin still starts it, and
     the running N+1 shares the pin's button (no second button, no blank icon).
-15. The same with a custom folder (`setup.exe --dir C:\Apps\TV`): the update lands in
-    `C:\Apps\TV`, beside which `.TV.staged` appears and goes, and Installed apps shows N+1.
+15. The same with a custom folder inside your user folder (`setup.exe --dir %USERPROFILE%\Apps\TV`):
+    the update lands there, beside which `.TV.staged` appears and goes, and Installed apps shows
+    N+1. With a custom folder outside it (`setup.exe --dir D:\Apps\TV`): Settings › General ›
+    Updates says it's installed outside your user folder and links the release page; nothing is
+    downloaded.
 16. A file of your own in the install folder (`Photos\x.jpg`), then an update: Settings ›
     General › Updates says the folder holds files ghost-tv didn't install, naming `Photos`, and
     links the release page; nothing is downloaded and the file stays.
+17. Update while a video plays (yt-dlp or Streamlink and the worker running from the install), then
+    Restart: the window closes, the helpers end with it, N+1 opens and plays again; nothing is left
+    in Task Manager from the old folder.
+18. Update with Restart, then shut Windows down within a few seconds of N+1 opening (before its
+    10 seconds): after the next sign-in N+1 is still installed and starts (a shutdown counts as a
+    quit, or, if it outran the quit, a version whose window was up is kept).
+19. Update with Restart, and keep an Explorer window open on `.ghost-tv.old-<pid>` (and one with a
+    file selected in it) while N+1 confirms: N+1 stays; the old folder may stay until a later start,
+    then goes.
+20. A version that fails its first start (Checking the Windows updater, below): N comes back at
+    once and says the update didn't start.
 
 **Known gaps, for later issues:** signing (DEV-850); uploading the PDB to Sentry (DEV-838); a
 progress window (the setup shows nothing for the few seconds it unpacks); files that aren't
@@ -1306,52 +1369,75 @@ path end to end against a loopback server (`crates/ghost-update/tests/loopback.r
 ## Checking the Windows updater
 
 **In CI.** The plan, the pairing and every failure point are unit-tested on any system
-(`crates/ghost-update/src/folder/`); the transacted swap, including one stopped before its commit
-and one blocked by a file held open, is tested on `windows-latest` (`ghost-sys`, in ci.yml's
-Windows job). The release workflow's `smoke-windows` job then runs `scripts/windows/update-smoke.ts`
-with a standard user's rights: the `windows` job builds the app twice more
-(`scripts/windows/update-builds.ts`), at this version (A) and the next patch (B), with a throwaway
-minisign key and debug assertions on in the app's crate, which is what lets a build read
-`GHOST_TV_UPDATE_FEED` (a shipped build has them off and ignores it; release mode checks that). It
-swaps them into the release's zip, makes a setup for each with `ghost-tv-pack`, installs A with
-the real setup (`--silent --dir`) into a temporary profile's `Local\Programs`, serves a feed signed
-with the throwaway key and B's zip on loopback, and checks:
+(`crates/ghost-update/src/folder/`; symbolic links stand in for junctions on Linux); the transacted
+swap, including one stopped before its commit and one blocked by a file held open, and the profile
+folder lookup are tested on `windows-latest` (`ghost-sys`, in ci.yml's Windows job). The release
+workflow's `smoke-windows` job then runs `scripts/windows/update-smoke.ts` with a standard user's
+rights (it checks that writing `HKLM\Software` and `Program Files` is refused). The `windows` job
+builds the app twice more (`scripts/windows/update-builds.ts`), at this version (A) and the next
+patch (B), with a throwaway minisign key and debug assertions on in the app's crate, which is what
+lets a build read `GHOST_TV_UPDATE_FEED` (a shipped build has them off, so the override isn't even
+read). The script swaps them into the release's zip, makes a setup for each with `ghost-tv-pack`,
+and a third package: B with one of the DLLs it imports (one outside Windows' KnownDLLs) damaged
+beside it, so B's exe fails to load from the install while its applier, a copy beside the Visual
+C++ runtime only, runs. It installs A with the real setup (`--silent --dir`) into a temporary
+profile's `Local\Programs` (inside the runner account's profile), serves a signed feed and the zips
+on loopback, and checks:
 
-- A finds, downloads, verifies and stages B; closing A hands over; `--version`, the marker, the
-  uninstall entry's `DisplayVersion` and the Start menu shortcut's target say B; the old folder
-  stays until B's first start has been up 10 seconds, then nothing is left beside the install and
-  nothing was written outside it, `%LOCALAPPDATA%\ghost-tv` and `%APPDATA%\ghost-tv`;
+- A finds, downloads, verifies and stages B; closing A hands over; the swap is one transaction and
+  B answers `--version`; `--version`, the marker, the uninstall entry's `DisplayVersion` and the
+  Start menu shortcut's target say B; 5 seconds into B's first start the old folder is still there,
+  after its confirmation it's gone, nothing is left beside the install, and nothing was written
+  outside it, `%LOCALAPPDATA%\ghost-tv` and `%APPDATA%\ghost-tv`;
 - a zip whose SHA-256 doesn't match: discarded, nothing staged;
-- a file that isn't ghost-tv's at the install's top: nothing downloaded; added after staging: no
-  swap; the file untouched either way;
-- a file held open in the install: the applier retries, gives up, A is intact and runs;
-- B ended before it confirmed its start: its next start hands over to A's applier, which puts A
-  back (and `DisplayVersion`) and starts it.
+- a feed signed with another key: refused, nothing downloaded;
+- a file that isn't ghost-tv's at the install's top: A says why at start and downloads nothing;
+  added after staging: no swap; the file untouched either way;
+- a file held open in the install: the applier retries for at least 25 seconds after A closed, gives
+  up, A is intact (its marker lists the folder) and runs;
+- a junction planted at `.ghost-tv.updates`: refused, nothing written through it;
+- the B that can't start: the applier's `--version` check fails and A is back, with
+  `DisplayVersion` and its marker;
+- B ended before its window was up: its next start hands over to A's applier, which puts A back
+  (and `DisplayVersion`) and starts it;
+- B ended after its window was up: its next start keeps it and removes the old folder;
+- an install outside the user's profile (in the repository's `target`): A says it won't update
+  itself and downloads nothing.
 
 The runner has no GPU and no one at the desktop: the app runs as in release mode, and is closed as
-its close button would (`taskkill` without `/F`). What CI can't show: a real desktop and taskbar,
-antivirus software holding files, a real signed release from GitHub, SmartScreen on the applier's
-copy, and a real power loss mid-swap.
+its close button would (`taskkill` without `/F`). What CI can't show:
+
+- The test builds have debug assertions on, which also switches `windows_subsystem = "windows"` off:
+  they're console-subsystem programs. A shipped `ghost-tv.exe` is a GUI-subsystem program, so its
+  applier, its `--version` probe without a console and its relaunch are proven only on a real PC.
+- A real desktop and taskbar, a logoff or shutdown during a trial, antivirus software holding
+  files, an Explorer window or the indexer holding the old folder, a real signed release from
+  GitHub, SmartScreen on the applier's copy, a volume without transactions (the two-rename path is
+  tested only on Linux), and a real power loss mid-swap.
 
 **By hand**, with the setup ([Windows](#windows)), on a Windows 10 and a Windows 11 machine. A
 debug build (or the `windows-ci` artifact's `ghost-tv-test-a.exe`/`-b.exe`, with
-`update-test-key.json` to sign a feed) reads `GHOST_TV_UPDATE_FEED`:
+`update-test-key.json` to sign a feed: `signFile` in `scripts/windows/minisign.ts`) reads
+`GHOST_TV_UPDATE_FEED`. A version that fails its first start, as CI makes it: unzip the next
+version's zip, write a few bytes as one of the DLLs `ghost-tv.exe` imports (outside
+`HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\KnownDLLs`) beside it, `ghost-tv-pack mark`
+and `zip` it, and serve that.
 
 1. Install version N. Off (default): the notice says N+1 is available. Update: progress, then
    "ready". In Explorer, `.ghost-tv.staged` sits beside the install folder; the install is untouched.
 2. Restart: the window closes and N+1 opens within a few seconds. `.ghost-tv.updates\apply.log` says
-   "is in place (one transaction)". `.ghost-tv.old-<pid>` exists until N+1 has been up 10 seconds,
-   then it and `.ghost-tv.updates` are gone.
+   "is in place (one transaction)" and "answers --version". `.ghost-tv.old-<pid>` exists until N+1 has
+   been up 10 seconds, then it and `.ghost-tv.updates` are gone.
 3. Quit instead of Restart (with the update ready): the next start is N+1.
 4. Turn on "Update ghost-tv automatically", publish N+2: it downloads without asking and shows
    Restart.
 5. Hold a file open in the install folder (`notepad` on a `.txt` in it) and Restart: the log shows
    the applier giving up after about 30 seconds with N unchanged; N starts and says why. Close
    Notepad: the next check offers the update again.
-6. Roll-back: update to a build that exits before its window shows, launch twice: the second launch
-   puts N back, starts it, and N says the update didn't start.
-7. A copy the setup didn't install (an unzipped folder) only links the release page, and Settings
-   says why.
+6. Roll-back: update to the version that fails its first start (above): the applier puts N back at
+   once, and N says the update didn't start.
+7. A copy the setup didn't install (an unzipped folder), and one installed outside your user folder
+   (`setup.exe --dir D:\Apps\ghost-tv`), only link the release page, and Settings says why.
 8. SmartScreen or Defender prompts on the applier (`.ghost-tv.updates\helper-<pid>\ghost-tv.exe`, a
    copy of the new `ghost-tv.exe`): note them for the signing decision.
 
@@ -1367,13 +1453,15 @@ what each run takes on them, for planning and for the repository's 10 GB cache, 
   minute each; the feed and release under a minute. The runtime comes from runtime.yml's cache; a
   cache miss adds its build (about 25 minutes).
 - **Release**, Windows part: the setup's build on `windows-latest` (the app's release build without a
-  Rust cache, the setup, the worker, the notices, and the update check's two test builds, which
-  compile only the app's crate and the updater again) and the smoke test, then the update check
-  (several minutes: each case starts the app, which checks 10 seconds after it starts); the
-  Windows runtime comes from runtime.yml's cache like the Linux one.
+  Rust cache, the setup, the worker, the notices: about 14 minutes; then the update check's two
+  test builds, which compile only the app's crate and the updater again: about 10 minutes, measured
+  2026-12-08) and the smoke test (about 3 minutes), then the update check (about 4 minutes with
+  five cases, measured 2026-12-08; it has more cases now, each starting the app, which checks
+  10 seconds after it starts); the Windows runtime comes from runtime.yml's cache like the Linux one.
 - A pull request that changes `scripts/appimage/`, `scripts/windows/`, `scripts/release/`,
-  `apps/setup/`, the Windows updater (`crates/ghost-update/src/folder/`) or `release.yml` runs the
-  same dry run, again per push. The Sentry job adds about
+  `apps/setup/`, what the in-app update depends on (`crates/ghost-update/`,
+  `crates/ghost-sys/src/windows.rs`, `apps/desktop/src/shell/update.rs`, `apps/desktop/src/main.rs`)
+  or `release.yml` runs the same dry run, again per push. The Sentry job adds about
   a minute to each run.
 - **Tools**: a few minutes a run, in four jobs (about 300 MB of downloads, two repacks, the
   smoke test twice: new builds and baseline), four runs a day; a pull request that changes `scripts/tools/` or `tools.yml` runs it once per push.
