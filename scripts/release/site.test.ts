@@ -7,7 +7,7 @@ import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { test } from "node:test";
-import { type Asset, github, type GithubRelease, NO_RELEASE, type Outcome, serialize, siteRelease, siteReleaseWhenLatest, type Sources } from "./site-data.ts";
+import { type Asset, compareVersions, github, type GithubRelease, NO_RELEASE, type Outcome, serialize, siteRelease, siteReleaseWhenLatest, type Sources } from "./site-data.ts";
 
 const here = resolve(import.meta.dirname);
 const root = resolve(here, "../..");
@@ -142,10 +142,33 @@ test("only a release not yet reported as latest is waited for", async () => {
   assert.match(failure(await siteReleaseWhenLatest(REPO, stale, "0.1.0", patience)), /the latest release is v0\.0\.9, not v0\.1\.0/);
   assert.equal(calls, 4, "gives up after its tries");
 
+  // Right after the first release: no "latest" yet, though the list shows it published.
+  calls = 0;
+  const firstPublish = { ok: false as const, error: "GitHub reports no latest release yet but lists v0.1.0 as published.", notYet: true as const };
+  const catchingUp: Sources = { ...fake(fresh), latest: async () => ((calls += 1) < 2 ? firstPublish : { ok: true, value: fresh }) };
+  assert.ok((await siteReleaseWhenLatest(REPO, catchingUp, "0.1.0", patience)).ok);
+  assert.equal(calls, 2);
+  // Without an expected version that is a plain failure, not waited for.
+  calls = 0;
+  const neverExpected = await siteReleaseWhenLatest(REPO, { ...fake(fresh), latest: async () => ((calls += 1), firstPublish) }, undefined, patience);
+  assert.equal(neverExpected.ok || neverExpected.notYet, undefined);
+  assert.equal(calls, 1);
+
   let verifies = 0;
   const badSignature: Sources = { ...fake(fresh, false), verify: async () => ((verifies += 1), { ok: false, error: "its signature doesn't verify." }) };
   assert.match(failure(await siteReleaseWhenLatest(REPO, badSignature, "0.1.0", patience)), /doesn't verify/);
   assert.equal(verifies, 1, "a bad signature isn't retried");
+});
+
+test("an expected release older than the latest isn't waited for: there is nothing to deploy", async () => {
+  const newer = withFeed(feedJson(GOOD_TARGETS));
+  let calls = 0;
+  const sources: Sources = { ...fake(newer), latest: async () => ((calls += 1), { ok: true, value: newer }) };
+  const result = await siteReleaseWhenLatest(REPO, sources, "0.0.9", { tries: 4, delayMs: 0, sleep: async () => undefined });
+  assert.ok(!result.ok && result.superseded === true && result.notYet === undefined, JSON.stringify(result));
+  assert.match(result.error, /v0\.1\.0 is already the latest release, newer than v0\.0\.9; the site builds from it/);
+  assert.equal(calls, 1);
+  assert.deepEqual([compareVersions("0.10.0", "0.9.9"), compareVersions("1.0.0", "1.0.0"), compareVersions("0.1.0", "0.1.1"), compareVersions("1.0", "1.0.0")], [1, 0, -1, null]);
 });
 
 test("GitHub unreachable gives nothing", async () => {
@@ -252,6 +275,11 @@ test("site.ts writes release.json from a signed release, and nothing from a bad 
     assert.equal(written.version, "0.1.0");
     assert.deepEqual(written.downloads.map((d: { file: string }) => d.file), [APPIMAGE, SETUP]);
 
+    // An older expected version: nothing to deploy, exit 3, nothing written.
+    const older = await runSite(api, join(dir, "older.json"), { GHOST_TV_UPDATE_PUBKEY: good.pub }, ["--expect", "0.0.9"]);
+    assert.equal(older.status, 3);
+    assert.equal(existsSync(join(dir, "older.json")), false);
+
     // The variable may hold the whole .pub file, comment line and all.
     const whole = await runSite(api, join(dir, "whole.json"), { GHOST_TV_UPDATE_PUBKEY: readFileSync(join(dir, "good.pub"), "utf8") });
     assert.equal(whole.status, 0, whole.stderr);
@@ -306,6 +334,26 @@ test("an asset larger than a feed is refused without reading it whole", async ()
       assert.match(failure(result), /larger than 1048576 bytes/, path);
     }
     assert.match(failure(await sources.download({ name: "stable.json", size: big.length, digest: null, url: `${base}/sized` })), /larger than/);
+  } finally {
+    server.close();
+  }
+});
+
+test("a published release GitHub doesn't report as latest yet is \"not yet\", never \"no release\"", async () => {
+  const server = createServer((request, response) => {
+    const listing = (request.url ?? "").startsWith(`/repos/${REPO}/releases?`);
+    response.writeHead(listing ? 200 : 404, { "content-type": "application/json" });
+    response.end(listing ? JSON.stringify([{ tag_name: "v0.1.0", draft: false, prerelease: false }]) : NOT_FOUND);
+  });
+  await new Promise<void>((done) => server.listen(0, "127.0.0.1", done));
+  try {
+    // SAFETY: listening on TCP.
+    const sources = github({ api: `http://127.0.0.1:${(server.address() as AddressInfo).port}`, repo: REPO, token: undefined, keys: [] });
+    const latest = await sources.latest();
+    assert.ok(!latest.ok && latest.notYet === true, JSON.stringify(latest));
+    assert.match(latest.error, /lists v0\.1\.0 as published/);
+    const unexpected = await siteRelease(REPO, sources);
+    assert.ok(!unexpected.ok && unexpected.notYet === undefined, JSON.stringify(unexpected));
   } finally {
     server.close();
   }

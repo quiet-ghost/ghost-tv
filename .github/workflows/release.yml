@@ -743,14 +743,16 @@ jobs:
     # GH_TOKEN only in the steps that call gh or GitHub's API; no install scripts (site.ts needs only effect's JS).
     env:
       VERSION: ${{ needs.plan.outputs.version }}
-      # What a failed check here means: the release is published and "latest", and the site is
-      # built from it, so a later deploy shows it.
+      # The site the Site workflow deploys (site.yml checks the same address).
+      SITE_URL: https://ghost-tv.quietghost.dev
+      # What a failed check here means. The release is already published, and the site is built from
+      # whichever release is latest, so a check here doesn't stop a later deploy from showing it.
       AFTER: >-
-        This run didn't deploy the site. The release is published and latest, so the next Site deploy
-        (a push to master that changes the site, or Actions › Site › Run workflow) will show it: the
-        site trusts the signed feed, which was checked against the build before it was signed. If the
-        published files really are wrong, delete or fix the release before that happens; installed
-        apps update from the same feed.
+        This run didn't deploy the site. The release is published, so whenever it is the latest
+        release a Site deploy (a push to master that changes the site, or Actions › Site › Run
+        workflow) shows it: the site trusts the signed feed, which was checked against the build
+        before it was signed. If the published files really are wrong, delete or fix the release
+        before then; installed apps update from the same feed.
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -798,43 +800,100 @@ jobs:
           fi
       # What the Site workflow will deploy, made here first so a problem shows in this run. site.ts
       # waits about a minute for GitHub to report the release as latest, and retries nothing else.
-      - name: The site's release.json (scripts/release/site.ts)
+      # Exit 3: a newer release is already latest (a rerun of an old release's job), which the site
+      # already builds from; nothing is wrong and nothing is deployed.
+      - id: downloads
+        name: The site's release.json (scripts/release/site.ts)
         env:
           GH_TOKEN: ${{ github.token }}
           GHOST_TV_UPDATE_PUBKEY: ${{ vars.GHOST_TV_UPDATE_PUBKEY }}
           GHOST_TV_UPDATE_PUBKEY_SPARE: ${{ vars.GHOST_TV_UPDATE_PUBKEY_SPARE }}
         run: |
-          if ! node scripts/release/site.ts --repo "$GITHUB_REPOSITORY" --expect "$VERSION" --out "$RUNNER_TEMP/release.json"; then
-            echo "::error::The site's downloads for v$VERSION couldn't be made (above). $AFTER"
-            exit 1
-          fi
-          { echo '```json'; cat "$RUNNER_TEMP/release.json"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          status=0
+          node scripts/release/site.ts --repo "$GITHUB_REPOSITORY" --expect "$VERSION" --out "$RUNNER_TEMP/release.json" || status=$?
+          case $status in
+            0)
+              echo "deploy=true" >> "$GITHUB_OUTPUT"
+              { echo '```json'; cat "$RUNNER_TEMP/release.json"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+              ;;
+            3)
+              echo "deploy=false" >> "$GITHUB_OUTPUT"
+              echo "v$VERSION isn't the latest release: a newer one is, and the site builds from that. Nothing deployed for v$VERSION." >> "$GITHUB_STEP_SUMMARY"
+              ;;
+            *)
+              echo "::error::The site's downloads for v$VERSION couldn't be made (above). $AFTER"
+              exit 1
+              ;;
+          esac
       # master's Site workflow, run on master (not this tag's copy), and this job waits for that run.
       - name: Deploy the site (Site workflow) and wait for it
+        if: steps.downloads.outputs.deploy == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          since=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+          # One time bound for finding, watching and checking the deploy, inside the job's timeout.
+          deadline=$(( $(date +%s) + 20 * 60 ))
+          remaining() { echo $(( deadline - $(date +%s) )); }
+          retry="run Actions › Site › Run workflow on master (expect: $VERSION) by hand"
+          # Two minutes back, for clock skew between this runner and GitHub.
+          since=$(date -u -d '-2 min' +%Y-%m-%dT%H:%M:%SZ)
           # return_run_details makes GitHub answer with the run it created.
-          answer=$(gh api -X POST "repos/$GITHUB_REPOSITORY/actions/workflows/site.yml/dispatches" \
-            -f ref=master -f "inputs[expect]=$VERSION" -F return_run_details=true)
-          id=$(jq -r '.workflow_run_id // empty' <<< "${answer:-{\}}")
-          # An answer without it (GitHub may still answer 204): the first dispatch run of site.yml on
-          # master created since this step started.
+          if ! answer=$(gh api -X POST "repos/$GITHUB_REPOSITORY/actions/workflows/site.yml/dispatches" \
+            -f ref=master -f "inputs[expect]=$VERSION" -F return_run_details=true 2>&1); then
+            echo "::error::Couldn't start the Site workflow for v$VERSION: $answer. The release is published and checked; $retry."
+            exit 1
+          fi
+          id=$(jq -r '.workflow_run_id // empty' <<< "${answer:-{\}}" 2>/dev/null || true)
+          # Without it (GitHub may still answer 204): the newest dispatch run of site.yml on master
+          # in the window. Ours is the newest when it appears; a newer one started meanwhile would
+          # replace it in the Site workflow's queue and deploy the same latest release.
           for attempt in $(seq 1 24); do
             [ -n "$id" ] && break
             sleep 5
             id=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/site.yml/runs?event=workflow_dispatch&branch=master&created=%3E%3D$since" \
-              --jq '[.workflow_runs[]] | sort_by(.created_at) | .[0].id // empty')
+              --jq '[.workflow_runs[]] | sort_by(.created_at) | last | .id // empty')
           done
           if [ -z "$id" ]; then
-            echo "::error::Started the Site workflow for v$VERSION, but no run of it appeared within 2 minutes. Check Actions › Site; if none ran, run it on master by hand. The release is published."
+            echo "::error::Started the Site workflow for v$VERSION, but no run of it appeared within 2 minutes. Check Actions › Site; if none ran, $retry. The release is published."
             exit 1
           fi
           url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$id"
           echo "Site deploy for v$VERSION: $url" >> "$GITHUB_STEP_SUMMARY"
-          if ! timeout 20m gh run watch "$id" --repo "$GITHUB_REPOSITORY" --exit-status --interval 15 > /dev/null; then
-            echo "::error::The Site deploy for v$VERSION failed or didn't finish in 20 minutes: $url. The release is published; the site shows what it showed before. Fix what that run reports, then run Actions › Site › Run workflow on master (expect: $VERSION)."
+
+          # Watched again once only if the watch stopped before the run finished (a network error),
+          # never after the run itself failed.
+          conclusion=
+          for attempt in 1 2; do
+            left=$(remaining)
+            [ "$left" -gt 0 ] || break
+            if timeout "$left" gh run watch "$id" --repo "$GITHUB_REPOSITORY" --exit-status --interval 15 > /dev/null; then
+              conclusion=success
+              break
+            fi
+            state=$(gh run view "$id" --repo "$GITHUB_REPOSITORY" --json status,conclusion --jq '"\(.status) \(.conclusion)"' || echo "unknown -")
+            if [ "${state%% *}" = completed ]; then
+              conclusion=${state#* }
+              break
+            fi
+            echo "::warning::Watching $url stopped before the run finished ($state)."
+          done
+
+          if [ "$conclusion" = cancelled ]; then
+            # A newer queued Site run replaces a queued one; it deploys the latest release too. Pass
+            # once the live site names this version.
+            live=
+            while [ "$(remaining)" -gt 0 ]; do
+              live=$(curl -fsS --max-time 20 -H 'cache-control: no-cache' "$SITE_URL/release.json" | jq -r '.version // empty') || live=
+              [ "$live" = "$VERSION" ] && break
+              sleep 30
+            done
+            if [ "$live" = "$VERSION" ]; then
+              echo "That run was cancelled (a newer Site run replaced it), and $SITE_URL now offers v$VERSION." >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+          fi
+          if [ "$conclusion" != success ]; then
+            echo "::error::The Site deploy for v$VERSION didn't succeed (${conclusion:-still running, or unknown, when the wait ended}): $url. The release is published; the site shows what it showed before. Fix what that run reports, then $retry."
             exit 1
           fi
           echo "The site now offers v$VERSION." >> "$GITHUB_STEP_SUMMARY"

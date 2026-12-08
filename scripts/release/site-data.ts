@@ -15,13 +15,32 @@ import { FEED, NEEDS_DOWNLOAD } from "./protocol.ts";
 
 /**
  * A result or why there is none. `notYet` marks the one failure worth waiting out: the latest
- * release isn't the expected one yet (GitHub's API can lag a publish by a little).
+ * release isn't the expected one yet (GitHub's API can lag a publish by a little). `superseded`
+ * isn't a fault: a newer release than the expected one is already the latest, which the site
+ * builds from, so there is nothing to deploy for the expected one.
  */
-export type Outcome<T> = { readonly ok: true; readonly value: T } | { readonly ok: false; readonly error: string; readonly notYet?: true };
+export type Outcome<T> =
+  | { readonly ok: true; readonly value: T }
+  | { readonly ok: false; readonly error: string; readonly notYet?: true; readonly superseded?: true };
 
 const ok = <T>(value: T): Outcome<T> => ({ ok: true, value });
 const failed = <T>(error: string): Outcome<T> => ({ ok: false, error });
 const notYet = <T>(error: string): Outcome<T> => ({ ok: false, error, notYet: true });
+const superseded = <T>(error: string): Outcome<T> => ({ ok: false, error, superseded: true });
+
+/** An X.Y.Z version's three numbers, or null. */
+const versionNumbers = (v: string) => (/^\d+\.\d+\.\d+$/.test(v) ? v.split(".").map(Number) : null);
+
+/** -1, 0 or 1 as `a` is older than, the same as or newer than `b` (X.Y.Z), or null if either isn't one. */
+export function compareVersions(a: string, b: string): number | null {
+  const [x, y] = [versionNumbers(a), versionNumbers(b)];
+  if (x === null || y === null) return null;
+  for (let i = 0; i < 3; i += 1) {
+    const diff = (x[i] ?? 0) - (y[i] ?? 0);
+    if (diff !== 0) return Math.sign(diff);
+  }
+  return 0;
+}
 
 /** What the page shows before the first release; also the committed apps/site/public/release.json. */
 export const NO_RELEASE = { version: null, notes: null, downloads: [] } as const;
@@ -91,7 +110,8 @@ const PLATFORMS = new Map([
  */
 export async function siteRelease(repo: string, sources: Sources, expect?: string): Promise<Outcome<SiteRelease | typeof NO_RELEASE>> {
   const latest = await sources.latest();
-  if (!latest.ok) return latest;
+  // Only an expected release is waited for; without one, "not latest yet" is a plain failure.
+  if (!latest.ok) return expect === undefined ? failed(latest.error) : latest;
   const release = latest.value;
   if (release === null) {
     return expect === undefined ? ok(NO_RELEASE) : notYet(`GitHub reports no published release, but v${expect} was expected. If it was just published, run this again in a minute.`);
@@ -120,6 +140,9 @@ export async function siteRelease(repo: string, sources: Sources, expect?: strin
   if (!decoded.ok) return decoded;
   const feed = decoded.value;
   if (tag !== `v${feed.version}`) return failed(`${tag}'s stable.json names version ${feed.version}; a release's feed must name its own version.`);
+  if (expect !== undefined && compareVersions(feed.version, expect) === 1) {
+    return superseded(`${tag} is already the latest release, newer than v${expect}; the site builds from it, so there is nothing to deploy for v${expect}.`);
+  }
   if (expect !== undefined && feed.version !== expect) {
     return notYet(`the latest release is ${tag}, not v${expect}. If v${expect} was just published, GitHub may not report it as latest yet: run this again in a minute.`);
   }
@@ -233,7 +256,8 @@ export function github(options: GithubOptions): Sources {
         const releases = await decode(GithubReleaseList, list.value, "the releases");
         if (!releases.ok) return releases;
         const published = releases.value.find((r) => !r.draft && !r.prerelease);
-        if (published !== undefined) return failed(`GitHub reports no latest release but lists ${published.tag_name} as published; run this again in a minute.`);
+        // GitHub catching up after a release's first publish; worth waiting for when one is expected.
+        if (published !== undefined) return notYet(`GitHub reports no latest release yet but lists ${published.tag_name} as published; run this again in a minute.`);
         return ok(null);
       }
       if (response.value.status !== 200) return failed(`GitHub answered ${response.value.status} for ${options.repo}'s latest release.`);
@@ -249,7 +273,10 @@ export function github(options: GithubOptions): Sources {
       if (asset.size > MAX_ASSET) return tooLarge;
       try {
         const response = await fetch(asset.url, { signal: AbortSignal.timeout(TIMEOUT_MS) });
-        if (response.status !== 200) return failed(`downloading ${asset.name} (${asset.url}) answered ${response.status}.`);
+        if (response.status !== 200) {
+          await response.body?.cancel();
+          return failed(`downloading ${asset.name} (${asset.url}) answered ${response.status}.`);
+        }
         if (Number(response.headers.get("content-length") ?? "0") > MAX_ASSET || response.body === null) {
           await response.body?.cancel();
           return response.body === null ? failed(`downloading ${asset.name} (${asset.url}) gave no body.`) : tooLarge;

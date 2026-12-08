@@ -296,7 +296,11 @@ for a release (master takes changes only through pull requests): the Site workfl
 3. The feed must name the release's own version (its tag is `v` and the version) and, when the
    release workflow started the deploy, the version it published. GitHub can take a moment to
    report a new release as latest, so with that version given it tries again for about a minute
-   while the latest release is another; no other failure is retried.
+   while the latest release is an older one, or while GitHub reports no latest release yet but
+   lists one as published (right after the first release); no other failure is retried. If a
+   newer release is already the latest (a rerun of an old release's job), it doesn't wait: the
+   site builds from the newer one, so there is nothing to deploy, and it exits 3 having written
+   nothing.
 4. Each download from the signed feed: the AppImage from the Linux target, the Windows setup from the
    Windows target's `download` (never the update zip). Each must be a file of that release, at the
    size, and with the SHA-256 GitHub reports for it, that the feed says.
@@ -319,16 +323,25 @@ another version, a file is missing or isn't the one the feed names, a key variab
 site keeps the downloads it shows. Fix the cause and run Actions › Site › Run workflow on master.
 A pull request that changes the site or these scripts runs the same steps without deploying.
 
-**When the release's `site` job fails**, the release is already published and latest. Its checks
-(the feed against `GHOST_TV_UPDATE_PUBKEY`, the published setup and the feed's entry for it against
-the build) stop *this* run from deploying, and its error says so; they don't stop a later deploy.
-Any later Site run (a push to master that changes the site, or one by hand) builds from that
-release, trusting its signed feed, which the publish job checked against the build before signing.
-So if a check found the published files really are wrong, delete or fix the release before then:
-installed apps update from the same feed. If only the deploy failed, the job names the Site run;
-fix what it reports and run Actions › Site › Run workflow on master with `expect` set to the
-version. The job waits for the deploy (up to 20 minutes), so a release run is green only when the
-site offers the release.
+**When the release's `site` job fails**, the release is already published (and latest, unless
+GitHub hadn't caught up yet). Its checks (the feed against `GHOST_TV_UPDATE_PUBKEY`, the published
+setup and the feed's entry for it against the build) stop *this* run from deploying, and its error
+says so; they don't stop a later deploy. Whenever the release is the latest, any Site run (a push
+to master that changes the site, or one by hand) builds from it, trusting its signed feed, which
+the publish job checked against the build before signing. So if a check found the published files
+really are wrong, delete or fix the release before then: installed apps update from the same feed.
+
+**How the job waits for the deploy:** it starts master's Site workflow on master through the
+dispatch API, which answers with the new run's id; if GitHub answers without one, it takes the
+newest manual run of `site.yml` on master created since two minutes before (for clock skew), and
+fails if none appears within 2 minutes. It then watches that run, for at most 20 minutes in all. A
+watch that stops before the run finishes (a network error) is watched once more; a run that
+failed isn't waited for again. A run the Site workflow's queue cancelled (a newer run replaced it)
+passes once the live site's `release.json` names the version. A dispatch GitHub refuses, a run
+that fails, or one still unfinished at the end fails the job with the run's address and what to do:
+fix what it reports, then run Actions › Site › Run workflow on master with `expect` set to the
+version. So a release run is green only when the site offers the release, or when a newer release
+is already the latest (its summary says so; nothing is deployed).
 
 **After rotating the update keys** to new ones, the latest release's feed (signed with a key the
 variables no longer name) stops verifying, and site deploys fail until the next release.
