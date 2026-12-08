@@ -212,6 +212,8 @@ function runSetup(program: string, dir = root): void {
 function installA(): void {
   runSetup(a.setup);
   rmSync(updates, { recursive: true, force: true });
+  // A version rolled back in an earlier case is refused there (offered, never fetched by itself).
+  rmSync(updaterState, { force: true });
   if (version() !== `ghost-tv ${versions.a} (dev)`) fail("setup", `A's install says '${version()}'`);
   requests.length = 0;
   serve(b);
@@ -230,6 +232,14 @@ async function updated(): Promise<void> {
   await until("B is put in place", 120, () => /is in place|couldn't/.test(applyLog()));
   if (version() !== `ghost-tv ${versions.b} (dev)`) fail("update", `the install says '${version()}':\n${applyLog()}`);
 }
+const updaterState = join(box.local, "ghost-tv", "update.json");
+const refused = (): string => {
+  try {
+    return Schema.decodeUnknownSync(Schema.Struct({ refused: Schema.optional(Schema.NullOr(Schema.String)) }))(JSON.parse(readFileSync(updaterState, "utf8"))).refused ?? "";
+  } catch {
+    return "";
+  }
+};
 const trialStage = (): string => {
   const file = join(programs, ".ghost-tv.update.json");
   try {
@@ -396,9 +406,10 @@ try {
   if (!/can't start/.test(applyLog()) || !/is back/.test(applyLog())) fail("probe", "the applier didn't catch a B that can't start");
   if (version() !== `ghost-tv ${versions.a} (dev)` || entryValue("DisplayVersion") !== versions.a || !markerMatches()) fail("probe", `the install says '${version()}'`);
   const runsAgain = start();
-  await sleep(5000);
+  await until("A refuses B from now on", 30, () => refused() === versions.b, runsAgain);
   if (runsAgain.exited !== undefined) fail("probe", `A doesn't run after the roll-back (exit ${runsAgain.exited}):\n${runsAgain.output}`);
   await close(runsAgain);
+  console.log(`A runs, and won't fetch ${refused()} by itself again`);
   summary(`- A B that can't start (a damaged ${broken}): the applier's \`--version\` check failed, A is back with \`DisplayVersion\` and the marker`);
 
   step("B ended before its window was up: its next start puts A back");
