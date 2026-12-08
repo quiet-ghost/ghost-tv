@@ -759,10 +759,19 @@ leave the sources out (the worker needs only positions); the uploaded ones have 
 shows the code around each frame. Our sources are public anyway, and the packages' are on npm.
 
 Sentry can only match a native frame to these files through the event's list of loaded images
-(`debug_meta.images`: each binary's path, load address, code ID and debug ID). The app builds
-`sentry` with its `debug-images` feature, which adds that list to every event; without it no
-uploaded file would ever be used, on Linux or Windows. The list's paths are scrubbed like the rest
-of a report (the home folder becomes `~`), and the IDs and addresses are kept.
+(`debug_meta.images`: a binary's name, load address, code ID and debug ID); without one no
+uploaded file would ever be used, on Linux or Windows. The app lists exactly one image, its own,
+named by file name alone (`ghost-tv.exe`, `ghost-tv`, and `ghost_tv.pdb` as its debug file), so
+a report names neither the folder it runs from nor other software loaded into it
+(`apps/desktop/src/telemetry/images.rs`). Frames in system and other libraries stay addresses.
+It doesn't use the SDK's `debug-images` integration, which reads every loaded module at each
+start: the app reads the list (`sentry-debug-images`) once reports are on, on a thread of its
+own under `catch_unwind`, picks the entry whose path is the running program's
+(`std::env::current_exe()`; in an AppImage that's the mounted `usr/bin/ghost-tv`, which `AppRun`
+starts), and adds it to events in `before_send`. A report sent before that, or if the reading
+fails, goes without it. Frames carry no module paths of their own: the backtrace integration's
+`package` is the crate's name, and a release binary has no debug info to give frames a source
+path on the user's PC.
 
 Only `ghost-tv.exe` reports among the Windows programs. The setup and `ghost-tv-uninstall.exe`
 (`apps/setup`) have no Sentry client; `ghost-tv-pack.exe` never ships; yt-dlp, Streamlink and
@@ -798,8 +807,18 @@ upload nothing ("nothing uploaded for a dry-run run" in the job summary):
 `smoke-windows` gets that ID from a real report: `scripts/windows/report-check.ts` unpacks the
 zip into an empty profile, turns reports on in its `settings.json`, points `SENTRY_DSN_APP` at a
 loopback stand-in and starts `ghost-tv.exe` with a stand-in worker that ends at once, which the app
-reports. The event must list `ghost-tv.exe` with the exe's own debug ID, code ID and PDB name
-(`ghost_tv.pdb`, no build path), and its path without the profile folder. Nothing goes to Sentry.
+reports. Its `settings.json` also turns off update checks and tool updates, so the check never
+reaches the network, even in a release run (a dry run's build has both off anyway). The event must
+list exactly one image, named `ghost-tv.exe`, with the exe's own debug ID, code ID and PDB name
+(`ghost_tv.pdb`, no build path), and nothing in it may name the temporary profile, the runner's
+user or any drive-letter path. Nothing goes to Sentry.
+
+`sentry-cli` runs on the build machines (`build.ts`, `build-app.sh`) beside what ships: both
+take the digests of the files already built before it runs and stop if it changed any. Its pins,
+in `scripts/windows/pins.txt` and `scripts/appimage/pins.txt`, were checked against two sources:
+the GitHub release's asset digests and the same version's npm packages (`@sentry/cli-win32-x64`,
+`@sentry/cli-linux-x64`). `build.sh`'s `sentry-cli sourcemaps inject` rewrites the worker's
+bundle by design (it adds the debug IDs), so no digest can guard that one; the pin is all there is.
 
 `build.ts` refuses a source bundle holding a file from anywhere but this repository (and its
 `target` folder), Cargo's registry and git checkouts, the Rust toolchain's debugger visualizers, and
@@ -829,8 +848,8 @@ the first release's smoke test on real machines):
 4. On Windows: *Debug Files* of `ghost-tv-app` also lists `ghost_tv.pdb` (`debug`),
    `ghost-tv.exe` (`unwind`) and its sources under the Windows debug ID the job summary names.
    Turn on reports in the installed app and make an app report (a stream that fails to play). Its
-   Event JSON's *debug_meta* lists `~\AppData\Local\Programs\ghost-tv\ghost-tv.exe` with that
-   debug ID; a crash's frames name `ghost_tv::…` functions, `.rs` files and lines, with the code
+   Event JSON's *debug_meta* lists one image, `ghost-tv.exe`, with that debug ID (an event sent in
+   the first moments after reports are turned on may have none); a crash's frames name `ghost_tv::…` functions, `.rs` files and lines, with the code
    around them. A message-only error (most app reports) has no frames to show. "Missing debug
    file" for `ghost_tv.pdb` means the IDs differ: `sentry-cli debug-files check` on the installed
    `ghost-tv.exe` prints the debug ID it carries.

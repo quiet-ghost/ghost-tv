@@ -679,7 +679,6 @@ jobs:
     environment: ${{ needs.plan.outputs.kind == 'release' && 'release' || '' }}
     env:
       KIND: ${{ needs.plan.outputs.kind }}
-      SENTRY_AUTH_TOKEN: ${{ secrets.SENTRY_AUTH_TOKEN }}
       SENTRY_ORG: ${{ vars.SENTRY_ORG }}
       SENTRY_PROJECT_APP: ${{ vars.SENTRY_PROJECT_APP }}
       SENTRY_PROJECT_WORKER: ${{ vars.SENTRY_PROJECT_WORKER }}
@@ -781,7 +780,10 @@ jobs:
           echo "ghost-tv.exe in the published setup and zip, its PDB, its sources and its own reports share debug ID $id"
           echo "WINDOWS_DEBUG_ID=$id" >> "$GITHUB_ENV"
           echo "Windows debug ID $id: ghost_tv.pdb, ghost-tv.exe (from the published zip, which the setup carries), ghost_tv.src.zip, and the shipped app's own report" >> "$GITHUB_STEP_SUMMARY"
+      # The token only here: no step before it runs with it.
       - name: Upload and finalize the release
+        env:
+          SENTRY_AUTH_TOKEN: ${{ secrets.SENTRY_AUTH_TOKEN }}
         run: |
           if [ "$KIND" != release ]; then
             echo "Sentry: nothing uploaded for a $KIND run; a release would upload these files as $RELEASE: ghost-tv.debug and ghost-tv.src.zip (Linux), ghost_tv.pdb, ghost-tv.exe and ghost_tv.src.zip (Windows), the worker's source maps." | tee -a "$GITHUB_STEP_SUMMARY"
