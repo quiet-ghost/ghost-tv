@@ -264,8 +264,9 @@ jobs:
       - name: Unpack
         run: |
           mkdir -p "$RUNNER_TEMP/runtime"
-          unzip -q artifacts/runtime-windows-x64/*.zip -d "$RUNNER_TEMP/unzip"
-          mv "$RUNNER_TEMP"/unzip/*/* "$RUNNER_TEMP/runtime/"
+          # Windows' own bsdtar reads zips; Git Bash's tar doesn't.
+          "$(cygpath -u "${SYSTEMROOT:-$SystemRoot}")/System32/tar.exe" \
+            -xf artifacts/runtime-windows-x64/*.zip -C "$(cygpath -w "$RUNNER_TEMP/runtime")" --strip-components 1
           cp artifacts/runtime-windows-x64-smoke/smoke.exe "$RUNNER_TEMP/runtime/bin/"
           echo "RUNTIME=$(cygpath -m "$RUNNER_TEMP/runtime")" >> "$GITHUB_ENV"
           echo "CLIP=$(cygpath -m "$RUNNER_TEMP/clip.mkv")" >> "$GITHUB_ENV"
