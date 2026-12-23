@@ -166,8 +166,10 @@ and settings use a second child window stacked above the video, which does not t
 With `--demo`, the player needs the generated `offline` folder in its working folder, which
 `Play.cmd demo` and `demo-temp` set up. The automated Windows smoke test (`smoke.py`, run by CI)
 also runs the demo with `--demo --probe`, in software, so it says nothing about GPU performance. It
-includes a save-and-restart check of two launches on a temporary profile, never yours. The virtual
-4K demo benchmark, `./run nav-smoke NEW_DIR` and `./run profile-smoke NEW_DIR` are Linux only.
+includes a save-and-restart check of two launches on a temporary profile, never yours, then two more
+WARP launches, one with that profile's lock held and one on an unsupported version, which must be
+read-only and leave the file as it was. The virtual 4K demo benchmark, `./run nav-smoke NEW_DIR` and
+`./run profile-smoke NEW_DIR` are Linux only.
 
 ## Controls
 

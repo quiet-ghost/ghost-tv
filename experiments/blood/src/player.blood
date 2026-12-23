@@ -1090,7 +1090,6 @@ priv fn demo_play(move shell: Shell) -> Option<str> needs { Canvas, Native, std.
         }
         let x = Native.x()
         let y = Native.y()
-        let layout = demo.layout
         let was_open = demo_popup(demo.shell)
         let was_dragging = demo.shell.dragging
         let playing = demo.shell.item
@@ -1099,7 +1098,7 @@ priv fn demo_play(move shell: Shell) -> Option<str> needs { Canvas, Native, std.
         if code == 22 && playing >= 0 {
             remember_position(mut demo.shell, playing, 0, true)
         }
-        let action = shell_event(mut demo.shell, layout, code, x, y)
+        let action = shell_event(mut demo.shell, demo.layout, code, x, y)
         if action == .Quit {
             break true
         }

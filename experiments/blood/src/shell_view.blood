@@ -430,12 +430,7 @@ priv fn view_bar(mut out: str, style: str, width: i32, top: i32, bottom: i32) {
 }
 
 /// The mini player's only overlay: a thin progress rail along the bottom of the picture.
-pub fn mini_progress(p: Playback) -> str {
-    // ASS colours are blue, green, red.
-    view_rail(p, r"\1c&HBABCEB&\1a&H00&")
-}
-
-/// The mini rail with the theme's accent; the track stays white over the picture.
+/// The fill takes the theme's accent; the track stays white.
 pub fn styled_progress(p: Playback, ink: Ink) -> str {
     let fill = ""
     fill.push(r"\1c")
@@ -471,13 +466,14 @@ test "the mini rail follows playback along the bottom edge" {
         volume: 100,
         fullscreen: false,
     }
-    let half = mini_progress(p)
+    let ink = theme_ink(INITIAL_THEME, true, 0)
+    let half = styled_progress(p, ink)
     assert half.contains("m 0 1600 l 2880 1600 2880 1624 0 1624")
     assert half.contains("m 0 1600 l 1440 1600 1440 1624 0 1624")
-    assert !mini_progress(Playback { position_ms: 0, ..p }).contains("&HBABCEB&")
-    assert mini_progress(Playback { position_ms: 20000, ..p }).contains(r"&HBABCEB&\1a&H00&\p4}m 0 1600 l 2880")
-    assert mini_progress(Playback { duration_ms: 0, ..p }) == ""
-    assert mini_progress(Playback { width: 0, ..p }) == ""
+    assert !styled_progress(Playback { position_ms: 0, ..p }, ink).contains("&HBABCEB&")
+    assert styled_progress(Playback { position_ms: 20000, ..p }, ink).contains(r"&HBABCEB&\1a&H00&\p4}m 0 1600 l 2880")
+    assert styled_progress(Playback { duration_ms: 0, ..p }, ink) == ""
+    assert styled_progress(Playback { width: 0, ..p }, ink) == ""
 }
 
 test "the styled mini rail changes only the fill colour" {
@@ -494,7 +490,8 @@ test "the styled mini rail changes only the fill colour" {
     let ink = theme_ink(28, false, 0)
     let styled = styled_progress(p, ink)
     assert styled.contains(ass_color(ink.accent))
-    assert styled == mini_progress(p).replace("&HBABCEB&", ass_color(ink.accent))
+    let standard = styled_progress(p, theme_ink(INITIAL_THEME, true, 0))
+    assert styled == standard.replace("&HBABCEB&", ass_color(ink.accent))
 }
 
 test "the author line stops short of the follow button in a tiny window" {

@@ -3,7 +3,6 @@ namespace player
 // The settings panel over the shell: tabs, rows, the theme gallery and the destructive
 // confirmations. Input and drawing share one set of boxes, local to the panel.
 
-@derive(Copy)
 priv struct SettingsFrame {
     /// The panel in client pixels; every other box is relative to it.
     box: BoxPx
@@ -61,14 +60,6 @@ priv fn settings_tab_name(tab: i32) -> str {
         0 => "General",
         1 => "Appearance",
         _ => "Playback",
-    }
-}
-
-priv fn settings_scheme_label(scheme: i32) -> str {
-    match scheme {
-        0 => "System",
-        1 => "Light",
-        _ => "Dark",
     }
 }
 
@@ -167,7 +158,10 @@ priv fn settings_frame(s: Shell, l: ShellLayout) -> SettingsFrame {
     }
     let height = bottom + settings_px(l, 12)
     let last_scroll = std.num.max(height - f.area.h, 0)
-    SettingsFrame { height, last_scroll, scroll: std.num.clamp(s.panel.offset, 0, last_scroll), ..f }
+    f.height = height
+    f.last_scroll = last_scroll
+    f.scroll = std.num.clamp(s.panel.offset, 0, last_scroll)
+    f
 }
 
 priv fn settings_close_box(l: ShellLayout, f: SettingsFrame) -> BoxPx {
@@ -728,7 +722,7 @@ priv fn settings_paint_scheme(s: Shell, l: ShellLayout, f: SettingsFrame) needs 
         }
         // Accent ink is only readable on the panel; the others sit on the well.
         let color = if on { l.ink.accent } else { l.ink.text }
-        settings_centred(l, b, 12, if on { 1 } else { 0 }, color, settings_scheme_label(scheme))
+        settings_centred(l, b, 12, if on { 1 } else { 0 }, color, scheme_name(scheme))
     }
 }
 
@@ -800,7 +794,7 @@ priv fn settings_paint_themes(s: Shell, l: ShellLayout, f: SettingsFrame) needs 
     settings_stroke(l, x, y, 8, 8, 12, 12, l.ink.subtle)
     ui_text(x + settings_px(l, 22), y - settings_px(l, 1), button.w - settings_px(l, 50), size, 0, l.ink.text, "Search all $THEME_COUNT themes")
 
-    settings_heading(l, f, search.y + search.h + settings_px(l, 14), "Theme")
+    settings_heading(l, f, search.y + search.h + settings_px(l, 14), "Theme: ${theme_name(s.prefs.theme)}")
     let dark = is_dark(s.prefs)
     for index in 0i32..THEME_COUNT {
         let card = settings_place(f, settings_card(l, f, index))
@@ -957,6 +951,9 @@ priv fn settings_paint_frame(s: Shell, l: ShellLayout, f: SettingsFrame) needs {
     Canvas.rect(f.area.x + 1, h - f.foot, f.area.w - 2, 1, 0, l.ink.edge)
     Canvas.rect(x, middle - dot / 2, dot, dot, dot / 2, if s.prefs.storage == 1 { l.ink.accent } else { l.ink.faint })
     ui_text(x + settings_px(l, 14), middle - settings_px(l, 7), w - x - settings_px(l, 24), settings_px(l, 11), 0, l.ink.subtle, status)
+    // Scrolled cards can overdraw the panel's edge outside what the head and foot cover.
+    Canvas.rect(x, 0, f.content, 1, 0, l.ink.edge)
+    Canvas.rect(x, h - 1, f.content, 1, 0, l.ink.edge)
 
     if f.last_scroll > 0 {
         let width = settings_px(l, 3)

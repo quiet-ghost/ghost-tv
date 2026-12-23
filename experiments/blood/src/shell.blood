@@ -54,7 +54,6 @@ pub struct Shell {
 @derive(Copy, Eq)
 pub enum ShellAction { None, Pass, Load, Stop, Paint, Header, Move, Pause, Quit, Popup, Mute }
 
-@derive(Copy)
 pub struct ShellLayout {
     pub w: i32
     pub h: i32
