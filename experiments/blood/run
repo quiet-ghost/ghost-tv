@@ -1,0 +1,434 @@
+#!/usr/bin/python3 -B
+"""Build and launch the Blood player: ./run [--audio] | bench | smoke NEW_DIR"""
+
+import contextlib
+import ctypes
+import fcntl
+import json
+import os
+import re
+import select
+import shutil
+import signal
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+LAB = Path(__file__).resolve().parent
+ROOT = LAB.parents[1]
+LOCK = Path("/tmp/opencode/ghost-tv-gpu.lock")
+ARMS = ("blood", "rust", "mpv")
+SAFE_PATH = "/usr/local/bin:/usr/bin:/bin"
+# Seconds; keeps a player on screen for under 20 s even if it hangs.
+PLAY_CAP = 18
+SMOKE_CAP = 19.5
+# Includes the 4 s idle sample taken before the player starts.
+MEASURE_CAP = 23.5
+SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+
+
+class Fail(Exception):
+    pass
+
+
+class Busy(Fail):
+    pass
+
+
+# BaseException so that bench code cannot swallow either one.
+class Interrupted(BaseException):
+    pass
+
+
+class Expired(BaseException):
+    pass
+
+
+def interrupted(number, _frame):
+    # A second signal must not cut cleanup short.
+    for each in SIGNALS:
+        signal.signal(each, signal.SIG_IGN)
+    raise Interrupted(number)
+
+
+def expired(_number, _frame):
+    raise Expired("run exceeded its time cap")
+
+
+def build_step(command, cwd, **options):
+    env = {key: value for key, value in os.environ.items() if key != "ARGV0"}
+    options.setdefault("stdout", sys.stderr)
+    return subprocess.run(command, cwd=cwd, env=env, check=True, **options)
+
+
+def build_blood(work):
+    blood = shutil.which("blood") or str(Path.home() / ".local/bin/blood")
+    executable = work / "blood-player"
+    build_step([blood, "build", "-o", str(executable)], LAB)
+    return str(executable)
+
+
+def build_spike():
+    metadata = build_step(
+        ["cargo", "metadata", "--no-deps", "--format-version", "1", "--locked"],
+        ROOT,
+        stdout=subprocess.PIPE,
+    )
+    target = Path(json.loads(metadata.stdout)["target_directory"])
+    build_step(
+        ["cargo", "build", "--release", "--locked", "-p", "mpv-surface", "--example", "spike"],
+        ROOT,
+    )
+    return str(target / "release/examples/spike")
+
+
+def base_env(home):
+    # An allowlist keeps user settings and player overrides out of every run.
+    env = {key: os.environ[key] for key in ("LANG", "LC_ALL", "LC_CTYPE") if key in os.environ}
+    env["PATH"] = SAFE_PATH
+    env["HOME"] = str(home)
+    for name in ("CONFIG", "DATA", "CACHE", "STATE"):
+        directory = home / name.lower()
+        directory.mkdir(mode=0o700, exist_ok=True)
+        env[f"XDG_{name}_HOME"] = str(directory)
+    return env
+
+
+def make_fixture(work):
+    fixture = work / "fixture.mp4"
+    subprocess.run(
+        [
+            "ffmpeg", "-nostdin", "-v", "error",
+            "-f", "lavfi", "-i", "testsrc2=size=1920x1080:rate=30",
+            "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000",
+            "-t", "15", "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p",
+            "-threads", "4", "-c:a", "aac", str(fixture),
+        ],
+        cwd=work,
+        env=base_env(work),
+        check=True,
+        timeout=60,
+    )
+    return fixture
+
+
+def shared_directory():
+    parent = LOCK.parent
+    parent.mkdir(mode=0o700, exist_ok=True)
+    info = parent.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o022:
+        raise Fail(f"{parent} is not a private directory of this user; move it aside and rerun")
+    return parent
+
+
+def children():
+    # Direct, unreaped children only, so none of these PIDs can have been reused.
+    return [int(pid) for pid in Path("/proc/thread-self/children").read_text().split()]
+
+
+def reap():
+    # A first Ctrl-C arriving here must not leave processes behind.
+    blocked = signal.pthread_sigmask(signal.SIG_BLOCK, SIGNALS)
+    try:
+        for number in (signal.SIGTERM, signal.SIGKILL):
+            signalled = set()
+            deadline = time.monotonic() + 1
+            while time.monotonic() < deadline:
+                try:
+                    while os.waitpid(-1, os.WNOHANG)[0]:
+                        pass
+                except ChildProcessError:
+                    return
+                # Orphans such as Xwayland are adopted only once their parent exits.
+                for pid in set(children()) - signalled:
+                    os.kill(pid, number)
+                    signalled.add(pid)
+                time.sleep(0.05)
+        print(f"run: processes {children()} survived SIGKILL; check them with ps", file=sys.stderr)
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, blocked)
+
+
+@contextlib.contextmanager
+def gpu_lock():
+    descriptor = os.open(LOCK, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    try:
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise Busy(f"another GPU run holds {LOCK}; rerun after it finishes") from None
+        # PR_SET_CHILD_SUBREAPER: orphans stay ours to stop. Set after the builds
+        # so that their cache daemons are left alone.
+        if ctypes.CDLL(None, use_errno=True).prctl(36, 1, 0, 0, 0):
+            raise Fail(f"cannot track child processes: {os.strerror(ctypes.get_errno())}")
+        try:
+            yield
+        finally:
+            reap()
+    finally:
+        os.close(descriptor)
+
+
+@contextlib.contextmanager
+def profile(work, fixture):
+    with tempfile.TemporaryDirectory(prefix="arm.", dir=work) as directory:
+        base = Path(directory)
+        home = base / "home"
+        home.mkdir(mode=0o700)
+        (home / "fixture.mp4").symlink_to(fixture)
+        yield base, home, base_env(home)
+
+
+def read_session(descriptor, compositor):
+    data = b""
+    deadline = time.monotonic() + 10
+    while data.count(b"\n") < 3:
+        if time.monotonic() > deadline or compositor.poll() is not None:
+            break
+        if select.select([descriptor], [], [], 0.1)[0]:
+            chunk = os.read(descriptor, 4096)
+            if not chunk:
+                break
+            data += chunk
+    return data.decode(errors="replace").splitlines()
+
+
+def private_socket(path):
+    try:
+        info = path.lstat()
+    except OSError:
+        return False
+    return stat.S_ISSOCK(info.st_mode) and info.st_uid == os.getuid()
+
+
+@contextlib.contextmanager
+def private_sway(base, home, env):
+    runtime = base / "runtime"
+    runtime.mkdir(mode=0o700)
+    env = env | {"XDG_RUNTIME_DIR": str(runtime)}
+    config = base / "sway.conf"
+    config.write_text(
+        "output * mode 1280x720@60Hz scale 1\n"
+        "xwayland force\n"
+        "default_border none\n"
+        "default_floating_border none\n"
+        'exec /usr/bin/printenv DISPLAY WAYLAND_DISPLAY SWAYSOCK > "$HOME/session"\n'
+    )
+    os.mkfifo(home / "session", 0o600)
+    descriptor = os.open(home / "session", os.O_RDONLY | os.O_NONBLOCK)
+    compositor = None
+    try:
+        with open(base / "sway.log", "w+b") as log:
+            compositor = subprocess.Popen(
+                ["sway", "--unsupported-gpu", "--config", str(config)],
+                cwd=home,
+                env=env
+                | {
+                    "WLR_BACKENDS": "headless",
+                    "WLR_HEADLESS_OUTPUTS": "1",
+                    "WLR_RENDERER": "gles2",
+                    "WLR_RENDER_DRM_DEVICE": "/dev/dri/renderD128",
+                    "WLR_LIBINPUT_NO_DEVICES": "1",
+                },
+                stdin=subprocess.DEVNULL,
+                stdout=log,
+                stderr=log,
+                start_new_session=True,
+            )
+            lines = read_session(descriptor, compositor)
+            valid = len(lines) == 3
+            if valid:
+                display, wayland, swaysock = lines
+                number = re.fullmatch(r":(\d+)", display)
+                valid = (
+                    number is not None
+                    and display != os.environ.get("DISPLAY")
+                    and "/" not in wayland
+                    and private_socket(runtime / wayland)
+                    and Path(swaysock).parent == runtime
+                    and private_socket(Path(swaysock))
+                    and private_socket(Path(f"/tmp/.X11-unix/X{number[1]}"))
+                )
+            if not valid:
+                log.seek(0)
+                tail = log.read().decode(errors="replace")[-2000:]
+                raise Fail(f"private Sway did not start; nothing ran on your desktop. Log:\n{tail}")
+            yield env | {"DISPLAY": display, "WAYLAND_DISPLAY": wayland, "SWAYSOCK": swaysock}
+    finally:
+        os.close(descriptor)
+        if compositor:
+            compositor.terminate()
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                compositor.wait(timeout=3)
+
+
+@contextlib.contextmanager
+def process_state(env, cwd):
+    old_env, old_cwd = dict(os.environ), os.getcwd()
+    try:
+        os.environ.clear()
+        os.environ.update(env)
+        os.chdir(cwd)
+        yield
+    finally:
+        os.chdir(old_cwd)
+        os.environ.clear()
+        os.environ.update(old_env)
+
+
+def isolated(work, fixture, cap, call):
+    with (
+        profile(work, fixture) as (base, home, env),
+        gpu_lock(),
+        private_sway(base, home, env) as session,
+        process_state(session, home),
+    ):
+        signal.setitimer(signal.ITIMER_REAL, cap)
+        try:
+            return call()
+        finally:
+            signal.setitimer(signal.ITIMER_REAL, 0)
+
+
+def interactive(work, audio):
+    if not os.environ.get("DISPLAY"):
+        raise Fail("DISPLAY is unset; run from an X11 or Xwayland session, or use ./run bench")
+    executable = build_blood(work)
+    fixture = make_fixture(work)
+    with profile(work, fixture) as (_base, home, env):
+        keep = ["DISPLAY", "XAUTHORITY", "XDG_RUNTIME_DIR"]
+        if audio:
+            keep += ["PULSE_SERVER", "PIPEWIRE_REMOTE", "PIPEWIRE_RUNTIME_DIR"]
+        env |= {key: os.environ[key] for key in keep if key in os.environ}
+        # HOME is replaced, so the default X authority file has to be named.
+        authority = Path.home() / ".Xauthority"
+        if "XAUTHORITY" not in env and authority.is_file():
+            env["XAUTHORITY"] = str(authority)
+        with gpu_lock():
+            player = subprocess.Popen(
+                [executable, *(["--audio"] if audio else [])], cwd=home, env=env
+            )
+            try:
+                code = player.wait(timeout=PLAY_CAP)
+            except subprocess.TimeoutExpired:
+                raise Fail(f"player still running after {PLAY_CAP} s; stopped it") from None
+    if code:
+        raise Fail(f"player exited with status {code}; see its messages above")
+
+
+def gaps(value, name=""):
+    if isinstance(value, dict):
+        for key, item in value.items():
+            yield from gaps(item, f"{name}.{key}" if name else key)
+    elif value is None:
+        yield f"{name} unavailable"
+    elif "drop" in name and isinstance(value, (int, float)) and value:
+        yield f"{name}={value}"
+
+
+def run_bench(work):
+    import bench
+
+    executables = {"blood": build_blood(work), "rust": build_spike(), "mpv": shutil.which("mpv")}
+    if not executables["mpv"]:
+        raise Fail("mpv is not on PATH; the bench needs it as the reference arm")
+    fixture = make_fixture(work)
+    results, failed = {}, []
+    for arm in ARMS:
+        executable = str(Path(executables[arm]).absolute())
+        try:
+            result = isolated(work, fixture, MEASURE_CAP, lambda: bench.measure(arm, executable))
+        except Busy:
+            raise
+        except (Exception, Expired) as error:
+            failed.append(arm)
+            print(f"bench: {arm} failed: {error}", file=sys.stderr)
+            continue
+        results[arm] = result
+        print(json.dumps(result), flush=True)
+        for gap in gaps(result):
+            print(f"bench: {arm}: {gap}", file=sys.stderr)
+        if result.get("size") != "1280x720":
+            print(f"bench: {arm}: unmatched size {result.get('size')}", file=sys.stderr)
+
+    mismatches = [f"{arm} has no result" for arm in failed]
+    for key in ("size", "hwdec", "ao"):
+        values = {arm: result.get(key) for arm, result in results.items()}
+        if None in values.values() or len(set(map(str, values.values()))) > 1:
+            listed = ", ".join(f"{arm}={value}" for arm, value in values.items())
+            mismatches.append(f"{key} differs or is missing ({listed})")
+    paths = ", ".join(f"{arm}={result.get('path')}" for arm, result in results.items())
+    print(f"bench: frame paths: {paths}", file=sys.stderr)
+    mismatches += [
+        f"{arm} took the rune cpu-readback path, not comparable to GPU-only"
+        for arm, result in results.items()
+        if result.get("path") == "rune cpu-readback"
+    ]
+    if mismatches:
+        print(f"bench: NOT comparable: {'; '.join(mismatches)}", file=sys.stderr)
+    else:
+        print("bench: size, hwdec and ao match; comparisons are descriptive only", file=sys.stderr)
+    if failed:
+        raise Fail(f"arms failed: {', '.join(failed)}; results above are incomplete")
+
+
+def run_smoke(work, output):
+    try:
+        from PIL import Image, ImageChops, ImageStat  # noqa: F401
+    except ImportError as error:
+        raise Fail(f"smoke needs Pillow for {sys.executable} ({error}); install python-pillow") from None
+    if not shutil.which("grim", path=SAFE_PATH):
+        raise Fail(f"smoke needs grim in {SAFE_PATH} for screenshots; install it and rerun")
+
+    import bench
+
+    output = Path(output).absolute()
+    refusal = f"{output} already exists; name a new directory so nothing is overwritten"
+    if os.path.lexists(output):
+        raise Fail(refusal)
+    executable = build_blood(work)
+    fixture = make_fixture(work)
+    try:
+        output.mkdir(mode=0o700)
+    except FileExistsError:
+        raise Fail(refusal) from None
+    result = isolated(work, fixture, SMOKE_CAP, lambda: bench.smoke(executable, output))
+    print(json.dumps(result))
+
+
+def main(arguments):
+    match arguments:
+        case [] | ["--audio"]:
+            action = lambda work: interactive(work, bool(arguments))
+        case ["bench"]:
+            action = run_bench
+        case ["smoke", output] if output and not output.startswith("-"):
+            action = lambda work: run_smoke(work, output)
+        case _:
+            print("usage: ./run [--audio] | ./run bench | ./run smoke NEW_DIR", file=sys.stderr)
+            return 2
+    for number in SIGNALS:
+        signal.signal(number, interrupted)
+    signal.signal(signal.SIGALRM, expired)
+    try:
+        prefix = "gtv-blood-run."
+        with tempfile.TemporaryDirectory(prefix=prefix, dir=shared_directory()) as work:
+            action(Path(work))
+    except Interrupted as error:
+        print("run: interrupted; child processes were stopped", file=sys.stderr)
+        return 128 + error.args[0]
+    except subprocess.CalledProcessError as error:
+        name = Path(error.cmd[0]).name
+        print(f"run: {name} failed with status {error.returncode}; see above", file=sys.stderr)
+        return 1
+    except (Fail, Expired, OSError, ImportError, RuntimeError, subprocess.TimeoutExpired) as error:
+        print(f"run: {error}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

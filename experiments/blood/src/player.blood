@@ -1,0 +1,340 @@
+namespace player
+
+/// The native bridge: one X11 window and one in-process libmpv, main thread only.
+pub extern service Native {
+    fn open() -> i32 = "tv_open"
+    fn set_option(key: std.ffi.CStr, value: std.ffi.CStr) -> i32 = "tv_option"
+    fn start() -> i32 = "tv_start"
+    fn command(line: std.ffi.CStr) -> i32 = "tv_command"
+    fn close() -> () = "tv_close"
+    fn now_ms() -> u64 = "tv_now_ms"
+    fn event(timeout_ms: i32) -> i32 = "tv_event"
+    fn read(property: std.ffi.CStr, mut out: [u8]) -> i32 = "tv_read"
+}
+
+priv const REPORT_MS: u64 = 1000
+priv const VALUE_CAP: u64 = 256
+priv const MAX_FD: u64 = 2147483647
+priv const USAGE: str = "usage: player [--audio | --measure FD]; nothing was started. Use ./run in experiments/blood."
+
+@derive(Copy, Eq)
+pub enum Mode {
+    Muted,
+    Audible,
+    /// Muted, with decode statistics and a private control socket inherited from the harness.
+    Measured { control_fd: i32 },
+}
+
+@derive(Copy, Eq)
+pub enum Action { Wait, TogglePause, SeekBack, SeekForward, Quit, Fail }
+
+@derive(Copy)
+pub struct Setting {
+    pub key: std.ffi.CStr
+    pub value: std.ffi.CStr
+}
+
+pub fn parse_mode(args: Vec<str>) -> Option<Mode> {
+    if args.len() == 0 {
+        return .Some(.Muted)
+    }
+    if args.len() == 1 && args[0] == "--audio" {
+        return .Some(.Audible)
+    }
+    if args.len() != 2 || args[0] != "--measure" {
+        return .None
+    }
+    let fd = try { std.num.parse_u64(args[1])? } catch {
+        std.Malformed { .. } | std.Overflow { .. } => return .None,
+    }
+    // 0 to 2 are the standard streams, never a control socket.
+    if fd < 3 || fd > MAX_FD {
+        return .None
+    }
+    .Some(.Measured(fd.to_i32()))
+}
+
+/// Options mpv needs before it initializes, apart from the control socket, whose value is dynamic.
+pub fn settings(mode: Mode) -> Vec<Setting> {
+    // User config, scripts and input bindings stay off so every run behaves the same.
+    let all: Vec<Setting> = [
+        Setting { key: c"config", value: c"no" },
+        Setting { key: c"terminal", value: c"no" },
+        Setting { key: c"ytdl", value: c"no" },
+        Setting { key: c"load-scripts", value: c"no" },
+        Setting { key: c"osc", value: c"no" },
+        Setting { key: c"input-default-bindings", value: c"no" },
+        Setting { key: c"input-vo-keyboard", value: c"no" },
+        Setting { key: c"input-builtin-drag-and-drop", value: c"no" },
+        Setting { key: c"hwdec", value: c"auto-safe" },
+        Setting { key: c"vo", value: c"gpu" },
+        Setting { key: c"gpu-api", value: c"opengl" },
+        Setting { key: c"gpu-context", value: c"x11egl" },
+        Setting { key: c"keepaspect", value: c"yes" },
+    ]
+    match mode {
+        .Audible => all.push(Setting { key: c"mute", value: c"no" }),
+        .Muted | .Measured(_) => {
+            // Audio is still decoded, but no system output is opened.
+            all.push(Setting { key: c"mute", value: c"yes" })
+            all.push(Setting { key: c"ao", value: c"null" })
+        }
+    }
+    if mode is .Measured(_) {
+        all.push(Setting { key: c"dump-stats", value: c"stats.txt" })
+    }
+    all
+}
+
+/// Maps the bridge's event codes; anything unknown counts as a failure.
+pub fn action_for(code: i32) -> Action {
+    match code {
+        0 => .Wait,
+        1 => .TogglePause,
+        2 => .SeekBack,
+        3 => .SeekForward,
+        4 => .Quit,
+        _ => .Fail,
+    }
+}
+
+pub fn command_for(action: Action) -> Option<std.ffi.CStr> {
+    match action {
+        .TogglePause => .Some(c"cycle pause"),
+        .SeekBack => .Some(c"seek -2 relative+exact"),
+        .SeekForward => .Some(c"seek 2 relative+exact"),
+        .Wait | .Quit | .Fail => .None,
+    }
+}
+
+/// A property as text, or `.None` when the bridge could not supply a readable value.
+pub fn decode_value(buffer: [u8], length: i32) -> Option<str> {
+    if length < 0 || length.to_u64() > buffer.len() {
+        return .None
+    }
+    try { .Some(std.text.from_utf8_slice(buffer[..length.to_u64()])?) } catch {
+        std.Malformed { .. } => .None,
+    }
+}
+
+pub fn playback_state(pause: Option<str>, position: Option<str>) -> str {
+    if pause is .Some(flag) {
+        if flag != "yes" && flag != "no" {
+            "unavailable"
+        } else if position.is_none() {
+            // An unpaused flag alone does not mean a file is playing yet.
+            "loading"
+        } else if flag == "yes" {
+            "paused"
+        } else {
+            "playing"
+        }
+    } else {
+        "unavailable"
+    }
+}
+
+/// Appends `name=value`; a missing value is spelled out so it never reads as zero or "no".
+pub fn push_field(mut line: str, name: str, value: Option<str>) {
+    if value is .Some(text) {
+        line.push(" $name=$text")
+    } else {
+        line.push(" $name=unavailable")
+    }
+}
+
+/// What each status line asks mpv for after the state and position; these are measured values, never derived from elapsed time.
+pub fn reported() -> Vec<std.ffi.CStr> {
+    [
+        c"current-vo",
+        c"current-gpu-context",
+        c"hwdec-current",
+        c"osd-width",
+        c"osd-height",
+        c"frame-drop-count",
+        c"decoder-frame-drop-count",
+    ]
+}
+
+priv fn property(name: std.ffi.CStr) -> Option<str> needs { Native } {
+    let out = std.bytes.Bytes.zeroed(VALUE_CAP)
+    let length = Native.read(name, mut out.slice_mut(0, VALUE_CAP))
+    decode_value(out.view_of(), length)
+}
+
+priv fn report() needs { Native, std.sys.Stdio } {
+    let pause = property(c"pause")
+    let position = property(c"time-pos")
+    let line = "status state=${playback_state(pause, position)}"
+    push_field(mut line, "time-pos", position)
+    for name in reported() {
+        push_field(mut line, name.to_str() ?? "?", property(name))
+    }
+    line.push("\n")
+    try { std.sys.Stdio.write_out(line)? } catch {
+        std.sys.IoError { .. } => std.sys.Stdio.eprintln("could not write the status line; playback continues"),
+    }
+}
+
+priv fn send(action: Action) needs { Native, std.sys.Stdio } {
+    if command_for(action) is .Some(command) {
+        if Native.command(command) != 0 {
+            std.sys.Stdio.eprintln("pause or seek was refused; playback continues, try again once the picture shows")
+        }
+    }
+}
+
+priv fn play() -> bool needs { Native, std.sys.Stdio } {
+    loop (due: u64 = Native.now_ms() + REPORT_MS) {
+        let now = Native.now_ms()
+        if now >= due {
+            report()
+            continue(now + REPORT_MS)
+        }
+        // Waiting only until the next report keeps status flowing while the window is quiet.
+        let action = action_for(Native.event((due - now).to_i32()))
+        match action {
+            .Quit => break true,
+            .Fail => break false,
+            .Wait | .TogglePause | .SeekBack | .SeekForward => {
+                send(action)
+                continue(due)
+            }
+        }
+    }
+}
+
+priv fn connect_control(fd: i32) -> bool needs { Native } {
+    provide { std.mem.Arena } {
+        try { Native.set_option(c"input-ipc-client", std.ffi.CStr.from_str("fd://$fd")?) == 0 } catch {
+            std.Malformed { .. } => false,
+        }
+    }
+}
+
+priv fn configure(mode: Mode) -> bool needs { Native } {
+    for setting in settings(mode) {
+        if Native.set_option(setting.key, setting.value) != 0 {
+            return false
+        }
+    }
+    match mode {
+        .Measured(fd) => connect_control(fd),
+        .Muted | .Audible => true,
+    }
+}
+
+priv fn run(args: Vec<str>) -> u8 needs { Native, std.sys.Stdio } {
+    let .Some(mode) = parse_mode(args) else {
+        std.sys.Stdio.eprintln(USAGE)
+        return 2
+    }
+    // Registered before opening because close also has to clean up a half-built window.
+    defer Native.close()
+    if Native.open() != 0 {
+        std.sys.Stdio.eprintln("could not create the player; nothing was started. Check that DISPLAY reaches X11 or Xwayland.")
+        return 1
+    }
+    if !configure(mode) {
+        std.sys.Stdio.eprintln("mpv refused a setting; playback was not started. Check the message above and the libmpv version.")
+        return 1
+    }
+    if Native.start() != 0 {
+        std.sys.Stdio.eprintln("could not start fixture.mp4; the window is closing. Run ./run so the fixture is generated.")
+        return 1
+    }
+    if play() {
+        0
+    } else {
+        std.sys.Stdio.eprintln("playback failed; the window is closing. Check the message above, then run ./run again.")
+        1
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, Native } {
+        run(std.os.args())
+    }
+}
+
+test "playback is muted unless audio or measurement is asked for by exact arguments" {
+    assert parse_mode([]) == .Some(.Muted)
+    assert parse_mode(["--audio"]) == .Some(.Audible)
+    assert parse_mode(["--measure", "3"]) == .Some(.Measured(3))
+    assert parse_mode(["--measure", "2"]).is_none()
+    assert parse_mode(["--measure", "2147483648"]).is_none()
+    assert parse_mode(["--measure", "x"]).is_none()
+    assert parse_mode(["--measure"]).is_none()
+    assert parse_mode(["other.mp4"]).is_none()
+    assert parse_mode(["--audio", "other.mp4"]).is_none()
+}
+
+test "only audible playback opens a system audio output" {
+    let muted: Vec<str> = []
+    for setting in settings(.Muted) {
+        let key = setting.key.to_str()?
+        let value = setting.value.to_str()?
+        muted.push("$key=$value")
+    }
+    assert muted.contains("mute=yes")
+    assert muted.contains("ao=null")
+    assert !muted.contains("dump-stats=stats.txt")
+
+    for setting in settings(.Audible) {
+        assert setting.key.to_str()? != "ao"
+        if setting.key.to_str()? == "mute" {
+            assert setting.value.to_str()? == "no"
+        }
+    }
+
+    let measured: Vec<str> = []
+    for setting in settings(.Measured(3)) {
+        let key = setting.key.to_str()?
+        let value = setting.value.to_str()?
+        measured.push("$key=$value")
+    }
+    assert measured.contains("ao=null")
+    assert measured.contains("dump-stats=stats.txt")
+}
+
+test "keys pause and seek, close quits and unknown codes fail" {
+    assert action_for(0) == .Wait
+    assert action_for(1) == .TogglePause
+    assert action_for(2) == .SeekBack
+    assert action_for(3) == .SeekForward
+    assert action_for(4) == .Quit
+    assert action_for(-1) == .Fail
+    assert action_for(5) == .Fail
+
+    let sent: Vec<str> = []
+    let actions: Vec<Action> = [.Wait, .TogglePause, .SeekBack, .SeekForward, .Quit, .Fail]
+    for action in actions {
+        if command_for(action) is .Some(command) {
+            sent.push(command.to_str()?)
+        }
+    }
+    assert sent.len() == 3
+    assert sent[0] == "cycle pause"
+    assert sent[1] == "seek -2 relative+exact"
+    assert sent[2] == "seek 2 relative+exact"
+}
+
+test "unavailable properties stay distinct from real values" {
+    assert (decode_value("nvdec..", 5) ?? "missing") == "nvdec"
+    assert (decode_value("no", 2) ?? "missing") == "no"
+    assert decode_value("no", -1).is_none()
+    assert decode_value("no", 3).is_none()
+
+    assert playback_state(.Some("yes"), .Some("1.5")) == "paused"
+    assert playback_state(.Some("no"), .Some("1.5")) == "playing"
+    assert playback_state(.Some("yes"), .None) == "loading"
+    assert playback_state(.Some("no"), .None) == "loading"
+    assert playback_state(.None, .Some("1.5")) == "unavailable"
+    assert playback_state(.Some(""), .Some("1.5")) == "unavailable"
+
+    let line = "status"
+    push_field(mut line, "hwdec-current", .Some("no"))
+    push_field(mut line, "time-pos", .None)
+    push_field(mut line, "frame-drop-count", .Some("0"))
+    assert line == "status hwdec-current=no time-pos=unavailable frame-drop-count=0"
+}

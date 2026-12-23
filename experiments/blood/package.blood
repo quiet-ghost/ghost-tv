@@ -1,0 +1,9 @@
+/// Side-by-side Blood player: mpv draws straight into a native X11 window and Blood drives it.
+Package {
+    name: "player"
+    entry: "player.main"
+    ffi: .Some { value: Ffi {
+        symbols: ["tv_*"]
+        linux: Link { c_sources: ["bridge.c"], libs: ["X11", "mpv"] }
+    } }
+}
