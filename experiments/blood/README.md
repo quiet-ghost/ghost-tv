@@ -190,11 +190,16 @@ cancels the composition before it would close the panel, and the context menu do
 focus or closing the field cancels it too. The candidate window is asked to open below the caret.
 
 - **Linux:** input arrives through X11's input method protocol (XIM), so an input method needs to
-  offer XIM, also under Xwayland. Without one, Ctrl+Shift+U, then the hexadecimal code point, then
-  Enter types that character; Escape cancels.
+  offer XIM, also under Xwayland, and the desktop needs `XMODIFIERS` set for it (for Fcitx5,
+  `@im=fcitx`). A server without inline composition support may show the composition itself, or
+  give the demo nothing to underline. Without an input method, Ctrl+Shift+U, then the hexadecimal code
+  point, then Enter types that character; Escape cancels.
 - **Windows:** the system's input methods (IMM32) and ordinary Unicode character input.
 
-The automated runs do not use a real input method, so no particular one is known to work.
+Fcitx5 Pinyin was tried through XIM on a private Sway with Xwayland, with its `UseOnTheSpot=True`
+setting: "ni hao" showed as inline composition, Escape cancelled it, and Space committed 你好. That was
+a separate test: the automated runs, including `input-smoke` with its Ctrl+Shift+U entry, use no real
+input method.
 
 ### Clipboard
 
@@ -222,8 +227,8 @@ it. Closing a panel puts focus back.
 ### Tooltips and messages
 
 Resting the pointer on a control or queue button names it. Actions and failures show a short message.
-Both are drawn in the interface around the video, never over it, expire by themselves and are not
-shown in fullscreen.
+Both are drawn in the interface around the video, never over it, and are not shown in fullscreen. A
+tooltip clears when the pointer leaves the control; a message times out by itself.
 
 ### Accessibility
 
@@ -238,8 +243,11 @@ selection of at most 48 items, such as controls, clip titles, menu items, settin
 
 This is a read-only subset of names, roles, focus and selection, not full accessibility or screen
 reader support. Nothing can be activated through it, it has no
-text interface, and what you type, your search history and file paths are never exposed. No screen
-reader has been tested.
+text interface, and what you type, your search history and file paths are never exposed.
+
+On Linux, embedding in a private AT-SPI registry, the children's roles and focus, and detaching were
+separately checked with GDBus. That does not check spoken feedback, and no screen reader has been
+tested.
 
 ### Reduced motion
 
@@ -417,7 +425,8 @@ printed.
 ### Input and scroll timing
 
 `./run input-bench` runs the offline demo in the private Sway on a 1280x720 output, resizes its
-window to 640x360, sends it synthetic input and prints JSON. Its timings are what the harness
+window to 640x270, sends it synthetic input and prints JSON. After two warm-up cycles it measures up
+to 50 cycles, as many as fit its time budget. Its timings are what the harness
 observes: from sending an event until the player reports the result or the popup's pixels show it.
 They include X11 delivery, the player's handling and the harness's own waiting.
 They are not key-to-screen or wheel-to-screen latency, and say nothing about a physical keyboard, an

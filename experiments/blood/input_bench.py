@@ -16,14 +16,15 @@ from bench import BenchError, Player, private_session
 from demo_smoke import SIZE, Demo, sample_seconds, x_display
 from smoke import KEY_DOWN, KEY_UP, MASKS, PRESS, RELEASE, XEvent, XInput
 
-# Two columns and a short window, so twelve cards and the palette's commands both have to scroll.
-SMALL = (640, 360)
+# Two columns, so the twelve cards scroll; any taller and every palette command fits without scrolling.
+SMALL = (640, 270)
 CARD = (250, 130)
 CONTROL = 4
 ESCAPE, BACKSPACE, UP, DOWN = 0xFF1B, 0xFF08, 0xFF52, 0xFF54
 # Never a word the player would print by itself, so finding it in the log means typed text leaked.
 TYPED = "qzxv"
-WARMUP_CYCLES, MIN_CYCLES, MAX_CYCLES = 2, 5, 12
+# The time budget below still ends the run early where cycles are slow.
+WARMUP_CYCLES, MIN_CYCLES, MAX_CYCLES = 2, 5, 50
 # Seconds from the start: no cycle begins that would run past the first, and nothing past the second.
 CYCLES_END, DEADLINE = 11.0, 16.5
 IDLE_S, SETTLE_S = 2, 0.75

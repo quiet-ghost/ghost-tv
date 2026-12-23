@@ -299,7 +299,7 @@ test "a toast still expires with reduced motion" {
     toast(mut s, "Saved")
     assert interaction_status(s) == "0:0:0:0:0:-1:1"
     assert feedback_due(s) != std.u64.MAX
-    let ticks = 0
+    let ticks: i32 = 0
     while feedback_due(s) != std.u64.MAX && ticks < 4 {
         let due = feedback_due(s)
         s.feedback.now = due

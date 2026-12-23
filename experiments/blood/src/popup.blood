@@ -665,8 +665,13 @@ priv struct PopupLine {
 /// The committed text, or with a composition in place of the selection and the caret after it.
 priv fn popup_line(p: Panel) -> PopupLine {
     let length = p.text.len()
-    let caret = if p.all { length } else { std.num.min(p.caret, length) }
-    let anchor = if p.all { 0 } else { std.num.min(p.anchor, length) }
+    let caret = std.num.min(p.caret, length)
+    let anchor = std.num.min(p.anchor, length)
+    // As for editing, `all` outranks a stale pair but leaves a whole selection facing its own way.
+    if p.all && !(std.num.min(caret, anchor) == 0 && std.num.max(caret, anchor) == length) {
+        caret = length
+        anchor = 0
+    }
     if p.preedit.is_empty() {
         return PopupLine { text: p.text.clone(), caret, anchor, pre_start: 0, pre_end: 0 }
     }
@@ -1184,6 +1189,14 @@ test "popup shows a composition over the selection and keeps keys from the popup
     assert s.panel.preedit == "" && s.panel.kind == .Palette
     let dismissed = popup_event(mut s, l, 5, -1, -1)
     assert dismissed is .Dismiss
+}
+
+test "popup keeps the direction of a whole field selection" {
+    let backward = popup_line(Panel { kind: .Search, text: "héllo", caret: 0, anchor: 6, all: true })
+    assert backward.caret == 0 && backward.anchor == 6
+
+    let stale = popup_line(Panel { kind: .Search, text: "héllo", caret: 3, anchor: 3, all: true })
+    assert stale.caret == 6 && stale.anchor == 0
 }
 
 test "popup commit edits only a text field, with the theme highlight rules" {

@@ -5,7 +5,7 @@ import unittest
 from pathlib import Path
 
 from bench import BenchError
-from input_bench import BOUNDARIES, memory_summary, parse_edit, resident_kb, summarize
+from input_bench import BOUNDARIES, SMALL, memory_summary, parse_edit, resident_kb, summarize
 
 
 class InputBenchTest(unittest.TestCase):
@@ -26,6 +26,10 @@ class InputBenchTest(unittest.TestCase):
     def test_every_timed_event_states_its_boundary(self):
         self.assertIn("start", BOUNDARIES)
         self.assertNotIn("scanout", " ".join(BOUNDARIES.values()))
+
+    def test_window_is_short_enough_for_the_palette_to_scroll(self):
+        # All commands fit in the 343 px popup of a 360 px window, and a wheel step then changes nothing.
+        self.assertLess(SMALL[1], 343)
 
     def test_resident_size_comes_from_the_named_process(self):
         with tempfile.TemporaryDirectory() as directory:
