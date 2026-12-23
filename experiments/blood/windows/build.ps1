@@ -180,6 +180,7 @@ try {
     )
     $libs = @(
         '-lkernel32', '-luser32', '-lgdi32', '-lsynchronization', '-lbcrypt', '-lws2_32',
+        '-limm32', '-lusp10', '-lole32', '-loleaut32', '-loleacc', '-luuid',
         '-llegacy_stdio_definitions', '-lmsvcrt', '-lucrt', '-lvcruntime'
     )
     Invoke-Clang 'linking BloodPlayer.exe' ($linkFlags + @('-o', $exe) + $objects + @($importLib) + $libs)

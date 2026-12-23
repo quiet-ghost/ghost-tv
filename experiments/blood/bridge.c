@@ -52,6 +52,11 @@ static uint8_t held_keys[256];
 #define DEMO_BASE 0x191724
 
 #include "canvas_x11.h"
+#include "input_x11.h"
+
+#define WINDOW_EVENTS                                                                              \
+    (KeyPressMask | KeyReleaseMask | FocusChangeMask | PointerMotionMask | ButtonPressMask |       \
+     ButtonReleaseMask | LeaveWindowMask | StructureNotifyMask | PropertyChangeMask)
 
 // Runs on mpv's threads, where calling back into mpv is not allowed.
 static void wake(void *unused)
@@ -79,6 +84,9 @@ void tv_close(void)
         wake_fd = -1;
     }
     if (display) {
+        if (demo_mode)
+            tv_access_close();
+        input_close();
         canvas_close();
         // Destroying the window takes the demo's children with it.
         if (window)
@@ -136,6 +144,11 @@ int32_t tv_open(int32_t demo)
         return -1;
     }
 
+    input_reset();
+    if (demo != 0) {
+        input_locale();
+        demo_scale = scale_from_environment();
+    }
     // mpv talks to X from its own threads.
     if (!XInitThreads()) {
         fprintf(stderr, "blood bridge: Xlib thread setup failed; check the libX11 installation\n");
@@ -166,10 +179,7 @@ int32_t tv_open(int32_t demo)
                                  (unsigned)window_width, (unsigned)window_height, 0, black,
                                  demo_mode ? DEMO_BASE : black);
     // Keys and pointer events reach this window because mpv's child does not select them.
-    XSelectInput(display, window,
-                 KeyPressMask | KeyReleaseMask | FocusChangeMask | PointerMotionMask |
-                     ButtonPressMask | ButtonReleaseMask | LeaveWindowMask | StructureNotifyMask |
-                     PropertyChangeMask);
+    XSelectInput(display, window, WINDOW_EVENTS);
     // Otherwise a held key arrives as release and press pairs, indistinguishable from tapping.
     Bool detectable = False;
     XkbSetDetectableAutoRepeat(display, True, &detectable);
@@ -177,10 +187,14 @@ int32_t tv_open(int32_t demo)
         fprintf(stderr, "blood bridge: the X server cannot report held keys; "
                         "holding a toggle key will repeat it\n");
     name_window();
-    if (demo_mode)
+    if (demo_mode) {
         create_video_slot(black);
+        ime_open(WINDOW_EVENTS);
+    }
     // mpv uses a separate connection, so the window must already exist server-side.
     XSync(display, False);
+    if (demo_mode)
+        tv_access_open();
 
     wake_fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
     if (wake_fd < 0) {
@@ -231,69 +245,6 @@ static int key_code(XKeyEvent *event)
     }
 }
 
-// The demo has text fields, so printable keys arrive as characters and Blood decides what they do.
-static int demo_key_code(XKeyEvent *event)
-{
-    KeySym key = XLookupKeysym(event, 0);
-    // Shift does not change a shortcut; XLookupString below applies it to characters.
-    unsigned modifiers = event->state & (ControlMask | Mod1Mask | Mod4Mask);
-    if (modifiers == ControlMask) {
-        switch (key) {
-        case XK_k:
-            return TV_PALETTE;
-        case XK_b:
-            return TV_SIDEBAR;
-        case XK_p:
-            return TV_SETTINGS;
-        case XK_a:
-            return TV_SELECT_ALL;
-        default:
-            return TV_NONE;
-        }
-    }
-    if (modifiers == Mod1Mask)
-        return key == XK_Left ? TV_PREV : key == XK_Right ? TV_FORWARD : TV_NONE;
-    if (modifiers)
-        return TV_NONE;
-
-    // Unlike the keysym above, this applies Shift, Caps Lock, Num Lock and the active layout.
-    char text[8];
-    if (XLookupString(event, text, sizeof text, NULL, NULL) == 1 && text[0] >= ' ' &&
-        text[0] <= '~')
-        return TV_TEXT + text[0];
-
-    switch (key) {
-    case XK_Left:
-        return TV_LEFT;
-    case XK_Right:
-        return TV_RIGHT;
-    case XK_Up:
-        return TV_UP;
-    case XK_Down:
-        return TV_DOWN;
-    case XK_Escape:
-        return TV_ESCAPE;
-    case XK_Return:
-    case XK_KP_Enter:
-        return TV_ENTER;
-    case XK_Tab:
-        return TV_TAB;
-    case XK_BackSpace:
-        return TV_BACK;
-    case XK_Delete:
-    case XK_KP_Delete:
-        return TV_DELETE;
-    case XK_Home:
-    case XK_KP_Home:
-        return TV_HOME;
-    case XK_End:
-    case XK_KP_End:
-        return TV_END_KEY;
-    default:
-        return TV_NONE;
-    }
-}
-
 // Seeking, volume and editing repeat while a key is held. Characters do too, except the ones that
 // toggle playback or open a panel outside a text field.
 static int repeats(int code)
@@ -301,15 +252,20 @@ static int repeats(int code)
     if (code > TV_TEXT)
         return !strchr(" qQkKiImMfFN/+=", code - TV_TEXT);
     return code == TV_LEFT || code == TV_RIGHT || code == TV_UP || code == TV_DOWN ||
-           code == TV_BACK || code == TV_DELETE;
+           code == TV_BACK || code == TV_DELETE ||
+           (code >= TV_SHIFT_LEFT && code <= TV_DELETE_WORD_RIGHT);
 }
 
 static int key_press(XKeyEvent *event)
 {
-    int code = demo_mode ? demo_key_code(event) : key_code(event);
-    uint8_t *held = &held_keys[event->keycode & 0xff];
-    int again = *held;
-    *held = 1;
+    int again = 0;
+    // Input method commits have no key to hold.
+    if (event->keycode) {
+        uint8_t *held = &held_keys[event->keycode & 0xff];
+        again = *held;
+        *held = 1;
+    }
+    int code = demo_mode ? demo_key_code(event, again) : key_code(event);
     return again && !repeats(code) ? TV_NONE : code;
 }
 
@@ -376,27 +332,40 @@ static int fullscreen_code(void)
     return TV_RESIZE;
 }
 
+// One X event can yield several codes, so they all go through the queue in order.
 static int next_x_event(void)
 {
+    // The server that was composing has gone. Reopening reads events, so it comes first.
+    if (xim_lost && window)
+        ime_open(WINDOW_EVENTS);
     // XPending also flushes and reads the socket, so nothing is left queued before poll.
-    while (XPending(display)) {
+    while (!packet_count && XPending(display)) {
         XEvent event;
         XNextEvent(display, &event);
         int code = TV_NONE;
+        // An input method may keep a release, which must not leave its key looking held.
+        if (event.type == KeyRelease)
+            held_keys[event.xkey.keycode & 0xff] = 0;
+        // Input method callbacks may have queued something while taking the event.
+        if (input_filtered(&event))
+            continue;
         switch (event.type) {
         case KeyPress:
+            input_time = event.xkey.time;
             code = key_press(&event.xkey);
             break;
-        case KeyRelease:
-            held_keys[event.xkey.keycode & 0xff] = 0;
+        case FocusIn:
+            input_focus(1);
             break;
         case FocusOut:
             // The release may go to another window.
             memset(held_keys, 0, sizeof held_keys);
             // A keyboard grab, such as a window manager shortcut, leaves the pointer alone.
             if (event.xfocus.mode != NotifyGrab && event.xfocus.mode != NotifyUngrab &&
-                event.xfocus.detail != NotifyInferior && event.xfocus.detail != NotifyPointer)
+                event.xfocus.detail != NotifyInferior && event.xfocus.detail != NotifyPointer) {
+                input_focus(0);
                 code = lose_button();
+            }
             break;
         case MotionNotify:
             latest(&event);
@@ -407,11 +376,21 @@ static int next_x_event(void)
             break;
         case ButtonPress:
         case ButtonRelease:
+            input_time = event.xbutton.time;
+            // A click moves the caret, so whatever was being composed ends first.
+            if (event.type == ButtonPress &&
+                (event.xbutton.button == Button1 || event.xbutton.button == Button3))
+                compose_cancel();
             // The press starts an implicit grab, so a drag keeps reporting outside the window.
             if (event.xbutton.button == Button1) {
                 move_pointer(event.xbutton.x, event.xbutton.y);
                 button_down = event.type == ButtonPress;
                 code = button_down ? TV_PRESS : TV_RELEASE;
+                if (button_down && input_mode && (event.xbutton.state & ShiftMask))
+                    code = TV_SHIFT_PRESS;
+            } else if (demo_mode && event.type == ButtonPress && event.xbutton.button == Button3) {
+                move_pointer(event.xbutton.x, event.xbutton.y);
+                code = TV_CONTEXT;
             } else if (demo_mode && event.type == ButtonPress &&
                        (event.xbutton.button == Button4 || event.xbutton.button == Button5)) {
                 move_pointer(event.xbutton.x, event.xbutton.y);
@@ -441,6 +420,15 @@ static int next_x_event(void)
             if (event.xproperty.window == window && event.xproperty.atom == net_wm_state)
                 code = fullscreen_code();
             break;
+        case SelectionRequest:
+            serve_clipboard(&event.xselectionrequest);
+            break;
+        case SelectionClear:
+            drop_clipboard(&event.xselectionclear);
+            break;
+        case SelectionNotify:
+            paste_reply(&event.xselection);
+            break;
         case MappingNotify:
             XRefreshKeyboardMapping(&event.xmapping);
             break;
@@ -460,9 +448,9 @@ static int next_x_event(void)
             break;
         }
         if (code != TV_NONE)
-            return code;
+            push_code(code);
     }
-    return TV_NONE;
+    return pop_code();
 }
 
 int32_t tv_x(void)
@@ -512,11 +500,6 @@ int32_t tv_fullscreen(int32_t active)
     }
     XFlush(display);
     return 0;
-}
-
-int32_t tv_scale(void)
-{
-    return 100;
 }
 
 int32_t tv_place(int32_t x, int32_t y, int32_t w, int32_t h, int32_t header)
@@ -608,11 +591,17 @@ int32_t tv_event(int32_t timeout_ms)
     uint64_t deadline = tv_now_ms() + (uint64_t)(timeout_ms > 0 ? timeout_ms : 0);
 
     for (;;) {
+        current.code = TV_NONE;
         int code = next_x_event();
         if (code == TV_NONE)
             code = tv_mpv_event();
         if (code != TV_NONE)
             return code;
+
+        if (paste_window && tv_now_ms() >= paste_deadline) {
+            paste_fail();
+            continue;
+        }
 
         int wait = -1;
         if (timeout_ms >= 0) {
@@ -620,6 +609,13 @@ int32_t tv_event(int32_t timeout_ms)
             if (now >= deadline)
                 return TV_NONE;
             wait = (int)(deadline - now);
+        }
+        // A silent clipboard owner must not hold the request open.
+        if (paste_window) {
+            uint64_t now = tv_now_ms();
+            int left = now < paste_deadline ? (int)(paste_deadline - now) : 0;
+            if (wait < 0 || left < wait)
+                wait = left;
         }
 
         struct pollfd fds[] = {

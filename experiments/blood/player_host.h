@@ -47,6 +47,39 @@ enum {
     TV_HOME = 32,
     TV_END_KEY = 33,
     TV_SELECT_ALL = 34,
+    // The host delivers these in the demo only; tv_input_mode gates text input.
+    // A whole UTF-8 commit (IME, non-ASCII or several characters), never a shortcut.
+    TV_COMMIT = 37,
+    // The whole uncommitted composition; empty cancels it.
+    TV_PREEDIT = 38,
+    TV_COPY = 39,
+    TV_CUT = 40,
+    // Ctrl+V asks for the clipboard; TV_PASTED carries the reply.
+    TV_PASTE = 41,
+    TV_PASTED = 42,
+    // Right button down, at tv_x and tv_y; no left button events accompany it.
+    TV_CONTEXT = 43,
+    // The Menu key or Shift+F10.
+    TV_MENU_KEY = 44,
+    TV_SHIFT_TAB = 45,
+    TV_SHIFT_LEFT = 46,
+    TV_SHIFT_RIGHT = 47,
+    TV_SHIFT_HOME = 48,
+    TV_SHIFT_END = 49,
+    TV_WORD_LEFT = 50,
+    TV_WORD_RIGHT = 51,
+    TV_SELECT_WORD_LEFT = 52,
+    TV_SELECT_WORD_RIGHT = 53,
+    // Ctrl+Backspace and Ctrl+Delete.
+    TV_DELETE_WORD_LEFT = 54,
+    TV_DELETE_WORD_RIGHT = 55,
+    TV_INPUT_ERROR = 56,
+    // Composition was abandoned, for example on focus loss.
+    TV_COMPOSE_CANCEL = 57,
+    // Shift and left button down in a text field; the release is TV_RELEASE.
+    TV_SHIFT_PRESS = 58,
+    // Most bytes one text packet carries.
+    TV_TEXT_CAP = 4096,
     // A printable ASCII key press in the demo is TV_TEXT plus its character.
     TV_TEXT = 1000,
 };
@@ -73,6 +106,8 @@ int32_t tv_publish(const char *message);
 int32_t tv_nav(const char *status);
 // Sets user-data/blood-look to `status`, which holds theme names and counts only. Returns 0 or -1.
 int32_t tv_look(const char *status);
+// Sets user-data/blood-edit to `status`, which holds editing counts only. Returns 0 or -1.
+int32_t tv_interaction(const char *status);
 int32_t tv_command(const char *cmd);
 // Returns the number of bytes copied, without a terminator, or -1.
 int32_t tv_read(const char *property, uint8_t *out, size_t capacity);
@@ -114,6 +149,30 @@ int32_t tv_windows(void);
 // Process CPU since the last call in tenths of a percent of one core, or -1 if unavailable.
 int32_t tv_cpu_tenths(void);
 
+// Text input and the clipboard. Typed and pasted text is never logged.
+
+// Copies the text of the TV_COMMIT, TV_PREEDIT or TV_PASTED event last returned by tv_event.
+// Returns the byte count, without a terminator, or a negative value for no room, NUL or bad UTF-8.
+int32_t tv_input_text(uint8_t *out, size_t capacity);
+// 0 off (the initial mode), 1 Search, 2 Palette, 3 Themes. Safe to repeat; a change of mode
+// cancels pending input.
+void tv_input_mode(int32_t mode);
+// Clipboard calls are made only while editing and return 0, or a negative value on failure.
+int32_t tv_copy(const uint8_t *text, size_t length);
+// Asks for the clipboard; TV_PASTED or TV_INPUT_ERROR follows.
+int32_t tv_paste(void);
+// Places the input method's candidate window at (x, y) in the client area.
+void tv_ime_spot(int32_t x, int32_t y);
+// 1 if the system or GTV_BLOOD_REDUCED_MOTION=1 asks for reduced motion, else 0.
+int32_t tv_reduced_motion(void);
+
+// The demo's accessibility tree. The host opens it once its window exists, before mpv, and closes
+// it before destroying the window.
+void tv_access_open(void);
+// Lines of role, focused, selected and name, separated by tabs. Holds no typed text.
+void tv_access(const char *tree);
+void tv_access_close(void);
+
 // The demo's in-window layout and static drawing. Coordinates are physical pixels.
 
 // DPI scale in percent.
@@ -132,6 +191,15 @@ void tv_line(int32_t x1, int32_t y1, int32_t x2, int32_t y2, int32_t thickness, 
 // One line of UTF-8 with its top-left at (x, y), cut with an ellipsis at `max_width`.
 void tv_text(int32_t x, int32_t y, int32_t max_width, int32_t size, int32_t bold, int32_t rgb,
              const char *text);
+// An editable line with its top-left at (x, y) in popup coordinates, scrolled to show the caret.
+// `text` includes any composition; `caret`, `anchor`, `pre_start` and `pre_end` are byte offsets,
+// and equal pre offsets mean no composition. `client_x` and `client_y` are the field's origin in
+// the window, for tv_ime_spot.
+void tv_field(int32_t x, int32_t y, int32_t width, int32_t size, int32_t ink, int32_t accent,
+              int32_t selection, const char *text, int32_t caret, int32_t anchor, int32_t pre_start,
+              int32_t pre_end, int32_t client_x, int32_t client_y);
+// The byte offset nearest `client_x` in the field as last painted, or a negative value on failure.
+int32_t tv_field_hit(int32_t client_x);
 // Draws offline/cover-<index>.bgra cropped to fill the rounded box.
 void tv_art(int32_t index, int32_t x, int32_t y, int32_t w, int32_t h, int32_t radius);
 // Shows the drawing; the host keeps it until the next one. Returns 0 or -1.

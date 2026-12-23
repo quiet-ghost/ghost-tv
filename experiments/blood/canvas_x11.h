@@ -5,6 +5,7 @@
 #define TV_CANVAS_X11_H
 
 #include <cairo/cairo-xlib.h>
+#include <pango/pangocairo.h>
 
 #define LAYERS 3
 #define POPUP_LAYER 2
@@ -13,6 +14,11 @@
 #define POSTER_WIDTH 448
 #define POSTER_HEIGHT 252
 #define QUARTER_TURN 1.57079632679489661923
+// Bounds the shaping cost of one label or field.
+#define LABEL_BYTES 1024
+#define FIELD_BYTES 8192
+// Enough for every size and weight drawn at one scale.
+#define FACES 16
 
 // Layer 0 is the player window, layer 1 the frame that carries the mini player's header, and layer
 // 2 the popup, whose window may not exist while it is painted.
@@ -23,6 +29,80 @@ static Pixmap draft;
 static cairo_t *pen;
 static int32_t draft_layer;
 static int draft_incomplete;
+
+typedef struct {
+    PangoFontDescription *description;
+    int size;
+    int bold;
+    int ascent;
+    int height;
+} TextFace;
+
+static PangoFontMap *font_map;
+static PangoContext *text_context;
+static PangoLayout *label_layout;
+// Keeps its text and scroll after painting, so the pointer can be resolved against them.
+static PangoLayout *field_layout;
+static TextFace faces[FACES];
+static int next_face;
+static int field_live;
+static int32_t field_left;
+static int field_scroll;
+
+static void text_open(void)
+{
+    if (text_context)
+        return;
+    // A private map, so closing the canvas releases its fonts.
+    font_map = pango_cairo_font_map_new();
+    text_context = pango_font_map_create_context(font_map);
+    label_layout = pango_layout_new(text_context);
+    pango_layout_set_single_paragraph_mode(label_layout, TRUE);
+    pango_layout_set_ellipsize(label_layout, PANGO_ELLIPSIZE_END);
+    field_layout = pango_layout_new(text_context);
+    pango_layout_set_single_paragraph_mode(field_layout, TRUE);
+}
+
+static void text_close(void)
+{
+    g_clear_object(&label_layout);
+    g_clear_object(&field_layout);
+    g_clear_object(&text_context);
+    g_clear_object(&font_map);
+    for (int i = 0; i < FACES; i++) {
+        if (faces[i].description)
+            pango_font_description_free(faces[i].description);
+        faces[i] = (TextFace){0};
+    }
+    next_face = 0;
+    field_live = 0;
+    field_scroll = 0;
+}
+
+// Metrics come from the primary face, so fallback glyphs never move a baseline.
+static const TextFace *text_face(int size, int bold)
+{
+    for (int i = 0; i < FACES; i++) {
+        if (faces[i].description && faces[i].size == size && faces[i].bold == bold)
+            return &faces[i];
+    }
+    TextFace *face = &faces[next_face];
+    next_face = (next_face + 1) % FACES;
+    if (face->description)
+        pango_font_description_free(face->description);
+    face->description = pango_font_description_new();
+    pango_font_description_set_family_static(face->description, "sans-serif");
+    pango_font_description_set_weight(face->description,
+                                      bold ? PANGO_WEIGHT_BOLD : PANGO_WEIGHT_NORMAL);
+    pango_font_description_set_absolute_size(face->description, (double)size * PANGO_SCALE);
+    face->size = size;
+    face->bold = bold;
+    PangoFontMetrics *metrics = pango_context_get_metrics(text_context, face->description, NULL);
+    face->ascent = PANGO_PIXELS(pango_font_metrics_get_ascent(metrics));
+    face->height = face->ascent + PANGO_PIXELS(pango_font_metrics_get_descent(metrics));
+    pango_font_metrics_unref(metrics);
+    return face;
+}
 
 static void paint_discard(void)
 {
@@ -39,6 +119,7 @@ static void paint_discard(void)
 static void canvas_close(void)
 {
     paint_discard();
+    text_close();
     for (int i = 0; i < LAYERS; i++) {
         if (backing[i]) {
             XFreePixmap(display, backing[i]);
@@ -135,6 +216,11 @@ int32_t tv_paint_begin(int32_t layer, int32_t w, int32_t h)
     cairo_surface_destroy(surface);
     draft_layer = layer;
     draft_incomplete = 0;
+    text_open();
+    pango_cairo_update_context(pen, text_context);
+    // A repainted menu may no longer hold a field.
+    if (layer == POPUP_LAYER)
+        field_live = 0;
     // A fresh pixmap holds garbage until something covers it.
     paint_colour(DEMO_BASE);
     cairo_paint(pen);
@@ -165,7 +251,7 @@ void tv_line(int32_t x1, int32_t y1, int32_t x2, int32_t y2, int32_t thickness, 
     cairo_stroke(pen);
 }
 
-// Steps back over UTF-8 continuation bytes; cairo rejects a split character.
+// Steps back over UTF-8 continuation bytes, so a cut never splits a character.
 static size_t utf8_boundary(const char *text, size_t length)
 {
     while (length > 0 && ((unsigned char)text[length] & 0xc0) == 0x80)
@@ -177,38 +263,138 @@ void tv_text(int32_t x, int32_t y, int32_t max_width, int32_t size, int32_t bold
              const char *text)
 {
     static const char ellipsis[] = "\xe2\x80\xa6";
-    if (!pen || max_width <= 0 || size <= 0 || !text)
+    if (!pen || max_width <= 0 || size <= 0 || !text || !text[0])
         return;
-    cairo_select_font_face(pen, "sans-serif", CAIRO_FONT_SLANT_NORMAL,
-                           bold ? CAIRO_FONT_WEIGHT_BOLD : CAIRO_FONT_WEIGHT_NORMAL);
-    cairo_set_font_size(pen, size);
-    cairo_font_extents_t font;
-    cairo_font_extents(pen, &font);
 
-    char line[512];
-    size_t length = strlen(text);
-    int cut = length > sizeof line - sizeof ellipsis;
-    if (cut)
-        length = utf8_boundary(text, sizeof line - sizeof ellipsis);
-    memcpy(line, text, length);
-    line[length] = '\0';
-
-    cairo_text_extents_t extents;
-    cairo_text_extents(pen, line, &extents);
-    if (cut || extents.x_advance > max_width) {
-        for (;;) {
-            memcpy(line + length, ellipsis, sizeof ellipsis);
-            cairo_text_extents(pen, line, &extents);
-            if (extents.x_advance <= max_width)
-                break;
-            if (length == 0)
-                return;
-            length = utf8_boundary(line, length - 1);
-        }
+    char label[LABEL_BYTES + sizeof ellipsis];
+    size_t length = strnlen(text, LABEL_BYTES + 1);
+    if (length > LABEL_BYTES) {
+        length = utf8_boundary(text, LABEL_BYTES);
+        memcpy(label, text, length);
+        memcpy(label + length, ellipsis, sizeof ellipsis);
+        length += sizeof ellipsis - 1;
+        text = label;
     }
+    if (!g_utf8_validate(text, (gssize)length, NULL))
+        return;
+
+    const TextFace *face = text_face(size, bold != 0);
+    int limit = (max_width < LARGEST_SIDE ? max_width : LARGEST_SIDE) * PANGO_SCALE;
+    pango_layout_set_font_description(label_layout, face->description);
+    pango_layout_set_width(label_layout, limit);
+    pango_layout_set_text(label_layout, text, (int)length);
+    PangoLayoutLine *line = pango_layout_get_line_readonly(label_layout, 0);
+    PangoRectangle logical;
+    pango_layout_line_get_extents(line, NULL, &logical);
+    // Too narrow even for the ellipsis.
+    if (logical.width > limit)
+        return;
     paint_colour(rgb);
-    cairo_move_to(pen, x, y + font.ascent);
-    cairo_show_text(pen, line);
+    // Drawing the line, not the layout, keeps right-to-left labels at x.
+    cairo_move_to(pen, x, y + face->ascent);
+    pango_cairo_show_layout_line(pen, line);
+}
+
+static int field_index(const char *text, size_t length, int32_t byte)
+{
+    if (byte <= 0)
+        return 0;
+    if ((size_t)byte >= length)
+        return (int)length;
+    return (int)utf8_boundary(text, (size_t)byte);
+}
+
+// Fills behind a logical byte range, which bidirectional text may split into several boxes.
+static void field_span(PangoLayoutLine *line, int origin, int start, int end, int top, int height,
+                       int32_t rgb)
+{
+    if (start >= end)
+        return;
+    int *ranges = NULL;
+    int count = 0;
+    pango_layout_line_get_x_ranges(line, start, end, &ranges, &count);
+    paint_colour(rgb);
+    for (int i = 0; i < count; i++) {
+        rounded_path(origin + (double)ranges[2 * i] / PANGO_SCALE, top,
+                     (double)(ranges[2 * i + 1] - ranges[2 * i]) / PANGO_SCALE, height, 0);
+        cairo_fill(pen);
+    }
+    g_free(ranges);
+}
+
+void tv_field(int32_t x, int32_t y, int32_t width, int32_t size, int32_t ink, int32_t accent,
+              int32_t selection, const char *text, int32_t caret, int32_t anchor, int32_t pre_start,
+              int32_t pre_end, int32_t client_x, int32_t client_y)
+{
+    field_live = 0;
+    if (!pen || width <= 0 || size <= 0 || !text)
+        return;
+    size_t length = strnlen(text, FIELD_BYTES + 1);
+    if (length > FIELD_BYTES || !g_utf8_validate(text, (gssize)length, NULL))
+        return;
+
+    const TextFace *face = text_face(size, 0);
+    pango_layout_set_font_description(field_layout, face->description);
+    pango_layout_set_text(field_layout, text, (int)length);
+    int at = field_index(text, length, caret);
+    int mark = field_index(text, length, anchor);
+    PangoLayoutLine *line = pango_layout_get_line_readonly(field_layout, 0);
+    PangoRectangle logical;
+    pango_layout_line_get_extents(line, NULL, &logical);
+    PangoRectangle cursor;
+    pango_layout_get_cursor_pos(field_layout, at, &cursor, NULL);
+    int offset = PANGO_PIXELS(cursor.x);
+    int thickness = size >= 24 ? size / 12 : 1;
+
+    // Scroll as little as keeps the caret inside, and never past the end of the text.
+    int overflow = PANGO_PIXELS_CEIL(logical.width) + thickness - width;
+    if (field_scroll > offset)
+        field_scroll = offset;
+    if (field_scroll < offset + thickness - width)
+        field_scroll = offset + thickness - width;
+    if (field_scroll > overflow)
+        field_scroll = overflow;
+    if (field_scroll < 0)
+        field_scroll = 0;
+    int origin = x - field_scroll;
+
+    cairo_save(pen);
+    // Spare room above and below for taller fallback glyphs.
+    rounded_path(x, y - size / 4, width, face->height + size / 2, 0);
+    cairo_clip(pen);
+    field_span(line, origin, at < mark ? at : mark, at < mark ? mark : at, y, face->height,
+               selection);
+    paint_colour(ink);
+    cairo_move_to(pen, origin, y + face->ascent);
+    pango_cairo_show_layout_line(pen, line);
+    field_span(line, origin, field_index(text, length, pre_start),
+               field_index(text, length, pre_end), y + face->ascent + 2, thickness, accent);
+    tv_rect(origin + offset, y, thickness, face->height, 0, accent);
+    cairo_restore(pen);
+
+    field_left = client_x;
+    field_live = 1;
+    tv_ime_spot(client_x + offset - field_scroll, client_y + size + 4);
+}
+
+int32_t tv_field_hit(int32_t client_x)
+{
+    if (!field_live)
+        return -1;
+    int64_t within = (int64_t)client_x - field_left + field_scroll;
+    if (within < -LARGEST_SIDE)
+        within = -LARGEST_SIDE;
+    if (within > 16 * LARGEST_SIDE)
+        within = 16 * LARGEST_SIDE;
+    int index = 0;
+    int trailing = 0;
+    pango_layout_xy_to_index(field_layout, (int)within * PANGO_SCALE, 0, &index, &trailing);
+    const char *text = pango_layout_get_text(field_layout);
+    const char *at = text + index;
+    // A hit on the far half of a cluster counts the characters to step over.
+    while (trailing-- > 0 && *at)
+        at = g_utf8_next_char(at);
+    return (int32_t)(at - text);
 }
 
 void tv_art(int32_t index, int32_t x, int32_t y, int32_t w, int32_t h, int32_t radius)

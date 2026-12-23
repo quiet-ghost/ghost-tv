@@ -2,6 +2,7 @@
 // the window thread keeps it for repaints. Shapes are blended by hand: GDI does not antialias them.
 #include <math.h>
 #include <stdlib.h>
+#include <usp10.h>
 
 #define ART_COUNT 12
 #define ART_WIDTH 448
@@ -14,6 +15,10 @@
 #define CACHE_MIN_WIDTH 96
 // Bounds the memory one cached cover can take.
 #define CACHE_MAX_SIDE 2048
+// GDI draws no more than this in one call, far past any label's width.
+#define TEXT_UNITS 8192
+// Room for a full editor field with a whole composition inside it.
+#define FIELD_BYTES 16384
 
 enum { LAYER_ROOT, LAYER_HEADER, LAYER_POPUP, LAYERS };
 
@@ -39,6 +44,20 @@ static struct {
     int width;
     int height;
 } scaled[ART_COUNT];
+
+// A place the caret can go: its byte offset, and its distance from the start of the text.
+typedef struct {
+    int byte;
+    int x;
+} CaretStop;
+
+// The field as last painted, so that hit testing needs no native objects.
+static struct {
+    CaretStop *stops;
+    int count;
+    int client_x;
+    int scroll;
+} canvas_field;
 
 // Owned by the window thread.
 static Surface layers[LAYERS];
@@ -182,31 +201,222 @@ void tv_line(int32_t x1, int32_t y1, int32_t x2, int32_t y2, int32_t thickness, 
     }
 }
 
+static HFONT canvas_font(int size, int weight)
+{
+    return CreateFontW(-size, 0, 0, 0, weight, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                       OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY,
+                       DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
+}
+
+static void canvas_ink(int32_t rgb)
+{
+    SetTextColor(canvas.dc, RGB((rgb >> 16) & 0xff, (rgb >> 8) & 0xff, rgb & 0xff));
+}
+
+// Allocated UTF-16 for `bytes` of UTF-8 (-1 includes the terminator); NULL if invalid or too big.
+static wchar_t *canvas_wide(const char *text, int bytes, int *units)
+{
+    *units = 0;
+    int needed = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text, bytes, NULL, 0);
+    wchar_t *wide = needed > 0 ? malloc((size_t)needed * sizeof *wide) : NULL;
+    if (wide &&
+        MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text, bytes, wide, needed) != needed) {
+        free(wide);
+        wide = NULL;
+    }
+    if (wide)
+        *units = needed;
+    return wide;
+}
+
 void tv_text(int32_t x, int32_t y, int32_t max_width, int32_t size, int32_t bold, int32_t rgb,
              const char *text)
 {
     if (!canvas.dc || max_width <= 0 || size <= 0 || !text || !text[0])
         return;
-    wchar_t wide[512];
-    int length = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text, -1, wide,
-                                     (int)(sizeof wide / sizeof wide[0]));
-    HFONT font = CreateFontW(-size, 0, 0, 0, bold ? FW_SEMIBOLD : FW_NORMAL, FALSE, FALSE, FALSE,
-                             DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-                             ANTIALIASED_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
-    if (length > 0 && font) {
+    int units = 0;
+    wchar_t *wide = canvas_wide(text, -1, &units);
+    HFONT font = canvas_font(size, bold ? FW_SEMIBOLD : FW_NORMAL);
+    if (wide && font) {
+        int length = units - 1;
+        if (length > TEXT_UNITS) {
+            length = TEXT_UNITS;
+            // Never half of a surrogate pair.
+            if (IS_HIGH_SURROGATE(wide[length - 1]))
+                length--;
+        }
         HGDIOBJ previous = SelectObject(canvas.dc, font);
-        SetTextColor(canvas.dc, RGB((rgb >> 16) & 0xff, (rgb >> 8) & 0xff, rgb & 0xff));
+        canvas_ink(rgb);
         // Twice the size leaves room for descenders.
         RECT box = {x, y, x + max_width, y + 2 * size};
-        if (!DrawTextW(canvas.dc, wide, -1, &box, DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX))
+        if (!DrawTextW(canvas.dc, wide, length, &box,
+                       DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX))
             canvas.failed = 1;
         SelectObject(canvas.dc, previous);
     } else {
-        fprintf(stderr, "blood bridge: cannot draw a label; check it is short, valid UTF-8\n");
+        fprintf(stderr, "blood bridge: cannot draw a label; check it is valid UTF-8\n");
         canvas.failed = 1;
     }
     if (font)
         DeleteObject(font);
+    free(wide);
+}
+
+static void field_forget(void)
+{
+    free(canvas_field.stops);
+    canvas_field.stops = NULL;
+    canvas_field.count = 0;
+}
+
+// The UTF-16 index of a byte offset in valid UTF-8; an offset inside a character rounds down.
+static int field_unit(const char *text, int bytes, int byte)
+{
+    byte = bounded(byte, 0, bytes);
+    while (byte > 0 && byte < bytes && (text[byte] & 0xc0) == 0x80)
+        byte--;
+    int units = 0;
+    for (int i = 0; i < byte; i++) {
+        unsigned char c = (unsigned char)text[i];
+        if ((c & 0xc0) != 0x80)
+            units += c >= 0xf0 ? 2 : 1;
+    }
+    return units;
+}
+
+// The logical caret position before `unit`; right-to-left runs do not advance it visually.
+static int field_caret(SCRIPT_STRING_ANALYSIS analysis, int unit, int units)
+{
+    int x = 0;
+    int past = unit >= units;
+    if (!analysis || FAILED(ScriptStringCPtoX(analysis, past ? units - 1 : unit, past, &x)))
+        return 0;
+    return x;
+}
+
+// Fills under each character in [from, to), so split bidirectional ranges stay split.
+static void field_mark(SCRIPT_STRING_ANALYSIS analysis, int from, int to, int origin, int left,
+                       int right, int y, int h, int32_t rgb)
+{
+    for (int unit = from; analysis && unit < to; unit++) {
+        int leading = 0;
+        int trailing = 0;
+        if (FAILED(ScriptStringCPtoX(analysis, unit, FALSE, &leading)) ||
+            FAILED(ScriptStringCPtoX(analysis, unit, TRUE, &trailing)))
+            continue;
+        int low = bounded(origin + (leading < trailing ? leading : trailing), left, right);
+        int high = bounded(origin + (leading < trailing ? trailing : leading), left, right);
+        tv_rect(low, y, high - low, h, 0, rgb);
+    }
+}
+
+void tv_field(int32_t x, int32_t y, int32_t width, int32_t size, int32_t ink, int32_t accent,
+              int32_t selection, const char *text, int32_t caret, int32_t anchor,
+              int32_t pre_start, int32_t pre_end, int32_t client_x, int32_t client_y)
+{
+    if (!canvas.dc)
+        return;
+    field_forget();
+    if (width <= 0 || size <= 0 || !text)
+        return;
+    size_t length = strlen(text);
+    int bytes = length <= FIELD_BYTES ? (int)length : 0;
+    int units = 0;
+    wchar_t *wide = bytes ? canvas_wide(text, bytes, &units) : NULL;
+    CaretStop *stops = malloc(((size_t)bytes + 1) * sizeof *stops);
+    HFONT font = canvas_font(size, FW_NORMAL);
+    HGDIOBJ previous = font ? SelectObject(canvas.dc, font) : NULL;
+    TEXTMETRICW metrics = {0};
+    int ready = length <= FIELD_BYTES && (!bytes || wide) && stops && font &&
+                GetTextMetricsW(canvas.dc, &metrics);
+
+    SCRIPT_STRING_ANALYSIS analysis = NULL;
+    const SIZE *extent = NULL;
+    const SCRIPT_LOGATTR *attributes = NULL;
+    if (ready && units) {
+        // Passing both, even zeroed, turns on the bidirectional algorithm.
+        SCRIPT_CONTROL control = {0};
+        SCRIPT_STATE state = {0};
+        if (SUCCEEDED(ScriptStringAnalyse(
+                canvas.dc, wide, units, units + units / 2 + 16, -1,
+                SSA_GLYPHS | SSA_FALLBACK | SSA_LINK | SSA_BREAK, 0, &control, &state, NULL, NULL,
+                NULL, &analysis))) {
+            extent = ScriptString_pSize(analysis);
+            attributes = ScriptString_pLogAttr(analysis);
+        }
+        ready = extent && attributes;
+    }
+
+    if (ready) {
+        int thin = bounded((size + 4) / 8, 1, size);
+        int room = width > thin ? width - thin : 0;
+        int caret_unit = field_unit(text, bytes, caret);
+        int at = field_caret(analysis, caret_unit, units);
+        int total = extent ? extent->cx : 0;
+        // Scrolls only as far as the caret needs, and never past the end of the text.
+        int scroll = bounded(canvas_field.scroll, at - room, at);
+        scroll = bounded(scroll, 0, total > room ? total - room : 0);
+        int origin = x - scroll;
+        int right = x + width;
+        int pad = size / 8;
+
+        int anchor_unit = field_unit(text, bytes, anchor);
+        field_mark(analysis, caret_unit < anchor_unit ? caret_unit : anchor_unit,
+                   caret_unit < anchor_unit ? anchor_unit : caret_unit, origin, x, right, y - pad,
+                   metrics.tmHeight + pad, selection);
+        if (analysis) {
+            canvas_ink(ink);
+            RECT clip = {x, y - pad, right, y + 2 * size};
+            if (FAILED(ScriptStringOut(analysis, origin, y, ETO_CLIPPED, &clip, 0, 0, FALSE)))
+                canvas.failed = 1;
+        }
+        field_mark(analysis, field_unit(text, bytes, pre_start), field_unit(text, bytes, pre_end),
+                   origin, x, right, y + metrics.tmAscent + bounded(size / 8, 1, size),
+                   bounded(size / 14, 1, size), accent);
+        int visible = bounded(at - scroll, 0, room);
+        tv_rect(x + visible, y, thin, size + size / 4, 0, accent);
+
+        int count = 0;
+        int unit = 0;
+        for (int byte = 0; byte <= bytes; byte++) {
+            unsigned char c = (unsigned char)text[byte];
+            if ((c & 0xc0) == 0x80)
+                continue;
+            if (byte == 0 || byte == bytes || attributes[unit].fCharStop)
+                stops[count++] = (CaretStop){byte, field_caret(analysis, unit, units)};
+            unit += c >= 0xf0 ? 2 : 1;
+        }
+        canvas_field.stops = stops;
+        canvas_field.count = count;
+        canvas_field.client_x = client_x;
+        canvas_field.scroll = scroll;
+        stops = NULL;
+        tv_ime_spot(client_x + visible, client_y + size + 4);
+    } else {
+        fprintf(stderr, "blood bridge: cannot draw the text field; check free memory and fonts\n");
+        canvas.failed = 1;
+    }
+
+    if (analysis)
+        ScriptStringFree(&analysis);
+    if (font) {
+        SelectObject(canvas.dc, previous);
+        DeleteObject(font);
+    }
+    free(stops);
+    free(wide);
+}
+
+int32_t tv_field_hit(int32_t client_x)
+{
+    if (!canvas_field.count)
+        return -1;
+    long long target = (long long)client_x - canvas_field.client_x + canvas_field.scroll;
+    CaretStop best = canvas_field.stops[0];
+    for (int i = 1; i < canvas_field.count; i++)
+        if (llabs(canvas_field.stops[i].x - target) < llabs(best.x - target))
+            best = canvas_field.stops[i];
+    return best.byte;
 }
 
 // Tightly packed top-down BGRA, which reads as 0xAARRGGBB words.
@@ -379,6 +589,8 @@ static void canvas_present(HWND hwnd, int layer)
 static void canvas_close(void)
 {
     canvas_discard();
+    field_forget();
+    canvas_field.scroll = 0;
     for (int i = 0; i < LAYERS; i++) {
         if (layers[i].bitmap)
             DeleteObject(layers[i].bitmap);

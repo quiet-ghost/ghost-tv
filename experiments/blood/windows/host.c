@@ -17,8 +17,11 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <wchar.h>
 #include <windows.h>
+#include <imm.h>
 
 #include "../player_host.h"
 #include "canvas.h"
@@ -33,7 +36,18 @@
 // Motion and resizes coalesce, so only a long stall of the Blood thread can fill this.
 #define CAPACITY 1024
 
-enum { APP_SHOW = WM_APP, APP_FULLSCREEN, APP_STOP, APP_PLACE, APP_COMMIT, APP_POPUP };
+enum {
+    APP_SHOW = WM_APP,
+    APP_FULLSCREEN,
+    APP_STOP,
+    APP_PLACE,
+    APP_COMMIT,
+    APP_POPUP,
+    APP_MODE,
+    APP_COPY,
+    APP_PASTE,
+    APP_SPOT,
+};
 
 typedef struct {
     int32_t x;
@@ -47,6 +61,9 @@ typedef struct {
 typedef struct {
     int code;
     State state;
+    // Owned UTF-8 of a text event, without a terminator.
+    char *text;
+    size_t length;
 } Event;
 
 typedef struct {
@@ -68,6 +85,8 @@ static HWND slot;
 // Demo only: drawn menus, kept above the video.
 static HWND popup;
 
+#include "accessibility.h"
+
 // Owned by the window thread.
 static State live;
 static WINDOWPLACEMENT windowed;
@@ -84,6 +103,10 @@ static const char *failure;
 
 // Owned by the Blood thread.
 static State seen;
+// The event last returned, which keeps its text readable until the next wait.
+static Event current;
+// The text field being edited, or 0.
+static int32_t input_mode;
 static uint64_t cpu_before;
 static uint64_t wall_before;
 
@@ -154,41 +177,143 @@ static void fail_window(const char *what)
     SetEvent(wake_event);
 }
 
-static void push(int code)
+// Takes ownership of `text`.
+static void push_event(int code, char *text, size_t length)
 {
     AcquireSRWLockExclusive(&lock);
     Event *last = count ? &queue[(head + count - 1) % CAPACITY] : NULL;
+    Event event = {.code = code, .state = live, .text = text, .length = length};
     // Only the newest entry may be replaced, which keeps presses and releases in order.
-    if (last && last->code == code && (code == TV_MOTION || code == TV_RESIZE)) {
-        last->state = live;
+    if (last && last->code == code &&
+        (code == TV_MOTION || code == TV_RESIZE || code == TV_PREEDIT)) {
+        free(last->text);
+        *last = event;
     } else if (count < CAPACITY) {
-        queue[(head + count) % CAPACITY] = (Event){.code = code, .state = live};
+        queue[(head + count) % CAPACITY] = event;
         count++;
     } else {
         // Dropping a release or close silently would leave the controls stuck.
         failure = "the input queue overflowed";
+        free(text);
     }
     ReleaseSRWLockExclusive(&lock);
     SetEvent(wake_event);
 }
 
+static void push(int code)
+{
+    push_event(code, NULL, 0);
+}
+
+static char *copy_text(const char *text, size_t length)
+{
+    char *copy = length ? malloc(length) : NULL;
+    if (copy)
+        memcpy(copy, text, length);
+    return copy;
+}
+
+static void push_text(int code, const char *text, size_t length)
+{
+    char *copy = copy_text(text, length);
+    if (length && !copy)
+        push(TV_INPUT_ERROR);
+    else
+        push_event(code, copy, length);
+}
+
+// A reply to the event being handled goes first, so later input cannot move it to another field.
+static int push_reply(int code, const char *text, size_t length)
+{
+    char *copy = copy_text(text, length);
+    if (length && !copy)
+        return 0;
+    AcquireSRWLockExclusive(&lock);
+    int room = count < CAPACITY;
+    if (room) {
+        head = (head + CAPACITY - 1) % CAPACITY;
+        queue[head] = (Event){.code = code, .state = seen, .text = copy, .length = length};
+        count++;
+    }
+    ReleaseSRWLockExclusive(&lock);
+    if (!room)
+        free(copy);
+    return room;
+}
+
+// A cancelled composition must not come back from the queue.
+static void drop_preedit(void)
+{
+    AcquireSRWLockExclusive(&lock);
+    size_t kept = 0;
+    for (size_t i = 0; i < count; i++) {
+        Event event = queue[(head + i) % CAPACITY];
+        if (event.code == TV_PREEDIT || event.code == TV_COMPOSE_CANCEL)
+            free(event.text);
+        else
+            queue[(head + kept++) % CAPACITY] = event;
+    }
+    count = kept;
+    ReleaseSRWLockExclusive(&lock);
+}
+
+static void free_events(void)
+{
+    for (size_t i = 0; i < count; i++)
+        free(queue[(head + i) % CAPACITY].text);
+    head = 0;
+    count = 0;
+    free(current.text);
+    current = (Event){0};
+}
+
+static int carries_text(int code)
+{
+    return code == TV_COMMIT || code == TV_PREEDIT || code == TV_PASTED;
+}
+
 static int next_window_event(void)
 {
     int code = TV_NONE;
+    free(current.text);
+    current = (Event){0};
     AcquireSRWLockExclusive(&lock);
     const char *what = failure;
-    if (what) {
+    if (what)
         code = -1;
-    } else if (count) {
-        code = queue[head].code;
-        seen = queue[head].state;
+    while (!what && code == TV_NONE && count) {
+        Event event = queue[head];
         head = (head + 1) % CAPACITY;
         count--;
+        // Judged on delivery: the key that opens a field is handled before the text behind it.
+        if (!input_mode) {
+            if (carries_text(event.code) || event.code == TV_INPUT_ERROR ||
+                event.code == TV_COMPOSE_CANCEL) {
+                free(event.text);
+                continue;
+            }
+            if (event.code == TV_SHIFT_PRESS)
+                event.code = TV_PRESS;
+        }
+        current = event;
+        seen = event.state;
+        code = event.code;
     }
     ReleaseSRWLockExclusive(&lock);
     if (what)
         fprintf(stderr, "blood bridge: %s; playback cannot continue, restart the player\n", what);
     return code;
+}
+
+int32_t tv_input_text(uint8_t *out, size_t capacity)
+{
+    if (!out || !carries_text(current.code) || current.length > capacity)
+        return -1;
+    if (current.length)
+        memcpy(out, current.text, current.length);
+    if (current.length < capacity)
+        out[current.length] = 0;
+    return (int32_t)current.length;
 }
 
 static void cover_monitor(void)
@@ -260,6 +385,7 @@ static int key_code(WPARAM key)
 // applied Shift and the keyboard layout.
 static int demo_key_code(WPARAM key)
 {
+    int shift = GetKeyState(VK_SHIFT) < 0;
     if (GetKeyState(VK_CONTROL) < 0) {
         // Control with Alt is AltGr, which types characters.
         if (GetKeyState(VK_MENU) < 0)
@@ -273,15 +399,29 @@ static int demo_key_code(WPARAM key)
             return TV_SETTINGS;
         case 'A':
             return TV_SELECT_ALL;
+        case 'C':
+            return TV_COPY;
+        case 'X':
+            return TV_CUT;
+        case 'V':
+            return TV_PASTE;
+        case VK_LEFT:
+            return shift ? TV_SELECT_WORD_LEFT : TV_WORD_LEFT;
+        case VK_RIGHT:
+            return shift ? TV_SELECT_WORD_RIGHT : TV_WORD_RIGHT;
+        case VK_BACK:
+            return TV_DELETE_WORD_LEFT;
+        case VK_DELETE:
+            return TV_DELETE_WORD_RIGHT;
         default:
             return TV_NONE;
         }
     }
     switch (key) {
     case VK_LEFT:
-        return TV_LEFT;
+        return shift ? TV_SHIFT_LEFT : TV_LEFT;
     case VK_RIGHT:
-        return TV_RIGHT;
+        return shift ? TV_SHIFT_RIGHT : TV_RIGHT;
     case VK_UP:
         return TV_UP;
     case VK_DOWN:
@@ -291,25 +431,31 @@ static int demo_key_code(WPARAM key)
     case VK_RETURN:
         return TV_ENTER;
     case VK_TAB:
-        return TV_TAB;
+        return shift ? TV_SHIFT_TAB : TV_TAB;
     case VK_BACK:
         return TV_BACK;
     case VK_DELETE:
         return TV_DELETE;
     case VK_HOME:
-        return TV_HOME;
+        return shift ? TV_SHIFT_HOME : TV_HOME;
     case VK_END:
-        return TV_END_KEY;
+        return shift ? TV_SHIFT_END : TV_END_KEY;
+    case VK_APPS:
+        return TV_MENU_KEY;
+    case VK_F10:
+        return shift ? TV_MENU_KEY : TV_NONE;
     default:
         return TV_NONE;
     }
 }
 
-// Seeking, volume and erasing repeat while a key is held; other keys fire once per press.
+// Seeking, volume and editing repeat while a key is held; other keys fire once per press.
 static int key_repeats(int code)
 {
     return code == TV_LEFT || code == TV_RIGHT || code == TV_UP || code == TV_DOWN ||
-           code == TV_BACK || code == TV_DELETE;
+           code == TV_BACK || code == TV_DELETE ||
+           (code >= TV_SHIFT_LEFT && code <= TV_SHIFT_RIGHT) ||
+           (code >= TV_WORD_LEFT && code <= TV_DELETE_WORD_RIGHT);
 }
 
 // Characters that toggle playback or open something must not flicker while held.
@@ -317,6 +463,8 @@ static int text_repeats(WPARAM character)
 {
     return !strchr(" fFiIkKmMNqQ/+=", (int)character);
 }
+
+#include "input.h"
 
 static void move_pointer(LPARAM position)
 {
@@ -412,6 +560,10 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wparam, LPAR
     case WM_NCCREATE:
         window = hwnd;
         break;
+    case WM_GETOBJECT:
+        if (demo_mode && (DWORD)lparam == (DWORD)OBJID_CLIENT)
+            return access_object(hwnd, wparam, lparam);
+        break;
     case WM_KEYDOWN: {
         int code = demo_mode ? demo_key_code(wparam) : key_code(wparam);
         if (code == TV_NONE)
@@ -420,17 +572,57 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wparam, LPAR
             push(code);
         return 0;
     }
+    case WM_KEYUP:
+        // Windows would turn the release into a second context request.
+        if (demo_mode && wparam == VK_APPS)
+            return 0;
+        break;
     case WM_CHAR:
         if (!demo_mode)
             break;
         // Control alone makes a shortcut, not typing; AltGr holds Alt as well.
-        if (wparam >= ' ' && wparam <= '~' &&
-            (GetKeyState(VK_CONTROL) >= 0 || GetKeyState(VK_MENU) < 0) &&
-            (text_repeats(wparam) || !(lparam & (1L << 30))))
-            push(TV_TEXT + (int)wparam);
+        if (GetKeyState(VK_CONTROL) >= 0 || GetKeyState(VK_MENU) < 0)
+            type_unit((uint32_t)wparam, (lparam & (1L << 30)) != 0);
         return 0;
+    case WM_UNICHAR:
+        if (!demo_mode)
+            break;
+        // Asks whether this window takes whole code points.
+        if (wparam == UNICODE_NOCHAR)
+            return TRUE;
+        type_point((uint32_t)wparam, (lparam & (1L << 30)) != 0);
+        return 0;
+    case WM_IME_SETCONTEXT:
+        // The field draws the composition itself; the candidate list stays with Windows.
+        if (demo_mode)
+            lparam &= ~(LPARAM)ISC_SHOWUICOMPOSITIONWINDOW;
+        break;
+    case WM_IME_STARTCOMPOSITION:
+        if (!demo_mode)
+            break;
+        apply_spot();
+        return 0;
+    case WM_IME_COMPOSITION:
+        if (!demo_mode)
+            break;
+        // Not passed on: the default handler would type the result a second time.
+        ime_composition(lparam);
+        return 0;
+    case WM_IME_ENDCOMPOSITION:
+        if (!demo_mode)
+            break;
+        ime_end();
+        return 0;
+    case WM_KILLFOCUS:
+        abandon_composition();
+        break;
     case WM_SYSKEYDOWN:
-        // Only Alt+arrows are the demo's; Alt+F4 and the window menu stay with Windows.
+        if (demo_mode && wparam == VK_F10 && GetKeyState(VK_SHIFT) < 0) {
+            if (!(lparam & (1L << 30)))
+                push(TV_MENU_KEY);
+            return 0;
+        }
+        // Otherwise only Alt+arrows are the demo's; Alt+F4 and the window menu stay with Windows.
         if (!demo_mode || !(lparam & (1L << 29)) || (wparam != VK_LEFT && wparam != VK_RIGHT))
             break;
         if (!(lparam & (1L << 30)))
@@ -449,11 +641,24 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wparam, LPAR
         push(TV_LEAVE);
         return 0;
     case WM_LBUTTONDOWN:
+        // A commit here could change the rows under the pointer before the press lands.
+        abandon_composition();
         // Capture delivers the release even when the drag ends outside the window.
         SetCapture(hwnd);
         button_down = 1;
         move_pointer(lparam);
-        push(TV_PRESS);
+        push(demo_mode && (wparam & MK_SHIFT) ? TV_SHIFT_PRESS : TV_PRESS);
+        return 0;
+    case WM_RBUTTONDOWN:
+        if (!demo_mode)
+            break;
+        abandon_composition();
+        move_pointer(lparam);
+        push(TV_CONTEXT);
+        return 0;
+    case WM_RBUTTONUP:
+        if (!demo_mode)
+            break;
         return 0;
     case WM_LBUTTONUP:
         if (button_down) {
@@ -541,6 +746,17 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wparam, LPAR
         return 1;
     case APP_POPUP:
         return demo_mode && place_popup((const Place *)lparam);
+    case APP_MODE:
+        apply_mode((int32_t)wparam);
+        return 0;
+    case APP_COPY:
+        return clipboard_write((const wchar_t *)lparam);
+    case APP_PASTE:
+        return clipboard_read((char *)lparam);
+    case APP_SPOT:
+        spot = (POINT){(short)LOWORD(lparam), (short)HIWORD(lparam)};
+        apply_spot();
+        return 0;
     default:
         break;
     }
@@ -648,6 +864,10 @@ static int create_window(void)
     }
     live.width = client.right;
     live.height = client.bottom;
+    if (demo_mode) {
+        // No field is being edited, so an input method must not hold back shortcut keys.
+        ImmAssociateContext(window, NULL);
+    }
     push(TV_RESIZE);
     fprintf(stderr, "blood bridge: window client is %dx%d physical pixels%s\n", (int)live.width,
             (int)live.height,
@@ -691,6 +911,8 @@ void tv_close(void)
 {
     // mpv draws into a child of the window, and the window thread must pump while that goes away.
     tv_mpv_close();
+    // Safe when it never opened; it has to leave before the window does.
+    tv_access_close();
     if (ui_thread) {
         if (window)
             PostMessageW(window, APP_STOP, 0, 0);
@@ -703,6 +925,8 @@ void tv_close(void)
     slot = NULL;
     popup = NULL;
     canvas_close();
+    free_events();
+    input_mode = 0;
     if (wake_event) {
         CloseHandle(wake_event);
         wake_event = NULL;
@@ -721,8 +945,12 @@ int32_t tv_open(int32_t demo)
     live = (State){.x = -1, .y = -1};
     button_down = 0;
     pointer_inside = 0;
-    head = 0;
-    count = 0;
+    free_events();
+    input_mode = 0;
+    high_surrogate = 0;
+    composing = 0;
+    cancelling = 0;
+    spot = (POINT){0};
     failure = NULL;
     wall_before = 0;
     // Takes the baseline for the first report.
@@ -744,6 +972,8 @@ int32_t tv_open(int32_t demo)
         tv_close();
         return -1;
     }
+    if (demo_mode)
+        tv_access_open();
     HWND target = demo_mode ? slot : window;
     if (tv_mpv_open((int64_t)(intptr_t)target, wake) != 0) {
         tv_close();
