@@ -1,18 +1,23 @@
 """Offline checks of the provider broker over its private socket, with stub helpers only."""
 
+import asyncio
 import contextlib
 import dataclasses
 import fcntl
 import os
 import socket
 import stat
+import threading
 import time
 import unittest
+from unittest import mock
 
 from provider_session import provider_session
+from provider_tools import ProviderError
 from test_provider import CANARY, CLIP, MP4, SAFE_CODES, Offline, captured_output, gone
 
 LIMIT = 24576
+CODE = "WAIT-0001"
 
 
 class Player:
@@ -66,29 +71,31 @@ class Player:
         return replies
 
 
-class Broker(Offline, unittest.TestCase):
+class BrokerCase(Offline, unittest.TestCase):
     def setUp(self):
         super().setUp()
         self.home = self.root / "home"
         self.home.mkdir(mode=0o700)
 
     @contextlib.contextmanager
-    def session(self, tools=None):
-        with provider_session(self.home, tools or self.tools) as descriptor:
+    def session(self, tools=None, **injected):
+        with provider_session(self.home, tools or self.tools, **injected) as descriptor:
             player = Player(self, descriptor)
             try:
                 yield player
             finally:
                 player.close()
 
-    def media_files(self):
-        return sorted(path.name for path in (self.home / "media").rglob("*") if not path.is_dir())
-
     def search(self, player, ticket=1, query="local"):
         player.send(f"S\t{ticket}\t{query}")
         rows, _none, _earlier = player.until("R")
         self.assertEqual(rows.split("\n")[0], f"R\t{ticket}")
         return rows.split("\n")[1:]
+
+
+class Broker(BrokerCase):
+    def media_files(self):
+        return sorted(path.name for path in (self.home / "media").rglob("*") if not path.is_dir())
 
     def thumbnails(self, player, ticket, count):
         ordinals = {}
@@ -515,6 +522,294 @@ class Broker(Offline, unittest.TestCase):
         for entry in self.calls():
             self.assertNotIn(query, " ".join(entry["argv"]))
             self.assert_private(entry, vault=entry["role"] == "twitch")
+
+
+class CodeCall:
+    """Async stand-in for a platform callback. It keeps counts and outcomes, never the code."""
+
+    def __init__(self, *results, held=False):
+        self.results = list(results)
+        self.matched = []
+        self.cancelled = 0
+        self.gate = threading.Event()
+        if not held:
+            self.gate.set()
+
+    @property
+    def count(self):
+        return len(self.matched)
+
+    async def __call__(self, code):
+        self.matched.append(code == CODE)
+        try:
+            while not self.gate.is_set():
+                await asyncio.sleep(0.01)
+        except asyncio.CancelledError:
+            self.cancelled += 1
+            raise
+        result = self.results.pop(0) if self.results else True
+        if isinstance(result, Exception):
+            raise result
+        return result
+
+
+class StubbornCall(CodeCall):
+    async def __call__(self, code):
+        try:
+            return await super().__call__(code)
+        except asyncio.CancelledError:
+            return True
+
+
+class SignInFeed:
+    """Stands in for the account helper, so that approval happens exactly when a test says."""
+
+    def __init__(self):
+        self.code = CODE
+        self.refusal = ""
+        self.answered = threading.Event()
+
+    async def __call__(self, tools, verb, query, on_device):
+        if verb == "O":
+            return "", []
+        if verb == "A":
+            await on_device(self.code)
+            while not self.answered.is_set():
+                await asyncio.sleep(0.01)
+            if self.refusal:
+                raise ProviderError(self.refusal)
+        return "fixture", []
+
+
+class Stored:
+    """Stands in for the saved layout preference."""
+
+    def __init__(self, enabled=False, broken=False):
+        self.enabled, self.broken = enabled, broken
+        self.saved = []
+
+    def load(self):
+        if self.broken:
+            raise OSError(CANARY)
+        return self.enabled
+
+    def save(self, enabled):
+        self.saved.append(enabled)
+        if self.broken:
+            raise OSError(CANARY)
+
+
+class Approvals(BrokerCase):
+    def setUp(self):
+        super().setUp()
+        self.feed = SignInFeed()
+        patched = mock.patch("provider_session.twitch_feed", self.feed)
+        patched.start()
+        self.addCleanup(patched.stop)
+
+    def await_code(self, player, ticket=1):
+        player.send(f"A\t{ticket}")
+        packet, _none, earlier = player.until("D")
+        self.assertEqual((packet, earlier), (f"D\t{ticket}\t{CODE}", []))
+
+    def ask(self, player, action, ticket=1):
+        player.send(f"{action}\t{ticket}")
+        packet, _none, earlier = player.until("Y" if action == "Y" else "J")
+        self.assertEqual(earlier, [])
+        return packet
+
+    def try_all(self, player, ticket=1):
+        for action in "JGY":
+            player.send(f"{action}\t{ticket}")
+
+    def test_the_page_opens_once_and_again_only_when_asked(self):
+        opener = CodeCall(held=True)
+        with self.session(activate=opener) as player:
+            self.await_code(player)
+            player.send("G\t1")
+            self.assertEqual(player.quiet(0.3), [])
+            self.assertEqual(opener.count, 0, "opened again before ever opening")
+            for action in ("J", "J", "G"):
+                player.send(f"{action}\t1")
+            self.wait_until(lambda: opener.count)
+            self.assertEqual(player.quiet(0.3), [])
+            self.assertEqual(opener.count, 1)
+            opener.gate.set()
+            self.assertEqual(player.quiet(), ["J\t1\t1"])
+            player.send("J\t1")
+            self.assertEqual(player.quiet(0.3), [])
+            self.assertEqual(self.ask(player, "G"), "J\t1\t1")
+        self.assertEqual(opener.matched, [True, True])
+
+    def test_without_platform_callbacks_every_request_is_refused(self):
+        with self.session() as player:
+            self.await_code(player)
+            self.assertEqual(self.ask(player, "J"), "J\t1\t0")
+            self.assertEqual(self.ask(player, "G"), "J\t1\t0")
+            self.assertEqual(self.ask(player, "Y"), "Y\t1\t0")
+
+    def test_a_failed_opening_can_be_retried_without_exposing_anything(self):
+        opener = CodeCall(RuntimeError(CODE + CANARY), False, "yes")
+        with captured_output() as output, self.session(activate=opener) as player:
+            self.await_code(player)
+            self.assertEqual(self.ask(player, "J"), "J\t1\t0")
+            self.assertEqual(self.ask(player, "G"), "J\t1\t0")
+            self.assertEqual(self.ask(player, "G"), "J\t1\t0")
+            self.assertEqual(self.ask(player, "G"), "J\t1\t1")
+        for secret in (CODE, CANARY):
+            self.assertNotIn(secret.encode(), output[0])
+
+    def test_copy_reaches_only_the_mock_and_does_not_hold_up_an_opening(self):
+        opener, copier = CodeCall(), CodeCall(held=True)
+        with self.session(activate=opener, mock_copy=copier) as player:
+            self.await_code(player)
+            player.send("Y\t1")
+            player.send("Y\t1")
+            self.assertEqual(self.ask(player, "J"), "J\t1\t1")
+            copier.gate.set()
+            self.assertEqual(player.quiet(), ["Y\t1\t1"])
+            self.assertEqual(self.ask(player, "Y"), "Y\t1\t1")
+        self.assertEqual((opener.matched, copier.matched), ([True], [True, True]))
+
+    def test_stale_and_hostile_requests_do_nothing(self):
+        opener, copier = CodeCall(), CodeCall()
+        hostile = (
+            b"J\t1", b"G\t1", b"Y\t1", b"J\t3", b"Y\t3", b"J\t0", b"J\t02", b"J\t100000000",
+            b"J", b"J 2", b"j\t2", b"J\t2\n", b"Y\t2\textra", b"J\t2\thttps://example.invalid",
+        )
+        with self.session(activate=opener, mock_copy=copier) as player:
+            self.try_all(player)
+            self.await_code(player, 2)
+            for packet in hostile:
+                player.send(packet)
+            self.assertEqual(player.quiet(), [])
+            self.assertEqual((opener.count, copier.count), (0, 0))
+            self.assertEqual(self.ask(player, "J", 2), "J\t2\t1")
+            # Neither the requests above nor this one used up a ticket.
+            self.search(player, 3, "empty")
+
+    def test_a_code_that_was_never_delivered_is_not_used(self):
+        self.feed.code = "not a code"
+        opener, copier = CodeCall(), CodeCall()
+        with self.session(activate=opener, mock_copy=copier) as player:
+            player.send("A\t1")
+            self.assertEqual(player.quiet(), [])
+            self.try_all(player)
+            self.assertEqual(player.quiet(), [])
+        self.assertEqual((opener.count, copier.count), (0, 0))
+
+    def test_leaving_a_sign_in_cancels_what_it_started(self):
+        for leave in ("C", "Z", "S\t2\tempty", "O\t2", "A\t2"):
+            opener, copier = CodeCall(held=True), CodeCall(held=True)
+            with self.subTest(leave=leave), self.session(activate=opener, mock_copy=copier) as player:
+                self.await_code(player)
+                player.send("J\t1")
+                player.send("Y\t1")
+                self.wait_until(lambda: opener.count and copier.count)
+                player.send(leave)
+                self.wait_until(lambda: opener.cancelled and copier.cancelled)
+                opener.gate.set()
+                copier.gate.set()
+                self.try_all(player)
+                self.assertFalse([reply for reply in player.quiet() if reply.startswith(("J\t", "Y\t"))])
+                self.assertEqual((opener.count, copier.count), (1, 1))
+
+    def test_a_new_sign_in_opens_its_own_page(self):
+        opener = CodeCall()
+        with self.session(activate=opener) as player:
+            self.await_code(player)
+            self.assertEqual(self.ask(player, "J"), "J\t1\t1")
+            self.await_code(player, 2)
+            player.send("J\t1")
+            player.send("G\t2")
+            self.assertEqual(player.quiet(0.3), [])
+            self.assertEqual(self.ask(player, "J", 2), "J\t2\t1")
+        self.assertEqual(opener.count, 2)
+
+    def test_hanging_up_or_ending_the_session_cancels_an_opening(self):
+        for hang_up in (True, False):
+            opener = CodeCall(held=True)
+            with self.subTest(hang_up=hang_up):
+                with self.session(activate=opener) as player:
+                    self.await_code(player)
+                    player.send("J\t1")
+                    self.wait_until(lambda: opener.count)
+                    if hang_up:
+                        player.sock.shutdown(socket.SHUT_RDWR)
+                        self.wait_until(lambda: opener.cancelled)
+                self.assertEqual((opener.count, opener.cancelled), (1, 1))
+
+    def test_approval_or_refusal_withdraws_the_code(self):
+        for refusal, ending in (("", "R"), ("denied", "E")):
+            self.feed.refusal = refusal
+            self.feed.answered.clear()
+            opener, copier = CodeCall(held=True), CodeCall()
+            with self.subTest(ending=ending), self.session(activate=opener, mock_copy=copier) as player:
+                self.await_code(player)
+                player.send("J\t1")
+                self.wait_until(lambda: opener.count)
+                self.feed.answered.set()
+                _packet, _none, earlier = player.until(ending)
+                self.assertFalse([reply for reply in earlier if reply.startswith("J\t")])
+                self.wait_until(lambda: opener.cancelled)
+                opener.gate.set()
+                self.try_all(player)
+                self.assertEqual(player.quiet(), [])
+                self.assertEqual((opener.count, copier.count), (1, 0))
+
+    def test_a_result_that_outlives_its_cancellation_is_dropped(self):
+        opener = StubbornCall(held=True)
+        with self.session(activate=opener) as player:
+            self.await_code(player)
+            player.send("J\t1")
+            self.wait_until(lambda: opener.count)
+            player.send("C")
+            self.assertEqual(player.quiet(), [])
+
+    def test_playback_requests_leave_the_sign_in_waiting(self):
+        opener = CodeCall(held=True)
+        with self.session(activate=opener) as player:
+            self.await_code(player)
+            player.send("J\t1")
+            self.wait_until(lambda: opener.count)
+            player.send("H")
+            player.send("P\t2\tyoutube:NeverShown1")
+            player.until("E")
+            opener.gate.set()
+            self.assertEqual(player.quiet(), ["J\t1\t1"])
+        self.assertEqual(opener.cancelled, 0)
+
+    def test_a_saved_theater_layout_is_announced_once(self):
+        with self.session(theater=Stored(True)) as player:
+            self.assertEqual(player.receive(4), ("W\t1", []))
+            self.await_code(player)
+            player.send("Z")
+            self.await_code(player, 2)
+            self.assertEqual(player.quiet(), [])
+        with self.session(theater=Stored(False)) as player:
+            self.assertEqual(player.quiet(), [])
+
+    def test_only_exact_layout_changes_are_saved_and_they_interrupt_nothing(self):
+        stored, opener = Stored(), CodeCall(held=True)
+        with self.session(activate=opener, theater=stored) as player:
+            self.await_code(player)
+            player.send("J\t1")
+            self.wait_until(lambda: opener.count)
+            for packet in ("W\t1", "W\t0", "W", "W\t2", "W\t01", "W\t1\t", "W\t1\n", "W 1"):
+                player.send(packet)
+            self.assertEqual(player.quiet(), [])
+            opener.gate.set()
+            self.assertEqual(player.quiet(), ["J\t1\t1"])
+        self.assertEqual((stored.saved, opener.cancelled), ([True, False], 0))
+
+    def test_a_missing_or_broken_preference_leaves_the_session_working(self):
+        broken = Stored(broken=True)
+        for stored in (None, broken):
+            with captured_output() as output, self.session(theater=stored) as player:
+                player.send("W\t1")
+                self.assertEqual(self.search(player, 1, "empty"), [])
+            self.assertNotIn(CANARY.encode(), output[0])
+        self.assertEqual(broken.saved, [True])
 
 
 if __name__ == "__main__":

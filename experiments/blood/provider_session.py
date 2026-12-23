@@ -2,12 +2,14 @@
 
 import asyncio
 import contextlib
+import dataclasses
 import os
 import re
 import shutil
 import socket
 import sys
 import threading
+from collections.abc import Awaitable, Callable
 from functools import partial
 from pathlib import Path
 
@@ -20,6 +22,8 @@ ROWS = 8
 KEYS = 256
 THUMBNAIL = 448 * 252 * 4
 ACCEPTED = re.compile(rb"K\t([1-9][0-9]{0,7})")
+# For the sign-in awaiting approval: open its page, open it again, or copy its code to a mock.
+APPROVAL_ACTION = re.compile(rb"([JGY])\t([1-9][0-9]{0,7})")
 COMMAND = re.compile(r"([SPAFBQO])\t([1-9][0-9]{0,7})(?:\t([^\t]*))?")
 KEY = re.compile(r"youtube:[A-Za-z0-9_-]{11}|twitch:[a-z0-9_]{1,25}")
 LOGIN = re.compile(r"[a-z0-9_]{1,25}")
@@ -47,11 +51,32 @@ def valid_argument(verb, argument):
     )
 
 
+# Takes a device code and says whether it did what it was asked.
+CodeAction = Callable[[str], Awaitable[bool]]
+
+
+@dataclasses.dataclass
+class Approval:
+    """A sign-in awaiting approval. Its device code is kept no longer than this."""
+
+    ticket: int
+    code: str = dataclasses.field(default="", repr=False)
+    opened: bool = False
+    # Keyed by reply letter, so that an opening and a copy do not block each other.
+    jobs: dict[str, asyncio.Task] = dataclasses.field(default_factory=dict)
+
+
 class Session:
     """One player's jobs, playable keys, live relays and scratch files."""
 
-    def __init__(self, link: socket.socket, peer: int, media: Path, tools: Tools):
+    def __init__(
+        self, link: socket.socket, peer: int, media: Path, tools: Tools, *,
+        activate: CodeAction | None = None, mock_copy: CodeAction | None = None, theater=None,
+    ):
         self.link, self.peer, self.media, self.tools = link, peer, media, tools
+        # Nothing is opened, copied or remembered unless the caller supplies the means.
+        self.activate, self.mock_copy, self.theater = activate, mock_copy, theater
+        self.approval: Approval | None = None
         self.released = False
         self.ticket = 0
         self.login = ""
@@ -70,6 +95,7 @@ class Session:
         loop.set_exception_handler(lambda *_: print("run: a provider task failed", file=sys.stderr))
         try:
             with contextlib.suppress(OSError):
+                self.restore_theater()
                 while True:
                     packet = await loop.sock_recv(self.link, PACKET + 1)
                     if not packet or closing.is_set():
@@ -91,10 +117,27 @@ class Session:
             os.close(null)
         self.released = True
 
+    def restore_theater(self):
+        # An unreadable preference only means starting in the regular layout.
+        if self.theater is not None:
+            with contextlib.suppress(Exception):
+                if self.theater.load():
+                    self.send("W", 1)
+
     async def command(self, packet: bytes):
         # An acknowledgement, not a request: it must not use up a ticket.
         if accepted := ACCEPTED.fullmatch(packet):
             self.accept(int(accepted[1]))
+            return
+        # Nor are these: they belong to a request already made, or to the layout.
+        if action := APPROVAL_ACTION.fullmatch(packet):
+            self.act_on_approval(action[1], int(action[2]))
+            return
+        if packet in (b"W\t0", b"W\t1"):
+            if self.theater is not None:
+                # A failed save leaves the choice standing for this run only.
+                with contextlib.suppress(Exception):
+                    self.theater.save(packet == b"W\t1")
             return
         if packet == b"C":
             await self.cancel("catalog", "media")
@@ -149,6 +192,8 @@ class Session:
             task.cancel()
         if "media" in lanes:
             self.discard_offer()
+        if "catalog" in lanes:
+            self.end_approval()
         # The old helpers must be gone before anything replaces them.
         await self.settle(tasks)
 
@@ -156,6 +201,43 @@ class Session:
         waiting = {*tasks, *self.stopping}
         if waiting:
             await asyncio.wait(waiting)
+
+    def act_on_approval(self, action: bytes, ticket: int):
+        approval = self.approval
+        if approval is None or approval.ticket != ticket or not approval.code:
+            return
+        if action == b"Y":
+            reply, callback = "Y", self.mock_copy
+        # The page is opened once unprompted; only asking to open it again repeats that.
+        elif action == (b"G" if approval.opened else b"J"):
+            reply, callback = "J", self.activate
+            approval.opened = True
+        else:
+            return
+        pending = approval.jobs.get(reply)
+        if pending is None or pending.done():
+            approval.jobs[reply] = asyncio.create_task(self.use_code(approval, reply, callback))
+
+    async def use_code(self, approval: Approval, reply: str, callback: CodeAction | None):
+        done = False
+        if callback is not None:
+            # A failure's text could quote the code, so only the outcome leaves here.
+            with contextlib.suppress(Exception):
+                done = await callback(approval.code) is True
+        # A callback may swallow its cancellation; its late result is still dropped.
+        if self.approval is approval:
+            self.send(reply, approval.ticket, int(done))
+
+    def end_approval(self, ticket: int | None = None):
+        """Discard the code and abandon whatever is still acting on it."""
+        approval = self.approval
+        if approval is None or ticket not in (None, approval.ticket):
+            return
+        self.approval, approval.code = None, ""
+        for job in approval.jobs.values():
+            job.cancel()
+            self.stopping.add(job)
+            job.add_done_callback(self.stopping.discard)
 
     def accept(self, ticket: int):
         """The player has loaded this stream, so the one before it can end."""
@@ -244,8 +326,14 @@ class Session:
             items = await search(self.tools, ticket, query)
         else:
             prefix = "twitch:"
+            if verb == "A":
+                self.approval = Approval(ticket)
             try:
-                login, items = await twitch_feed(self.tools, verb, query, partial(self.device, ticket))
+                try:
+                    login, items = await twitch_feed(self.tools, verb, query, partial(self.device, ticket))
+                finally:
+                    # Approved, refused or abandoned: the code has no further use.
+                    self.end_approval(ticket)
             except ProviderError as error:
                 if error.code in ACCOUNT_LOST:
                     await self.reset("media")
@@ -284,6 +372,8 @@ class Session:
 
     async def device(self, ticket: int, code: str):
         if DEVICE_CODE.fullmatch(code):
+            if self.approval and self.approval.ticket == ticket:
+                self.approval.code = code
             self.send("D", ticket, code)
 
     async def logout(self, ticket: int):
@@ -322,8 +412,15 @@ def run_session(session: Session, closing: threading.Event):
 
 
 @contextlib.contextmanager
-def provider_session(home: Path, tools: Tools):
-    """Yields the player's socket end for pass_fds. The session owns it: callers must not close it."""
+def provider_session(
+    home: Path, tools: Tools, *,
+    activate: CodeAction | None = None, mock_copy: CodeAction | None = None, theater=None,
+):
+    """Yields the player's socket end for pass_fds. The session owns it: callers must not close it.
+
+    `activate` opens the sign-in approval page and `mock_copy` stands in for a clipboard; both take
+    the device code. `theater` stores one bit through `load()` and `save(enabled)`.
+    """
     media = home / "media"
     media.mkdir(mode=0o700)
     try:
@@ -333,7 +430,10 @@ def provider_session(home: Path, tools: Tools):
             peer = theirs.detach()
             try:
                 closing = threading.Event()
-                session = Session(ours, peer, media, tools)
+                session = Session(
+                    ours, peer, media, tools,
+                    activate=activate, mock_copy=mock_copy, theater=theater,
+                )
                 thread = threading.Thread(target=run_session, args=(session, closing), name="providers")
                 thread.start()
                 try:
