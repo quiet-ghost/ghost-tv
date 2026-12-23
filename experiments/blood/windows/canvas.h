@@ -1,5 +1,6 @@
 // Static drawing for the demo, included by host.c only. The Blood thread paints a bitmap once and
-// the window thread keeps it for repaints. Shapes are blended by hand: GDI does not antialias them.
+// the window thread keeps it for repaints, scrimmed behind a dialog. Shapes are blended by hand:
+// GDI does not antialias them.
 #include <math.h>
 #include <stdlib.h>
 #include <usp10.h>
@@ -19,22 +20,39 @@
 #define TEXT_UNITS 8192
 // Room for a full editor field with a whole composition inside it.
 #define FIELD_BYTES 16384
+// A fade takes at most this many repaints of the whole window.
+#define VEIL_LEVELS 16
+// The black in a full scrim, out of 256: 55%.
+#define VEIL_DARKEST 141
 
-enum { LAYER_ROOT, LAYER_HEADER, LAYER_POPUP, LAYERS };
+// A patch is not a layer of its own: it lands on the window's painting.
+enum { LAYER_ROOT, LAYER_HEADER, LAYER_POPUP, LAYERS, LAYER_PATCH = LAYERS };
 
 typedef struct {
     HBITMAP bitmap;
+    // Owned by the bitmap, top row first.
+    uint32_t *pixels;
     int width;
     int height;
 } Surface;
+
+// A finished painting on its way to the window thread.
+typedef struct {
+    Surface surface;
+    int layer;
+    // Where a patch lands in the window.
+    int x;
+    int y;
+} Painting;
 
 // Owned by the Blood thread.
 static struct {
     HDC dc;
     Surface surface;
-    uint32_t *pixels;
     HGDIOBJ previous;
     int layer;
+    int x;
+    int y;
     int failed;
 } canvas;
 static uint32_t *art[ART_COUNT];
@@ -61,10 +79,13 @@ static struct {
 
 // Owned by the window thread.
 static Surface layers[LAYERS];
+// The scrimmed copy of the window's painting, kept only while it is dimmed.
+static Surface veil;
+static int veil_level;
 
 // Supplied by the host: whether the demo window is open, and the handoff to its thread.
 static int canvas_ready(void);
-static int canvas_post(int layer, const Surface *surface);
+static int canvas_post(const Painting *painting);
 
 static int bounded(int value, int low, int high)
 {
@@ -90,7 +111,7 @@ static uint32_t mix(uint32_t under, uint32_t over, float amount)
 
 static void blend(int x, int y, uint32_t color, float amount)
 {
-    uint32_t *pixel = canvas.pixels + (size_t)y * canvas.surface.width + x;
+    uint32_t *pixel = canvas.surface.pixels + (size_t)y * canvas.surface.width + x;
     *pixel = amount >= 1 ? color : mix(*pixel, color, amount);
 }
 
@@ -142,15 +163,14 @@ void tv_rect(int32_t x, int32_t y, int32_t w, int32_t h, int32_t radius, int32_t
                   radius ? coverage(px, py, x, y, w, h, radius) : 1);
 }
 
-int32_t tv_paint_begin(int32_t layer, int32_t w, int32_t h)
+static int paintable(int w, int h)
 {
-    canvas_discard();
-    if (!canvas_ready() || layer < 0 || layer >= LAYERS || w <= 0 || h <= 0 || w > CANVAS_LIMIT ||
-        h > CANVAS_LIMIT) {
-        fprintf(stderr, "blood bridge: cannot paint layer %d at %dx%d; open the demo first\n",
-                (int)layer, (int)w, (int)h);
-        return -1;
-    }
+    return w > 0 && h > 0 && w <= CANVAS_LIMIT && h <= CANVAS_LIMIT;
+}
+
+// A top-down 32-bit bitmap whose pixels can be touched directly; empty on failure.
+static Surface surface_create(int w, int h)
+{
     BITMAPINFO info = {.bmiHeader = {.biSize = sizeof(BITMAPINFOHEADER),
                                      .biWidth = w,
                                      .biHeight = -h,
@@ -158,21 +178,56 @@ int32_t tv_paint_begin(int32_t layer, int32_t w, int32_t h)
                                      .biBitCount = 32,
                                      .biCompression = BI_RGB}};
     void *bits = NULL;
-    canvas.dc = CreateCompatibleDC(NULL);
-    HBITMAP bitmap =
-        canvas.dc ? CreateDIBSection(canvas.dc, &info, DIB_RGB_COLORS, &bits, NULL, 0) : NULL;
+    HBITMAP bitmap = CreateDIBSection(NULL, &info, DIB_RGB_COLORS, &bits, NULL, 0);
     if (!bitmap) {
         fprintf(stderr, "blood bridge: cannot create a %dx%d drawing surface; free some memory\n",
-                (int)w, (int)h);
+                w, h);
+        return (Surface){0};
+    }
+    return (Surface){bitmap, bits, w, h};
+}
+
+static int canvas_open(int layer, int w, int h)
+{
+    canvas.dc = CreateCompatibleDC(NULL);
+    Surface surface = canvas.dc ? surface_create(w, h) : (Surface){0};
+    if (!surface.bitmap) {
         canvas_discard();
         return -1;
     }
-    canvas.previous = SelectObject(canvas.dc, bitmap);
-    canvas.surface = (Surface){bitmap, w, h};
-    canvas.pixels = bits;
+    canvas.previous = SelectObject(canvas.dc, surface.bitmap);
+    canvas.surface = surface;
     canvas.layer = layer;
     SetBkMode(canvas.dc, TRANSPARENT);
     tv_rect(0, 0, w, h, 0, BACKDROP);
+    return 0;
+}
+
+int32_t tv_paint_begin(int32_t layer, int32_t w, int32_t h)
+{
+    canvas_discard();
+    if (!canvas_ready() || layer < 0 || layer >= LAYERS || !paintable(w, h)) {
+        fprintf(stderr, "blood bridge: cannot paint layer %d at %dx%d; open the demo first\n",
+                (int)layer, (int)w, (int)h);
+        return -1;
+    }
+    return canvas_open(layer, w, h);
+}
+
+// Draws in local coordinates; tv_paint_end copies the result to (x, y) on the window's painting.
+int32_t tv_patch(int32_t x, int32_t y, int32_t w, int32_t h)
+{
+    canvas_discard();
+    if (!canvas_ready() || x < 0 || y < 0 || x > CANVAS_LIMIT || y > CANVAS_LIMIT ||
+        !paintable(w, h)) {
+        fprintf(stderr, "blood bridge: cannot repaint %dx%d at %d,%d; open the demo first\n",
+                (int)w, (int)h, (int)x, (int)y);
+        return -1;
+    }
+    if (canvas_open(LAYER_PATCH, w, h) != 0)
+        return -1;
+    canvas.x = x;
+    canvas.y = y;
     return 0;
 }
 
@@ -544,7 +599,7 @@ void tv_dim(void)
     GdiFlush();
     size_t count = (size_t)canvas.surface.width * (size_t)canvas.surface.height;
     for (size_t i = 0; i < count; i++)
-        canvas.pixels[i] = mix(canvas.pixels[i], 0, 0.55f);
+        canvas.surface.pixels[i] = mix(canvas.surface.pixels[i], 0, 0.55f);
 }
 
 int32_t tv_paint_end(void)
@@ -555,15 +610,67 @@ int32_t tv_paint_end(void)
     // A bitmap must leave this thread's DC before the window thread can use it.
     SelectObject(canvas.dc, canvas.previous);
     DeleteDC(canvas.dc);
-    Surface surface = canvas.surface;
-    int layer = canvas.layer;
+    Painting painting = {canvas.surface, canvas.layer, canvas.x, canvas.y};
     int failed = canvas.failed;
     memset(&canvas, 0, sizeof canvas);
-    if (failed || !canvas_post(layer, &surface)) {
-        DeleteObject(surface.bitmap);
-        return -1;
+    int posted = !failed && canvas_post(&painting);
+    // A patch was only copied; any other painting now belongs to the window thread.
+    if (!posted || painting.layer == LAYER_PATCH)
+        DeleteObject(painting.surface.bitmap);
+    return posted ? 0 : -1;
+}
+
+// Darkens a box of the window's painting into its scrimmed copy. Whole numbers keep a fade smooth
+// on a large window.
+static void veil_fill(RECT area)
+{
+    uint32_t keep = 256 - (uint32_t)(veil_level * VEIL_DARKEST + VEIL_LEVELS / 2) / VEIL_LEVELS;
+    for (int py = area.top; py < area.bottom; py++) {
+        size_t row = (size_t)py * veil.width;
+        for (int px = area.left; px < area.right; px++) {
+            uint32_t color = layers[LAYER_ROOT].pixels[row + px];
+            uint32_t red_blue = (((color & 0xff00ff) * keep + 0x800080) >> 8) & 0xff00ff;
+            uint32_t green = (((color & 0x00ff00) * keep + 0x008000) >> 8) & 0x00ff00;
+            veil.pixels[row + px] = red_blue | green;
+        }
     }
-    return 0;
+}
+
+static void veil_drop(void)
+{
+    if (veil.bitmap)
+        DeleteObject(veil.bitmap);
+    veil = (Surface){0};
+}
+
+// Window thread: brings the scrimmed copy up to date with the whole painting.
+static void veil_refresh(void)
+{
+    const Surface *root = &layers[LAYER_ROOT];
+    if (!veil_level || !root->bitmap) {
+        veil_drop();
+        return;
+    }
+    if (veil.width != root->width || veil.height != root->height) {
+        veil_drop();
+        // Without it the window stays readable, only undimmed.
+        veil = surface_create(root->width, root->height);
+        if (!veil.bitmap)
+            return;
+    }
+    GdiFlush();
+    veil_fill((RECT){0, 0, veil.width, veil.height});
+}
+
+// Window thread: sets the scrim from 0 to 1000 and says whether the window needs repainting.
+static int canvas_shade(int shade)
+{
+    int level = (bounded(shade, 0, 1000) * VEIL_LEVELS + 500) / 1000;
+    if (level == veil_level)
+        return 0;
+    veil_level = level;
+    veil_refresh();
+    return 1;
 }
 
 // Window thread: takes ownership of a finished painting.
@@ -572,6 +679,33 @@ static void canvas_keep(int layer, const Surface *surface)
     if (layers[layer].bitmap)
         DeleteObject(layers[layer].bitmap);
     layers[layer] = *surface;
+    if (layer == LAYER_ROOT)
+        veil_refresh();
+}
+
+// Window thread: copies a patch into the window's painting. `changed` receives the box to repaint.
+static int canvas_patch(const Painting *patch, RECT *changed)
+{
+    const Surface *root = &layers[LAYER_ROOT];
+    if (!root->bitmap) {
+        fprintf(stderr, "blood bridge: nothing to repaint part of; paint the window first\n");
+        return 0;
+    }
+    RECT area = {
+        bounded(patch->x, 0, root->width),
+        bounded(patch->y, 0, root->height),
+        bounded(patch->x + patch->surface.width, 0, root->width),
+        bounded(patch->y + patch->surface.height, 0, root->height),
+    };
+    GdiFlush();
+    for (int py = area.top; py < area.bottom; py++)
+        memcpy(root->pixels + (size_t)py * root->width + area.left,
+               patch->surface.pixels + (size_t)(py - patch->y) * patch->surface.width,
+               (size_t)(area.right - area.left) * sizeof *root->pixels);
+    if (veil.bitmap)
+        veil_fill(area);
+    *changed = area;
+    return 1;
 }
 
 // Window thread: copies the cached painting into whatever part of the window needs it.
@@ -581,7 +715,7 @@ static void canvas_present(HWND hwnd, int layer)
     HDC dc = BeginPaint(hwnd, &paint);
     if (!dc)
         return;
-    Surface surface = layers[layer];
+    Surface surface = layer == LAYER_ROOT && veil.bitmap ? veil : layers[layer];
     HDC source = surface.bitmap ? CreateCompatibleDC(dc) : NULL;
     if (source) {
         HGDIOBJ previous = SelectObject(source, surface.bitmap);
@@ -606,6 +740,8 @@ static void canvas_close(void)
             DeleteObject(layers[i].bitmap);
         layers[i] = (Surface){0};
     }
+    veil_drop();
+    veil_level = 0;
     for (int i = 0; i < ART_COUNT; i++) {
         free(art[i]);
         art[i] = NULL;

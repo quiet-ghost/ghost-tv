@@ -1,0 +1,860 @@
+namespace player
+
+// Time-based motion for the shell: the guide's width, the video's flight between the watch page and
+// the mini player, the connect dialog's entrance and exit, and hover and selection tints. Take
+// `motion_mark` before an event, call `motion_retarget` after it, and `motion_tick` when
+// `motion_due` says so. Shares of a movement are in thousandths.
+
+priv const MOTION_FRAME_MS: u64 = 16
+/// Frames that repaint the whole root are paced slower.
+priv const MOTION_ROOT_MS: u64 = 33
+priv const MOTION_GUIDE_MS: u64 = 340
+priv const MOTION_TINT_MS: u64 = 120
+priv const MOTION_ENTER_MS: u64 = 180
+priv const MOTION_LEAVE_MS: u64 = 120
+/// By then the spring is within a thousandth of rest.
+priv const MOTION_FLIGHT_MS: u64 = 500
+priv const MOTION_SPRING_STEP_MS: u64 = 20
+priv const MOTION_NEVER: u64 = std.u64.MAX
+priv const MOTION_WHOLE: i32 = 1000
+/// A held control goes half as far again past its hover colour.
+priv const MOTION_PRESSED: i32 = 1500
+
+/// One value on its way somewhere.
+@derive(Copy)
+priv struct MotionRun {
+    live: bool = false
+    from: i32 = 0
+    to: i32 = 0
+    start: u64 = 0
+    ms: u64 = 0
+}
+
+/// A tint moving onto one control or row and off the one before it.
+@derive(Copy)
+priv struct MotionGlide {
+    id: i32 = -1
+    from: i32 = 0
+    to: i32 = 0
+    out: i32 = -1
+    out_from: i32 = 0
+    t: i32 = 1000
+    start: u64 = 0
+}
+
+pub struct Motion {
+    /// The guide's width while it is moving, or -1.
+    pub rail: i32 = -1
+    /// How far the popup layer sits from its place, in physical pixels.
+    pub dy: i32 = 0
+    /// The scrim over the root, 0 to 1000.
+    pub shade: i32 = 0
+    /// A closing popup stays on screen until this drops.
+    pub hold: bool = false
+    /// The video is between two places.
+    pub flying: bool = false
+    guide: MotionRun = MotionRun {}
+    slide: MotionRun = MotionRun {}
+    veil: MotionRun = MotionRun {}
+    flight_from: BoxPx = BoxPx {}
+    flight_start: u64 = 0
+    flight_t: i32 = 0
+    hover: MotionGlide = MotionGlide {}
+    choice: MotionGlide = MotionGlide {}
+    due: u64 = 0
+}
+
+/// What was on screen before an event. It holds no text.
+pub struct MotionMark {
+    scene: Scene
+    item: i32
+    collapsed: bool
+    hidden: bool
+    dragging: bool
+    page: Page
+    scroll: i32
+    rail_scroll: i32
+    watch_scroll: i32
+    dialog: i32
+    menu: i32
+    kind: PanelKind
+    tab: i32
+    confirm: i32
+    /// Length of the popup's text, so that typing is told apart from moving the selection.
+    typed: u64
+    w: i32
+    h: i32
+    scale: i32
+    full: bool
+    rail: i32
+    video: BoxPx
+}
+
+/// What a frame changed and so needs redrawing.
+@derive(Copy)
+pub struct MotionTick {
+    pub root: bool = false
+    pub popup: bool = false
+    /// The video has to be placed again.
+    pub place: bool = false
+    /// The popup offset, scrim or hold changed.
+    pub fx: bool = false
+}
+
+priv fn motion_progress(now: u64, start: u64, ms: u64) -> i32 {
+    if now <= start {
+        return 0
+    }
+    let elapsed = now - start
+    if elapsed >= ms {
+        return MOTION_WHOLE
+    }
+    (elapsed * 1000 / ms).to_i32()
+}
+
+/// One coordinate of a cubic Bezier from 0 to 1000 at parameter `t`.
+priv fn motion_axis(t: i64, first: i64, second: i64) -> i64 {
+    let rest: i64 = 1000 - t
+    (3 * rest * rest * t * first + 3 * rest * t * t * second + t * t * t * 1000) / 1000000000
+}
+
+/// CSS `cubic-bezier(x1, y1, x2, y2)` in thousandths.
+priv fn motion_ease(progress: i32, x1: i64, y1: i64, x2: i64, y2: i64) -> i32 {
+    if progress <= 0 {
+        return 0
+    }
+    if progress >= MOTION_WHOLE {
+        return MOTION_WHOLE
+    }
+    let wanted = progress.to_i64()
+    let low: i64 = 0
+    let high: i64 = 1000
+    while low < high {
+        let mid = (low + high) / 2
+        if motion_axis(mid, x1, x2) < wanted {
+            low = mid + 1
+        } else {
+            high = mid
+        }
+    }
+    motion_axis(low, y1, y2).to_i32()
+}
+
+/// A spring with a 0.38 s response and 0.12 bounce, sampled every 20 ms.
+priv fn motion_sample(index: u64) -> i32 {
+    match index {
+        0 => 0,
+        1 => 45,
+        2 => 149,
+        3 => 277,
+        4 => 407,
+        5 => 529,
+        6 => 636,
+        7 => 726,
+        8 => 798,
+        9 => 855,
+        10 => 899,
+        11 => 932,
+        12 => 956,
+        13 => 973,
+        14 => 985,
+        15 => 992,
+        16 => 997,
+        17 => 1000,
+        18 => 1002,
+        19 | 20 | 21 | 22 => 1003,
+        23 | 24 => 1002,
+        _ => 1001,
+    }
+}
+
+priv fn motion_between(from: i32, to: i32, share: i32) -> i32 { from + (to - from) * share / MOTION_WHOLE }
+
+priv fn motion_spring(elapsed: u64) -> i32 {
+    let index = elapsed / MOTION_SPRING_STEP_MS
+    let part = (elapsed % MOTION_SPRING_STEP_MS * 1000 / MOTION_SPRING_STEP_MS).to_i32()
+    motion_between(motion_sample(index), motion_sample(index + 1), part)
+}
+
+priv fn motion_run(from: i32, to: i32, now: u64, ms: u64) -> MotionRun {
+    MotionRun { live: true, from, to, start: now, ms }
+}
+
+priv fn motion_level(g: MotionGlide, id: i32) -> i32 {
+    if id < 0 {
+        0
+    } else if id == g.id {
+        motion_between(g.from, g.to, g.t)
+    } else if id == g.out {
+        motion_between(g.out_from, 0, g.t)
+    } else {
+        0
+    }
+}
+
+/// Sends a tint to `id` from whatever is showing, so a reversal never jumps.
+priv fn motion_glide(mut g: MotionGlide, id: i32, level: i32, now: u64, instant: bool) {
+    if instant {
+        g.id = id
+        g.from = level
+        g.to = level
+        g.out = -1
+        g.out_from = 0
+        g.t = MOTION_WHOLE
+        return
+    }
+    if id == g.id && level == g.to {
+        return
+    }
+    let from = motion_level(g, id)
+    if id == g.id {
+        let left = motion_level(g, g.out)
+        g.out_from = left
+    } else {
+        let left = motion_level(g, g.id)
+        g.out = g.id
+        g.out_from = left
+        g.id = id
+    }
+    g.from = from
+    g.to = level
+    g.start = now
+    let settled = from == level && g.out_from == 0
+    g.t = if settled { MOTION_WHOLE } else { 0 }
+}
+
+/// The mini header and the picture follow the pointer without easing.
+priv fn motion_tinted(id: i32) -> bool { id >= 0 && !(id >= 31 && id <= 33) && !(id >= 40 && id <= 42) }
+
+/// The watch strip's controls, and -1 for none. The strip repaints their tints itself.
+priv fn motion_on_strip(id: i32) -> bool { id == -1 || id == 30 || (id >= 34 && id <= 39) || id == 43 }
+
+priv fn motion_held(s: Shell, id: i32) -> i32 {
+    if s.press == id && s.hover == id { MOTION_PRESSED } else { MOTION_WHOLE }
+}
+
+/// The lit row of whatever holds the popup layer, or -1.
+priv fn motion_selected(s: Shell) -> i32 {
+    if s.provider.dialog != 0 {
+        s.provider.choice
+    } else if s.feedback.menu != 0 {
+        s.feedback.selected
+    } else if s.panel.kind != .Closed {
+        s.panel.selected
+    } else {
+        -1
+    }
+}
+
+priv fn motion_typed(s: Shell) -> u64 { s.panel.text.len() + s.panel.preedit.len() }
+
+priv fn motion_active(m: Motion) -> bool {
+    m.rail >= 0 || m.flying || m.slide.live || m.veil.live || m.hover.t < MOTION_WHOLE || m.choice.t < MOTION_WHOLE
+}
+
+priv fn motion_interval(m: Motion) -> u64 {
+    if m.flying || m.slide.live || m.veil.live || m.choice.t < MOTION_WHOLE { MOTION_FRAME_MS } else { MOTION_ROOT_MS }
+}
+
+pub fn motion_mark(s: Shell, l: ShellLayout) -> MotionMark {
+    MotionMark {
+        scene: s.scene,
+        item: s.item,
+        collapsed: s.collapsed,
+        hidden: s.hidden,
+        dragging: s.dragging,
+        page: s.catalog.page,
+        scroll: s.scroll,
+        rail_scroll: s.rail_scroll,
+        watch_scroll: s.watch_scroll,
+        dialog: s.provider.dialog,
+        menu: s.feedback.menu,
+        kind: s.panel.kind,
+        tab: s.panel.tab,
+        confirm: s.panel.confirm,
+        typed: motion_typed(s),
+        w: l.w,
+        h: l.h,
+        scale: l.scale,
+        full: l.full,
+        // The layout may be a frame behind the guide.
+        rail: if s.motion.rail >= 0 { s.motion.rail } else { l.rail },
+        video: motion_video(s, l),
+    }
+}
+
+/// Where the connect dialog comes from: the account menu drops, the others rise.
+priv fn motion_offset(dialog: i32, scale: i32) -> i32 {
+    let units: i32 = if dialog == 4 { -8 } else { 12 }
+    units * scale / 100
+}
+
+/// Desktop settings leaves the header clear; in a smaller window it darkens the page like a modal.
+priv fn motion_shade(s: Shell, old: MotionMark) -> i32 {
+    let desktop = old.w >= 1100 * old.scale / 100 && old.h >= 660 * old.scale / 100
+    let clear = desktop && s.panel.kind == .Settings && s.provider.dialog == 0
+    if shell_dimmed(s) && !clear { MOTION_WHOLE } else { 0 }
+}
+
+priv fn motion_popup(mut s: Shell, old: MotionMark, now: u64, still: bool) {
+    let dialog = s.provider.dialog
+    let other = s.panel.kind != .Closed || s.feedback.menu != 0
+    let shade = motion_shade(s, old)
+    if still {
+        s.motion.slide.live = false
+        s.motion.veil.live = false
+        s.motion.dy = 0
+        s.motion.hold = false
+        s.motion.shade = shade
+        return
+    }
+    let opening = dialog != 0 && old.dialog == 0
+    let closing = dialog == 0 && old.dialog != 0
+    if opening {
+        // Reopening during the exit turns round where the layer is.
+        let from = if s.motion.hold { s.motion.dy } else { motion_offset(dialog, old.scale) }
+        s.motion.slide = motion_run(from, 0, now, MOTION_ENTER_MS)
+        s.motion.dy = from
+        s.motion.hold = false
+    } else if closing && old.dialog != 3 && !other {
+        // Step 3 shows the sign-in code, so it is never kept on screen.
+        s.motion.slide = motion_run(s.motion.dy, motion_offset(old.dialog, old.scale), now, MOTION_LEAVE_MS)
+        s.motion.hold = true
+    } else if closing || (other && s.motion.hold) {
+        s.motion.slide.live = false
+        s.motion.dy = 0
+        s.motion.hold = false
+    }
+    if s.motion.shade != shade && (opening || (closing && !other)) {
+        let ms: u64 = if opening { MOTION_ENTER_MS } else { MOTION_LEAVE_MS }
+        s.motion.veil = motion_run(s.motion.shade, shade, now, ms)
+    } else if !(s.motion.veil.live && s.motion.veil.to == shade) {
+        s.motion.veil.live = false
+        s.motion.shade = shade
+    }
+}
+
+priv fn motion_guide(mut s: Shell, old: MotionMark, now: u64, still: bool) {
+    if still || old.full {
+        s.motion.rail = -1
+        return
+    }
+    if s.collapsed == old.collapsed && s.hidden == old.hidden {
+        return
+    }
+    s.motion.rail = -1
+    let target = shell_layout(s, old.w, old.h, old.scale, false).rail
+    if target != old.rail {
+        s.motion.guide = motion_run(old.rail, target, now, MOTION_GUIDE_MS)
+        s.motion.rail = old.rail
+    }
+}
+
+priv fn motion_flight(mut s: Shell, old: MotionMark, now: u64, still: bool) {
+    if still || old.full || s.scene == .Browse || s.item != old.item || s.dragging {
+        s.motion.flying = false
+        return
+    }
+    let swapped = s.scene != old.scene && old.scene != .Browse
+    let dropped = old.dragging && s.scene == .Mini
+    if (swapped || dropped) && old.video.w > 0 {
+        s.motion.flying = true
+        s.motion.flight_from = old.video
+        s.motion.flight_start = now
+        s.motion.flight_t = 0
+    }
+}
+
+priv fn motion_tints(mut s: Shell, old: MotionMark, now: u64, still: bool) {
+    let hover: i32 = if motion_tinted(s.hover) && !s.dragging { s.hover } else { -1 }
+    let level: i32 = if hover < 0 { 0 } else { motion_held(s, hover) }
+    // Content that scrolled or changed under the pointer has nothing to fade from.
+    let moved = s.scene != old.scene || s.catalog.page != old.page || s.scroll != old.scroll || s.rail_scroll != old.rail_scroll || s.watch_scroll != old.watch_scroll
+    motion_glide(mut s.motion.hover, hover, level, now, still || moved || old.dragging)
+    let selected = motion_selected(s)
+    let lit: i32 = if selected < 0 { 0 } else { MOTION_WHOLE }
+    let replaced = s.provider.dialog != old.dialog || s.feedback.menu != old.menu || s.panel.kind != old.kind || s.panel.tab != old.tab || s.panel.confirm != old.confirm || motion_typed(s) != old.typed
+    motion_glide(mut s.motion.choice, selected, lit, now, still || replaced)
+}
+
+/// Starts, turns round or drops movements to match the state after an event. Call it before laying
+/// out or painting. `snap` lands everything at once, as reduced motion always does.
+pub fn motion_retarget(mut s: Shell, old: MotionMark, now: u64, snap: bool) {
+    let still = snap || s.feedback.reduced
+    let running = motion_active(s.motion)
+    motion_popup(mut s, old, now, still)
+    motion_guide(mut s, old, now, still)
+    motion_flight(mut s, old, now, still)
+    motion_tints(mut s, old, now, still)
+    if motion_active(s.motion) {
+        let next = now + motion_interval(s.motion)
+        // A stream of events must not keep putting the next frame off.
+        let due = if running { std.num.min(s.motion.due, next) } else { next }
+        s.motion.due = due
+    }
+}
+
+/// When `motion_tick` next has work; `std.u64.MAX` at rest.
+pub fn motion_due(s: Shell) -> u64 {
+    if motion_active(s.motion) { s.motion.due } else { MOTION_NEVER }
+}
+
+/// Advances every movement to `now`, and says what changed.
+pub fn motion_tick(mut s: Shell, now: u64) -> MotionTick {
+    let tick = MotionTick {}
+    if !motion_active(s.motion) || now < s.motion.due {
+        return tick
+    }
+    if s.motion.rail >= 0 {
+        let guide = s.motion.guide
+        let progress = motion_progress(now, guide.start, guide.ms)
+        let share = motion_ease(progress, 400, 0, 200, 1000)
+        let rail: i32 = if progress >= MOTION_WHOLE { -1 } else { motion_between(guide.from, guide.to, share) }
+        if rail != s.motion.rail {
+            s.motion.rail = rail
+            tick.root = true
+            tick.place = s.scene != .Browse
+        }
+    }
+    if s.motion.flying {
+        let start = s.motion.flight_start
+        let elapsed: u64 = if now > start { now - start } else { 0 }
+        if elapsed >= MOTION_FLIGHT_MS {
+            s.motion.flying = false
+        } else {
+            s.motion.flight_t = motion_spring(elapsed)
+        }
+        tick.place = true
+    }
+    if s.motion.slide.live {
+        let slide = s.motion.slide
+        let progress = motion_progress(now, slide.start, slide.ms)
+        if progress >= MOTION_WHOLE {
+            s.motion.slide.live = false
+            s.motion.dy = 0
+            s.motion.hold = false
+            tick.fx = true
+        } else {
+            // Entering slows into place; leaving gathers speed.
+            let share = if s.motion.hold { motion_ease(progress, 420, 0, 1000, 1000) } else { motion_ease(progress, 0, 0, 580, 1000) }
+            let dy = motion_between(slide.from, slide.to, share)
+            if dy != s.motion.dy {
+                s.motion.dy = dy
+                tick.fx = true
+            }
+        }
+    }
+    if s.motion.veil.live {
+        let veil = s.motion.veil
+        let progress = motion_progress(now, veil.start, veil.ms)
+        let shade = motion_between(veil.from, veil.to, motion_ease(progress, 420, 0, 580, 1000))
+        s.motion.veil.live = progress < MOTION_WHOLE
+        if shade != s.motion.shade {
+            s.motion.shade = shade
+            tick.fx = true
+        }
+    }
+    if s.motion.hover.t < MOTION_WHOLE {
+        let progress = motion_progress(now, s.motion.hover.start, MOTION_TINT_MS)
+        s.motion.hover.t = motion_ease(progress, 420, 0, 580, 1000)
+        // Either end being on the page, a card for instance, needs the root up to its last frame.
+        if !(motion_on_strip(s.motion.hover.id) && motion_on_strip(s.motion.hover.out)) {
+            tick.root = true
+        }
+    }
+    if s.motion.choice.t < MOTION_WHOLE {
+        let progress = motion_progress(now, s.motion.choice.start, MOTION_TINT_MS)
+        s.motion.choice.t = motion_ease(progress, 420, 0, 580, 1000)
+        tick.popup = true
+    }
+    if motion_active(s.motion) {
+        let next = now + motion_interval(s.motion)
+        s.motion.due = next
+    }
+    tick
+}
+
+/// Where to place the video now. `l` is the layout it is heading for.
+pub fn motion_video(s: Shell, l: ShellLayout) -> BoxPx {
+    if !s.motion.flying || l.full {
+        return l.video
+    }
+    let from = s.motion.flight_from
+    let share = s.motion.flight_t
+    BoxPx {
+        x: motion_between(from.x, l.video.x, share),
+        y: motion_between(from.y, l.video.y, share),
+        w: motion_between(from.w, l.video.w, share),
+        h: motion_between(from.h, l.video.h, share),
+    }
+}
+
+/// Lands every movement, for instance before a press is hit tested.
+pub fn motion_finish(mut s: Shell) {
+    s.motion.rail = -1
+    s.motion.flying = false
+    s.motion.slide.live = false
+    s.motion.dy = 0
+    s.motion.hold = false
+    if s.motion.veil.live {
+        let shade = s.motion.veil.to
+        s.motion.shade = shade
+        s.motion.veil.live = false
+    }
+    s.motion.hover.t = MOTION_WHOLE
+    s.motion.choice.t = MOTION_WHOLE
+}
+
+priv fn motion_channel(base: i32, hot: i32, level: i32, place: i32) -> i32 {
+    let under = base / place % 256
+    let over = hot / place % 256
+    std.num.clamp(motion_between(under, over, level), 0, 255)
+}
+
+priv fn motion_mix(base: i32, hot: i32, level: i32) -> i32 {
+    let red = motion_channel(base, hot, level, 65536)
+    let green = motion_channel(base, hot, level, 256)
+    let blue = motion_channel(base, hot, level, 1)
+    red * 65536 + green * 256 + blue
+}
+
+/// The fill of a control that is `base` at rest and `hot` under the pointer.
+pub fn motion_hover(s: Shell, id: i32, base: i32, hot: i32) -> i32 {
+    if id < 0 {
+        return base
+    }
+    let g = s.motion.hover
+    let level = if id == s.hover {
+        if g.id == id { motion_level(g, id) } else { motion_held(s, id) }
+    } else if id == g.out {
+        motion_level(g, id)
+    } else {
+        0
+    }
+    motion_mix(base, hot, level)
+}
+
+/// The fill of a popup or dialog row that is `base` unselected and `hot` selected.
+pub fn motion_choice(s: Shell, index: i32, base: i32, hot: i32) -> i32 {
+    if index < 0 {
+        return base
+    }
+    let g = s.motion.choice
+    let level = if index == motion_selected(s) {
+        if g.id == index { motion_level(g, index) } else { MOTION_WHOLE }
+    } else if index == g.out {
+        motion_level(g, index)
+    } else {
+        0
+    }
+    motion_mix(base, hot, level)
+}
+
+priv fn motion_sample_layout(s: Shell) -> ShellLayout { shell_layout(s, 1280, 720, 100, false) }
+
+/// A shell whose dialog has finished opening at 200 ms.
+priv fn motion_dialog(dialog: i32) -> Shell {
+    let s = Shell {}
+    let l = motion_sample_layout(s)
+    let old = motion_mark(s, l)
+    s.provider.enabled = true
+    s.provider.dialog = dialog
+    motion_retarget(mut s, old, 0, false)
+    motion_tick(mut s, 200)
+    s
+}
+
+test "motion curves start and end exactly and ease between" {
+    assert motion_ease(0, 400, 0, 200, 1000) == 0
+    assert motion_ease(1000, 400, 0, 200, 1000) == 1000
+    assert motion_ease(100, 400, 0, 200, 1000) < 100
+    assert motion_ease(900, 400, 0, 200, 1000) > 900
+    assert motion_spring(0) == 0
+    assert motion_spring(130) == 681
+    assert motion_spring(360) == 1002
+}
+
+test "motion glides the guide and lands on the laid out width" {
+    let s = Shell {}
+    let before = motion_sample_layout(s)
+    let target = motion_sample_layout(Shell { collapsed: true }).rail
+    let old = motion_mark(s, before)
+    s.collapsed = true
+    motion_retarget(mut s, old, 1000, false)
+    assert s.motion.rail == before.rail
+    assert motion_due(s) == 1033
+    let early = motion_tick(mut s, 1010)
+    assert !early.root
+    let middle = motion_tick(mut s, 1170)
+    assert middle.root && !middle.place
+    assert s.motion.rail < before.rail && s.motion.rail > target
+    assert motion_due(s) > 1170
+    let last = motion_tick(mut s, 1340)
+    assert last.root
+    assert s.motion.rail == -1
+    assert motion_sample_layout(s).rail == target
+    assert motion_due(s) == std.u64.MAX
+}
+
+test "motion turns the guide round where it is" {
+    let s = Shell {}
+    let open = motion_sample_layout(s)
+    let old = motion_mark(s, open)
+    s.collapsed = true
+    motion_retarget(mut s, old, 0, false)
+    motion_tick(mut s, 170)
+    let middle = s.motion.rail
+    let turned = motion_mark(s, motion_sample_layout(s))
+    s.collapsed = false
+    motion_retarget(mut s, turned, 170, false)
+    assert s.motion.rail == middle
+    motion_tick(mut s, 510)
+    assert s.motion.rail == -1
+    assert motion_sample_layout(s).rail == open.rail
+}
+
+test "motion flies the video to the mini player and back from mid air" {
+    let s = Shell { scene: .Watch, item: 0 }
+    let watch = motion_sample_layout(s)
+    let old = motion_mark(s, watch)
+    s.scene = .Mini
+    motion_retarget(mut s, old, 0, false)
+    let mini = motion_sample_layout(s)
+    assert s.motion.flying
+    assert motion_video(s, mini) == watch.video
+    let frame = motion_tick(mut s, 100)
+    assert frame.place && !frame.root
+    let middle = motion_video(s, mini)
+    assert middle.x > watch.video.x && middle.x < mini.video.x
+    assert middle.w < watch.video.w && middle.w > mini.video.w
+    let turned = motion_mark(s, mini)
+    s.scene = .Watch
+    motion_retarget(mut s, turned, 100, false)
+    let back = motion_sample_layout(s)
+    assert motion_video(s, back) == middle
+    motion_tick(mut s, 600)
+    assert !s.motion.flying
+    assert motion_video(s, back) == back.video
+    assert motion_due(s) == std.u64.MAX
+}
+
+test "motion settles a dropped mini player into its corner" {
+    let s = Shell { scene: .Mini, item: 0, dragging: true, drag_x: 300, drag_y: 200 }
+    let held = motion_sample_layout(s)
+    let old = motion_mark(s, held)
+    s.dragging = false
+    motion_retarget(mut s, old, 0, false)
+    assert s.motion.flying
+    assert motion_video(s, motion_sample_layout(s)) == held.video
+}
+
+test "motion keeps the next frame while events keep arriving" {
+    let s = Shell { scene: .Watch, item: 0 }
+    let old = motion_mark(s, motion_sample_layout(s))
+    s.scene = .Mini
+    motion_retarget(mut s, old, 0, false)
+    let again = motion_mark(s, motion_sample_layout(s))
+    motion_retarget(mut s, again, 10, false)
+    assert motion_due(s) == 16
+}
+
+test "motion lands at once when snapping or finishing" {
+    let s = Shell { scene: .Watch, item: 0 }
+    let old = motion_mark(s, motion_sample_layout(s))
+    s.scene = .Mini
+    motion_retarget(mut s, old, 0, true)
+    assert !s.motion.flying
+    assert motion_due(s) == std.u64.MAX
+    let small = motion_mark(s, motion_sample_layout(s))
+    s.scene = .Watch
+    s.collapsed = true
+    motion_retarget(mut s, small, 0, false)
+    motion_finish(mut s)
+    assert !s.motion.flying && s.motion.rail == -1
+    assert motion_due(s) == std.u64.MAX
+}
+
+test "motion stands still when motion is reduced" {
+    let s = Shell {}
+    s.feedback.reduced = true
+    let old = motion_mark(s, motion_sample_layout(s))
+    s.collapsed = true
+    s.hover = 105
+    s.provider.enabled = true
+    s.provider.dialog = 1
+    motion_retarget(mut s, old, 0, false)
+    assert s.motion.rail == -1 && s.motion.dy == 0 && !s.motion.hold
+    assert s.motion.shade == 1000
+    assert motion_hover(s, 105, 0, 0x646464) == 0x646464
+    assert motion_due(s) == std.u64.MAX
+}
+
+test "motion brings the connect dialog in and takes it out" {
+    let s = Shell {}
+    let closed = motion_mark(s, motion_sample_layout(s))
+    s.provider.enabled = true
+    s.provider.dialog = 1
+    motion_retarget(mut s, closed, 0, false)
+    assert s.motion.dy == 12 && s.motion.shade == 0 && !s.motion.hold
+    let frame = motion_tick(mut s, 90)
+    assert frame.fx
+    assert s.motion.dy > 0 && s.motion.dy < 12
+    assert s.motion.shade > 0 && s.motion.shade < 1000
+    motion_tick(mut s, 200)
+    assert s.motion.dy == 0 && s.motion.shade == 1000
+    assert motion_due(s) == std.u64.MAX
+    let open = motion_mark(s, motion_sample_layout(s))
+    s.provider.dialog = 0
+    motion_retarget(mut s, open, 200, false)
+    assert s.motion.hold && s.motion.shade == 1000
+    motion_tick(mut s, 260)
+    assert s.motion.hold && s.motion.dy > 0
+    let last = motion_tick(mut s, 320)
+    assert last.fx
+    assert !s.motion.hold && s.motion.dy == 0 && s.motion.shade == 0
+    assert motion_due(s) == std.u64.MAX
+}
+
+test "motion never holds the sign in code on screen" {
+    let s = motion_dialog(3)
+    let old = motion_mark(s, motion_sample_layout(s))
+    s.provider.dialog = 0
+    motion_retarget(mut s, old, 200, false)
+    assert !s.motion.hold && s.motion.dy == 0
+}
+
+test "motion drops a closing menu when another popup takes the layer" {
+    let s = motion_dialog(4)
+    let old = motion_mark(s, motion_sample_layout(s))
+    s.provider.dialog = 0
+    motion_retarget(mut s, old, 200, false)
+    assert s.motion.hold
+    let closing = motion_mark(s, motion_sample_layout(s))
+    s.panel = Panel { kind: .Palette }
+    motion_retarget(mut s, closing, 220, false)
+    assert !s.motion.hold && s.motion.dy == 0
+    assert s.motion.shade == 1000
+}
+
+priv fn motion_settings_shade(w: i32, h: i32, dpi: i32) -> i32 {
+    let s = Shell {}
+    let old = motion_mark(s, shell_layout(s, w, h, dpi, false))
+    s.panel = Panel { kind: .Settings }
+    motion_retarget(mut s, old, 0, false)
+    s.motion.shade
+}
+
+test "motion darkens the page for settings only in a small window" {
+    assert motion_settings_shade(1280, 720, 100) == 0
+    assert motion_settings_shade(1100, 660, 100) == 0
+    assert motion_settings_shade(1099, 720, 100) == 1000
+    assert motion_settings_shade(1280, 659, 100) == 1000
+    assert motion_settings_shade(1650, 990, 150) == 0
+    assert motion_settings_shade(1649, 990, 150) == 1000
+}
+
+test "motion glides the selection between rows" {
+    let s = motion_dialog(4)
+    assert motion_choice(s, 0, 0, 0x646464) == 0x646464
+    let old = motion_mark(s, motion_sample_layout(s))
+    s.provider.choice = 2
+    motion_retarget(mut s, old, 200, false)
+    assert motion_choice(s, 0, 0, 0x646464) == 0x646464
+    assert motion_choice(s, 2, 0, 0x646464) == 0
+    let frame = motion_tick(mut s, 260)
+    assert frame.popup && !frame.root
+    assert motion_choice(s, 2, 0, 0x646464) > 0
+    assert motion_choice(s, 0, 0, 0x646464) < 0x646464
+    motion_tick(mut s, 320)
+    assert motion_choice(s, 0, 0, 0x646464) == 0
+    assert motion_choice(s, 2, 0, 0x646464) == 0x646464
+    assert motion_due(s) == std.u64.MAX
+}
+
+test "motion moves the selection at once while typing" {
+    let s = Shell { panel: Panel { kind: .Palette, selected: 3 } }
+    let old = motion_mark(s, motion_sample_layout(s))
+    s.panel.text = "q"
+    s.panel.selected = 0
+    motion_retarget(mut s, old, 0, false)
+    assert motion_choice(s, 0, 0, 0x646464) == 0x646464
+    assert motion_choice(s, 3, 0, 0x646464) == 0
+    assert motion_due(s) == std.u64.MAX
+}
+
+test "motion eases hover and press and reverses without a jump" {
+    let s = Shell {}
+    let old = motion_mark(s, motion_sample_layout(s))
+    s.hover = 105
+    motion_retarget(mut s, old, 0, false)
+    assert motion_hover(s, 105, 0, 0x646464) == 0
+    let frame = motion_tick(mut s, 60)
+    assert frame.root && !frame.popup && !frame.place
+    let middle = motion_hover(s, 105, 0, 0x646464)
+    assert middle > 0 && middle < 0x646464
+    let over = motion_mark(s, motion_sample_layout(s))
+    s.hover = -1
+    motion_retarget(mut s, over, 60, false)
+    assert motion_hover(s, 105, 0, 0x646464) == middle
+    motion_tick(mut s, 180)
+    assert motion_hover(s, 105, 0, 0x646464) == 0
+    assert motion_due(s) == std.u64.MAX
+    let away = motion_mark(s, motion_sample_layout(s))
+    s.hover = 105
+    s.press = 105
+    motion_retarget(mut s, away, 200, false)
+    motion_tick(mut s, 320)
+    assert motion_hover(s, 105, 0, 0x646464) == 0x969696
+}
+
+test "motion tints the watch strip without redrawing the root" {
+    let s = Shell { scene: .Watch, item: 0 }
+    let old = motion_mark(s, motion_sample_layout(s))
+    s.hover = 36
+    motion_retarget(mut s, old, 0, false)
+    assert !motion_tick(mut s, 60).root
+    assert motion_hover(s, 36, 0, 0x646464) > 0
+    motion_tick(mut s, 200)
+    let held = motion_mark(s, motion_sample_layout(s))
+    s.press = 36
+    motion_retarget(mut s, held, 200, false)
+    assert !motion_tick(mut s, 260).root
+    assert motion_hover(s, 36, 0, 0x646464) > 0x646464
+    let over = motion_mark(s, motion_sample_layout(s))
+    s.press = -1
+    s.hover = 43
+    motion_retarget(mut s, over, 260, false)
+    assert !motion_tick(mut s, 400).root
+    assert motion_due(s) == std.u64.MAX
+}
+
+test "motion redraws the root while a card's tint hands over to the strip" {
+    let s = Shell { scene: .Watch, item: 0 }
+    let old = motion_mark(s, motion_sample_layout(s))
+    s.hover = 2
+    motion_retarget(mut s, old, 0, false)
+    motion_tick(mut s, 200)
+    let over = motion_mark(s, motion_sample_layout(s))
+    s.hover = 36
+    motion_retarget(mut s, over, 200, false)
+    assert motion_tick(mut s, 260).root
+    assert motion_tick(mut s, 320).root
+    assert motion_hover(s, 2, 0, 0x646464) == 0
+    assert motion_due(s) == std.u64.MAX
+}
+
+test "motion leaves the mini header and scrolled content alone" {
+    let s = Shell { scene: .Mini, item: 0 }
+    let old = motion_mark(s, motion_sample_layout(s))
+    s.hover = 31
+    motion_retarget(mut s, old, 0, false)
+    assert motion_hover(s, 31, 0, 0x646464) == 0x646464
+    assert motion_due(s) == std.u64.MAX
+
+    let grid = Shell { hover: 2 }
+    let before = motion_mark(grid, motion_sample_layout(grid))
+    grid.scroll = 1
+    grid.hover = -1
+    motion_retarget(mut grid, before, 0, false)
+    assert motion_due(grid) == std.u64.MAX
+}

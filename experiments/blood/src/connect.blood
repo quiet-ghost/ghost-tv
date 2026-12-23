@@ -8,6 +8,8 @@ priv const CONNECT_OUTSIDE: i32 = -2
 priv const CONNECT_INERT: i32 = -3
 priv const CONNECT_CLOSE: i32 = 90
 priv const CONNECT_BACK: i32 = 91
+/// The service's crumb, back to its ways in.
+priv const CONNECT_SERVICE: i32 = 92
 
 /// Where each part sits, relative to the popup's own corner except `area`.
 priv struct ConnectFrame {
@@ -15,6 +17,7 @@ priv struct ConnectFrame {
     close: BoxPx
     /// The "Connect" crumb.
     back: BoxPx
+    service: BoxPx
     rows: Vec<BoxPx>
     /// Wrapped body copy and where its first line goes.
     lead: Vec<str>
@@ -26,10 +29,12 @@ priv struct ConnectFrame {
     note_y: i32
     code_y: i32
     code_h: i32
+    /// Where "Waiting for activation" goes, beside the buttons or above them.
+    status: BoxPx
 }
 
 @derive(Copy, Eq)
-priv enum ConnectIcon { User, YouTube, Twitch, Keyboard, Key, Chevron, Close, Following, Settings, Theme, SignOut }
+priv enum ConnectIcon { User, YouTube, Twitch, Keyboard, Key, Chevron, Close, Copy, Following, Settings, Theme, SignOut }
 
 priv fn connect_px(l: ShellLayout, units: i32) -> i32 { units * l.scale / 100 }
 
@@ -37,12 +42,42 @@ priv fn connect_inside(b: BoxPx, x: i32, y: i32) -> bool {
     x >= b.x && x < b.x + b.w && y >= b.y && y < b.y + b.h
 }
 
-priv fn connect_count(dialog: i32) -> i32 {
-    match dialog {
+/// A code is on screen to copy or open, not only a wait to cancel.
+priv fn connect_coded(s: Shell) -> bool { s.provider.phase != 5 && !s.provider.code.is_empty() }
+
+priv fn connect_count(s: Shell) -> i32 {
+    match s.provider.dialog {
         1 | 2 => 2,
-        3 | 5 => 1,
+        3 => if connect_coded(s) { 3 } else { 1 },
         4 => 4,
+        5 => 1,
         _ => 0,
+    }
+}
+
+/// The selection as shown. A failure's Back and a fresh code's Cancel need no lighting first.
+priv fn connect_lit(s: Shell) -> i32 {
+    let choice = s.provider.choice
+    if s.provider.dialog != 3 {
+        choice
+    } else if s.provider.phase == 5 || (connect_coded(s) && (choice < 0 || choice >= 3)) {
+        0
+    } else {
+        choice
+    }
+}
+
+priv fn connect_code_note(s: Shell) -> str {
+    if s.provider.copied == 3 {
+        "Copy failed. Type the code in at twitch.tv/activate."
+    } else if s.provider.browser == 1 {
+        "Opening your browser…"
+    } else if s.provider.browser == 2 {
+        "Asked your browser to open twitch.tv/activate."
+    } else if s.provider.browser == 3 {
+        "Your browser did not open. Go to twitch.tv/activate."
+    } else {
+        "Enter it at twitch.tv/activate"
     }
 }
 
@@ -70,7 +105,7 @@ priv fn connect_wrap(text: str, width: i32, size: i32) -> Vec<str> {
 priv fn connect_frame(s: Shell, l: ShellLayout) -> ConnectFrame {
     let dialog = s.provider.dialog
     let menu = dialog == 4
-    let tight = l.h < connect_px(l, 400)
+    let tight = l.h < connect_px(l, 440)
     let wanted = connect_px(l, if menu { 300 } else { 600 })
     let width = std.num.max(std.num.min(wanted, l.w - connect_px(l, 32)), 1)
     let line = connect_px(l, 19)
@@ -87,6 +122,7 @@ priv fn connect_frame(s: Shell, l: ShellLayout) -> ConnectFrame {
     let note_y: i32 = 0
     let code_y: i32 = 0
     let code_h: i32 = 0
+    let status = BoxPx {}
     let height: i32 = 0
 
     let close_size = connect_px(l, 26)
@@ -97,6 +133,11 @@ priv fn connect_frame(s: Shell, l: ShellLayout) -> ConnectFrame {
     }
     let back = if dialog == 2 || dialog == 3 || dialog == 5 {
         BoxPx { x: connect_px(l, 14), y: connect_px(l, 18), w: connect_px(l, 62), h: connect_px(l, 24) }
+    } else {
+        BoxPx {}
+    }
+    let service = if dialog == 3 {
+        BoxPx { x: connect_px(l, 90), y: connect_px(l, 18), w: connect_px(l, 90), h: connect_px(l, 24) }
     } else {
         BoxPx {}
     }
@@ -120,43 +161,80 @@ priv fn connect_frame(s: Shell, l: ShellLayout) -> ConnectFrame {
             }
             y += connect_px(l, 12)
             let pad = connect_px(l, 12)
+            // Two-line rows say what each way does, where there is room.
+            let detailed = !tight && room >= connect_px(l, 360)
+            let row_h = connect_px(l, if detailed { 52 } else { 42 })
+            let pitch = row_h + connect_px(l, 2)
             for at in 0i32..2 {
-                rows.push(BoxPx { x: pad, y: y + connect_px(l, at * 44), w: width - 2 * pad, h: connect_px(l, 42) })
+                rows.push(BoxPx { x: pad, y: y + at * pitch, w: width - 2 * pad, h: row_h })
             }
-            height = y + connect_px(l, 86 + 12)
+            let end = y + pitch + row_h
+            height = end + connect_px(l, 12)
             if !tight {
                 note = connect_wrap("No password or cookies pass through ghost-tv. A saved sign-in is read from your system keyring only when you pick it.", room, connect_px(l, 12))
-                note_y = y + connect_px(l, 98)
+                note_y = end + connect_px(l, 12)
                 height = note_y + note.len().to_i32() * connect_px(l, 18) + connect_px(l, 12)
             }
         },
         3 => {
-            let failed = s.provider.phase == 5
             let y = lead_y
-            if failed {
+            let tall = connect_px(l, 32)
+            let gap = connect_px(l, 8)
+            let below = connect_px(l, if tight { 10 } else { 20 })
+            // Cancel alone, or Back after a failure, ends the step on the right.
+            let only = connect_px(l, 84)
+            if s.provider.phase == 5 {
                 let words: str = if s.provider.message.is_empty() { "Twitch sign-in failed." } else { s.provider.message.clone() }
                 notice = connect_wrap(words, room - connect_px(l, 24), size)
                 notice_y = y
-                y += notice.len().to_i32() * line
+                y += notice.len().to_i32() * line + below
+                rows.push(BoxPx { x: width - inset - only, y, w: only, h: tall })
             } else if s.provider.code.is_empty() {
-                lead = connect_wrap("Waiting for Twitch…", room, size)
-                y += lead.len().to_i32() * line
+                let words: str = if s.provider.restoring { "Checking your saved sign-in…" } else { "Asking Twitch for a sign-in code…" }
+                lead = connect_wrap(words, room - connect_px(l, 16), size)
+                y += lead.len().to_i32() * line + below
+                rows.push(BoxPx { x: width - inset - only, y, w: only, h: tall })
             } else {
                 if !tight {
-                    lead = connect_wrap("Open twitch.tv/activate in your browser and enter this code. Sign in there if it asks, check the code matches and press Activate; this continues on its own.", room, size)
+                    let words: str = if s.provider.browser == 1 || s.provider.browser == 2 {
+                        "Your browser opens twitch.tv/activate with this code filled in. Sign in there if it asks, check the code matches and press Activate; this continues on its own."
+                    } else {
+                        "Open twitch.tv/activate in your browser and enter this code. Sign in there if it asks, check the code matches and press Activate; this continues on its own."
+                    }
+                    lead = connect_wrap(words, room, size)
                     y += lead.len().to_i32() * line + connect_px(l, 12)
                 }
                 // The label above the digits.
                 code_y = y + connect_px(l, 22)
                 code_h = connect_px(l, if tight { 48 } else { 64 })
-                note = connect_wrap("Enter it at twitch.tv/activate", room, size)
+                note = connect_wrap(connect_code_note(s), room, size)
                 note_y = code_y + code_h + connect_px(l, 12)
-                y = note_y + note.len().to_i32() * line
+                y = note_y + note.len().to_i32() * line + below
+                let cancel_w = connect_px(l, 76)
+                let copy_w = connect_px(l, 112)
+                let open_w = connect_px(l, 104)
+                let wait_w = connect_px(l, 170)
+                let buttons = cancel_w + copy_w + open_w + 2 * gap
+                let right = width - inset
+                if room >= buttons + gap + wait_w {
+                    status = BoxPx { x: right - wait_w, y, w: wait_w, h: tall }
+                    right = status.x - gap
+                } else {
+                    status = BoxPx { x: inset, y, w: room, h: line }
+                    y += line + gap
+                }
+                if room >= buttons {
+                    rows.push(BoxPx { x: inset, y, w: cancel_w, h: tall })
+                    rows.push(BoxPx { x: right - open_w - gap - copy_w, y, w: copy_w, h: tall })
+                    rows.push(BoxPx { x: right - open_w, y, w: open_w, h: tall })
+                } else {
+                    let third = std.num.max((room - 2 * gap) / 3, 1)
+                    for at in 0i32..3 {
+                        rows.push(BoxPx { x: inset + at * (third + gap), y, w: third, h: tall })
+                    }
+                }
             }
-            y += connect_px(l, if tight { 10 } else { 20 })
-            let button = connect_px(l, 84)
-            rows.push(BoxPx { x: width - inset - button, y, w: button, h: connect_px(l, 32) })
-            height = y + connect_px(l, 32 + 18)
+            height = y + tall + connect_px(l, 18)
         },
         4 => {
             let pad = connect_px(l, 4)
@@ -181,7 +259,7 @@ priv fn connect_frame(s: Shell, l: ShellLayout) -> ConnectFrame {
     let x = if menu { l.w - width - connect_px(l, 16) } else { (l.w - width) / 2 }
     let tall = std.num.max(std.num.min(height, l.h), 1)
     let area = BoxPx { x: std.num.max(x, 0), y: std.num.max(std.num.min(top, l.h - tall), 0), w: width, h: tall }
-    ConnectFrame { area, close, back, rows, lead, lead_y, notice, notice_y, note, note_y, code_y, code_h }
+    ConnectFrame { area, close, back, service, rows, lead, lead_y, notice, notice_y, note, note_y, code_y, code_h, status }
 }
 
 priv fn connect_target(f: ConnectFrame, x: i32, y: i32) -> i32 {
@@ -195,6 +273,9 @@ priv fn connect_target(f: ConnectFrame, x: i32, y: i32) -> i32 {
     }
     if connect_inside(f.back, left, top) {
         return CONNECT_BACK
+    }
+    if connect_inside(f.service, left, top) {
+        return CONNECT_SERVICE
     }
     for index in 0i32..f.rows.len().to_i32() {
         if connect_inside(f.rows[index.to_u64()], left, top) {
@@ -264,6 +345,23 @@ priv fn connect_request(mut s: Shell, verb: str) -> ShellAction {
     connect_applied(action)
 }
 
+/// Leaves the wait for the ways in. After a failure there is nothing left to cancel.
+priv fn connect_abandon(mut s: Shell) -> ShellAction {
+    let action: ShellAction = .Popup
+    if s.provider.phase != 5 {
+        action = connect_applied(provider_account(mut s, "C"))
+    }
+    s.provider.code = ""
+    connect_goto(mut s, 2, 0)
+    action
+}
+
+/// Copy or open again, which leave the wait running.
+priv fn connect_device(mut s: Shell, copy: bool) -> ShellAction {
+    let action = provider_device_action(mut s, copy)
+    if action == .None { .Popup } else { action }
+}
+
 priv fn connect_search(mut s: Shell) -> ShellAction {
     connect_goto(mut s, 0, 0)
     let switched: ShellAction = .None
@@ -281,11 +379,13 @@ priv fn connect_activate(mut s: Shell, target: i32) -> ShellAction {
     if target == CONNECT_BACK {
         return connect_back(mut s)
     }
-    let dialog = s.provider.dialog
-    if target < 0 || target >= connect_count(dialog) {
+    if target == CONNECT_SERVICE {
+        return connect_abandon(mut s)
+    }
+    if target < 0 || target >= connect_count(s) {
         return .None
     }
-    match dialog {
+    match s.provider.dialog {
         1 => if target == 0 {
             connect_goto(mut s, 5, 0)
             .Popup
@@ -297,15 +397,11 @@ priv fn connect_activate(mut s: Shell, target: i32) -> ShellAction {
             .Paint
         },
         2 => connect_request(mut s, if target == 0 { "A" } else { "F" }),
-        3 => {
-            // After a failure the button only goes back; there is nothing left to cancel.
-            let action: ShellAction = .Popup
-            if s.provider.phase != 5 {
-                action = connect_applied(provider_account(mut s, "C"))
-            }
-            s.provider.code = ""
-            connect_goto(mut s, 2, 0)
-            action
+        // Only a shown code has targets past the first.
+        3 => match target {
+            1 => connect_device(mut s, true),
+            2 => connect_device(mut s, false),
+            _ => connect_abandon(mut s),
         },
         4 => {
             connect_goto(mut s, 0, 0)
@@ -323,17 +419,22 @@ priv fn connect_activate(mut s: Shell, target: i32) -> ShellAction {
 }
 
 priv fn connect_step(mut s: Shell, step: i32) -> ShellAction {
-    let count = connect_count(s.provider.dialog)
+    let count = connect_count(s)
     if count == 0 {
         return .None
     }
-    let at = s.provider.choice
+    let at = connect_lit(s)
     s.provider.choice = if at < 0 || at >= count {
         if step > 0 { 0 } else { count - 1 }
     } else {
         (at + step + count) % count
     }
     .Popup
+}
+
+/// Whether `held` is a press on one of this step's rows or buttons, which shows while down.
+priv fn connect_holding(s: Shell, held: i32) -> bool {
+    held >= 0 && held / 100 == s.provider.dialog && held % 100 < CONNECT_CLOSE
 }
 
 /// Every event while the dialog or account menu is open; nothing reaches what is underneath.
@@ -343,19 +444,19 @@ pub fn connect_event(mut s: Shell, l: ShellLayout, code: i32, x: i32, y: i32) ->
     }
     match code {
         1 | 18 => {
-            let choice = s.provider.choice
-            // A failed wait has one button, ready without being lit first.
-            let failed = s.provider.dialog == 3 && s.provider.phase == 5
-            connect_activate(mut s, if failed { 0 } else { choice })
+            let choice = connect_lit(s)
+            connect_activate(mut s, choice)
         },
-        2 => connect_back(mut s),
+        // Left and Right walk the wait's buttons, so neither can drop the sign-in.
+        2 => if s.provider.dialog == 3 { connect_step(mut s, -1) } else { connect_back(mut s) },
+        3 => if s.provider.dialog == 3 { connect_step(mut s, 1) } else { .None },
         4 => .Quit,
         5 => connect_dismiss(mut s),
         8 | 45 => connect_step(mut s, -1),
         9 | 19 => connect_step(mut s, 1),
         10 => {
             let row = connect_target(connect_frame(s, l), x, y)
-            if row < 0 || row >= connect_count(s.provider.dialog) || row == s.provider.choice {
+            if row < 0 || row >= connect_count(s) || row == s.provider.choice {
                 .None
             } else {
                 s.provider.choice = row
@@ -366,7 +467,7 @@ pub fn connect_event(mut s: Shell, l: ShellLayout, code: i32, x: i32, y: i32) ->
             let target = connect_target(connect_frame(s, l), x, y)
             if target == CONNECT_OUTSIDE {
                 // A stray press must not drop a sign-in being finished in the browser.
-                if s.provider.dialog == 3 {
+                if s.provider.dialog == 3 && s.provider.phase != 5 {
                     s.provider.held = -1
                     return .None
                 }
@@ -374,25 +475,32 @@ pub fn connect_event(mut s: Shell, l: ShellLayout, code: i32, x: i32, y: i32) ->
             }
             // Tied to the step, so a reply that changes it cannot redirect the release.
             s.provider.held = if target == CONNECT_INERT { -1 } else { s.provider.dialog * 100 + target }
-            .None
+            if connect_holding(s, s.provider.held) { .Popup } else { .None }
         },
         12 => {
             let held = s.provider.held
             s.provider.held = -1
             let target = connect_target(connect_frame(s, l), x, y)
-            if held < 0 || held != s.provider.dialog * 100 + target { .None } else { connect_activate(mut s, target) }
+            if held >= 0 && held == s.provider.dialog * 100 + target {
+                connect_activate(mut s, target)
+            } else if connect_holding(s, held) {
+                .Popup
+            } else {
+                .None
+            }
         },
         13 => .Paint,
         24 => {
+            let held = s.provider.held
             s.provider.held = -1
-            .None
+            if connect_holding(s, held) { .Popup } else { .None }
         },
         32 => {
             s.provider.choice = 0
             .Popup
         },
         33 => {
-            s.provider.choice = connect_count(s.provider.dialog) - 1
+            s.provider.choice = connect_count(s) - 1
             .Popup
         },
         _ => .None,
@@ -414,6 +522,7 @@ priv fn connect_icon(l: ShellLayout, icon: ConnectIcon, x: i32, y: i32, color: i
         .Key => [2, 8, 5, 5, 5, 5, 8, 8, 8, 8, 5, 11, 5, 11, 2, 8, 8, 8, 14, 8, 14, 8, 14, 11, 11, 8, 11, 11],
         .Chevron => [6, 4, 10, 8, 10, 8, 6, 12],
         .Close => [4, 4, 12, 12, 12, 4, 4, 12],
+        .Copy => [2, 5, 11, 5, 11, 5, 11, 14, 11, 14, 2, 14, 2, 14, 2, 5, 5, 5, 5, 2, 5, 2, 14, 2, 14, 2, 14, 11, 14, 11, 11, 11],
         .Following => [4, 1, 12, 1, 3, 4, 13, 4, 1, 7, 15, 7, 15, 7, 15, 15, 15, 15, 1, 15, 1, 15, 1, 7, 6, 9, 10, 11, 10, 11, 6, 13, 6, 13, 6, 9],
         .Settings => [6, 5, 10, 5, 10, 5, 11, 8, 11, 8, 10, 11, 10, 11, 6, 11, 6, 11, 5, 8, 5, 8, 6, 5, 8, 1, 8, 4, 8, 12, 8, 15, 1, 8, 4, 8, 12, 8, 15, 8],
         .Theme => [5, 2, 11, 2, 11, 2, 14, 5, 14, 5, 14, 11, 14, 11, 11, 14, 11, 14, 5, 14, 5, 14, 2, 11, 2, 11, 2, 5, 2, 5, 5, 2, 8, 2, 8, 14, 10, 3, 10, 13, 12, 4, 12, 12],
@@ -448,15 +557,52 @@ priv fn connect_label(l: ShellLayout, x: i32, middle: i32, width: i32, label: st
     ui_text(x + connect_px(l, 11), middle - connect_px(l, 7), width, connect_px(l, 11), 1, l.ink.subtle, label)
 }
 
-priv fn connect_button(l: ShellLayout, b: BoxPx, lit: bool, primary: bool, indent: i32, label: str) needs { Canvas } {
-    let radius = connect_px(l, 8)
-    if lit {
-        let ring = std.num.max(connect_px(l, 2), 1)
-        Canvas.rect(b.x - ring, b.y - ring, b.w + 2 * ring, b.h + 2 * ring, radius + ring, if primary { l.ink.text } else { l.ink.accent })
+priv fn connect_row_fill(s: Shell, l: ShellLayout, index: i32) -> i32 {
+    if s.provider.held == s.provider.dialog * 100 + index {
+        l.ink.edge
+    } else {
+        motion_choice(s, index, l.ink.raised, l.ink.pressable)
     }
-    Canvas.rect(b.x, b.y, b.w, b.h, radius, if primary { l.ink.accent } else { l.ink.pressable })
+}
+
+/// A primary button is filled; the others are ghosts that fill while selected or held.
+priv fn connect_button(s: Shell, l: ShellLayout, b: BoxPx, index: i32, primary: bool, indent: i32, label: str) needs { Canvas } {
+    let radius = connect_px(l, 7)
+    let lit = connect_lit(s) == index
+    let pressed = s.provider.held == s.provider.dialog * 100 + index
+    let ring = if primary { l.ink.text } else { l.ink.accent }
+    // Motion follows the stored choice; a button lit without one is ringed at once.
+    let halo = if s.provider.choice == connect_lit(s) {
+        motion_choice(s, index, l.ink.raised, ring)
+    } else if lit {
+        ring
+    } else {
+        l.ink.raised
+    }
+    if halo != l.ink.raised {
+        let edge = std.num.max(connect_px(l, 2), 1)
+        Canvas.rect(b.x - edge, b.y - edge, b.w + 2 * edge, b.h + 2 * edge, radius + edge, halo)
+    }
+    let fill = if primary {
+        l.ink.accent
+    } else if pressed {
+        l.ink.edge
+    } else if lit {
+        l.ink.pressable
+    } else {
+        l.ink.raised
+    }
+    Canvas.rect(b.x, b.y, b.w, b.h, radius, fill)
+    // Cancel stays quiet until it is picked.
+    let ink = if primary {
+        l.ink.on_accent
+    } else if index == 0 && !lit {
+        l.ink.subtle
+    } else {
+        l.ink.text
+    }
     let inset = connect_px(l, indent)
-    ui_text(b.x + inset, b.y + connect_px(l, 7), b.w - inset - connect_px(l, 6), connect_px(l, 13), 1, if primary { l.ink.on_accent } else { l.ink.text }, label)
+    ui_text(b.x + inset, b.y + connect_px(l, 7), b.w - inset - connect_px(l, 4), connect_px(l, 13), 1, ink, label)
 }
 
 priv fn connect_paint_close(l: ShellLayout, b: BoxPx) needs { Canvas } {
@@ -474,9 +620,7 @@ priv fn connect_paint_picker(s: Shell, l: ShellLayout, f: ConnectFrame) needs { 
     connect_label(l, connect_px(l, 20), connect_px(l, 82), f.area.w - connect_px(l, 40), "SERVICES")
     for index in 0i32..2 {
         let row = f.rows[index.to_u64()]
-        if s.provider.choice == index {
-            Canvas.rect(row.x, row.y, row.w, row.h, connect_px(l, 10), l.ink.pressable)
-        }
+        Canvas.rect(row.x, row.y, row.w, row.h, connect_px(l, 7), connect_row_fill(s, l, index))
         connect_badge(l, if index == 0 { .YouTube } else { .Twitch }, row.x + connect_px(l, 8), row.y + connect_px(l, 7), 30)
         ui_text(row.x + connect_px(l, 50), row.y + connect_px(l, 13), connect_px(l, 120), connect_px(l, 14), 1, l.ink.text, if index == 0 { "YouTube" } else { "Twitch" })
         if index == 0 {
@@ -522,14 +666,18 @@ priv fn connect_paint_methods(s: Shell, l: ShellLayout, f: ConnectFrame) needs {
     connect_paint_notice(s, l, f)
     for index in 0i32..2 {
         let row = f.rows[index.to_u64()]
-        if s.provider.choice == index {
-            Canvas.rect(row.x, row.y, row.w, row.h, connect_px(l, 10), l.ink.pressable)
-        }
-        connect_badge(l, if index == 0 { .Keyboard } else { .Key }, row.x + connect_px(l, 8), row.y + connect_px(l, 7), 28)
+        Canvas.rect(row.x, row.y, row.w, row.h, connect_px(l, 7), connect_row_fill(s, l, index))
+        connect_badge(l, if index == 0 { .Keyboard } else { .Key }, row.x + connect_px(l, 8), row.y + (row.h - connect_px(l, 28)) / 2, 28)
         let label = if index == 0 { "Sign in with device code" } else { "Use saved sign-in" }
         let text_x = row.x + connect_px(l, 48)
-        ui_text(text_x, row.y + connect_px(l, 12), row.x + row.w - connect_px(l, 34) - text_x, connect_px(l, 14), 1, l.ink.text, label)
-        connect_icon(l, .Chevron, row.x + row.w - connect_px(l, 28), row.y + connect_px(l, 13), l.ink.subtle)
+        let text_w = row.x + row.w - connect_px(l, 34) - text_x
+        let detailed = row.h >= connect_px(l, 50)
+        ui_text(text_x, row.y + connect_px(l, if detailed { 8 } else { 12 }), text_w, connect_px(l, 14), 1, l.ink.text, label)
+        if detailed {
+            let detail = if index == 0 { "Approve a short code at twitch.tv/activate" } else { "Reads the sign-in kept in your system keyring" }
+            ui_text(text_x, row.y + connect_px(l, 29), text_w, connect_px(l, 12), 0, l.ink.subtle, detail)
+        }
+        connect_icon(l, .Chevron, row.x + row.w - connect_px(l, 28), row.y + (row.h - connect_px(l, 16)) / 2, l.ink.subtle)
     }
     connect_lines(x, f.note_y, room, connect_px(l, 12), connect_px(l, 18), l.ink.faint, f.note)
 }
@@ -565,18 +713,41 @@ priv fn connect_paint_wait(s: Shell, l: ShellLayout, f: ConnectFrame) needs { Ca
     connect_paint_crumbs(l, f, false)
     let x = connect_px(l, 20)
     let room = f.area.w - 2 * x
-    connect_lines(x, f.lead_y, room, connect_px(l, 13), connect_px(l, 19), l.ink.subtle, f.lead)
+    let dot = connect_px(l, 8)
     connect_paint_notice(s, l, f)
-    let failed = s.provider.phase == 5
-    let button = f.rows[0]
-    if !failed && !s.provider.code.is_empty() {
+    if connect_coded(s) {
+        connect_lines(x, f.lead_y, room, connect_px(l, 13), connect_px(l, 19), l.ink.subtle, f.lead)
         connect_paint_code(s, l, f)
-        connect_lines(x, f.note_y, room, connect_px(l, 13), connect_px(l, 19), l.ink.text, f.note)
-        let dot = connect_px(l, 8)
-        Canvas.rect(x, button.y + (button.h - dot) / 2, dot, dot, dot / 2, l.ink.accent)
-        ui_text(x + connect_px(l, 16), button.y + connect_px(l, 7), button.x - x - connect_px(l, 28), connect_px(l, 13), 0, l.ink.subtle, "Waiting for activation")
+        let trouble = s.provider.browser == 3 || s.provider.copied == 3
+        connect_lines(x, f.note_y, room, connect_px(l, 13), connect_px(l, 19), if trouble { l.ink.text } else { l.ink.subtle }, f.note)
+        let status = f.status
+        Canvas.rect(status.x, status.y + (status.h - dot) / 2, dot, dot, dot / 2, l.ink.accent)
+        ui_text(status.x + connect_px(l, 16), status.y + (status.h - connect_px(l, 18)) / 2, status.w - connect_px(l, 16), connect_px(l, 13), 0, l.ink.subtle, "Waiting for activation")
+        connect_button(s, l, f.rows[0], 0, false, 16, "Cancel")
+        let copy_box = f.rows[1]
+        let copied: str = match s.provider.copied {
+            1 => "Copying…",
+            2 => "Code copied",
+            3 => "Copy failed",
+            _ => "Copy code",
+        }
+        // Narrow buttons drop the icon to keep their words.
+        let roomy = copy_box.w >= connect_px(l, 100)
+        connect_button(s, l, copy_box, 1, false, if roomy { 30 } else { 6 }, copied)
+        if roomy {
+            connect_icon(l, .Copy, copy_box.x + connect_px(l, 8), copy_box.y + connect_px(l, 8), l.ink.accent)
+        }
+        let open_box = f.rows[2]
+        let indent: i32 = if open_box.w >= connect_px(l, 100) { 16 } else { 6 }
+        connect_button(s, l, open_box, 2, false, indent, if s.provider.browser == 1 { "Opening…" } else { "Open again" })
+    } else {
+        let failed = s.provider.phase == 5
+        if !failed {
+            Canvas.rect(x, f.lead_y + connect_px(l, 4), dot, dot, dot / 2, l.ink.accent)
+            connect_lines(x + connect_px(l, 16), f.lead_y, room - connect_px(l, 16), connect_px(l, 13), connect_px(l, 19), l.ink.subtle, f.lead)
+        }
+        connect_button(s, l, f.rows[0], 0, false, if failed { 25 } else { 20 }, if failed { "Back" } else { "Cancel" })
     }
-    connect_button(l, button, s.provider.choice == 0 || failed, false, if failed { 25 } else { 20 }, if failed { "Back" } else { "Cancel" })
 }
 
 priv fn connect_paint_menu(s: Shell, l: ShellLayout, f: ConnectFrame) needs { Canvas } {
@@ -593,9 +764,7 @@ priv fn connect_paint_menu(s: Shell, l: ShellLayout, f: ConnectFrame) needs { Ca
     }
     for index in 0i32..4 {
         let row = f.rows[index.to_u64()]
-        if s.provider.choice == index {
-            Canvas.rect(row.x, row.y, row.w, row.h, connect_px(l, 6), l.ink.pressable)
-        }
+        Canvas.rect(row.x, row.y, row.w, row.h, connect_px(l, 6), connect_row_fill(s, l, index))
         let icon: ConnectIcon = match index {
             0 => .Following,
             1 => .Settings,
@@ -617,7 +786,7 @@ priv fn connect_paint_youtube(s: Shell, l: ShellLayout, f: ConnectFrame) needs {
     connect_paint_crumbs(l, f, true)
     let x = connect_px(l, 20)
     connect_lines(x, f.lead_y, f.area.w - 2 * x, connect_px(l, 13), connect_px(l, 19), l.ink.subtle, f.lead)
-    connect_button(l, f.rows[0], s.provider.choice == 0, true, 18, "Search YouTube")
+    connect_button(s, l, f.rows[0], 0, true, 18, "Search YouTube")
 }
 
 /// The backdrop's colour under the root's 0.55 black, for the card's rounded corners.
@@ -631,7 +800,7 @@ priv fn connect_shade(rgb: i32) -> i32 {
 /// Paints the dialog or account menu and raises it, or takes it down; false if the host could not.
 pub fn paint_connect(s: Shell, l: ShellLayout) -> bool needs { Canvas } {
     let dialog = s.provider.dialog
-    if connect_count(dialog) == 0 {
+    if connect_count(s) == 0 {
         return Canvas.popup(0, 0, 0, 0) == 0
     }
     let f = connect_frame(s, l)
@@ -679,7 +848,7 @@ priv fn connect_click(mut s: Shell, b: BoxPx) -> ShellAction {
     let x = area.x + b.x + b.w / 2
     let y = area.y + b.y + b.h / 2
     let down = connect_event(mut s, l, 11, x, y)
-    assert down is .None
+    assert down == .None || down == .Popup
     connect_event(mut s, l, 12, x, y)
 }
 
@@ -762,6 +931,49 @@ test "connect's Cancel returns to the ways in and saved sign-in is explicit" {
     assert s.provider.dialog == 2 && s.provider.outbox == "C" && s.provider.code == ""
 }
 
+test "connect's code step cycles its buttons and asks only for what is pressed" {
+    let s = connect_started()
+    s.catalog.twitch = true
+    s.provider.dialog = 2
+    connect_key(mut s, 18)
+    s.provider.outbox = ""
+    provider_receive(mut s, "D\t1\tABCD-EFGH")
+    provider_receive(mut s, "J\t1\t1")
+    s.provider.outbox = ""
+    assert connect_frame(s, connect_sample(s)).rows.len() == 3
+
+    connect_key(mut s, 3)
+    assert s.provider.choice == 1 && s.provider.outbox == ""
+    connect_key(mut s, 18)
+    assert s.provider.outbox == "Y\t1" && s.provider.dialog == 3
+    s.provider.outbox = ""
+    connect_key(mut s, 19)
+    connect_key(mut s, 18)
+    assert s.provider.outbox == "G\t1" && s.provider.dialog == 3
+    s.provider.outbox = ""
+    connect_key(mut s, 19)
+    assert s.provider.choice == 0
+    connect_key(mut s, 45)
+    assert s.provider.choice == 2
+    connect_key(mut s, 2)
+    connect_key(mut s, 2)
+    assert s.provider.choice == 0 && s.provider.outbox == ""
+    connect_key(mut s, 18)
+    assert s.provider.dialog == 2 && s.provider.outbox == "C"
+}
+
+test "connect's code buttons never overlap, however narrow" {
+    for width in [1280i32, 540, 360] {
+        let s = Shell { provider: Provider { enabled: true, dialog: 3, code: "ABCD-EFGH" } }
+        let l = shell_layout(s, width, 720, 100, false)
+        let f = connect_frame(s, l)
+        assert f.rows.len() == 3
+        assert f.rows[0].x + f.rows[0].w <= f.rows[1].x
+        assert f.rows[1].x + f.rows[1].w <= f.rows[2].x
+        assert f.status.y + f.status.h <= f.rows[0].y || f.rows[2].x + f.rows[2].w <= f.status.x
+    }
+}
+
 test "connect shows a failed sign-in with only a way back" {
     let s = connect_started()
     s.provider.dialog = 2
@@ -787,8 +999,8 @@ test "connect runs a button only when press and release agree" {
     let y = f.area.y + row.y + 4
     connect_event(mut s, l, 11, x, y)
     let strayed = connect_event(mut s, l, 12, 2, 700)
-    assert strayed is .None
-    assert s.provider.dialog == 1
+    assert strayed is .Popup
+    assert s.provider.dialog == 1 && s.provider.held == -1
 
     connect_event(mut s, l, 11, x, y)
     s.provider.dialog = 2
@@ -837,20 +1049,22 @@ test "connect stays inside small, large and dense windows" {
     let visited: i32 = 0
     while at < sizes.len() {
         for dialog in 1i32..6 {
-            visited += 1
-            let s = Shell { provider: Provider { enabled: true, dialog, code: "ABCD-EFGH", message: "The system keyring is locked or unavailable.", login: "fixture" } }
-            s.catalog.twitch = true
-            let l = shell_layout(s, sizes[at], sizes[at + 1], sizes[at + 2], false)
-            let f = connect_frame(s, l)
-            assert f.area.x >= 0 && f.area.x + f.area.w <= l.w
-            assert f.area.y >= 0 && f.area.y + f.area.h <= l.h
-            assert f.rows.len().to_i32() == connect_count(dialog)
-            for row in f.rows {
-                assert row.x >= 0 && row.x + row.w <= f.area.w
-                assert row.y >= 0 && row.y + row.h <= f.area.h
+            for phase in [0i32, 5] {
+                visited += 1
+                let s = Shell { provider: Provider { enabled: true, dialog, phase, code: "ABCD-EFGH", message: "The system keyring is locked or unavailable.", login: "fixture" } }
+                s.catalog.twitch = true
+                let l = shell_layout(s, sizes[at], sizes[at + 1], sizes[at + 2], false)
+                let f = connect_frame(s, l)
+                assert f.area.x >= 0 && f.area.x + f.area.w <= l.w
+                assert f.area.y >= 0 && f.area.y + f.area.h <= l.h
+                assert f.rows.len().to_i32() == connect_count(s)
+                for row in f.rows {
+                    assert row.x >= 0 && row.x + row.w <= f.area.w
+                    assert row.y >= 0 && row.y + row.h <= f.area.h
+                }
             }
         }
         at += 3
     }
-    assert visited == 25
+    assert visited == 50
 }

@@ -26,6 +26,24 @@ pub fn provider_start_media(s: Shell) -> bool needs { Native } {
     Native.provider_send(std.bytes.of_str(accepted)) == 0
 }
 
+/// Copies the shown code for a waiting `Y` request; true when there is a result to paint. A simulated
+/// session leaves the request for its helper's mock.
+pub fn provider_copy_requested(mut s: Shell) -> bool needs { Native } {
+    if s.provider.simulated || !s.provider.outbox.starts_with("Y\t") {
+        return false
+    }
+    let current = s.provider.outbox == "Y\t${s.provider.search_ticket}"
+    s.provider.outbox = ""
+    // Only a code on screen, with its sign-in still waiting, may reach the clipboard.
+    if !current || s.provider.dialog != 3 || s.provider.phase != 7 || s.provider.code.is_empty() {
+        s.provider.copied = 0
+        return false
+    }
+    let copied = Native.copy_code(std.bytes.of_str(s.provider.code)) == 0
+    s.provider.copied = if copied { 2 } else { 3 }
+    true
+}
+
 /// Sends the request the last event left, if any; false once the helper cannot be reached.
 pub fn provider_send_outbox(mut s: Shell) -> bool needs { Native } {
     if s.provider.outbox.is_empty() {

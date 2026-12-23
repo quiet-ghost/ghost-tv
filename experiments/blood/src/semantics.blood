@@ -274,14 +274,21 @@ priv fn access_chrome(mut a: Access, s: Shell, l: ShellLayout) {
     }
 }
 
-/// The watch page's mini button, or the mini player's header buttons.
+/// The watch page's control bar in reading order, or the mini player's header buttons.
 priv fn access_player(mut a: Access, s: Shell, l: ShellLayout) {
-    for id in 30i32..34 {
+    if s.scene == .Watch {
+        for id in [36i32, 38, 37, 39, 43, 30, 34, 35] {
+            if shell_button(l, id).w > 0 {
+                access_add(mut a, "button", s.key_focus == id, false, watch_label(id, l.theater))
+            }
+        }
+        return
+    }
+    for id in 31i32..34 {
         if shell_button(l, id).w <= 0 {
             continue
         }
         let name = match id {
-            30 => "Mini player",
             31 => "Play or pause",
             32 => "Expand player",
             _ => "Stop playback",
@@ -327,6 +334,39 @@ priv fn access_choice(mut a: Access, s: Shell, choice: i32, role: str, name: str
     access_add(mut a, role, active, active, name)
 }
 
+/// The wait for approval. Its buttons act on the code, which is never named.
+priv fn access_sign_in(mut a: Access, s: Shell) {
+    if s.provider.phase == 5 {
+        access_add(mut a, "status", false, false, "Twitch sign-in failed")
+        // The only button, ready without being lit first.
+        access_add(mut a, "button", true, false, "Back to methods")
+        return
+    }
+    if s.provider.code.is_empty() {
+        let state = if s.provider.restoring { "Restoring saved Twitch sign-in" } else { "Waiting for Twitch" }
+        access_add(mut a, "status", false, false, state)
+        access_add(mut a, "button", s.provider.choice == 0, false, "Cancel")
+        return
+    }
+    access_add(mut a, "status", false, false, "Enter the code on screen at twitch.tv/activate")
+    access_choice(mut a, s, 0, "button", "Cancel")
+    access_choice(mut a, s, 1, "button", if s.provider.copied == 2 { "Code copied" } else { "Copy code" })
+    access_choice(mut a, s, 2, "button", "Open again")
+    let browser = match s.provider.browser {
+        1 => "Opening your browser",
+        2 => "Browser requested",
+        3 => "Could not open your browser. Visit twitch.tv/activate",
+        _ => "",
+    }
+    access_add(mut a, "status", false, false, browser)
+    let copying = match s.provider.copied {
+        1 => "Copying the code",
+        3 => "Could not copy the code",
+        _ => "",
+    }
+    access_add(mut a, "status", false, false, copying)
+}
+
 /// The connect and account dialogs. The sign-in code is painted only, so it is never named.
 priv fn access_connect(mut a: Access, s: Shell) {
     match s.provider.dialog {
@@ -341,14 +381,8 @@ priv fn access_connect(mut a: Access, s: Shell) {
             access_choice(mut a, s, 1, "button", "Use saved sign-in")
         },
         3 => {
-            let state = if s.provider.phase == 5 {
-                "Twitch sign-in failed"
-            } else if s.provider.code.is_empty() {
-                "Waiting for Twitch"
-            } else {
-                "Enter the code on screen at twitch.tv/activate"
-            }
-            access_add(mut a, "status", false, false, state)
+            access_sign_in(mut a, s)
+            return
         },
         4 => {
             access_choice(mut a, s, 0, "menuitem", "Following")
@@ -362,9 +396,7 @@ priv fn access_connect(mut a: Access, s: Shell) {
             access_choice(mut a, s, 0, "button", "Search YouTube")
         },
     }
-    // A failed wait has nothing left to cancel; its button only goes back.
-    let failed = s.provider.dialog == 3 && s.provider.phase == 5
-    access_add(mut a, "button", s.provider.dialog == 3, false, if failed { "Back" } else { "Cancel" })
+    access_add(mut a, "button", false, false, "Cancel")
 }
 
 /// The provider's progress or failure, worded from its phase rather than from its message.
@@ -546,7 +578,7 @@ test "access tree shows only the context menu while it is open" {
 test "access tree covers the watch page, the mini player and full screen" {
     let watch = access_sample(Shell { scene: .Watch, item: 0 })
     access_well_formed(watch)
-    assert watch.contains("button\t0\t0\tMini player\n")
+    assert watch.contains("button\t0\t0\t${watch_label(30, false)}\n")
     assert watch.contains("status\t0\t0\tNow playing: Big Buck Bunny meadow\n")
     assert watch.contains("listitem\t0\t0\tArtemis I at night\n")
 
@@ -557,6 +589,24 @@ test "access tree covers the watch page, the mini player and full screen" {
     let s = Shell { scene: .Watch, item: 0 }
     s.feedback.toast = "Saved to Watch later"
     assert access_tree(s, shell_layout(s, 1280, 720, 100, true)) == ""
+}
+
+test "access tree names the watch bar and marks its focus" {
+    let s = Shell { scene: .Watch, item: 0, key_focus: 34 }
+    let tree = access_sample(s)
+    access_well_formed(tree)
+    for id in [30i32, 35, 36, 37, 39, 43] {
+        assert tree.contains("button\t0\t0\t${watch_label(id, false)}\n")
+    }
+    assert tree.contains("button\t1\t0\t${watch_label(34, false)}\n")
+    assert !tree.contains("\t${watch_label(38, false)}\n")
+
+    s.theater = true
+    s.queue = [1]
+    let theater = access_sample(s)
+    access_well_formed(theater)
+    assert theater.contains("button\t1\t0\t${watch_label(34, true)}\n")
+    assert theater.contains("button\t0\t0\t${watch_label(38, true)}\n")
 }
 
 test "access tree drops a message that quotes a search" {
@@ -661,8 +711,56 @@ test "access tree offers Back after a failed sign-in" {
     let tree = access_sample(s)
     access_discreet(tree)
     assert tree.contains("status\t0\t0\tTwitch sign-in failed\n")
-    assert tree.contains("button\t1\t0\tBack\n")
+    assert tree.contains("button\t1\t0\tBack to methods\n")
     assert !tree.contains("Waiting for Twitch") && !tree.contains("Cancel")
+    assert !tree.contains("Copy code") && !tree.contains("Open again")
+}
+
+test "access tree tells waiting for a code from restoring a sign-in" {
+    let s = access_provider()
+    s.provider.dialog = 3
+    s.provider.code = ""
+    s.provider.choice = -1
+    let waiting = access_sample(s)
+    access_discreet(waiting)
+    assert waiting.contains("status\t0\t0\tWaiting for Twitch\n")
+    assert waiting.contains("button\t0\t0\tCancel\n")
+    assert !waiting.contains("Copy code") && !waiting.contains("Open again")
+
+    s.provider.restoring = true
+    s.provider.choice = 0
+    let restoring = access_sample(s)
+    access_discreet(restoring)
+    assert restoring.contains("status\t0\t0\tRestoring saved Twitch sign-in\n")
+    assert restoring.contains("button\t1\t0\tCancel\n")
+    assert !restoring.contains("Waiting for Twitch")
+}
+
+test "access tree offers copy and open for a code without naming it" {
+    let s = access_provider()
+    s.provider.dialog = 3
+    let first = access_sample(s)
+    access_discreet(first)
+    assert first.contains("button\t1\t1\tCancel\n")
+    assert first.contains("button\t0\t0\tCopy code\n")
+    assert first.contains("button\t0\t0\tOpen again\n")
+
+    s.provider.choice = 1
+    s.provider.copied = 2
+    s.provider.browser = 2
+    let copied = access_sample(s)
+    access_discreet(copied)
+    assert copied.contains("button\t1\t1\tCode copied\n")
+    assert copied.contains("status\t0\t0\tBrowser requested\n")
+
+    s.provider.choice = 2
+    s.provider.copied = 3
+    s.provider.browser = 3
+    let failed = access_sample(s)
+    access_discreet(failed)
+    assert failed.contains("button\t1\t1\tOpen again\n")
+    assert failed.contains("status\t0\t0\tCould not copy the code\n")
+    assert failed.contains("status\t0\t0\tCould not open your browser. Visit twitch.tv/activate\n")
 }
 
 test "access tree announces provider failures and messages as static text" {

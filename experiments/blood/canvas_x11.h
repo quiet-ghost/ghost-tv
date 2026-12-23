@@ -1,6 +1,7 @@
 // The demo's static drawing: each layer is painted once into a pixmap that the X server keeps as
-// a window's background, so damage and moves need no redraw. Included by bridge.c only, which
-// owns `display`, `window`, `frame` and `provider_mode`.
+// a window's background, so damage and moves need no redraw. A patch updates part of the cached
+// root, and a scrim darkens it on the server without touching it. Included by bridge.c only,
+// which owns `display`, `window`, `frame`, `demo_mode` and `provider_mode`.
 #ifndef TV_CANVAS_X11_H
 #define TV_CANVAS_X11_H
 
@@ -21,16 +22,31 @@
 #define FIELD_BYTES 8192
 // Enough for every size and weight drawn at one scale.
 #define FACES 16
+#define SHADE_FULL 1000
+// How dark the scrim is at full shade.
+#define SCRIM_ALPHA 0.55
 
 // Layer 0 is the player window, layer 1 the frame that carries the mini player's header, and layer
 // 2 the popup, whose window may not exist while it is painted.
 static Pixmap backing[LAYERS];
 static cairo_surface_t *posters[POSTERS];
-// The paint in progress.
+// The paint in progress: a whole layer, or a patch of the root at (draft_x, draft_y).
 static Pixmap draft;
 static cairo_t *pen;
 static int32_t draft_layer;
+static int draft_patch;
+static int32_t draft_x;
+static int32_t draft_y;
+static int32_t draft_width;
+static int32_t draft_height;
 static int draft_incomplete;
+// The size of the cached root picture.
+static int32_t root_width;
+static int32_t root_height;
+// A darkened copy of the root, held only while a scrim shows.
+static Pixmap scrim;
+static int32_t root_shade;
+static GC copier;
 
 typedef struct {
     PangoFontDescription *description;
@@ -93,9 +109,10 @@ static const TextFace *text_face(int size, int bold)
     if (face->description)
         pango_font_description_free(face->description);
     face->description = pango_font_description_new();
-    pango_font_description_set_family_static(face->description, "sans-serif");
+    // The desktop app's Inter, else Adwaita Sans, which is drawn from it.
+    pango_font_description_set_family_static(face->description, "Inter,Adwaita Sans,sans-serif");
     pango_font_description_set_weight(face->description,
-                                      bold ? PANGO_WEIGHT_BOLD : PANGO_WEIGHT_NORMAL);
+                                      bold ? PANGO_WEIGHT_SEMIBOLD : PANGO_WEIGHT_NORMAL);
     pango_font_description_set_absolute_size(face->description, (double)size * PANGO_SCALE);
     face->size = size;
     face->bold = bold;
@@ -118,10 +135,90 @@ static void paint_discard(void)
     }
 }
 
+static void scrim_free(void)
+{
+    if (scrim) {
+        XFreePixmap(display, scrim);
+        scrim = None;
+    }
+}
+
+// Without exposure events, which every copy would otherwise queue.
+static GC copy_context(void)
+{
+    if (!copier) {
+        XGCValues values = {.graphics_exposures = False};
+        copier = XCreateGC(display, window, GCGraphicsExposures, &values);
+    }
+    return copier;
+}
+
+static void darken_scrim(int x, int y, int w, int h)
+{
+    int screen = DefaultScreen(display);
+    cairo_surface_t *surface = cairo_xlib_surface_create(
+        display, scrim, DefaultVisual(display, screen), root_width, root_height);
+    cairo_t *shader = cairo_create(surface);
+    cairo_set_source_rgba(shader, 0, 0, 0, SCRIM_ALPHA * root_shade / SHADE_FULL);
+    cairo_rectangle(shader, x, y, w, h);
+    cairo_fill(shader);
+    cairo_destroy(shader);
+    cairo_surface_flush(surface);
+    cairo_surface_destroy(surface);
+}
+
+// Puts a box of the cached root on screen, under the current scrim. The box lies inside the root.
+static void show_root(int x, int y, int w, int h)
+{
+    if (!window || !backing[0] || w <= 0 || h <= 0)
+        return;
+    Pixmap shown = backing[0];
+    if (root_shade > 0) {
+        if (!scrim) {
+            scrim = XCreatePixmap(display, window, (unsigned)root_width, (unsigned)root_height,
+                                  (unsigned)DefaultDepth(display, DefaultScreen(display)));
+            x = 0;
+            y = 0;
+            w = root_width;
+            h = root_height;
+        }
+        // Always from the undarkened picture, so shading never compounds.
+        XCopyArea(display, backing[0], scrim, copy_context(), x, y, (unsigned)w, (unsigned)h, x, y);
+        darken_scrim(x, y, w, h);
+        shown = scrim;
+    } else {
+        scrim_free();
+    }
+    // The server may keep its own copy, so a picture changed in place is handed over again.
+    XSetWindowBackgroundPixmap(display, window, shown);
+    // Clearing repaints from the background and leaves child windows, so the video, alone.
+    if (w == root_width && h == root_height)
+        XClearWindow(display, window);
+    else
+        XClearArea(display, window, x, y, (unsigned)w, (unsigned)h, False);
+}
+
+static void set_root_shade(int32_t shade)
+{
+    shade = shade < 0 ? 0 : shade > SHADE_FULL ? SHADE_FULL : shade;
+    if (shade == root_shade)
+        return;
+    root_shade = shade;
+    show_root(0, 0, root_width, root_height);
+}
+
 static void canvas_close(void)
 {
     paint_discard();
     text_close();
+    scrim_free();
+    if (copier) {
+        XFreeGC(display, copier);
+        copier = NULL;
+    }
+    root_width = 0;
+    root_height = 0;
+    root_shade = 0;
     for (int i = 0; i < LAYERS; i++) {
         if (backing[i]) {
             XFreePixmap(display, backing[i]);
@@ -245,6 +342,30 @@ int32_t tv_provider_art(int32_t slot, int32_t ticket, int32_t ordinal)
     return 0;
 }
 
+static void draft_open(Window target, int32_t layer, int32_t w, int32_t h)
+{
+    paint_discard();
+
+    int screen = DefaultScreen(display);
+    draft = XCreatePixmap(display, target, (unsigned)w, (unsigned)h,
+                          (unsigned)DefaultDepth(display, screen));
+    cairo_surface_t *surface =
+        cairo_xlib_surface_create(display, draft, DefaultVisual(display, screen), w, h);
+    pen = cairo_create(surface);
+    // The context keeps its own reference.
+    cairo_surface_destroy(surface);
+    draft_layer = layer;
+    draft_patch = 0;
+    draft_width = w;
+    draft_height = h;
+    draft_incomplete = 0;
+    text_open();
+    pango_cairo_update_context(pen, text_context);
+    // A fresh pixmap holds garbage until something covers it.
+    paint_colour(DEMO_BASE);
+    cairo_paint(pen);
+}
+
 int32_t tv_paint_begin(int32_t layer, int32_t w, int32_t h)
 {
     // The popup's pixmap is made against the player window, which shares its depth.
@@ -257,27 +378,46 @@ int32_t tv_paint_begin(int32_t layer, int32_t w, int32_t h)
                 (int)layer, (int)w, (int)h);
         return -1;
     }
-    paint_discard();
-
-    int screen = DefaultScreen(display);
-    draft = XCreatePixmap(display, target, (unsigned)w, (unsigned)h,
-                          (unsigned)DefaultDepth(display, screen));
-    cairo_surface_t *surface =
-        cairo_xlib_surface_create(display, draft, DefaultVisual(display, screen), w, h);
-    pen = cairo_create(surface);
-    // The context keeps its own reference.
-    cairo_surface_destroy(surface);
-    draft_layer = layer;
-    draft_incomplete = 0;
-    text_open();
-    pango_cairo_update_context(pen, text_context);
+    draft_open(target, layer, w, h);
     // A repainted menu may no longer hold a field.
     if (layer == POPUP_LAYER)
         field_live = 0;
-    // A fresh pixmap holds garbage until something covers it.
-    paint_colour(DEMO_BASE);
-    cairo_paint(pen);
     return 0;
+}
+
+int32_t tv_patch(int32_t x, int32_t y, int32_t w, int32_t h)
+{
+    if (!demo_mode || !display || !window || !backing[0] || x < -LARGEST_SIDE || x > LARGEST_SIDE ||
+        y < -LARGEST_SIDE || y > LARGEST_SIDE || w <= 0 || h <= 0 || w > LARGEST_SIDE ||
+        h > LARGEST_SIDE) {
+        fprintf(stderr,
+                "blood bridge: cannot patch a %dx%d box; the previous picture stays; "
+                "paint layer 0 first and pass a positive size\n",
+                (int)w, (int)h);
+        return -1;
+    }
+    draft_open(window, 0, w, h);
+    draft_patch = 1;
+    draft_x = x;
+    draft_y = y;
+    return 0;
+}
+
+// Copies the finished patch into the cached root, clipped to it: a resize may have left the box
+// partly or wholly outside.
+static void commit_patch(void)
+{
+    int left = draft_x > 0 ? draft_x : 0;
+    int top = draft_y > 0 ? draft_y : 0;
+    int right = draft_x + draft_width < root_width ? draft_x + draft_width : root_width;
+    int bottom = draft_y + draft_height < root_height ? draft_y + draft_height : root_height;
+    if (left < right && top < bottom) {
+        XCopyArea(display, draft, backing[0], copy_context(), left - draft_x, top - draft_y,
+                  (unsigned)(right - left), (unsigned)(bottom - top), left, top);
+        show_root(left, top, right - left, bottom - top);
+    }
+    XFreePixmap(display, draft);
+    draft = None;
 }
 
 void tv_rect(int32_t x, int32_t y, int32_t w, int32_t h, int32_t radius, int32_t rgb)
@@ -484,7 +624,7 @@ void tv_art(int32_t index, int32_t x, int32_t y, int32_t w, int32_t h, int32_t r
 void tv_dim(void)
 {
     // Only the window's own picture: the video is a child window, which this never touches.
-    if (!pen || draft_layer != 0)
+    if (!pen || draft_layer != 0 || draft_patch)
         return;
     cairo_save(pen);
     cairo_set_source_rgba(pen, 0, 0, 0, 0.55);
@@ -514,9 +654,13 @@ int32_t tv_paint_end(void)
     cairo_destroy(pen);
     pen = NULL;
 
+    if (draft_patch) {
+        commit_patch();
+        XFlush(display);
+        return 0;
+    }
     // The popup takes its picture in tv_popup, together with its size.
-    if (draft_layer != POPUP_LAYER) {
-        // Clearing repaints from the new background and leaves child windows, so the video, alone.
+    if (draft_layer == 1) {
         XSetWindowBackgroundPixmap(display, target, draft);
         XClearWindow(display, target);
     }
@@ -524,6 +668,14 @@ int32_t tv_paint_end(void)
         XFreePixmap(display, backing[draft_layer]);
     backing[draft_layer] = draft;
     draft = None;
+    if (draft_layer == 0) {
+        if (draft_width != root_width || draft_height != root_height)
+            scrim_free();
+        root_width = draft_width;
+        root_height = draft_height;
+        // A scrim already showing covers the new picture too.
+        show_root(0, 0, root_width, root_height);
+    }
     XFlush(display);
     return 0;
 }

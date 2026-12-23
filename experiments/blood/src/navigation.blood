@@ -443,6 +443,7 @@ priv fn nav_reset(mut s: Shell) {
     s.compact = false
     s.collapsed = false
     s.hidden = false
+    s.theater = false
     s.corner = 3
     s.rail_scroll = 0
     s.return_watch = false
@@ -1118,6 +1119,7 @@ test "reset restores defaults but keeps the video and the launch options" {
         looping: true,
         compact: true,
         hidden: true,
+        theater: true,
         prefs: Prefs { theme: 12, resume: false, volume: 30, system_dark: false, forced_loop: true, storage: 1 },
     }
     catalog_mark(mut s.catalog, 6, .Later)
@@ -1125,7 +1127,7 @@ test "reset restores defaults but keeps the video and the launch options" {
     assert s.panel.confirm == 3 && s.queue.len() == 1
     let reset = navigate(mut s, .Confirm)
     assert reset is .Paint
-    assert s.queue.is_empty() && !s.looping && !s.compact && !s.hidden
+    assert s.queue.is_empty() && !s.looping && !s.compact && !s.hidden && !s.theater
     assert s.catalog.saved.is_empty()
     assert s.prefs.theme == INITIAL_THEME && s.prefs.resume && s.prefs.volume == 100 && s.prefs.blocked
     assert !s.prefs.system_dark && s.prefs.forced_loop && s.prefs.storage == 1

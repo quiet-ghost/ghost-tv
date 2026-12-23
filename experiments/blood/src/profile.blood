@@ -21,6 +21,7 @@ priv struct ProfileSaved {
     compact: bool = false
     collapsed: bool = false
     hidden: bool = false
+    theater: bool = false
     corner: i32 = 3
     volume: i32 = 100
     resume: bool = true
@@ -165,6 +166,10 @@ pub fn encode_profile(s: Shell) -> str {
     out.push("compact=${profile_bit(s.compact)}\n")
     out.push("collapsed=${profile_bit(s.collapsed)}\n")
     out.push("hidden=${profile_bit(s.hidden)}\n")
+    // Written only when on, so a profile without it keeps the same text.
+    if s.theater {
+        out.push("theater=1\n")
+    }
     out.push("corner=$corner\n")
     let mode = if s.catalog.twitch { "twitch" } else { "youtube" }
     out.push("mode=$mode\n")
@@ -362,6 +367,13 @@ priv fn profile_parse(text: str) -> Option<ProfileSaved> {
     let compact = profile_small(mut r, "compact", 1)
     let collapsed = profile_small(mut r, "collapsed", 1)
     let hidden = profile_small(mut r, "hidden", 1)
+    if profile_take(mut r, "theater") is .Some(bit) {
+        let theater = profile_number(bit, 1)
+        if theater < 0 {
+            return .None
+        }
+        saved.theater = theater == 1
+    }
     saved.corner = profile_small(mut r, "corner", 3)
     let .Some(mode) = profile_take(mut r, "mode") else { return .None }
     if mode != "youtube" && mode != "twitch" {
@@ -429,6 +441,7 @@ pub fn restore_profile(mut s: Shell, text: str) -> bool {
     s.compact = saved.compact
     s.collapsed = saved.collapsed
     s.hidden = saved.hidden
+    s.theater = saved.theater
     s.corner = saved.corner
     s.catalog = saved.catalog.clone()
     s.queue = saved.queue.clone()
@@ -452,6 +465,7 @@ priv fn profile_sample() -> Shell {
         compact: true,
         collapsed: true,
         hidden: true,
+        theater: true,
         corner: 0,
         queue: [7, 3],
     }
@@ -476,13 +490,13 @@ test "profile of a fresh shell is the documented text" {
 
 test "profile round trips preferences and the library without playing" {
     let text = encode_profile(profile_sample())
-    assert text == "ghost-tv-blood-profile 1\nscheme=light\ntheme=dracula\naccents=dracula:red,rosepine:purple\nloop=1\ncompact=1\ncollapsed=1\nhidden=1\ncorner=0\nmode=twitch\nvolume=35\nresume=0\nhistory=sintel-dragon,charge\npositions=sintel-dragon:2500,charge:13999,blue-marble:1000\nsaved=cosmos-laundromat,big-buck-bunny-meadow\nliked=blue-marble\nfollowed=render-club,llama-lab\nrecent=apollo space\nrecent=dragon, sintel = 1\nqueue=charge,sintel-dragon\nend\n"
+    assert text == "ghost-tv-blood-profile 1\nscheme=light\ntheme=dracula\naccents=dracula:red,rosepine:purple\nloop=1\ncompact=1\ncollapsed=1\nhidden=1\ntheater=1\ncorner=0\nmode=twitch\nvolume=35\nresume=0\nhistory=sintel-dragon,charge\npositions=sintel-dragon:2500,charge:13999,blue-marble:1000\nsaved=cosmos-laundromat,big-buck-bunny-meadow\nliked=blue-marble\nfollowed=render-club,llama-lab\nrecent=apollo space\nrecent=dragon, sintel = 1\nqueue=charge,sintel-dragon\nend\n"
     let s = Shell {}
     let restored = restore_profile(mut s, text)
     assert restored
     assert s.prefs.theme == 12 && s.prefs.scheme == 1 && s.prefs.accents == [121, 368]
     assert s.prefs.volume == 35 && !s.prefs.resume && s.prefs.positions[7] == 13999
-    assert s.looping && s.compact && s.collapsed && s.hidden && s.corner == 0
+    assert s.looping && s.compact && s.collapsed && s.hidden && s.theater && s.corner == 0
     assert s.queue == [7, 3] && s.catalog.history == [3, 7] && s.catalog.saved == [6, 0]
     assert s.catalog.liked == [11] && s.catalog.followed == [9, 4] && s.catalog.recent.len() == 2
     assert s.scene == .Browse && s.item == -1 && s.panel.kind == .Closed
@@ -490,6 +504,40 @@ test "profile round trips preferences and the library without playing" {
     assert s.catalog.cards == [4, 9, 10] && s.focus == 4
     assert !catalog_can(s.catalog, false) && !catalog_can(s.catalog, true)
     assert encode_profile(s) == text
+}
+
+test "profile records theater mode only while it is on" {
+    let plain = encode_profile(Shell {})
+    assert !plain.contains("theater")
+    let on = encode_profile(Shell { theater: true })
+    assert on == plain.replace("hidden=0\n", "hidden=0\ntheater=1\n")
+    let s = Shell {}
+    let entered = restore_profile(mut s, on)
+    assert entered && s.theater && encode_profile(s) == on
+    let left = restore_profile(mut s, plain)
+    assert left && !s.theater && encode_profile(s) == plain
+    let explicit = restore_profile(mut s, on.replace("theater=1\n", "theater=0\n"))
+    assert explicit && !s.theater && encode_profile(s) == plain
+}
+
+test "profile rejects a malformed, repeated or misplaced theater record" {
+    let good = encode_profile(Shell { theater: true })
+    let moved = good.replace("theater=1\n", "")
+    let bad: Vec<str> = [
+        good.replace("theater=1\n", "theater=2\n"),
+        good.replace("theater=1\n", "theater=\n"),
+        good.replace("theater=1\n", "theater=true\n"),
+        good.replace("theater=1\n", "theater=1\ntheater=1\n"),
+        good.replace("theater=1\n", "cinema=1\n"),
+        moved.replace("queue=\n", "theater=1\nqueue=\n"),
+    ]
+    let s = Shell {}
+    let before = encode_profile(s)
+    for text in bad {
+        let restored = restore_profile(mut s, text)
+        assert !restored
+    }
+    assert encode_profile(s) == before
 }
 
 test "profile names every clip and channel apart" {

@@ -36,6 +36,13 @@ static Window slot;
 // The demo's menus and palette: a sibling above the frame that exists only while one is open.
 static Window popup;
 static int frame_mapped;
+// Where the popup was asked to be, before the offset that animates it.
+static int32_t popup_x;
+static int32_t popup_y;
+static int32_t popup_dy;
+// While an exit animation holds the popup, a request to close it waits.
+static int popup_held;
+static int popup_closing;
 static int32_t video_width;
 static int32_t video_height;
 static int32_t video_top;
@@ -58,6 +65,16 @@ static uint8_t held_keys[256];
 
 #include "canvas_x11.h"
 #include "input_x11.h"
+
+static void popup_reset(void)
+{
+    popup = 0;
+    popup_x = 0;
+    popup_y = 0;
+    popup_dy = 0;
+    popup_held = 0;
+    popup_closing = 0;
+}
 
 #define WINDOW_EVENTS                                                                              \
     (KeyPressMask | KeyReleaseMask | FocusChangeMask | PointerMotionMask | ButtonPressMask |       \
@@ -104,7 +121,7 @@ void tv_close(void)
     }
     frame = 0;
     slot = 0;
-    popup = 0;
+    popup_reset();
     frame_mapped = 0;
     demo_mode = 0;
 }
@@ -152,10 +169,8 @@ int32_t tv_open(int32_t demo)
     }
 
     input_reset();
-    if (demo != 0) {
+    if (demo != 0)
         input_locale();
-        demo_scale = scale_from_environment();
-    }
     // mpv talks to X from its own threads.
     if (!XInitThreads()) {
         fprintf(stderr, "blood bridge: Xlib thread setup failed; check the libX11 installation\n");
@@ -179,6 +194,9 @@ int32_t tv_open(int32_t demo)
     video_height = 0;
     video_top = 0;
     button_down = 0;
+    popup_reset();
+    if (demo_mode)
+        demo_scale = scale_from_desktop();
 
     int screen = DefaultScreen(display);
     unsigned long black = BlackPixel(display, screen);
@@ -258,6 +276,9 @@ static int repeats(int code)
 {
     // A held provider shortcut must not repeat requests.
     if (provider_mode && !input_mode && code > TV_TEXT && strchr("rRaA", code - TV_TEXT))
+        return 0;
+    // Theater is a toggle, while a text field still repeats the letter.
+    if (!input_mode && code > TV_TEXT && strchr("tT", code - TV_TEXT))
         return 0;
     if (code > TV_TEXT)
         return !strchr(" qQkKiImMfFN/+=", code - TV_TEXT);
@@ -452,7 +473,7 @@ static int next_x_event(void)
                 window = 0;
                 frame = 0;
                 slot = 0;
-                popup = 0;
+                popup_reset();
                 code = TV_CLOSE;
             }
             break;
@@ -556,6 +577,32 @@ int32_t tv_place(int32_t x, int32_t y, int32_t w, int32_t h, int32_t header)
     return 0;
 }
 
+static void destroy_popup(void)
+{
+    if (popup) {
+        XDestroyWindow(display, popup);
+        popup = 0;
+        XFlush(display);
+    }
+    popup_closing = 0;
+}
+
+void tv_fx(int32_t dy, int32_t shade, int32_t hold)
+{
+    if (!demo_mode || !display || !window)
+        return;
+    dy = dy < -LARGEST_SIDE ? -LARGEST_SIDE : dy > LARGEST_SIDE ? LARGEST_SIDE : dy;
+    int moved = dy != popup_dy;
+    popup_dy = dy;
+    popup_held = hold != 0;
+    if (popup_closing && !popup_held)
+        destroy_popup();
+    else if (popup && moved)
+        XMoveWindow(display, popup, popup_x, popup_y + popup_dy);
+    set_root_shade(shade);
+    XFlush(display);
+}
+
 int32_t tv_popup(int32_t x, int32_t y, int32_t w, int32_t h)
 {
     if (!demo_mode || !display || !window) {
@@ -564,11 +611,10 @@ int32_t tv_popup(int32_t x, int32_t y, int32_t w, int32_t h)
         return -1;
     }
     if (w == 0 && h == 0) {
-        if (popup) {
-            XDestroyWindow(display, popup);
-            popup = 0;
-            XFlush(display);
-        }
+        if (popup && popup_held)
+            popup_closing = 1;
+        else
+            destroy_popup();
         return 0;
     }
     if (w <= 0 || h <= 0 || w > LARGEST_SIDE || h > LARGEST_SIDE || !backing[POPUP_LAYER]) {
@@ -578,12 +624,15 @@ int32_t tv_popup(int32_t x, int32_t y, int32_t w, int32_t h)
                 (int)w, (int)h, POPUP_LAYER);
         return -1;
     }
+    popup_x = x;
+    popup_y = y;
+    popup_closing = 0;
     // It selects no events, so keys and the pointer keep reaching the player window.
     if (!popup)
-        popup = XCreateSimpleWindow(display, window, x, y, (unsigned)w, (unsigned)h, 0, 0,
-                                    DEMO_BASE);
+        popup = XCreateSimpleWindow(display, window, x, y + popup_dy, (unsigned)w, (unsigned)h, 0,
+                                    0, DEMO_BASE);
     else
-        XMoveResizeWindow(display, popup, x, y, (unsigned)w, (unsigned)h);
+        XMoveResizeWindow(display, popup, x, y + popup_dy, (unsigned)w, (unsigned)h);
     XSetWindowBackgroundPixmap(display, popup, backing[POPUP_LAYER]);
     XMapRaised(display, popup);
     XClearWindow(display, popup);

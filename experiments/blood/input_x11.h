@@ -1,9 +1,10 @@
 // The demo's text input: XIM composition, a typed Unicode fallback, the clipboard and the demo's
-// key map, all delivered in order as event codes. Included by bridge.c only, which owns
-// `display`, `window` and `demo_mode`.
+// key map, all delivered in order as event codes, and the desktop's scale. Included by bridge.c
+// only, which owns `display`, `window`, `demo_mode` and `provider_mode`.
 #ifndef TV_INPUT_X11_H
 #define TV_INPUT_X11_H
 
+#include <X11/Xresource.h>
 #include <langinfo.h>
 #include <locale.h>
 #include <stdlib.h>
@@ -13,6 +14,8 @@
 #define PREEDIT_POINTS (TV_TEXT_CAP / 4)
 #define HEX_DIGITS 6
 #define PASTE_WAIT_MS 2000
+#define CODE_SHORTEST 4
+#define CODE_LONGEST 16
 
 struct packet {
     int code;
@@ -408,10 +411,37 @@ static void input_locale(void)
         setlocale(LC_CTYPE, "C.UTF-8");
 }
 
-static int32_t scale_from_environment(void)
+// The display's Xft.dpi as a percentage of 96, held to 100..200; 100 where none is set.
+static int32_t scale_from_resources(void)
+{
+    const char *resources = XResourceManagerString(display);
+    if (!resources)
+        return 100;
+    XrmInitialize();
+    XrmDatabase database = XrmGetStringDatabase(resources);
+    if (!database)
+        return 100;
+    double dpi = 96;
+    char *type = NULL;
+    XrmValue value = {0};
+    if (XrmGetResource(database, "Xft.dpi", "Xft.Dpi", &type, &value) && value.addr) {
+        char *end = NULL;
+        double set = strtod(value.addr, &end);
+        // A value that is not a number fails the comparison too.
+        if (end != value.addr && !*end && set > 96)
+            dpi = set < 192 ? set : 192;
+    }
+    XrmDestroyDatabase(database);
+    return (int32_t)(dpi * 100 / 96 + 0.5);
+}
+
+// GTV_BLOOD_SCALE, when set, overrides the display, so a run can pin its geometry.
+static int32_t scale_from_desktop(void)
 {
     const char *value = getenv("GTV_BLOOD_SCALE");
-    if (!value || strlen(value) != 3 || strspn(value, "0123456789") != 3)
+    if (!value)
+        return scale_from_resources();
+    if (strlen(value) != 3 || strspn(value, "0123456789") != 3)
         return 100;
     long percent = strtol(value, NULL, 10);
     return percent >= 100 && percent <= 200 ? (int32_t)percent : 100;
@@ -457,22 +487,45 @@ static void clipboard_atoms(void)
     paste_property = XInternAtom(display, "GTV_BLOOD_PASTE", False);
 }
 
+// Takes the clipboard as of the last key or button event; `length` fits `copied`.
+static int own_clipboard(const uint8_t *text, size_t length)
+{
+    clipboard_atoms();
+    XSetSelectionOwner(display, clipboard, window, input_time);
+    if (XGetSelectionOwner(display, clipboard) != window)
+        return -1;
+    memcpy(copied, text, length);
+    copied_length = length;
+    copied_time = input_time;
+    return 0;
+}
+
 int32_t tv_copy(const uint8_t *text, size_t length)
 {
     if (!demo_mode || !display || !window || !input_mode || !text || !length ||
         length > TV_TEXT_CAP || !valid_utf8(text, length))
         return -1;
-    clipboard_atoms();
-    XSetSelectionOwner(display, clipboard, window, input_time);
-    if (XGetSelectionOwner(display, clipboard) != window) {
+    if (own_clipboard(text, length) < 0) {
         fprintf(stderr, "blood bridge: the clipboard could not be taken; "
                         "it keeps its old contents; copy again\n");
         return -1;
     }
-    memcpy(copied, text, length);
-    copied_length = length;
-    copied_time = input_time;
     return 0;
+}
+
+// The sign-in dialog has no text field, so its Copy button has its own way in, limited to the
+// shape of a device code. Failure is returned for the dialog to show, and never logged.
+int32_t tv_copy_code(const uint8_t *text, size_t length)
+{
+    if (!provider_mode || !demo_mode || !display || !window || input_mode || !text ||
+        length < CODE_SHORTEST || length > CODE_LONGEST)
+        return -1;
+    for (size_t i = 0; i < length; i++) {
+        uint8_t at = text[i];
+        if (!((at >= 'A' && at <= 'Z') || (at >= '0' && at <= '9') || at == '-'))
+            return -1;
+    }
+    return own_clipboard(text, length);
 }
 
 int32_t tv_paste(void)

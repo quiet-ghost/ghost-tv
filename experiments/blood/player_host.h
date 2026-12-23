@@ -185,6 +185,9 @@ void tv_input_mode(int32_t mode);
 int32_t tv_copy(const uint8_t *text, size_t length);
 // Asks for the clipboard; TV_PASTED or TV_INPUT_ERROR follows.
 int32_t tv_paste(void);
+// Puts a provider sign-in code, 4 to 16 of A-Z, 0-9 and '-', on the clipboard from the user's
+// Copy action, outside text input. Returns 0, or -1; Windows always returns -1.
+int32_t tv_copy_code(const uint8_t *text, size_t length);
 // Places the input method's candidate window at (x, y) in the client area.
 void tv_ime_spot(int32_t x, int32_t y);
 // 1 if the system or GTV_BLOOD_REDUCED_MOTION=1 asks for reduced motion, else 0.
@@ -199,7 +202,7 @@ void tv_access_close(void);
 
 // The demo's in-window layout and static drawing. Coordinates are physical pixels.
 
-// DPI scale in percent.
+// DPI scale in percent: GTV_BLOOD_SCALE, else the desktop's setting, within 100..200.
 int32_t tv_scale(void);
 // Moves the video frame to (x, y): a header of height `header` above a w by h picture.
 // A zero size hides it. Returns 0 or -1.
@@ -207,6 +210,11 @@ int32_t tv_place(int32_t x, int32_t y, int32_t w, int32_t h, int32_t header);
 // Shows the menu child at (x, y) above the video and header, or hides it for a zero box. It never
 // takes focus, and input on it reaches the window as before. Returns 0 or -1.
 int32_t tv_popup(int32_t x, int32_t y, int32_t w, int32_t h);
+// Animation state, applied without repainting. `dy` offsets the menu child from where tv_popup put
+// it. `shade` darkens the cached layer 0, 0 to 1000 where 1000 is 55% black; video is untouched,
+// and later paints and patches stay under it. While `hold` is 1, hiding the child waits until a
+// call with 0.
+void tv_fx(int32_t dy, int32_t shade, int32_t hold);
 // Starts a cached drawing of layer 0 (window), 1 (frame header) or 2 (menu); returns 0 or -1.
 int32_t tv_paint_begin(int32_t layer, int32_t w, int32_t h);
 // Colors are 0xRRGGBB.
@@ -228,6 +236,9 @@ int32_t tv_field_hit(int32_t client_x);
 void tv_art(int32_t index, int32_t x, int32_t y, int32_t w, int32_t h, int32_t radius);
 // Darkens what has been drawn on layer 0, behind a panel. Never touches video.
 void tv_dim(void);
+// Starts a drawing in local coordinates that tv_paint_end copies over the box at (x, y) of the
+// cached layer 0, clipped to it. It must cover its whole box. Returns 0 or -1.
+int32_t tv_patch(int32_t x, int32_t y, int32_t w, int32_t h);
 // Shows the drawing; the host keeps it until the next one. Returns 0 or -1.
 int32_t tv_paint_end(void);
 

@@ -47,6 +47,7 @@ enum {
     APP_COPY,
     APP_PASTE,
     APP_SPOT,
+    APP_FX,
 };
 
 typedef struct {
@@ -74,6 +75,14 @@ typedef struct {
     int32_t header;
 } Place;
 
+// The motion tv_fx asks for: the menu's vertical offset, the window's scrim, and whether a closing
+// menu stays up.
+typedef struct {
+    int32_t dy;
+    int32_t shade;
+    int32_t hold;
+} Effects;
+
 // Set up before the window thread starts, or by it before it reports ready.
 static HANDLE ui_thread;
 static HANDLE wake_event;
@@ -93,6 +102,15 @@ static WINDOWPLACEMENT windowed;
 static int button_down;
 static int pointer_inside;
 static int wheel;
+// The menu as last requested, and the motion applied to it.
+static struct {
+    Place box;
+    int dy;
+    int hold;
+    int shown;
+    // Asked to close while held.
+    int closing;
+} menu;
 
 // Shared, under the lock.
 static SRWLOCK lock = SRWLOCK_INIT;
@@ -461,7 +479,7 @@ static int key_repeats(int code)
 // Characters that toggle playback or open something must not flicker while held.
 static int text_repeats(WPARAM character)
 {
-    return !strchr(" fFiIkKmMNqQ/+=", (int)character);
+    return !strchr(" fFiIkKmMNqQtT/+=", (int)character);
 }
 
 #include "input.h"
@@ -526,18 +544,50 @@ static int place_video(const Place *place)
                         place->height + place->header, SWP_NOACTIVATE | SWP_SHOWWINDOW);
 }
 
+static void hide_popup(void)
+{
+    ShowWindow(popup, SW_HIDE);
+    menu.shown = 0;
+    menu.closing = 0;
+}
+
 static int place_popup(const Place *place)
 {
     if (place->width == 0 && place->height == 0) {
-        ShowWindow(popup, SW_HIDE);
+        // An exit still being animated keeps the last picture up until tv_fx releases it.
+        if (menu.hold && menu.shown)
+            menu.closing = 1;
+        else
+            hide_popup();
         return 1;
     }
-    if (!SetWindowPos(popup, HWND_TOP, place->x, place->y, place->width, place->height,
+    menu.box = *place;
+    menu.closing = 0;
+    if (!SetWindowPos(popup, HWND_TOP, place->x, place->y + menu.dy, place->width, place->height,
                       SWP_NOACTIVATE | SWP_SHOWWINDOW))
         return 0;
+    menu.shown = 1;
     // Windows would otherwise keep pixels from the previous size or position.
     InvalidateRect(popup, NULL, FALSE);
     return 1;
+}
+
+static void apply_effects(const Effects *effects)
+{
+    int dy = bounded(effects->dy, -CANVAS_LIMIT, CANVAS_LIMIT);
+    int moved = dy != menu.dy;
+    menu.dy = dy;
+    menu.hold = effects->hold != 0;
+    // The video is a child window, which repainting the parent leaves alone.
+    if (canvas_shade(effects->shade))
+        InvalidateRect(window, NULL, FALSE);
+    if (menu.closing && !menu.hold)
+        hide_popup();
+    // Moving keeps the menu's pixels, so nothing is redrawn.
+    else if (moved && menu.shown &&
+             !SetWindowPos(popup, NULL, menu.box.x, menu.box.y + menu.dy, 0, 0,
+                           SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE))
+        fprintf(stderr, "blood bridge: cannot move the demo menu; it stays where it was\n");
 }
 
 // The frame shows the mini header and the popup its menu; the slot stays black under mpv.
@@ -737,13 +787,27 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wparam, LPAR
         return 0;
     case APP_PLACE:
         return demo_mode && place_video((const Place *)lparam);
-    case APP_COMMIT:
+    case APP_COMMIT: {
         if (!demo_mode)
             return 0;
-        canvas_keep((int)wparam, (const Surface *)lparam);
-        InvalidateRect(wparam == LAYER_ROOT ? hwnd : wparam == LAYER_HEADER ? frame : popup, NULL,
+        const Painting *painting = (const Painting *)lparam;
+        if (painting->layer == LAYER_PATCH) {
+            RECT changed;
+            if (!canvas_patch(painting, &changed))
+                return 0;
+            InvalidateRect(hwnd, &changed, FALSE);
+            return 1;
+        }
+        int layer = painting->layer;
+        canvas_keep(layer, &painting->surface);
+        InvalidateRect(layer == LAYER_ROOT ? hwnd : layer == LAYER_HEADER ? frame : popup, NULL,
                        FALSE);
         return 1;
+    }
+    case APP_FX:
+        if (demo_mode)
+            apply_effects((const Effects *)lparam);
+        return 0;
     case APP_POPUP:
         return demo_mode && place_popup((const Place *)lparam);
     case APP_MODE:
@@ -945,6 +1009,7 @@ int32_t tv_open(int32_t demo)
     live = (State){.x = -1, .y = -1};
     button_down = 0;
     pointer_inside = 0;
+    memset(&menu, 0, sizeof menu);
     free_events();
     input_mode = 0;
     high_surrogate = 0;
@@ -1058,10 +1123,10 @@ static int canvas_ready(void)
     return demo_mode && window;
 }
 
-// Sent, not posted: the surface lives on this stack until the window thread has taken it.
-static int canvas_post(int layer, const Surface *surface)
+// Sent, not posted: the painting lives on this stack until the window thread has taken it.
+static int canvas_post(const Painting *painting)
 {
-    return canvas_ready() && SendMessageW(window, APP_COMMIT, (WPARAM)layer, (LPARAM)surface) != 0;
+    return canvas_ready() && SendMessageW(window, APP_COMMIT, 0, (LPARAM)painting) != 0;
 }
 
 int32_t tv_scale(void)
@@ -1089,4 +1154,20 @@ int32_t tv_popup(int32_t x, int32_t y, int32_t w, int32_t h)
         return -1;
     }
     return 0;
+}
+
+// Sent like the paintings and menu boxes, so the window thread applies them all in call order.
+void tv_fx(int32_t dy, int32_t shade, int32_t hold)
+{
+    Effects effects = {dy, shade, hold};
+    if (demo_mode && window)
+        SendMessageW(window, APP_FX, 0, (LPARAM)&effects);
+}
+
+// Device codes are copied only by the Linux host.
+int32_t tv_copy_code(const uint8_t *text, size_t length)
+{
+    (void)text;
+    (void)length;
+    return -1;
 }

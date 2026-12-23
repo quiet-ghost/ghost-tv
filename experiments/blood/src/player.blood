@@ -41,6 +41,8 @@ pub extern service Native {
     /// 0 off, 1 search, 2 palette, 3 themes. A change cancels pending input.
     fn input_mode(mode: i32) -> () = "tv_input_mode"
     fn copy_text(text: [u8]) -> i32 = "tv_copy"
+    /// Puts a sign-in code on the clipboard; 0 on success.
+    fn copy_code(text: [u8]) -> i32 = "tv_copy_code"
     /// The text arrives later as its own event.
     fn request_paste() -> i32 = "tv_paste"
     fn reduced_motion() -> i32 = "tv_reduced_motion"
@@ -78,6 +80,8 @@ priv const REPORT_MS: u64 = 1000
 priv const PROGRESS_MS: u64 = 250
 /// Shortest gap between redraws caused by pointer motion.
 priv const MOTION_MS: u64 = 33
+/// Time left for input between animation frames, however long a frame took.
+priv const FRAME_GAP_MS: u64 = 4
 priv const NEVER: u64 = std.u64.MAX
 priv const VALUE_CAP: u64 = 256
 priv const MAX_FD: u64 = 2147483647
@@ -88,6 +92,11 @@ priv const PLAYER_PROVIDER_REPLY: i32 = 59
 priv const PLAYER_PROVIDER_MEDIA_ERROR: i32 = 60
 priv const PLAYER_PROVIDER_RETRY: i32 = 61
 priv const PLAYER_PROVIDER_ACCOUNT: i32 = 62
+// The shell reads this as the theater button.
+priv const PLAYER_THEATER: i32 = 63
+// The shell's press targets for the two sliders of its control strip.
+priv const PLAYER_VOLUME_TARGET: i32 = 39
+priv const PLAYER_SEEK_TARGET: i32 = 43
 priv const USAGE: str = "usage: player [--loop] [--audio] [--no-overlay] | --measure FD [--no-overlay | --show-controls] | --demo [--loop] [--audio] | --demo --measure FD | --providers FD [--audio] | --providers FD --measure FD; nothing was started. Use ./run in experiments/blood."
 priv const WINDOWS_USAGE: str = "usage: BloodPlayer.exe [--loop] [--audio] [--no-overlay | --show-controls] | --probe | --demo [--loop] [--audio] | --demo --probe; nothing was started. See README.md beside it."
 
@@ -611,7 +620,7 @@ priv fn play(mode: OverlayMode) -> bool needs { Native, std.sys.Stdio } {
     let initial = screen.playback
     control_event(mut screen.controls, initial, 10, -1, -1, start)
     let report_due = start + REPORT_MS
-    let motion_due = NEVER
+    let draw_due = NEVER
     loop {
         let now = Native.now_ms()
         let visible = screen.sent != ""
@@ -627,7 +636,7 @@ priv fn play(mode: OverlayMode) -> bool needs { Native, std.sys.Stdio } {
         } else {
             NEVER
         }
-        let due = std.num.min(std.num.min(report_due, progress_due), std.num.min(hide_due, motion_due))
+        let due = std.num.min(std.num.min(report_due, progress_due), std.num.min(hide_due, draw_due))
         if now >= due {
             if now >= report_due {
                 report("")
@@ -640,13 +649,13 @@ priv fn play(mode: OverlayMode) -> bool needs { Native, std.sys.Stdio } {
             if now >= progress_due {
                 screen.stale = true
             }
-            if !screen.stale && now < hide_due && now < motion_due {
+            if !screen.stale && now < hide_due && now < draw_due {
                 continue
             }
             if screen.stale {
                 refresh_playback(mut screen, now)
             }
-            motion_due = NEVER
+            draw_due = NEVER
             if !redraw_overlay(mut screen, mode, now) {
                 break false
             }
@@ -697,10 +706,10 @@ priv fn play(mode: OverlayMode) -> bool needs { Native, std.sys.Stdio } {
             screen.stale = true
         }
         if screen.stale || (code == 10 && at < screen.drawn_ms + MOTION_MS) {
-            motion_due = screen.drawn_ms + MOTION_MS
+            draw_due = screen.drawn_ms + MOTION_MS
             continue
         }
-        motion_due = NEVER
+        draw_due = NEVER
         if !redraw_overlay(mut screen, mode, at) {
             break false
         }
@@ -712,7 +721,7 @@ priv struct DemoScreen {
     shell: Shell
     layout: ShellLayout
     screen: OverlayScreen
-    /// Root rebuilds so far; it stays still during playback and drags.
+    /// Root paints so far, animation frames included; it stays still during playback and drags.
     paints: u64
     /// The pause state the mini header was last painted with.
     header_paused: bool
@@ -733,6 +742,12 @@ priv struct DemoScreen {
     access: str
     /// The provider counts last published.
     helper: str
+    /// The watch page's control strip.
+    bar: WatchBar = WatchBar {}
+    // The popup offset, scrim and hold the bridge was last given.
+    fx_dy: i32 = 0
+    fx_shade: i32 = 0
+    fx_hold: i32 = 0
 }
 
 /// The event the demo acts on: typed characters stay text in a text field and are shortcuts elsewhere.
@@ -757,6 +772,8 @@ pub fn demo_code(code: i32, typing: bool) -> i32 {
         70 | 102 => 6,
         // Shift+N
         78 => 30,
+        // t T
+        84 | 116 => PLAYER_THEATER,
         // /
         47 => 35,
         // + =
@@ -787,7 +804,7 @@ priv fn provider_event(code: i32) -> bool {
 
 /// Whether a normalized code is one the demo loop understands.
 priv fn demo_known(code: i32) -> bool {
-    (code >= 0 && code <= INPUT_SHIFT_PRESS) || (code >= TEXT_BASE + 32 && code <= TEXT_BASE + 126)
+    (code >= 0 && code <= INPUT_SHIFT_PRESS) || code == PLAYER_THEATER || (code >= TEXT_BASE + 32 && code <= TEXT_BASE + 126)
 }
 
 /// A queue takes precedence over repeating, or its end would never be reached.
@@ -831,6 +848,32 @@ priv fn demo_video(l: ShellLayout) -> BoxPx {
     if l.video.w > 0 && l.video.h > 0 { l.video } else { BoxPx {} }
 }
 
+/// The layout the window is heading for, as if the rail were not still sliding.
+priv fn demo_target(mut shell: Shell) -> ShellLayout needs { Native } {
+    let rail = shell.motion.rail
+    shell.motion.rail = -1
+    let layout = demo_layout(shell)
+    shell.motion.rail = rail
+    layout
+}
+
+/// Whether something on screen is not yet where hit tests will put it.
+priv fn demo_moving(motion: Motion) -> bool {
+    motion.flying || motion.hold || motion.dy != 0 || motion.rail >= 0
+}
+
+/// Whether a press has to land the motion first. A popup still sliding in stays under the pointer
+/// and is hit tested where it shows.
+priv fn demo_press_lands(motion: Motion, popup: bool) -> bool {
+    motion.flying || motion.hold || motion.rail >= 0 || (motion.dy != 0 && !popup)
+}
+
+/// Whether the control strip's sliders take part in a pointer event; every release reaches them,
+/// because the shell has already let go of its press by then.
+priv fn demo_strip_event(code: i32, pressed: i32) -> bool {
+    code == 12 || ((code == 10 || code == 11) && (pressed == PLAYER_VOLUME_TARGET || pressed == PLAYER_SEEK_TARGET))
+}
+
 priv fn demo_scene_name(scene: Scene) -> str {
     match scene {
         .Browse => "browse",
@@ -853,8 +896,9 @@ pub fn demo_fields(scene: str, item: i32, paints: u64, video: BoxPx) -> str {
     " shell=$scene item=$item paints=$paints video=${video.x},${video.y},${video.w},${video.h}"
 }
 
-priv fn demo_status(demo: DemoScreen) -> str needs { Native } {
-    let line = demo_fields(demo_scene_name(demo.shell.scene), demo_item(demo.shell), demo.paints, demo_video(demo.layout))
+priv fn demo_status(mut demo: DemoScreen) -> str needs { Native } {
+    let target = demo_target(mut demo.shell)
+    let line = demo_fields(demo_scene_name(demo.shell.scene), demo_item(demo.shell), demo.paints, demo_video(target))
     // Carries the load count, which Windows harnesses cannot query over IPC.
     push_field(mut line, "user-data/blood-shell", unquoted(property(c"user-data/blood-shell")))
     let nav = navigation_status(demo.shell)
@@ -919,7 +963,9 @@ priv fn demo_interaction(mut demo: DemoScreen) needs { Native, std.sys.Stdio } {
 
 /// Refreshes what accessibility clients see. Only structural changes come here, never playback.
 priv fn demo_access(mut demo: DemoScreen) needs { Native, std.sys.Stdio } {
-    let tree = access_tree(demo.shell, demo.layout)
+    // Described where it will come to rest, so animation frames need no updates.
+    let target = demo_target(mut demo.shell)
+    let tree = access_tree(demo.shell, target)
     if tree == demo.access {
         return
     }
@@ -979,8 +1025,9 @@ priv fn demo_loop(mut demo: DemoScreen) needs { Native, std.sys.Stdio } {
     }
 }
 
-priv fn demo_publish(demo: DemoScreen) needs { Native, std.sys.Stdio } {
-    let message = demo_message(demo_scene_name(demo.shell.scene), demo_item(demo.shell), demo.paints, demo_video(demo.layout))
+priv fn demo_publish(mut demo: DemoScreen) needs { Native, std.sys.Stdio } {
+    let target = demo_target(mut demo.shell)
+    let message = demo_message(demo_scene_name(demo.shell.scene), demo_item(demo.shell), demo.paints, demo_video(target))
     provide { std.mem.Arena } {
         let status = try { Native.publish(std.ffi.CStr.from_str(message)?) } catch {
             std.Malformed { .. } => -1,
@@ -1043,13 +1090,15 @@ priv fn demo_volume(mut demo: DemoScreen) needs { Native, std.sys.Stdio } {
     send("set volume $volume")
 }
 
-priv fn demo_place(l: ShellLayout) -> bool needs { Native } {
-    let video = demo_video(l)
-    if video.w == 0 {
+/// Puts the video where it is now, which is short of its target while it flies.
+priv fn demo_place(s: Shell, l: ShellLayout) -> bool needs { Native } {
+    let video = motion_video(s, l)
+    if video.w <= 0 || video.h <= 0 {
         return Native.place(0, 0, 0, 0, 0) == 0
     }
-    // The frame starts at the mini header, above the video.
-    Native.place(video.x, video.y - l.header, video.w, video.h, l.header) == 0
+    // The frame starts at the mini header, which a frame in flight leaves behind until it lands.
+    let header = if s.motion.flying { 0 } else { l.header }
+    Native.place(video.x, video.y - header, video.w, video.h, header) == 0
 }
 
 priv fn demo_header(mut demo: DemoScreen) -> bool needs { Canvas } {
@@ -1057,17 +1106,40 @@ priv fn demo_header(mut demo: DemoScreen) -> bool needs { Canvas } {
     paint_header(demo.shell, demo.layout, demo.header_paused)
 }
 
-/// Rebuilds the cached root and header, places the video and then draws or hides the popup; only
-/// structural changes come here.
-priv fn demo_repaint(mut demo: DemoScreen) -> bool needs { Canvas, Native, std.sys.Stdio } {
+/// Hands the bridge the popup offset and scrim when they changed. Runs before any painting, so a
+/// closing popup is held, or a held one dropped, when the paint asks for it to go.
+priv fn demo_fx(mut demo: DemoScreen) needs { Canvas } {
+    let dy = demo.shell.motion.dy
+    let shade = demo.shell.motion.shade
+    let hold: i32 = if demo.shell.motion.hold { 1 } else { 0 }
+    if dy != demo.fx_dy || shade != demo.fx_shade || hold != demo.fx_hold {
+        Canvas.fx(dy, shade, hold)
+        demo.fx_dy = dy
+        demo.fx_shade = shade
+        demo.fx_hold = hold
+    }
+}
+
+/// Rebuilds the cached root, control strip and header, places the video and then draws or hides
+/// the popup.
+priv fn demo_paint(mut demo: DemoScreen) -> bool needs { Canvas, Native, std.sys.Stdio } {
     demo.paints += 1
     demo.ink = demo.layout.ink
-    let painted = paint_shell(demo.shell, demo.layout) && demo_place(demo.layout) && demo_header(mut demo) && paint_popup(demo.shell, demo.layout)
+    let playback = demo.screen.playback
+    // A new root has lost the strip, so it is painted again whether or not playback moved.
+    let painted = paint_shell(demo.shell, demo.layout) && watch_paint(mut demo.bar, demo.shell, demo.layout, playback, true) && demo_place(demo.shell, demo.layout) && demo_header(mut demo) && paint_popup(demo.shell, demo.layout)
     if !painted {
         std.sys.Stdio.eprintln("the demo window could not be drawn; it is closing")
+    }
+    painted
+}
+
+/// A repaint for a structural change, which also refreshes everything published about the shell.
+priv fn demo_repaint(mut demo: DemoScreen) -> bool needs { Canvas, Native, std.sys.Stdio } {
+    if !demo_paint(mut demo) {
         return false
     }
-    demo_publish(demo)
+    demo_publish(mut demo)
     demo_nav(mut demo)
     demo_look(mut demo)
     demo_interaction(mut demo)
@@ -1075,7 +1147,8 @@ priv fn demo_repaint(mut demo: DemoScreen) -> bool needs { Canvas, Native, std.s
     true
 }
 
-/// Brings what follows playback up to date: the mini header's pause button and the ASS overlay.
+/// Brings what follows playback up to date: the mini header's pause button, the watch page's
+/// control strip and the ASS overlay.
 priv fn demo_draw(mut demo: DemoScreen, now: u64) -> bool needs { Canvas, Native, std.sys.Stdio } {
     // A sample may have changed the volume since the last publish.
     demo_look(mut demo)
@@ -1084,20 +1157,61 @@ priv fn demo_draw(mut demo: DemoScreen, now: u64) -> bool needs { Canvas, Native
         std.sys.Stdio.eprintln("the mini player header could not be drawn; the demo is closing")
         return false
     }
-    let ass = match demo.shell.scene {
-        .Watch => if demo.screen.loaded && controls_visible(demo.screen.controls, playback, now) {
-            styled_controls(demo.screen.controls, playback, demo.layout.ink)
-        } else {
-            ""
-        },
-        .Mini => if demo.screen.loaded { styled_progress(playback, demo.layout.ink) } else { "" },
-        .Browse => "",
+    if !watch_paint(mut demo.bar, demo.shell, demo.layout, playback, false) {
+        std.sys.Stdio.eprintln("the player controls could not be drawn; the demo is closing")
+        return false
+    }
+    // The overlay is sized for where the video lands, so a frame in flight carries none.
+    let ass = if demo.shell.motion.flying {
+        ""
+    } else {
+        match demo.shell.scene {
+            .Watch => if demo.layout.full && demo.screen.loaded && controls_visible(demo.screen.controls, playback, now) {
+                styled_controls(demo.screen.controls, playback, demo.layout.ink)
+            } else {
+                ""
+            },
+            .Mini => if demo.screen.loaded { styled_progress(playback, demo.layout.ink) } else { "" },
+            .Browse => "",
+        }
     }
     if submit_screen(mut demo.screen, move ass, now) {
         return true
     }
     complain(current_platform(), "mpv could not draw over the video; the demo is closing. ./run --no-overlay still plays with keys only", "mpv could not draw over the video; the demo is closing. Play.cmd off still plays with keys only")
     false
+}
+
+/// Advances the running animations by one frame, redrawing only what moved.
+priv fn demo_frame(mut demo: DemoScreen, now: u64) -> bool needs { Canvas, Native, std.sys.Stdio } {
+    let tick = motion_tick(mut demo.shell, now)
+    demo_fx(mut demo)
+    if tick.root {
+        demo.layout = demo_layout(demo.shell)
+        demo_size(mut demo)
+        if !demo_paint(mut demo) {
+            return false
+        }
+        // The paint count moved; access and navigation did not.
+        demo_publish(mut demo)
+    } else {
+        if tick.popup && !paint_popup(demo.shell, demo.layout) {
+            std.sys.Stdio.eprintln("the menu could not be drawn; the demo is closing")
+            return false
+        }
+        if tick.place && !demo_place(demo.shell, demo.layout) {
+            std.sys.Stdio.eprintln("the video could not be moved; the demo is closing")
+            return false
+        }
+        // A hover or press tint on the strip needs no new root.
+        let playback = demo.screen.playback
+        if !watch_paint(mut demo.bar, demo.shell, demo.layout, playback, false) {
+            std.sys.Stdio.eprintln("the player controls could not be drawn; the demo is closing")
+            return false
+        }
+    }
+    // Restores the overlay once a flight lands.
+    !(tick.root || tick.place) || demo_draw(mut demo, now)
 }
 
 /// Has the helper reap a live stream and drop a pending play, even one that has stalled. It goes
@@ -1148,6 +1262,10 @@ priv fn demo_apply(mut demo: DemoScreen, action: ShellAction, code: i32, was: Sc
         demo.shell.scene = .Browse
         demo.shell.item = -1
     }
+    // Also covers a load the helper's reply asked for, which the shell's input handling never saw.
+    if action == .Load {
+        demo.shell.watch_scroll = 0
+    }
     let scene = demo.shell.scene
     let replaced = action == .Load || action == .Stop
     if replaced {
@@ -1160,6 +1278,7 @@ priv fn demo_apply(mut demo: DemoScreen, action: ShellAction, code: i32, was: Sc
     if replaced || scene != was {
         // A press, hover or pending seek belongs to the view it was made in.
         demo.screen.controls = Controls {}
+        demo.bar = WatchBar {}
         demo.screen.stale = false
     }
     // Only the watch view fills the screen; leaving it must not strand the window there.
@@ -1190,7 +1309,8 @@ priv fn demo_reply(mut demo: DemoScreen, code: i32, x: i32, y: i32, pass: bool, 
         return control_event(mut demo.screen.controls, playback, code, -1, -1, now)
     }
     if (code >= 10 && code <= 12) || code == 15 {
-        if scene != .Watch {
+        // Outside full screen the control strip and the picture click stand in for these.
+        if scene != .Watch || !demo.layout.full {
             return ""
         }
         let video = demo_video(demo.layout)
@@ -1219,12 +1339,24 @@ priv fn demo_exchange(mut demo: DemoScreen, now: u64) -> bool needs { Canvas, Na
     if !demo.shell.provider.enabled {
         return true
     }
+    // A copy is carried out here rather than sent, and its outcome shows in the dialog at once.
+    if provider_copy_requested(mut demo.shell) {
+        if !paint_popup(demo.shell, demo.layout) {
+            std.sys.Stdio.eprintln("the menu could not be drawn; the demo is closing")
+            return false
+        }
+        demo_access(mut demo)
+    }
     if !provider_send_outbox(mut demo.shell) {
         std.sys.Stdio.eprintln("the provider helper stopped responding; restart the player to continue browsing")
         let was = demo.shell.scene
+        let mark = motion_mark(demo.shell, demo.layout)
         let action = provider_failure(mut demo.shell, true)
         // Retrying a dead socket on every pass would spin.
         demo.shell.provider.outbox = ""
+        let snap = action == .Stop || demo.shell.feedback.reduced
+        motion_retarget(mut demo.shell, mark, now, snap)
+        demo_fx(mut demo)
         demo_input_mode(mut demo, false)
         if !demo_apply(mut demo, action, 0, was, now) {
             return false
@@ -1275,7 +1407,8 @@ priv fn demo_play(move shell: Shell) -> Option<str> needs { Canvas, Native, std.
         return .None
     }
     let report_due = start + REPORT_MS
-    let motion_due = NEVER
+    let draw_due = NEVER
+    let frame_after: u64 = 0
     let clean = loop {
         // Every path through an event comes back here before the next wait.
         if !demo_exchange(mut demo, Native.now_ms()) {
@@ -1286,7 +1419,8 @@ priv fn demo_play(move shell: Shell) -> Option<str> needs { Canvas, Native, std.
         let visible = demo.screen.sent != ""
         // The mini player draws no progress for a live stream, so no timer has to wake it.
         let live = demo.shell.provider.enabled && provider_live(demo.shell)
-        let animating = (scene == .Mini && !live) || (scene == .Watch && visible)
+        let strip = scene == .Watch && demo.layout.bar.w > 0
+        let animating = ((scene == .Mini || strip) && !live) || (scene == .Watch && visible)
         let progress_due = if animating && demo.screen.loaded && !demo.screen.playback.paused {
             demo.screen.sampled_ms + PROGRESS_MS
         } else {
@@ -1298,9 +1432,17 @@ priv fn demo_play(move shell: Shell) -> Option<str> needs { Canvas, Native, std.
             NEVER
         }
         let notice_due = feedback_due(demo.shell)
-        let timer_due = std.num.min(std.num.min(report_due, progress_due), std.num.min(hide_due, motion_due))
-        let due = std.num.min(timer_due, notice_due)
+        let timer_due = std.num.min(std.num.min(report_due, progress_due), std.num.min(hide_due, draw_due))
+        // MAX while nothing moves, so no frame timer runs at rest.
+        let frame_due = std.num.max(motion_due(demo.shell), frame_after)
+        let due = std.num.min(std.num.min(timer_due, notice_due), frame_due)
         if now >= due {
+            if now >= frame_due {
+                if !demo_frame(mut demo, now) {
+                    break false
+                }
+                frame_after = Native.now_ms() + FRAME_GAP_MS
+            }
             if now >= notice_due {
                 demo.shell.feedback.now = now
                 if feedback_tick(mut demo.shell, now) && !demo_repaint(mut demo) {
@@ -1312,7 +1454,7 @@ priv fn demo_play(move shell: Shell) -> Option<str> needs { Canvas, Native, std.
                 // Hidden controls take no samples, so progress is read here too.
                 let item = demo.shell.item
                 demo_snapshot(mut demo, item)
-                report(demo_status(demo))
+                report(demo_status(mut demo))
                 report_due = now + REPORT_MS
                 if scene != .Browse && !demo.screen.loaded {
                     demo.screen.stale = true
@@ -1321,13 +1463,13 @@ priv fn demo_play(move shell: Shell) -> Option<str> needs { Canvas, Native, std.
             if now >= progress_due {
                 demo.screen.stale = true
             }
-            if !demo.screen.stale && now < hide_due && now < motion_due {
+            if !demo.screen.stale && now < hide_due && now < draw_due {
                 continue
             }
             if demo.screen.stale {
                 demo_sample(mut demo, now)
             }
-            motion_due = NEVER
+            draw_due = NEVER
             if !demo_draw(mut demo, now) {
                 break false
             }
@@ -1344,14 +1486,43 @@ priv fn demo_play(move shell: Shell) -> Option<str> needs { Canvas, Native, std.
         if !demo_known(code) && !(provided && provider_event(code)) {
             break false
         }
-        if code == 0 {
+        // A layout switch under a held pointer would move what it holds.
+        if code == 0 || (code == PLAYER_THEATER && demo.shell.press >= 0) {
             continue
         }
         let at = Native.now_ms()
         demo.shell.feedback.now = at
+        // A press or resize lands on the final geometry, never on a frame part way there.
+        let pressing = code == 11 || code == 43 || code == INPUT_SHIFT_PRESS
+        // Read before landing, so a popup is hit where the viewer saw it.
+        let popup_dy = demo.shell.motion.dy
+        let lands = pressing && demo_press_lands(demo.shell.motion, demo_popup(demo.shell))
+        if lands || (code == 13 && demo_moving(demo.shell.motion)) {
+            motion_finish(mut demo.shell)
+            demo_fx(mut demo)
+            // A resize lays out and repaints below, and needs the old layout until then.
+            if pressing {
+                demo.layout = demo_layout(demo.shell)
+                demo_size(mut demo)
+                if !demo_paint(mut demo) {
+                    break false
+                }
+                demo_publish(mut demo)
+            }
+        }
+        // Taken before anything changes, for the animations to start from.
+        let mark = motion_mark(demo.shell, demo.layout)
         if code == 13 {
+            let was_full = demo.layout.full
             demo.layout = demo_layout(demo.shell)
             demo_size(mut demo)
+            if !demo.layout.full {
+                demo.screen.controls.press = .Idle
+            } else if !was_full {
+                // The control strip is gone, so the overlay introduces itself.
+                let playback = demo.screen.playback
+                control_event(mut demo.screen.controls, playback, 10, -1, -1, at)
+            }
         }
         // A lost pointer grab never delivers its release.
         if code == 24 {
@@ -1391,7 +1562,8 @@ priv fn demo_play(move shell: Shell) -> Option<str> needs { Canvas, Native, std.
             action = reply.action
             failure = reply.failure.clone()
         } else {
-            action = shell_event(mut demo.shell, demo.layout, code, x, y)
+            let popup_y = if was_open { y - popup_dy } else { y }
+            action = shell_event(mut demo.shell, demo.layout, code, x, popup_y)
         }
         if action == .Quit {
             break true
@@ -1430,6 +1602,15 @@ priv fn demo_play(move shell: Shell) -> Option<str> needs { Canvas, Native, std.
             toast(mut demo.shell, failure)
         }
         let repaint = replaced || action == .Paint
+        // New media and window sizes land at once; other changes may ease from the mark.
+        let snap = action == .Load || action == .Stop || action == .Full || code == 13 || demo.shell.feedback.reduced
+        motion_retarget(mut demo.shell, mark, at, snap)
+        demo_fx(mut demo)
+        // A lost grab, a resize or a popup ends a slider drag without its release.
+        if code == 24 || code == 13 || (open && !was_open) {
+            let playback = demo.screen.playback
+            watch_command(mut demo.bar, demo.layout, playback, 24, -1, -1)
+        }
         if open && !was_open {
             // The popup takes the pointer, so no press or drag may finish underneath it.
             demo.screen.controls.press = .Idle
@@ -1438,7 +1619,7 @@ priv fn demo_play(move shell: Shell) -> Option<str> needs { Canvas, Native, std.
             demo.shell.inside = false
             if was_dragging && !repaint {
                 demo.layout = demo_layout(demo.shell)
-                if !demo_place(demo.layout) {
+                if !demo_place(demo.shell, demo.layout) {
                     std.sys.Stdio.eprintln("the mini player could not be moved; the demo is closing")
                     break false
                 }
@@ -1452,11 +1633,11 @@ priv fn demo_play(move shell: Shell) -> Option<str> needs { Canvas, Native, std.
         } else if action == .Move {
             // A drag only moves the native frame.
             demo.layout = demo_layout(demo.shell)
-            if !demo_place(demo.layout) {
+            if !demo_place(demo.shell, demo.layout) {
                 std.sys.Stdio.eprintln("the mini player could not be moved; the demo is closing")
                 break false
             }
-            demo_publish(demo)
+            demo_publish(mut demo)
         } else if action == .Header {
             if !demo_header(mut demo) {
                 std.sys.Stdio.eprintln("the mini player header could not be drawn; the demo is closing")
@@ -1466,6 +1647,8 @@ priv fn demo_play(move shell: Shell) -> Option<str> needs { Canvas, Native, std.
             send("cycle pause")
         } else if action == .Mute {
             send("cycle mute")
+        } else if action == .Full && Native.fullscreen(1) != 0 {
+            std.sys.Stdio.eprintln("fullscreen could not be changed; playback continues in this window")
         }
         // A theme preview, its cancel, a scheme change or a notice redraws the root without loading, as
         // does a panel that starts or stops dimming it.
@@ -1490,7 +1673,7 @@ priv fn demo_play(move shell: Shell) -> Option<str> needs { Canvas, Native, std.
         demo_interaction(mut demo)
         let popup = was_open || open
         // A volume drag draws from the pointer, so its motion and the notices it causes need no sample each.
-        let coalesced = (code == 10 || code == 14) && volume_dragging(demo.screen.controls)
+        let coalesced = (code == 10 || code == 14) && (volume_dragging(demo.screen.controls) || demo.shell.press == PLAYER_VOLUME_TARGET)
         // Pointer travel and the wheel change nothing mpv reports; only the video can reveal hidden controls.
         let reveals = action == .Pass && demo.shell.scene == .Watch && demo.screen.sent == ""
         let travel = code == 15 || code == 20 || code == 21 || (code == 10 && !reveals)
@@ -1502,6 +1685,16 @@ priv fn demo_play(move shell: Shell) -> Option<str> needs { Canvas, Native, std.
         let swallowed = demo_swallows(code, popup, mut demo.popup_press)
         // An event that changed the view or the file is spent; the new controls start clean.
         if !swallowed && !replaced && demo.shell.scene == scene {
+            let sliders = demo.shell.scene == .Watch && !demo.layout.full && !open
+            if sliders && demo_strip_event(code, demo.shell.press) {
+                let playback = demo.screen.playback
+                let command = watch_command(mut demo.bar, demo.layout, playback, code, x, y)
+                if command != "" {
+                    send(command)
+                    // Sampled with the next throttled draw, so a drag does not query mpv per motion.
+                    demo.screen.stale = true
+                }
+            }
             let reply = demo_reply(mut demo, code, x, y, action == .Pass, at)
             if reply == "fullscreen" {
                 let active: i32 = if demo.screen.playback.fullscreen { 0 } else { 1 }
@@ -1519,10 +1712,10 @@ priv fn demo_play(move shell: Shell) -> Option<str> needs { Canvas, Native, std.
             demo.screen.stale = true
         }
         if demo.screen.stale || (code == 10 && at < demo.screen.drawn_ms + MOTION_MS) {
-            motion_due = demo.screen.drawn_ms + MOTION_MS
+            draw_due = demo.screen.drawn_ms + MOTION_MS
             continue
         }
-        motion_due = NEVER
+        draw_due = NEVER
         if !demo_draw(mut demo, at) {
             break false
         }
@@ -1633,6 +1826,8 @@ priv fn run(args: Vec<str>) -> u8 needs { Canvas, Native, ProfileStore, std.sys.
         // Only the desktop's colour scheme is asked for; no profile is opened.
         shell.prefs.system_dark = ProfileStore.system_dark() != 0
         provider_start(mut shell)
+        // A measured run must never reach the real clipboard.
+        shell.provider.simulated = options.mode is .Measured(_)
     }
     let shelled = options.demo || provided
     let saved: str = if options.demo { encode_profile(shell) } else { "" }
@@ -1756,8 +1951,8 @@ test "the demo state is published and reported field by field" {
 }
 
 test "typed characters are shortcuts only outside a text field" {
-    let keys: Vec<i32> = [113, 81, 32, 107, 75, 105, 73, 109, 77, 102, 70, 78, 47, 43, 61]
-    let commands: Vec<i32> = [4, 4, 1, 1, 1, 17, 17, 7, 7, 6, 6, 30, 35, 36, 36]
+    let keys: Vec<i32> = [113, 81, 32, 107, 75, 105, 73, 109, 77, 102, 70, 78, 47, 43, 61, 116, 84]
+    let commands: Vec<i32> = [4, 4, 1, 1, 1, 17, 17, 7, 7, 6, 6, 30, 35, 36, 36, 63, 63]
     for i in 0..keys.len() {
         assert demo_code(1000 + keys[i], false) == commands[i]
         assert demo_code(1000 + keys[i], true) == 1000 + keys[i]
@@ -1783,6 +1978,60 @@ test "printable keys behind a menu are never shortcuts" {
     assert demo_code(1113, typing) == 1113
     assert demo_code(1032, typing) == 1032
     assert !demo_typing(Shell {})
+}
+
+test "the theater key is a command outside a field and a letter behind a dialog" {
+    for key in [1116i32, 1084] {
+        assert demo_code(key, false) == PLAYER_THEATER
+        assert provider_key_code(key, false) == PLAYER_THEATER
+        let dialog = Shell { provider: Provider { enabled: true, dialog: 3 } }
+        assert demo_code(key, demo_typing(dialog)) == key
+    }
+    assert demo_known(PLAYER_THEATER) && !provider_event(PLAYER_THEATER)
+}
+
+test "a click on the picture pauses once and a press from full screen pauses nothing" {
+    let s = Shell { scene: .Watch, item: 0 }
+    let l = shell_layout(s, 1280, 720, 100, false)
+    let x = l.video.x + l.video.w / 2
+    let y = l.video.y + l.video.h / 2
+    let down = shell_event(mut s, l, 11, x, y)
+    let up = shell_event(mut s, l, 12, x, y)
+    assert down is .None
+    assert up is .Pause
+
+    // The release after leaving full screen belongs to the video controls, not to the click.
+    let full = shell_layout(s, 1280, 720, 100, true)
+    let covered = shell_event(mut s, full, 11, x, y)
+    let left = shell_event(mut s, l, 12, x, y)
+    assert covered is .Pass
+    assert left is .Pass
+    assert s.press == -1
+}
+
+test "the control strip sees slider drags and every release" {
+    assert demo_strip_event(11, PLAYER_VOLUME_TARGET)
+    assert demo_strip_event(10, PLAYER_SEEK_TARGET)
+    assert demo_strip_event(12, -1)
+    assert !demo_strip_event(10, -1)
+    assert !demo_strip_event(11, 44)
+}
+
+test "a resize settles whatever is not yet where it will rest" {
+    assert !demo_moving(Motion {})
+    assert demo_moving(Motion { flying: true })
+    assert demo_moving(Motion { dy: -4 })
+    assert demo_moving(Motion { hold: true })
+    assert demo_moving(Motion { rail: 120 })
+}
+
+test "a press leaves a sliding popup under the pointer and lands everything else" {
+    assert !demo_press_lands(Motion {}, false)
+    assert !demo_press_lands(Motion { dy: -4 }, true)
+    assert demo_press_lands(Motion { dy: -4 }, false)
+    assert demo_press_lands(Motion { hold: true }, false)
+    assert demo_press_lands(Motion { flying: true }, true)
+    assert demo_press_lands(Motion { rail: 120 }, true)
 }
 
 test "a queue takes precedence over repeating the current video" {

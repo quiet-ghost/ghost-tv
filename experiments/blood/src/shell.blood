@@ -23,7 +23,7 @@ pub struct Shell {
     pub corner: i32 = 3
     /// What the held button started on, or -1.
     pub press: i32 = -1
-    /// The last pointer sample was on the watch video, so the controls still need to see it leave.
+    /// The last pointer sample was on the watch video.
     pub inside: bool = false
     pub dragging: bool = false
     pub press_x: i32 = 0
@@ -52,12 +52,17 @@ pub struct Shell {
     pub key_focus: i32 = -1
     /// Online sources; disabled for the offline collection.
     pub provider: Provider = Provider {}
+    /// The watch picture spans the page, with everything else under it.
+    pub theater: bool = false
+    pub motion: Motion = Motion {}
+    /// Pixels the watch page is scrolled under its picture; the grid keeps its own `scroll`.
+    pub watch_scroll: i32 = 0
 }
 
 /// `Pass` hands the event to the video controls; `Header` repaints only the mini header; `Move`
-/// repositions the video without repainting; `Popup` repaints only the popup.
+/// repositions the video without repainting; `Popup` repaints only the popup; `Full` enters full screen.
 @derive(Copy, Eq)
-pub enum ShellAction { None, Pass, Load, Stop, Paint, Header, Move, Pause, Quit, Popup, Mute }
+pub enum ShellAction { None, Pass, Load, Stop, Paint, Header, Move, Pause, Quit, Popup, Mute, Full }
 
 pub struct ShellLayout {
     pub w: i32
@@ -73,13 +78,35 @@ pub struct ShellLayout {
     pub full: bool
     /// The colours to paint with, including a theme that is only being previewed.
     pub ink: Ink
+    /// The control strip under the watch picture; empty elsewhere and in full screen.
+    pub bar: BoxPx = BoxPx {}
+    /// The recommendation column as scrolled, before the queue's rows are offset inside it. `h` is 0
+    /// while it is below the window.
+    pub side: BoxPx = BoxPx {}
+    pub theater: bool = false
+    pub live: bool = false
+    pub next: bool = false
+    /// Pixels the block under the strip is scrolled up, apart from the recommendation column.
+    pub detail_scroll: i32 = 0
 }
 
 priv const SHELL_ITEMS: i32 = 12
-// Press targets besides card ids 0..11 and buttons 30..33. Ids from 100 up belong to the chrome.
+// Press targets besides card ids 0..11 and buttons 30..39 and 43. Ids from 100 up belong to the chrome.
 priv const SHELL_HEADER: i32 = 40
 priv const SHELL_PICTURE: i32 = 41
 priv const SHELL_VIDEO: i32 = 42
+/// A held click on the watch picture, unlike a full screen drag that the video controls own.
+priv const SHELL_CLICK: i32 = 44
+/// The strip's sliders, held and dragged.
+priv const SHELL_VOLUME: i32 = 39
+priv const SHELL_SEEK: i32 = 43
+/// Design units for the title, channel, facts and watch actions under the strip.
+priv const SHELL_DETAIL: i32 = 156
+/// Room under the strip that shows that block whole, with a two line title.
+priv const SHELL_BAND: i32 = 180
+/// The most height a short window's picture gives up to that room, and what it always keeps.
+priv const SHELL_SHRINK: i32 = 150
+priv const SHELL_SHORTEST: i32 = 180
 /// Plus the card id: its queue button.
 priv const SHELL_QUEUE: i32 = 60
 priv const SHELL_CHROME: i32 = 100
@@ -97,10 +124,10 @@ priv fn shell_inside(b: BoxPx, x: i32, y: i32) -> bool {
 /// Popups whose input line takes typed text.
 priv fn shell_typed(kind: PanelKind) -> bool { kind == .Search || kind == .Palette || kind == .Themes }
 
-/// Room for the full rail, the wider grid margins and the fixed side column.
+/// Room for the full rail and the wider grid margins.
 priv fn shell_wide(w: i32, scale: i32) -> bool { w >= shell_px(scale, 1100) }
 
-/// Too narrow for a labelled rail or the "Up next" column.
+/// Too narrow for a labelled rail or a column beside the watch picture.
 priv fn shell_narrow(w: i32, scale: i32) -> bool { w < shell_px(scale, 900) }
 
 /// Small enough that margins give way to the picture.
@@ -110,6 +137,148 @@ priv fn shell_pad(w: i32, h: i32, scale: i32) -> i32 {
     shell_px(scale, if shell_compact(w, h, scale) { 10 } else if shell_wide(w, scale) { 24 } else { 20 })
 }
 
+/// The watch page's boxes. The native video would cover the header if it scrolled, so the picture
+/// stays put, losing only height in short windows; details and recommendations slide under it.
+@derive(Copy)
+priv struct ShellFrame {
+    video: BoxPx = BoxPx {}
+    bar: BoxPx = BoxPx {}
+    side: BoxPx = BoxPx {}
+}
+
+/// The unscrolled watch page. It follows the rail in use, so a guide animation rescales it.
+priv fn shell_frame(s: Shell, w: i32, h: i32, scale: i32, rail: i32, top: i32) -> ShellFrame {
+    let edge = shell_px(scale, 8)
+    let gap = shell_px(scale, 24)
+    let side_width = shell_px(scale, 402)
+    let tight = shell_compact(w, h, scale)
+    let margin = if tight { shell_px(scale, 10) } else { gap }
+    let live = s.provider.enabled && provider_live(s)
+    let strip = shell_px(scale, if live { 40 } else { 60 })
+    let page = w - rail - edge
+    let wide = page >= shell_px(scale, 1000)
+    let frame = ShellFrame {}
+    if s.theater {
+        let x = std.num.max(rail, edge)
+        let width = std.num.max(w - x - edge, 1)
+        let room = h - top - edge
+        let natural = shell_tall(width)
+        // A short window keeps a usable picture, down to what the strip leaves.
+        let least = std.num.min(std.num.min(shell_px(scale, 240), room - strip - shell_px(scale, 4)), natural)
+        let height = std.num.max(std.num.max(std.num.min(natural, room - shell_px(scale, 112)), least), 1)
+        let content = std.num.max(width - 2 * margin, 1)
+        let column = std.num.max(if wide { content - side_width - gap } else { content }, 1)
+        frame.video = BoxPx { x, y: top, w: width, h: height }
+        frame.bar = BoxPx { x: x + margin, y: top + height + shell_px(scale, 4), w: column, h: strip }
+        frame.side = if wide {
+            BoxPx { x: frame.bar.x + column + gap, y: frame.bar.y, w: side_width }
+        } else {
+            BoxPx { x: frame.bar.x, y: frame.bar.y + strip + shell_px(scale, SHELL_DETAIL) + gap, w: content }
+        }
+    } else {
+        let stacked = !wide && shell_narrow(w, scale)
+        // Between the two, a slimmer column still fits beside the picture.
+        let beside = !wide && !stacked
+        let pad = if beside { shell_px(scale, if tight { 10 } else { 20 }) } else { margin }
+        // Short windows close up, to leave the watch actions room under the strip.
+        let y = top + if tight { shell_px(scale, 8) } else if beside { pad } else { shell_px(scale, 16) }
+        let under = shell_px(scale, if tight { 4 } else { 8 })
+        let content = std.num.max(if beside { w - rail - 2 * pad } else { page - 2 * pad }, 1)
+        let slim = shell_px(scale, if content < shell_px(scale, 900) { 270 } else { 340 })
+        let column = if wide {
+            std.num.min(content - side_width - gap, shell_px(scale, 1720))
+        } else if beside {
+            content - slim - pad
+        } else {
+            std.num.min(content, shell_px(scale, 1720))
+        }
+        // The capped row is centred in what is left.
+        let spare = if wide { std.num.max(content - column - gap - side_width, 0) } else { 0 }
+        let x = rail + pad + spare / 2
+        // A short window shrinks the picture until the strip fits under it.
+        let room = h - y - under - strip - shell_px(scale, if tight { 34 } else { 36 })
+        let width = std.num.max(std.num.min(column, room * 16 / 9), 1)
+        frame.video = BoxPx { x, y, w: width, h: shell_tall(width) }
+        frame.bar = BoxPx { x, y: y + frame.video.h + under, w: width, h: strip }
+        frame.side = if wide {
+            BoxPx { x: x + column + gap, y, w: side_width }
+        } else if beside {
+            BoxPx { x: x + width + pad, y, w: slim }
+        } else {
+            // No wider than the picture, so no row shows beside it on the way up.
+            BoxPx { x, y: frame.bar.y + strip + shell_px(scale, SHELL_DETAIL) + gap, w: width }
+        }
+    }
+    frame
+}
+
+/// Queued clips lead `queue_order`, so this is also where the queue's rows end.
+priv fn shell_queued(s: Shell) -> i32 {
+    let count: i32 = 0
+    for item in s.queue {
+        if item != s.item {
+            count += 1
+        }
+    }
+    count
+}
+
+/// A recommendation's thumbnail in its column; the first `queued` rows are the queue's.
+priv fn shell_side_row(side: BoxPx, scale: i32, queued: i32, position: i32) -> BoxPx {
+    if side.w >= shell_px(scale, 402) {
+        if position < queued {
+            // Room for the panel heading above and each row's number beside it.
+            let y = side.y + shell_px(scale, 54) + position * shell_px(scale, 77)
+            return BoxPx { x: side.x + shell_px(scale, 40), y, w: shell_px(scale, 112), h: shell_px(scale, 63) }
+        }
+        let first = if queued > 0 { side.y + shell_px(scale, 76) + queued * shell_px(scale, 77) } else { side.y }
+        let y = first + (position - queued) * shell_px(scale, 110)
+        return BoxPx { x: side.x + shell_px(scale, 4), y, w: shell_px(scale, 168), h: shell_px(scale, 94) }
+    }
+    // A slimmer column has one row size under its "Up next" heading.
+    let width = std.num.min(shell_px(scale, if side.w >= shell_px(scale, 340) { 144 } else { 120 }), side.w)
+    let height = shell_tall(width)
+    let y = side.y + shell_px(scale, 28) + position * (height + shell_px(scale, 12))
+    BoxPx { x: side.x, y, w: width, h: height }
+}
+
+/// The watch panel's inner bottom edge.
+priv fn shell_bottom(h: i32, scale: i32) -> i32 { h - shell_px(scale, 8) }
+
+/// How much room the block under this strip lacks.
+priv fn shell_short(bar: BoxPx, h: i32, scale: i32) -> i32 {
+    std.num.max(bar.y + bar.h + shell_px(scale, SHELL_BAND) - shell_bottom(h, scale), 0)
+}
+
+/// How much of the watch scroll the picture takes as lost height. mpv keeps its aspect inside it.
+priv fn shell_give(frame: ShellFrame, h: i32, scale: i32) -> i32 {
+    let spare = frame.video.h - shell_px(scale, SHELL_SHORTEST)
+    std.num.clamp(std.num.min(shell_short(frame.bar, h, scale), spare), 0, shell_px(scale, SHELL_SHRINK))
+}
+
+/// The furthest the watch page scrolls, in pixels: until the last row and the details have shown.
+priv fn shell_watch_limit(s: Shell, l: ShellLayout) -> i32 {
+    let frame = shell_frame(s, l.w, l.h, l.scale, l.rail, l.top)
+    let bottom = frame.bar.y + frame.bar.h + shell_px(l.scale, SHELL_BAND)
+    let count = queue_order(s).len().to_i32()
+    if count > 0 {
+        let last = shell_side_row(frame.side, l.scale, shell_queued(s), count - 1)
+        bottom = std.num.max(bottom, last.y + last.h)
+    }
+    std.num.max(bottom - shell_bottom(l.h, l.scale), 0)
+}
+
+/// Rows scrolled above this line are painted over, so they can neither show nor be clicked.
+priv fn shell_clip(l: ShellLayout) -> i32 {
+    if l.side.x < l.bar.x + l.bar.w {
+        l.bar.y + l.bar.h
+    } else if l.theater {
+        l.video.y + l.video.h
+    } else {
+        l.top
+    }
+}
+
 pub fn shell_layout(s: Shell, w: i32, h: i32, dpi: i32, full: bool) -> ShellLayout {
     // A high DPI in a small window would leave no room, so never go below 640x360 design pixels.
     let room_scale = std.num.min(w * 100 / 640, h * 100 / 360)
@@ -117,8 +286,8 @@ pub fn shell_layout(s: Shell, w: i32, h: i32, dpi: i32, full: bool) -> ShellLayo
     let narrow = shell_narrow(w, scale)
     let tight = shell_compact(w, h, scale)
     let wide = shell_wide(w, scale)
-    let labelled: i32 = if narrow || s.collapsed { 62 } else if wide { 232 } else { 150 }
-    let rail = if s.hidden { 0 } else { shell_px(scale, labelled) }
+    let labelled: i32 = if narrow || s.collapsed { 60 } else if wide { 232 } else { 150 }
+    let rail = if s.motion.rail >= 0 { s.motion.rail } else if s.hidden { 0 } else { shell_px(scale, labelled) }
     let top = shell_px(scale, if tight { 44 } else { 56 })
     let pad = shell_pad(w, h, scale)
     let gap = shell_px(scale, 16)
@@ -133,27 +302,23 @@ pub fn shell_layout(s: Shell, w: i32, h: i32, dpi: i32, full: bool) -> ShellLayo
             l.full = true
             l.video = BoxPx { x: 0, y: 0, w, h }
         } else {
-            let side = if narrow {
-                0
-            } else if wide {
-                shell_px(scale, 402) + pad
-            } else {
-                shell_px(scale, if content < shell_px(scale, 900) { 270 } else { 340 }) + pad
-            }
-            // Title, channel and the mini button stay below the picture.
-            let room = h - top - pad - shell_px(scale, if tight { 96 } else { 114 })
-            let width = std.num.max(std.num.min(content - side, room * 16 / 9), 1)
-            let height = shell_tall(width)
-            let y = std.num.min(top + pad, std.num.max(h - height, 0))
-            let video = BoxPx { x: rail + pad, y, w: width, h: height }
-            l.video = video
-            // Under 90 design pixels the button is drawn as its icon alone.
-            let button = shell_px(scale, if width < shell_px(scale, 300) { 44 } else { 124 })
-            let tall = shell_px(scale, 36)
-            let under = video.y + video.h + gap
-            if button <= width && under + tall <= h - shell_px(scale, 6) {
-                l.minimize = BoxPx { x: video.x + video.w - button, y: under, w: button, h: tall }
-            }
+            let frame = shell_frame(s, w, h, scale, rail, top)
+            let scroll = std.num.clamp(s.watch_scroll, 0, shell_watch_limit(s, l))
+            // A short picture shrinks before anything under it scrolls away.
+            let give = std.num.min(scroll, shell_give(frame, h, scale))
+            let rest = scroll - give
+            l.video = BoxPx { h: frame.video.h - give, ..frame.video }
+            l.bar = BoxPx { y: frame.bar.y - give, ..frame.bar }
+            l.theater = s.theater
+            l.live = s.provider.enabled && provider_live(s)
+            l.next = shell_queued(s) > 0
+            l.minimize = watch_button(l, 30)
+            // A column stacked below moves with the details. Beside them it scrolls on its own, and
+            // they only move as far as they overflow.
+            let stacked = frame.side.x < frame.bar.x + frame.bar.w
+            l.detail_scroll = if stacked { rest } else { std.num.min(rest, shell_short(l.bar, h, scale)) }
+            let y = frame.side.y - scroll
+            l.side = BoxPx { y, h: std.num.max(shell_bottom(h, scale) - y, 0), ..frame.side }
         },
         .Mini => {
             let margin = shell_px(scale, 16)
@@ -233,21 +398,18 @@ priv fn shell_max_scroll(s: Shell, l: ShellLayout) -> i32 {
 
 /// The thumbnail at a position of `shell_order`; `w` is 0 when it is not on screen.
 priv fn shell_place(s: Shell, l: ShellLayout, position: i32) -> BoxPx {
-    let pad = shell_pad(l.w, l.h, l.scale)
     if s.scene == .Watch {
-        if shell_narrow(l.w, l.scale) {
+        if l.side.w <= 0 {
             return BoxPx {}
         }
-        let tight = l.w - l.rail - 2 * pad < shell_px(l.scale, 900)
-        let width = shell_px(l.scale, if shell_wide(l.w, l.scale) { 168 } else if tight { 120 } else { 144 })
-        let height = shell_tall(width)
-        // The gap above the first one holds the "Up next" heading.
-        let y = l.top + pad + shell_px(l.scale, 28) + position * (height + shell_px(l.scale, 12))
-        if y + height > l.h - shell_px(l.scale, 8) {
+        let row = shell_side_row(l.side, l.scale, shell_queued(s), position)
+        // Rows part way past either end still show; the frame is painted over the rest of them.
+        if row.y + row.h <= shell_clip(l) || row.y >= shell_bottom(l.h, l.scale) || row.x + row.w > l.w {
             return BoxPx {}
         }
-        return BoxPx { x: l.video.x + l.video.w + pad, y, w: width, h: height }
+        return row
     }
+    let pad = shell_pad(l.w, l.h, l.scale)
     let grid = shell_grid(s, l)
     let row = position / l.cols - std.num.min(s.scroll, shell_max_scroll(s, l))
     let y = l.top + pad + page_inset(s, l) + row * grid.pitch
@@ -267,10 +429,14 @@ pub fn shell_card(s: Shell, l: ShellLayout, item: i32) -> BoxPx {
     if position < 0 { BoxPx {} } else { shell_place(s, l, position) }
 }
 
-/// 30 is the watch page's mini button; 31 pause, 32 expand and 33 close are in the mini header.
+/// 31 pause, 32 expand and 33 close are in the mini header; 30, 34..39 and 43 are on the watch
+/// strip.
 pub fn shell_button(l: ShellLayout, id: i32) -> BoxPx {
     if id == 30 {
         return l.minimize
+    }
+    if (id >= 34 && id <= SHELL_VOLUME) || id == SHELL_SEEK {
+        return watch_button(l, id)
     }
     if l.header == 0 || id < 31 || id > 33 {
         return BoxPx {}
@@ -287,7 +453,7 @@ pub fn shell_button(l: ShellLayout, id: i32) -> BoxPx {
 /// A visible card's whole click area, including its text.
 priv fn shell_target(s: Shell, l: ShellLayout, card: BoxPx) -> BoxPx {
     if s.scene == .Watch {
-        BoxPx { w: std.num.max(l.w - shell_px(l.scale, 20) - card.x, card.w), ..card }
+        BoxPx { x: l.side.x, w: std.num.max(l.side.w, card.x + card.w - l.side.x), ..card }
     } else {
         BoxPx { h: card.h + shell_grid(s, l).label, ..card }
     }
@@ -310,8 +476,9 @@ pub fn shell_hit(s: Shell, l: ShellLayout, x: i32, y: i32) -> i32 {
             return if y < l.video.y { SHELL_HEADER } else { SHELL_PICTURE }
         }
     } else if s.scene == .Watch {
-        if shell_inside(l.minimize, x, y) {
-            return 30
+        let control = watch_hit(l, x, y)
+        if control >= 0 {
+            return control
         }
         if shell_inside(l.video, x, y) {
             return SHELL_VIDEO
@@ -321,7 +488,7 @@ pub fn shell_hit(s: Shell, l: ShellLayout, x: i32, y: i32) -> i32 {
     if chrome >= 0 {
         return chrome
     }
-    if y >= l.top {
+    if y >= l.top && (s.scene != .Watch || (y >= shell_clip(l) && y < shell_bottom(l.h, l.scale))) {
         let order = shell_order(s)
         let tiles = shell_tiles(s)
         for position in 0..order.len() {
@@ -347,6 +514,7 @@ pub fn shell_show(mut s: Shell, scene: Scene) {
     s.hover = -1
     s.inside = false
     s.dragging = false
+    s.watch_scroll = 0
     // A held control drag still owes its release to the video controls.
     if s.press != SHELL_VIDEO {
         s.press = -1
@@ -366,7 +534,27 @@ priv fn shell_pick(s: Shell, item: i32) -> Pick {
     }
 }
 
+priv fn shell_slider(target: i32) -> bool { target == SHELL_VOLUME || target == SHELL_SEEK }
+
+/// Switches between the theater and default watch page. Online, the helper is told so it can keep
+/// the choice; a request already waiting to be sent is not replaced.
+priv fn shell_theater(mut s: Shell) -> ShellAction {
+    s.theater = !s.theater
+    s.watch_scroll = 0
+    s.hover = -1
+    if s.provider.enabled && !s.provider.dead && (s.provider.outbox.is_empty() || s.provider.outbox.starts_with("W\t")) {
+        s.provider.outbox = if s.theater { "W\t1" } else { "W\t0" }
+    }
+    .Paint
+}
+
 priv fn shell_activate(mut s: Shell, l: ShellLayout, target: i32) -> ShellAction {
+    if target == 34 {
+        return shell_theater(mut s)
+    }
+    if target == 35 {
+        return .Full
+    }
     let pick: Pick = if target >= SHELL_CHROME {
         chrome_pick(s, l, target)
     } else if target >= SHELL_QUEUE && target < SHELL_QUEUE + SHELL_ITEMS {
@@ -376,8 +564,10 @@ priv fn shell_activate(mut s: Shell, l: ShellLayout, target: i32) -> ShellAction
     } else {
         match target {
             30 | 32 => .ToggleMini,
-            31 => .Pause,
+            31 | 36 => .Pause,
             33 => .Stop,
+            37 => .Mute,
+            38 => .Next,
             _ => .Ignore,
         }
     }
@@ -434,7 +624,8 @@ priv fn shell_focus(mut s: Shell, l: ShellLayout, code: i32) -> ShellAction {
 /// Tab order outside the grid, ending on the top right control so Shift+Tab from the first card
 /// lands on it.
 priv fn shell_controls(s: Shell) -> Vec<i32> {
-    let order: Vec<i32> = [108, 109, 110, 120, 121, 122, 123, 124, 125, 126, 127, 111, 112, 113]
+    // The watch strip comes between the guide and the actions under it, left to right.
+    let order: Vec<i32> = [108, 109, 110, 120, 121, 122, 123, 124, 125, 126, 127, 36, 38, 37, 30, 34, 35, 111, 112, 113]
     if s.provider.enabled {
         order.push(115)
     }
@@ -448,6 +639,9 @@ priv fn shell_controls(s: Shell) -> Vec<i32> {
 }
 
 priv fn shell_reachable(s: Shell, l: ShellLayout, id: i32) -> bool {
+    if id < SHELL_CHROME {
+        return s.scene == .Watch && shell_button(l, id).w > 0
+    }
     chrome_enabled(s, id) && chrome_box(s, l, id).w > 0
 }
 
@@ -558,6 +752,22 @@ priv fn shell_wheel(mut s: Shell, l: ShellLayout, step: i32) -> ShellAction {
     .Paint
 }
 
+priv fn shell_watch_wheel(mut s: Shell, l: ShellLayout, step: i32) -> ShellAction {
+    // Nothing may move out from under a held control.
+    if s.press >= 0 {
+        return .None
+    }
+    let limit = shell_watch_limit(s, l)
+    let current = std.num.clamp(s.watch_scroll, 0, limit)
+    let scroll = std.num.clamp(current + step * shell_px(l.scale, 100), 0, limit)
+    if scroll == current {
+        return .None
+    }
+    s.watch_scroll = scroll
+    s.hover = -1
+    .Paint
+}
+
 /// Queues or unqueues the card under the pointer, else the focused one.
 priv fn shell_enqueue(mut s: Shell) -> ShellAction {
     let item = if s.hover >= 0 && s.hover < SHELL_ITEMS {
@@ -582,7 +792,7 @@ priv fn shell_summon(mut s: Shell, l: ShellLayout, kind: PanelKind, pick: Pick) 
         return navigate(mut s, .Dismiss)
     }
     // A held drag keeps the pointer until its release, and full screen has no search field.
-    if s.dragging || s.press == SHELL_VIDEO || (kind == .Search && l.full && s.scene == .Watch) {
+    if s.dragging || s.press == SHELL_VIDEO || shell_slider(s.press) || (kind == .Search && l.full && s.scene == .Watch) {
         return .None
     }
     navigate(mut s, pick)
@@ -625,27 +835,23 @@ priv fn shell_motion(mut s: Shell, l: ShellLayout, x: i32, y: i32) -> ShellActio
         s.inside = shell_hit(s, l, x, y) == SHELL_VIDEO
         return .Pass
     }
+    if shell_slider(s.press) {
+        return .Pass
+    }
     let target = shell_hit(s, l, x, y)
     let hover = if target >= SHELL_HEADER && target <= SHELL_VIDEO { -1 } else { target }
-    let was_inside = s.inside
     s.inside = target == SHELL_VIDEO
-    if hover != s.hover {
-        shell_hover(mut s, hover)
-    } else if s.inside || was_inside {
-        .Pass
-    } else {
-        .None
-    }
+    if hover != s.hover { shell_hover(mut s, hover) } else { .None }
 }
 
 priv fn shell_press(mut s: Shell, l: ShellLayout, x: i32, y: i32) -> ShellAction {
     let target = shell_hit(s, l, x, y)
-    // The pointer takes over from the focus ring. A video press must reach the controls instead.
-    let ringed = s.key_focus >= 0 && target != SHELL_VIDEO
+    // The pointer takes over from the focus ring.
+    let ringed = s.key_focus >= 0
     if ringed {
         s.key_focus = -1
     }
-    s.press = target
+    s.press = if target == SHELL_VIDEO { SHELL_CLICK } else { target }
     s.press_x = x
     s.press_y = y
     if target == SHELL_HEADER || target == SHELL_PICTURE {
@@ -654,9 +860,11 @@ priv fn shell_press(mut s: Shell, l: ShellLayout, x: i32, y: i32) -> ShellAction
     }
     if target == SHELL_VIDEO {
         s.inside = true
-        .Pass
-    } else if ringed {
+    }
+    if ringed {
         .Paint
+    } else if shell_slider(target) {
+        .Pass
     } else {
         .None
     }
@@ -665,7 +873,7 @@ priv fn shell_press(mut s: Shell, l: ShellLayout, x: i32, y: i32) -> ShellAction
 priv fn shell_release(mut s: Shell, l: ShellLayout, x: i32, y: i32) -> ShellAction {
     let press = s.press
     s.press = -1
-    if press == SHELL_VIDEO {
+    if press == SHELL_VIDEO || shell_slider(press) {
         return .Pass
     }
     // Nothing is held, for instance after a press dismissed a popup.
@@ -673,6 +881,9 @@ priv fn shell_release(mut s: Shell, l: ShellLayout, x: i32, y: i32) -> ShellActi
         return .None
     }
     let target = shell_hit(s, l, x, y)
+    if press == SHELL_CLICK {
+        return if target == SHELL_VIDEO { navigate(mut s, .Pause) } else { .None }
+    }
     if press == SHELL_HEADER || press == SHELL_PICTURE {
         if s.dragging || shell_far(s, l, x, y) {
             let left = x - s.grab_x
@@ -696,7 +907,7 @@ priv fn shell_cancel(mut s: Shell, l: ShellLayout) -> ShellAction {
         let left = s.drag_x
         let top = s.drag_y
         shell_snap(mut s, l, left, top)
-    } else if press == SHELL_VIDEO {
+    } else if press == SHELL_VIDEO || shell_slider(press) {
         .Pass
     } else {
         .None
@@ -707,18 +918,11 @@ priv fn shell_leave(mut s: Shell) -> ShellAction {
     if s.press == SHELL_VIDEO {
         return .Pass
     }
-    if s.press == SHELL_HEADER || s.press == SHELL_PICTURE {
+    if s.press == SHELL_HEADER || s.press == SHELL_PICTURE || shell_slider(s.press) {
         return .None
     }
-    let was_inside = s.inside
     s.inside = false
-    if s.hover != -1 {
-        shell_hover(mut s, -1)
-    } else if was_inside {
-        .Pass
-    } else {
-        .None
-    }
+    if s.hover != -1 { shell_hover(mut s, -1) } else { .None }
 }
 
 /// An input method holds uncommitted text in the open field.
@@ -730,7 +934,7 @@ priv fn shell_pointer(code: i32) -> bool {
 
 /// Whether a context menu may not be opened now.
 priv fn shell_menu_refused(s: Shell, l: ShellLayout, code: i32) -> bool {
-    if s.dragging || s.press == SHELL_VIDEO {
+    if s.dragging || s.press == SHELL_VIDEO || shell_slider(s.press) {
         return true
     }
     if s.panel.kind != .Closed {
@@ -794,6 +998,13 @@ priv fn shell_provider_key(mut s: Shell, l: ShellLayout, code: i32) -> Option<Sh
 /// Applies one bridge event. Pointer coordinates are client pixels; `l` is the layout on screen.
 pub fn shell_event(mut s: Shell, l: ShellLayout, code: i32, x: i32, y: i32) -> ShellAction {
     let action = shell_route(mut s, l, code, x, y)
+    if action == .Load {
+        s.watch_scroll = 0
+    }
+    // A larger window may have less left to scroll.
+    if code == 13 && s.watch_scroll > 0 {
+        s.watch_scroll = std.num.min(s.watch_scroll, shell_watch_limit(s, l))
+    }
     shell_repair(mut s, l, code == 13)
     action
 }
@@ -826,6 +1037,11 @@ priv fn shell_route(mut s: Shell, l: ShellLayout, code: i32, x: i32, y: i32) -> 
         }
         s.panel.preedit = ""
         return .Popup
+    }
+    // Theater mode, only on the watch page with nothing over it or held.
+    if code == 63 {
+        let open = s.scene == .Watch && !l.full && s.panel.kind == .Closed && s.feedback.menu == 0 && s.press < 0
+        return if open { shell_theater(mut s) } else { .None }
     }
     if s.feedback.menu != 0 || code == 43 || code == 44 {
         if s.feedback.menu == 0 {
@@ -950,7 +1166,7 @@ priv fn shell_route(mut s: Shell, l: ShellLayout, code: i32, x: i32, y: i32) -> 
         } else if browsing {
             shell_wheel(mut s, l, if code == 20 { -1 } else { 1 })
         } else {
-            .None
+            shell_watch_wheel(mut s, l, if code == 20 { -1 } else { 1 })
         },
         23 => if scene == .Watch { navigate(mut s, .ToggleMini) } else { .None },
         24 => shell_cancel(mut s, l),
@@ -993,10 +1209,12 @@ test "shell opens the first card by key or click" {
 test "shell changes view without loading the same item again" {
     let s = Shell { scene: .Watch, item: 0 }
     let watch = shell_sample(s)
-    assert watch.video == BoxPx { x: 256, y: 80, w: 574, h: 323 }
+    assert watch.video == BoxPx { x: 256, y: 72, w: 566, h: 318 }
+    assert watch.bar == BoxPx { x: 256, y: 398, w: 566, h: 60 }
+    assert watch.side.x == 846 && watch.side.y == 72 && watch.side.w == 402
     assert shell_card(s, watch, 0).w == 0
-    assert shell_card(s, watch, 1) == BoxPx { x: 854, y: 108, w: 168, h: 95 }
-    let button = shell_click(mut s, 768, 437)
+    assert shell_card(s, watch, 1) == BoxPx { x: 850, y: 72, w: 168, h: 94 }
+    let button = shell_click(mut s, 749, 438)
     assert button is .Paint
     let mini = shell_sample(s)
     assert mini.video == BoxPx { x: 904, y: 501, w: 360, h: 203 }
@@ -1088,7 +1306,7 @@ test "shell moves focus through a page and leaves room for its heading" {
 }
 
 test "shell lays out the side rail and a denser grid" {
-    assert shell_layout(Shell { collapsed: true }, 1280, 720, 100, false).rail == 62
+    assert shell_layout(Shell { collapsed: true }, 1280, 720, 100, false).rail == 60
     assert shell_layout(Shell { hidden: true }, 1280, 720, 100, false).rail == 0
     assert shell_layout(Shell {}, 1280, 720, 100, false).cols == 3
     assert shell_layout(Shell { compact: true }, 1280, 720, 100, false).cols == 5
@@ -1261,9 +1479,11 @@ test "shell routes video input, full screen and the end of the file" {
     let down = shell_send(mut s, 11, 500, 300)
     let outside = shell_send(mut s, 10, 1270, 700)
     let up = shell_send(mut s, 12, 1270, 700)
-    assert down is .Pass
-    assert outside is .Pass
-    assert up is .Pass
+    assert down is .None
+    assert outside is .None
+    assert up is .None
+    let clicked = shell_click(mut s, 500, 300)
+    assert clicked is .Pause
     let full = shell_layout(s, 1280, 720, 100, true)
     assert full.full && full.video.w == 1280 && full.video.h == 720
     let escape = shell_event(mut s, full, 5, 0, 0)
@@ -1300,7 +1520,7 @@ priv fn shell_fits(w: i32, h: i32, dpi: i32, least: i32) {
     assert button.y >= video.y + video.h && button.y + button.h <= h
     for item in 0i32..12 {
         let card = shell_card(watch, l, item)
-        assert card.w == 0 || (card.x >= video.x + video.w && card.x + card.w <= w && card.y + card.h <= h)
+        assert card.w == 0 || (card.x >= video.x + video.w && card.x + card.w <= w && card.y < shell_bottom(h, l.scale))
     }
 
     let mini = shell_layout(Shell { scene: .Mini, item: 0 }, w, h, dpi, false)
@@ -1324,7 +1544,7 @@ test "shell keeps small and dense windows usable" {
     shell_fits(960, 540, 200, 480)
     let s = Shell { scene: .Watch, item: 0 }
     let narrow = shell_layout(s, 720, 450, 100, false)
-    assert narrow.rail == 62 && shell_card(s, narrow, 1).w == 0
+    assert narrow.rail == 60 && shell_card(s, narrow, 1).w == 0
     assert shell_layout(s, 960, 540, 200, false).scale == 150
     let tested = shell_layout(s, 960, 540, 100, false)
     assert tested.video.w == 480 && tested.video.h == 270 && shell_card(s, tested, 1).w > 0
@@ -1335,12 +1555,12 @@ test "shell forgets a press released or cancelled in full screen" {
     let full = shell_layout(s, 1280, 720, 100, true)
     let down = shell_send(mut s, 11, 500, 300)
     let up = shell_event(mut s, full, 12, 500, 300)
-    assert down is .Pass
+    assert down is .None
     assert up is .Pass
     assert s.press == -1
     let again = shell_send(mut s, 11, 500, 300)
     let lost = shell_event(mut s, full, 24, 0, 0)
-    assert again is .Pass
+    assert again is .None
     assert lost is .Pass
     assert s.press == -1
 }
@@ -1461,7 +1681,8 @@ test "shell takes the focus ring back with Escape, an arrow or the pointer" {
 
     let watch = Shell { scene: .Watch, item: 0, key_focus: 106 }
     let video = shell_send(mut watch, 11, 500, 300)
-    assert video is .Pass
+    assert video is .Paint
+    assert watch.key_focus == -1
 }
 
 test "shell reaches the controls while watching and on an empty page" {
@@ -1643,4 +1864,202 @@ test "shell adds the account controls to the Tab order only for online sources" 
     assert !demo.contains(114) && !demo.contains(115)
     let online = shell_controls(Shell { provider: Provider { enabled: true } })
     assert online.contains(115) && online[online.len() - 1] == 114
+}
+
+test "shell lays out the theater page at desktop and tall sizes" {
+    let s = Shell { scene: .Watch, item: 0, theater: true }
+    let l = shell_sample(s)
+    assert l.theater
+    assert l.video == BoxPx { x: 232, y: 56, w: 1040, h: 544 }
+    assert l.bar == BoxPx { x: 256, y: 604, w: 566, h: 60 }
+    assert l.side.x == 846 && l.side.y == 604 && l.side.w == 402
+
+    s.collapsed = true
+    let tall = shell_layout(s, 1256, 1380, 100, false)
+    assert tall.video == BoxPx { x: 60, y: 56, w: 1188, h: 668 }
+    assert tall.bar == BoxPx { x: 84, y: 728, w: 714, h: 60 }
+    assert tall.side.x == 822 && tall.side.y == 728
+
+    let full = shell_layout(s, 1280, 720, 100, true)
+    assert full.bar.w == 0 && full.side.w == 0
+}
+
+test "shell lists queued clips in their panel and the rest below it" {
+    let s = Shell { scene: .Watch, item: 0, queue: [3, 4] }
+    let l = shell_sample(s)
+    assert l.next
+    assert shell_card(s, l, 3) == BoxPx { x: 886, y: 126, w: 112, h: 63 }
+    assert shell_card(s, l, 4) == BoxPx { x: 886, y: 203, w: 112, h: 63 }
+    assert shell_card(s, l, 1) == BoxPx { x: 850, y: 302, w: 168, h: 94 }
+}
+
+test "shell hangs the column under the details in a narrow window" {
+    let s = Shell { scene: .Watch, item: 0 }
+    let l = shell_layout(s, 880, 1000, 100, false)
+    assert l.side.x == l.video.x && l.side.y >= l.bar.y + l.bar.h
+    let card = shell_card(s, l, 1)
+    assert card.w > 0 && card.y >= l.side.y && card.x + card.w <= 880
+}
+
+test "shell scrolls the theater column, shrinking a short picture first" {
+    let s = Shell { scene: .Watch, item: 0, theater: true }
+    let first = shell_sample(s)
+    assert shell_card(s, first, 1).y == 604 && shell_card(s, first, 2).w == 0
+    let scrolled = shell_event(mut s, first, 21, 500, 300)
+    assert scrolled is .Paint
+    assert s.watch_scroll == 100
+    let moved = shell_sample(s)
+    assert moved.video == BoxPx { x: 232, y: 56, w: 1040, h: 444 }
+    assert moved.bar.y == 504 && moved.detail_scroll == 0
+    assert shell_card(s, moved, 1).y == 504 && shell_card(s, moved, 2).y == 614
+    for _ in 0i32..12 {
+        let l = shell_sample(s)
+        shell_event(mut s, l, 21, 500, 300)
+    }
+    let end = shell_sample(s)
+    assert s.watch_scroll == 1086
+    assert shell_card(s, end, 11).y == 618
+    assert end.video.h == 412 && end.bar.y == 472 && end.detail_scroll == 0
+    assert shell_hit(s, end, 880, 460) == SHELL_VIDEO
+    let past = shell_event(mut s, end, 21, 500, 300)
+    assert past is .None
+    let card = shell_card(s, end, 11)
+    let played = shell_click(mut s, card.x + 40, card.y + 60)
+    assert played is .Load
+    assert s.item == 11 && s.watch_scroll == 0
+}
+
+/// A theater queue row cut off by the panel shows and answers down to its edge, no further.
+priv fn shell_cut_row(w: i32, h: i32) {
+    let s = Shell { scene: .Watch, item: 0, theater: true, queue: [3] }
+    let l = shell_layout(s, w, h, 100, false)
+    let card = shell_card(s, l, 3)
+    let bottom = h - 8
+    assert card.w > 0 && card.y < bottom && card.y + card.h > bottom
+    assert shell_hit(s, l, card.x + card.w / 2, bottom - 1) == 3
+    assert shell_hit(s, l, card.x + card.w / 2, bottom) == -1
+}
+
+test "shell shows a partial queue row at desktop sizes" {
+    shell_cut_row(1280, 720)
+    shell_cut_row(1920, 1080)
+}
+
+test "shell leaves a default page's picture and details where they are" {
+    let s = Shell { scene: .Watch, item: 0, watch_scroll: 300 }
+    let l = shell_sample(s)
+    assert l.video == BoxPx { x: 256, y: 72, w: 566, h: 318 }
+    assert l.bar.y == 398 && l.detail_scroll == 0
+    assert l.side.y == -228
+}
+
+test "shell scrolls a stacked page's details with its column" {
+    let s = Shell { scene: .Watch, item: 0, watch_scroll: 200 }
+    let tall = shell_layout(s, 880, 1000, 100, false)
+    assert tall.video.h == 430 && tall.detail_scroll == 200
+    assert tall.side.y == 550
+
+    let short = shell_layout(s, 880, 640, 100, false)
+    assert short.video.w == 764 && short.video.h == 312
+    assert short.bar.y == 392 && short.detail_scroll == 82
+    assert short.side.y == 550
+
+    // A row passing under the strip takes no clicks there.
+    s.watch_scroll = 350
+    let under = shell_layout(s, 880, 640, 100, false)
+    let card = shell_card(s, under, 1)
+    let edge = under.bar.y + under.bar.h
+    assert card.w > 0 && card.y < edge && card.y + card.h > edge
+    assert shell_hit(s, under, card.x + 20, edge - 2) == -1
+    assert shell_hit(s, under, card.x + 20, edge) == 1
+
+    // Wholly above the strip's edge, it is not on screen at all.
+    s.watch_scroll = 400
+    let gone = shell_layout(s, 880, 640, 100, false)
+    assert gone.bar.y + gone.bar.h == edge
+    assert shell_card(s, gone, 1).w == 0
+}
+
+test "shell offers no next control when only the playing clip is queued" {
+    let s = Shell { scene: .Watch, item: 0, queue: [0] }
+    let l = shell_sample(s)
+    assert !l.next && shell_button(l, 38).w == 0
+}
+
+test "shell toggles theater only on an uncovered watch page" {
+    let browsing = Shell {}
+    let ignored = shell_send(mut browsing, 63, 0, 0)
+    assert ignored is .None
+    assert !browsing.theater
+
+    let s = Shell { scene: .Watch, item: 0 }
+    let full = shell_layout(s, 1280, 720, 100, true)
+    let covered = shell_event(mut s, full, 63, 0, 0)
+    assert covered is .None
+    let toggled = shell_send(mut s, 63, 0, 0)
+    assert toggled is .Paint
+    assert s.theater
+    assert s.provider.outbox.is_empty()
+    shell_send(mut s, 25, 0, 0)
+    let typing = shell_send(mut s, 63, 0, 0)
+    assert typing is .None
+    assert s.theater
+
+    let online = Shell { scene: .Watch, item: 0, provider: Provider { enabled: true } }
+    shell_send(mut online, 63, 0, 0)
+    assert online.provider.outbox == "W\t1"
+    shell_send(mut online, 63, 0, 0)
+    assert online.provider.outbox == "W\t0"
+    online.provider.outbox = "C"
+    shell_send(mut online, 63, 0, 0)
+    assert online.theater && online.provider.outbox == "C"
+}
+
+test "shell works the watch strip by pointer" {
+    let s = Shell { scene: .Watch, item: 0 }
+    let paused = shell_click(mut s, 269, 438)
+    let muted = shell_click(mut s, 297, 438)
+    let filled = shell_click(mut s, 809, 438)
+    assert paused is .Pause
+    assert muted is .Mute
+    assert filled is .Full
+    let widened = shell_click(mut s, 779, 438)
+    assert widened is .Paint
+    assert s.theater
+
+    let queued = Shell { scene: .Watch, item: 0, queue: [3] }
+    let skipped = shell_click(mut queued, 297, 438)
+    assert skipped is .Load
+    assert queued.item == 3
+}
+
+test "shell holds a watch slider until its release, wherever that is" {
+    for held in [SHELL_VOLUME, SHELL_SEEK] {
+        let s = Shell { scene: .Watch, item: 0 }
+        let l = shell_sample(s)
+        let box = shell_button(l, held)
+        let down = shell_send(mut s, 11, box.x + box.w / 2, box.y + box.h / 2)
+        assert down is .Pass
+        assert s.press == held
+        let dragged = shell_send(mut s, 10, 20, 20)
+        let refused = shell_send(mut s, 25, 0, 0)
+        let up = shell_send(mut s, 12, 20, 20)
+        assert dragged is .Pass
+        assert refused is .None
+        assert up is .Pass
+        assert s.press == -1
+    }
+}
+
+test "shell tabs through the visible watch strip" {
+    let s = Shell { scene: .Watch, item: 0, key_focus: 127 }
+    for expected in [36i32, 37, 30, 34, 35] {
+        shell_send(mut s, 19, 0, 0)
+        assert s.key_focus == expected
+    }
+    let l = shell_sample(s)
+    s.key_focus = 34
+    let entered = shell_event(mut s, l, 18, 0, 0)
+    assert entered is .Paint
+    assert s.theater
 }

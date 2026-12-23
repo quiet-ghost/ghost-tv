@@ -8,16 +8,17 @@ priv const WIRE_ROWS: u64 = 8
 priv const WIRE_QUERY_BYTES: u64 = 1024
 priv const WIRE_QUERY_UNITS: i32 = 200
 
-/// `File` is a finished local video and `Live` a stream pipe.
+/// `File` is a finished local video and `Live` a stream pipe. `Opened` and `Copied` answer requests
+/// about the device code.
 @derive(Copy, Eq)
-pub enum ReplyKind { Rows, Thumb, File, Live, Device, User, SignedOut, Failed }
+pub enum ReplyKind { Rows, Thumb, File, Live, Device, Opened, Copied, User, SignedOut, Failed }
 
 pub struct Reply {
     pub kind: ReplyKind
     pub ticket: i32
     /// The result row a thumbnail belongs to, otherwise -1.
     pub ordinal: i32 = -1
-    /// The key, device code, account name or error code, depending on `kind`.
+    /// The key, device code, account name, error code or "1"/"0" outcome, depending on `kind`.
     pub text: str = ""
     /// One per row sent, so ordinals still line up; a refused row has an empty key.
     pub rows: Vec<Media> = []
@@ -122,6 +123,8 @@ priv fn wire_code(text: str) -> bool {
     true
 }
 
+priv fn wire_outcome(text: str) -> bool { text == "1" || text == "0" }
+
 priv fn wire_fault(text: str) -> bool {
     let codes: Vec<str> = [
         "auth", "blocked", "invalid", "tool", "offline", "timeout",
@@ -195,6 +198,10 @@ pub fn wire_parse(packet: str) -> Option<Reply> {
         .Live
     } else if head[0] == "D" && wire_code(head[2]) {
         .Device
+    } else if head[0] == "J" && wire_outcome(head[2]) {
+        .Opened
+    } else if head[0] == "Y" && wire_outcome(head[2]) {
+        .Copied
     } else if head[0] == "U" && wire_login(head[2], 0) {
         .User
     } else if head[0] == "E" && wire_fault(head[2]) {
@@ -253,7 +260,26 @@ test "wire types each reply and drops everything else" {
         return
     }
     assert code.kind == .Device && code.text == "ABCD-1234"
+    let .Some(opened) = wire_parse("J\t4\t1") else {
+        assert false
+        return
+    }
+    assert opened.kind == .Opened && opened.ticket == 4 && opened.text == "1"
+    let .Some(copied) = wire_parse("Y\t4\t0") else {
+        assert false
+        return
+    }
+    assert copied.kind == .Copied && copied.text == "0"
     for packet in [
+        "J\t4",
+        "J\t4\t",
+        "J\t4\t2",
+        "J\t4\t1\textra",
+        "J\t0\t1",
+        "Y\t4\t10",
+        "Y\t4\tABCD-1234",
+        "G\t4\t1",
+        "W\t1",
         "",
         "R",
         "R\t1\n",

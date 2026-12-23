@@ -35,6 +35,14 @@ pub struct Provider {
     pub art_index: i32 = -1
     pub login: str = ""
     pub code: str = ""
+    /// A harness session: copy requests go to the helper's mock, never the real clipboard.
+    pub simulated: bool = false
+    /// Opening the activation page: 0 not asked, 1 opening, 2 requested, 3 failed.
+    pub browser: i32 = 0
+    /// Copying the code: 0 not asked, 1 pending, 2 copied, 3 failed.
+    pub copied: i32 = 0
+    /// The wait is for the saved sign-in, which shows no code.
+    pub restoring: bool = false
     /// 0 closed, 1 picker, 2 Twitch choices, 3 waiting, 4 account menu, 5 YouTube explanation.
     pub dialog: i32 = 0
     pub choice: i32 = 0
@@ -152,6 +160,19 @@ priv fn provider_clear_page(mut s: Shell) {
     provider_release(mut s)
 }
 
+/// Drops the device code and everything that acts on it.
+priv fn provider_forget_code(mut s: Shell) {
+    s.provider.code = ""
+    s.provider.browser = 0
+    s.provider.copied = 0
+    s.provider.restoring = false
+}
+
+/// Whether a device code is on screen and its sign-in is still unanswered.
+priv fn provider_awaiting_approval(s: Shell) -> bool {
+    !s.provider.dead && s.provider.dialog == 3 && s.provider.verb == "A" && !s.provider.code.is_empty()
+}
+
 /// Forgets everything belonging to the account or service; true when something was playing.
 priv fn provider_teardown(mut s: Shell) -> bool {
     let playing = s.item >= 0
@@ -164,7 +185,7 @@ priv fn provider_teardown(mut s: Shell) -> bool {
     s.provider.retry = ""
     s.provider.retry_key = ""
     s.provider.login = ""
-    s.provider.code = ""
+    provider_forget_code(mut s)
     s.provider.message = ""
     s.provider.dialog = 0
     s.provider.held = -1
@@ -262,7 +283,9 @@ priv fn provider_request(mut s: Shell, verb: str, query: str) -> ShellAction {
     s.provider.retry = ""
     s.provider.retry_key = ""
     s.provider.message = ""
-    s.provider.code = ""
+    provider_forget_code(mut s)
+    // Signed in, F only reloads the Following page.
+    s.provider.restoring = verb == "F" && s.provider.login.is_empty()
     s.provider.outbox = if verb == "S" || verb == "Q" { "$verb\t$ticket\t$query" } else { "$verb\t$ticket" }
     provider_clear_page(mut s)
     s.provider.phase = provider_settle(s)
@@ -287,7 +310,7 @@ priv fn provider_cancel(mut s: Shell) -> ShellAction {
     s.provider.verb = ""
     s.provider.pending = -1
     s.provider.opening = false
-    s.provider.code = ""
+    provider_forget_code(mut s)
     s.provider.results.clear()
     s.provider.art_slot = -1
     s.provider.outbox = "C"
@@ -554,7 +577,7 @@ pub fn provider_account(mut s: Shell, verb: str) -> ShellAction {
     if verb == "C" {
         let dialog = s.provider.dialog
         s.provider.dialog = 0
-        s.provider.code = ""
+        provider_forget_code(mut s)
         // Dismissing a menu must not cancel an unrelated load.
         if dialog != 0 && dialog != 3 {
             return .Paint
@@ -602,6 +625,29 @@ pub fn provider_account(mut s: Shell, verb: str) -> ShellAction {
         s.provider.choice = 0
     }
     if playing { .Stop } else { action }
+}
+
+/// Copy code (`copy`) or Open again, for the code on screen. One of each may be unanswered.
+pub fn provider_device_action(mut s: Shell, copy: bool) -> ShellAction {
+    if !provider_awaiting_approval(s) {
+        return .None
+    }
+    let ticket = s.provider.search_ticket
+    if copy {
+        if s.provider.copied == 1 {
+            return .None
+        }
+        s.provider.copied = 1
+        s.provider.outbox = "Y\t$ticket"
+    } else {
+        // Opening again waits for the last attempt to answer.
+        if s.provider.browser != 2 && s.provider.browser != 3 {
+            return .None
+        }
+        s.provider.browser = 1
+        s.provider.outbox = "G\t$ticket"
+    }
+    .Popup
 }
 
 /// The current item finished: move to the head of the queue without undocking, else stop.
@@ -668,6 +714,7 @@ priv fn provider_receive_rows(mut s: Shell, rows: Vec<Media>) -> ShellAction {
     if twitch && s.provider.login.is_empty() {
         s.provider.verb = ""
         s.provider.dialog = 0
+        provider_forget_code(mut s)
         return provider_refuse(mut s, provider_fault("invalid", true))
     }
     provider_clear_page(mut s)
@@ -732,7 +779,7 @@ priv fn provider_receive_user(mut s: Shell, login: str) -> ShellAction {
         s.catalog.term = term
     }
     s.provider.login = login.clone()
-    s.provider.code = ""
+    provider_forget_code(mut s)
     if s.provider.dialog == 2 || s.provider.dialog == 3 {
         s.provider.dialog = 0
     }
@@ -770,7 +817,7 @@ priv fn provider_receive_signed_out(mut s: Shell) -> ShellAction {
 priv fn provider_receive_catalog_error(mut s: Shell, code: str) -> ShellAction {
     let verb: str = s.provider.verb.clone()
     s.provider.verb = ""
-    s.provider.code = ""
+    provider_forget_code(mut s)
     s.provider.results.clear()
     let waiting = s.provider.dialog == 3 && (verb == "A" || verb == "F")
     if verb == "O" {
@@ -843,6 +890,14 @@ pub fn provider_receive(mut s: Shell, packet: str) -> ShellAction {
     if !s.provider.enabled || s.provider.dead {
         return .None
     }
+    // The saved theater preference has no ticket, and only counts before anything is requested.
+    if packet == "W\t1" {
+        if s.provider.ticket != 0 || s.theater {
+            return .None
+        }
+        s.theater = true
+        return .Paint
+    }
     let .Some(reply) = wire_parse(packet) else { return .None }
     let playback = s.provider.pending >= 0 && reply.ticket == s.provider.play_ticket
     let current = reply.ticket == s.provider.search_ticket
@@ -864,12 +919,30 @@ pub fn provider_receive(mut s: Shell, packet: str) -> ShellAction {
         },
         .File | .Live => if playback { provider_receive_ready(mut s, reply.text) } else { .None },
         .Device => {
-            if !waiting || s.provider.verb != "A" || s.provider.dialog != 3 {
+            // Only the first code of a sign-in, so the page is opened by itself just once.
+            if !waiting || s.provider.verb != "A" || s.provider.dialog != 3 || !s.provider.code.is_empty() {
                 return .None
             }
             s.provider.code = reply.text.clone()
             s.provider.phase = 7
+            s.provider.choice = 0
+            s.provider.browser = 1
+            s.provider.outbox = "J\t${reply.ticket}"
             .Paint
+        },
+        .Opened => {
+            if !current || s.provider.browser != 1 || !provider_awaiting_approval(s) {
+                return .None
+            }
+            s.provider.browser = if reply.text == "1" { 2 } else { 3 }
+            .Popup
+        },
+        .Copied => {
+            if !current || s.provider.copied != 1 || !provider_awaiting_approval(s) {
+                return .None
+            }
+            s.provider.copied = if reply.text == "1" { 2 } else { 3 }
+            .Popup
         },
         .User => if account && s.provider.verb != "O" { provider_receive_user(mut s, reply.text) } else { .None },
         .SignedOut => if account { provider_receive_signed_out(mut s) } else { .None },
@@ -964,6 +1037,16 @@ priv fn provider_signed_in() -> Shell {
     let two = provider_row("twitch:localtwo", "Local two")
     provider_receive(mut s, "R\t$ticket$one$two")
     s.provider.outbox = ""
+    s
+}
+
+/// A device-code sign-in showing its code, with the automatic opening already sent.
+priv fn provider_code_shown() -> Shell {
+    let s = provider_sample()
+    provider_account(mut s, "A")
+    provider_sent(mut s)
+    provider_receive(mut s, "D\t1\tABCD-1234")
+    provider_sent(mut s)
     s
 }
 
@@ -1374,4 +1457,120 @@ test "provider tolerates account requests before its slots exist" {
     let row = provider_row("twitch:localone", "Local one")
     provider_receive(mut s, "R\t$ticket$row")
     assert s.catalog.cards.is_empty()
+}
+
+test "provider opens the activation page once, then only on request" {
+    let s = provider_sample()
+    provider_account(mut s, "A")
+    provider_sent(mut s)
+    let early = provider_device_action(mut s, true)
+    assert early is .None
+    s.provider.choice = -1
+    provider_receive(mut s, "D\t1\tABCD-1234")
+    assert provider_sent(mut s) == "J\t1" && s.provider.browser == 1 && s.provider.choice == 0
+
+    let repeated = provider_receive(mut s, "D\t1\tWXYZ-9876")
+    let impatient = provider_device_action(mut s, false)
+    let stale = provider_receive(mut s, "J\t9\t1")
+    assert repeated is .None
+    assert impatient is .None
+    assert stale is .None
+    assert s.provider.code == "ABCD-1234" && s.provider.outbox.is_empty() && s.provider.browser == 1
+
+    let opened = provider_receive(mut s, "J\t1\t1")
+    let unasked = provider_receive(mut s, "J\t1\t0")
+    assert opened is .Popup
+    assert unasked is .None
+    assert s.provider.browser == 2
+
+    let again = provider_device_action(mut s, false)
+    assert again is .Popup
+    assert provider_sent(mut s) == "G\t1" && s.provider.browser == 1
+    let doubled = provider_device_action(mut s, false)
+    assert doubled is .None
+    provider_receive(mut s, "J\t1\t0")
+    assert s.provider.browser == 3
+    provider_device_action(mut s, false)
+    assert provider_sent(mut s) == "G\t1"
+}
+
+test "provider asks for one copy at a time and reports its outcome" {
+    let s = provider_code_shown()
+    let unasked = provider_receive(mut s, "Y\t1\t1")
+    assert unasked is .None
+    let asked = provider_device_action(mut s, true)
+    assert asked is .Popup
+    assert provider_sent(mut s) == "Y\t1" && s.provider.copied == 1
+    let doubled = provider_device_action(mut s, true)
+    assert doubled is .None
+    provider_receive(mut s, "Y\t1\t1")
+    assert s.provider.copied == 2
+    provider_device_action(mut s, true)
+    provider_receive(mut s, "Y\t1\t0")
+    assert s.provider.copied == 3
+    assert !provider_status(s).contains("ABCD")
+}
+
+test "provider drops the code and late outcomes however the sign-in ends" {
+    for ending in ["U\t1\tfixture", "E\t1\texpired", "E\t1\toffline", "O\t1", "R\t1"] {
+        let s = provider_code_shown()
+        provider_device_action(mut s, true)
+        provider_sent(mut s)
+        provider_receive(mut s, ending)
+        assert s.provider.code.is_empty() && s.provider.browser == 0 && s.provider.copied == 0
+        let opened = provider_receive(mut s, "J\t1\t1")
+        let copied = provider_receive(mut s, "Y\t1\t1")
+        let again = provider_device_action(mut s, false)
+        assert opened is .None
+        assert copied is .None
+        assert again is .None
+    }
+
+    let canceled = provider_code_shown()
+    provider_account(mut canceled, "C")
+    assert provider_sent(mut canceled) == "C"
+    assert canceled.provider.code.is_empty() && canceled.provider.browser == 0
+    let late = provider_receive(mut canceled, "J\t1\t1")
+    let recopy = provider_device_action(mut canceled, true)
+    assert late is .None
+    assert recopy is .None
+
+    let gone = provider_code_shown()
+    provider_failure(mut gone, true)
+    assert gone.provider.code.is_empty() && gone.provider.browser == 0 && gone.provider.outbox.is_empty()
+}
+
+test "provider marks only a saved sign-in as restoring" {
+    let s = provider_sample()
+    provider_account(mut s, "F")
+    assert s.provider.restoring
+    provider_receive(mut s, "U\t1\tfixture")
+    assert !s.provider.restoring
+    provider_receive(mut s, "R\t1")
+    provider_pick(mut s, .Route(.Following))
+    assert s.provider.outbox.starts_with("F\t") && !s.provider.restoring
+
+    let canceled = provider_sample()
+    provider_account(mut canceled, "F")
+    provider_account(mut canceled, "C")
+    assert !canceled.provider.restoring
+    provider_account(mut canceled, "A")
+    assert !canceled.provider.restoring
+}
+
+test "provider restores theater only before anything is requested" {
+    let s = provider_sample()
+    for packet in ["W\t0", "W\t1\t1", "W\t1\n"] {
+        let refused = provider_receive(mut s, packet)
+        assert refused is .None
+    }
+    assert !s.theater
+    let restored = provider_receive(mut s, "W\t1")
+    assert restored is .Paint
+    assert s.theater && s.provider.outbox.is_empty()
+
+    let used = provider_signed_in()
+    let late = provider_receive(mut used, "W\t1")
+    assert late is .None
+    assert !used.theater
 }

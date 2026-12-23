@@ -461,10 +461,10 @@ priv fn feedback_name(s: Shell, target: i32) -> str {
         if s.queue.contains(target - 60) { "Remove from queue" } else { "Add to queue" }
     } else {
         match target {
-            30 => "Mini player",
             31 => "Play or pause",
             32 => "Expand player",
             33 => "Stop playback",
+            30 | 34 | 35 | 36 | 37 | 38 | 39 | 43 => watch_label(target, s.theater),
             _ => "",
         }
     }
@@ -484,7 +484,8 @@ pub fn feedback_after(mut s: Shell, code: i32, old_hover: i32, old_queue: i32, o
         changed = true
     }
     let quiet = s.panel.kind != .Closed || s.feedback.menu != 0 || s.dragging || s.provider.dialog != 0
-    if quiet || code == 11 || code == 12 || s.hover != old_hover {
+    // Theater mode (63) moves the controls out from under a tip.
+    if quiet || code == 11 || code == 12 || code == 63 || s.hover != old_hover {
         changed = changed || s.feedback.tip >= 0
         s.feedback.tip = -1
         s.feedback.pending = -1
@@ -537,10 +538,16 @@ pub fn feedback_after(mut s: Shell, code: i32, old_hover: i32, old_queue: i32, o
     true
 }
 
-/// The video and its header are a child window, which hides anything the root draws there.
+priv fn feedback_overlaps(a: BoxPx, b: BoxPx) -> bool {
+    a.w > 0 && b.x < a.x + a.w && b.x + b.w > a.x && b.y < a.y + a.h && b.y + b.h > a.y
+}
+
+/// The video and its header are a child window and the control bar repaints on its own, so either
+/// would hide what the root draws there.
 priv fn feedback_covered(l: ShellLayout, b: BoxPx) -> bool {
     let v = l.video
-    v.w > 0 && b.x < v.x + v.w && b.x + b.w > v.x && b.y < v.y + v.h && b.y + b.h > v.y - l.header
+    let picture = BoxPx { y: v.y - l.header, h: v.h + l.header, ..v }
+    feedback_overlaps(picture, b) || feedback_overlaps(l.bar, b)
 }
 
 /// Room for one line; generous, since the canvas cannot measure text.
@@ -563,7 +570,8 @@ priv fn feedback_toast_box(s: Shell, l: ShellLayout) -> BoxPx {
     BoxPx { x: std.num.max((l.w - w) / 2, 0), y: std.num.max((l.top - h) / 2, 0), w, h }
 }
 
-/// Below its control, else above it, else above the video frame; `w` is 0 where none is clear.
+/// Below its control or the whole control bar, else above it, else above the video frame; `w` is 0
+/// where none is clear.
 priv fn feedback_tip_box(s: Shell, l: ShellLayout) -> BoxPx {
     let target = s.feedback.tip
     let name = feedback_name(s, target)
@@ -585,7 +593,9 @@ priv fn feedback_tip_box(s: Shell, l: ShellLayout) -> BoxPx {
     let h = feedback_px(l, 26)
     let gap = feedback_px(l, 5)
     let x = std.num.clamp(anchor.x + (anchor.w - w) / 2, gap, std.num.max(l.w - w - gap, gap))
-    for y in [anchor.y + anchor.h + gap, anchor.y - h - gap, l.video.y - l.header - h - gap] {
+    let barred = feedback_inside(l.bar, anchor.x + anchor.w / 2, anchor.y + anchor.h / 2)
+    let under = if barred { l.bar.y + l.bar.h } else { anchor.y + anchor.h }
+    for y in [under + gap, anchor.y - h - gap, l.video.y - l.header - h - gap] {
         let box = BoxPx { x, y, w, h }
         if y >= 0 && y + h <= l.h && !feedback_covered(l, box) {
             return box
@@ -837,6 +847,30 @@ test "feedback keeps notices and tips clear of the video" {
             assert tip.w == 0 || !feedback_covered(l, tip)
         }
     }
+}
+
+test "feedback names the watch controls and keeps their tips below the bar" {
+    let s = Shell { scene: .Watch, item: 0, queue: [1] }
+    let l = context_sample(s)
+    for id in [30i32, 34, 35, 36, 37, 38, 39, 43] {
+        s.feedback.tip = id
+        assert feedback_name(s, id) == watch_label(id, false)
+        let tip = feedback_tip_box(s, l)
+        assert tip.w > 0 && tip.y >= l.bar.y + l.bar.h
+        assert !feedback_covered(l, tip)
+    }
+}
+
+test "feedback keeps notices off the control bar and drops a tip on theater mode" {
+    let s = Shell { scene: .Watch, item: 0, hover: 34 }
+    toast(mut s, "Added to queue")
+    for l in [context_sample(s), shell_layout(s, 960, 540, 100, false)] {
+        assert !feedback_covered(l, feedback_toast_box(s, l))
+    }
+    s.feedback.tip = 34
+    let hover = s.hover
+    assert feedback_after(mut s, 63, hover, 0, 0, 0, 2)
+    assert s.feedback.tip == -1
 }
 
 priv fn context_online() -> Shell {

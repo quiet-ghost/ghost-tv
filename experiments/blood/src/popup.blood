@@ -588,7 +588,12 @@ priv fn popup_icon(l: ShellLayout, pick: Pick, x: i32, y: i32, color: i32, back:
             popup_stroke(l, x, y, 2, 8, 14, 8, color)
             popup_stroke(l, x, y, 2, 12, 9, 12, color)
         }
-        .Fold | .Hide => {
+        .Fold => {
+            popup_stroke(l, x, y, 2, 4, 14, 4, color)
+            popup_stroke(l, x, y, 2, 8, 14, 8, color)
+            popup_stroke(l, x, y, 2, 12, 14, 12, color)
+        }
+        .Hide => {
             popup_frame_icon(l, x, y, color)
             popup_stroke(l, x, y, 6, 3, 6, 13, color)
         }
@@ -601,7 +606,17 @@ priv fn popup_icon(l: ShellLayout, pick: Pick, x: i32, y: i32, color: i32, back:
                 Canvas.rect(x + popup_px(l, 2 + cell % 2 * 7), y + popup_px(l, 2 + cell / 2 * 7), popup_px(l, 5), popup_px(l, 5), 1, color)
             }
         }
-        .ThemeMenu | .ApplyTheme(_) | .SetScheme(_) | .SetAccent(_) => {
+        .ThemeMenu => {
+            Canvas.rect(x + popup_px(l, 1), y + popup_px(l, 1), popup_px(l, 14), popup_px(l, 14), popup_px(l, 7), color)
+            Canvas.rect(x + popup_px(l, 3), y + popup_px(l, 3), popup_px(l, 10), popup_px(l, 10), popup_px(l, 5), back)
+            Canvas.rect(x + popup_px(l, 8), y + popup_px(l, 3), popup_px(l, 5), popup_px(l, 10), popup_px(l, 4), color)
+        }
+        // A crescent: the well's colour bites into a disc.
+        .SetScheme(_) => {
+            Canvas.rect(x + popup_px(l, 2), y + popup_px(l, 2), popup_px(l, 12), popup_px(l, 12), popup_px(l, 6), color)
+            Canvas.rect(x + popup_px(l, 6), y, popup_px(l, 10), popup_px(l, 10), popup_px(l, 5), back)
+        }
+        .ApplyTheme(_) | .SetAccent(_) => {
             Canvas.rect(x + popup_px(l, 1), y + popup_px(l, 1), popup_px(l, 14), popup_px(l, 14), popup_px(l, 7), color)
             Canvas.rect(x + popup_px(l, 3), y + popup_px(l, 3), popup_px(l, 10), popup_px(l, 10), popup_px(l, 5), back)
             Canvas.rect(x + popup_px(l, 6), y + popup_px(l, 6), popup_px(l, 4), popup_px(l, 4), popup_px(l, 2), color)
@@ -676,8 +691,8 @@ priv fn popup_icon(l: ShellLayout, pick: Pick, x: i32, y: i32, color: i32, back:
 priv fn popup_cap(l: ShellLayout, right: i32, y: i32, key: str) -> i32 needs { Canvas } {
     let size = popup_px(l, 11)
     let width = popup_measure(key, size) + popup_px(l, 12)
-    Canvas.rect(right - width, y, width, popup_px(l, 20), popup_px(l, 5), l.ink.pressable)
-    ui_text(right - width + popup_px(l, 6), y + popup_px(l, 3), width - popup_px(l, 8), size, 1, l.ink.subtle, key)
+    Canvas.rect(right - width, y, width, popup_px(l, 18), popup_px(l, 4), l.ink.pressable)
+    ui_text(right - width + popup_px(l, 6), y + popup_px(l, 2), width - popup_px(l, 8), size, 1, l.ink.subtle, key)
     width
 }
 
@@ -812,9 +827,9 @@ priv fn popup_paint_input(s: Shell, l: ShellLayout, f: PopupFrame) needs { Canva
     let palette = themes || s.panel.kind == .Palette
     let size = popup_px(l, if palette { 16 } else { 14 })
     let icon = popup_px(l, 16)
-    let icon_x = popup_px(l, if palette { 18 } else { 12 })
+    let icon_x = popup_px(l, if palette { 22 } else { 12 })
     popup_search_icon(l, icon_x, (f.field.h - icon) / 2, l.ink.accent, l.ink.panel)
-    let x = icon_x + icon + popup_px(l, 12)
+    let x = icon_x + icon + popup_px(l, if palette { 16 } else { 12 })
     let top = (f.field.h - size) / 2 - popup_px(l, 1)
     let close = popup_close_box(l, f)
     let room = close.x - f.box.x - x - popup_px(l, 10)
@@ -909,41 +924,44 @@ priv fn popup_paint_row(s: Shell, l: ShellLayout, f: PopupFrame, rows: Vec<MenuR
     let lead = popup_lead(kind, rows, index, f.offset, f.group)
     if lead > 0 {
         let top = y - lead
-        Canvas.rect(x + popup_px(l, 6), top + popup_px(l, 8), popup_px(l, 3), popup_px(l, 11), popup_px(l, 1), l.ink.accent)
+        Canvas.rect(x + popup_px(l, 10), top + popup_px(l, 8), popup_px(l, 3), popup_px(l, 11), popup_px(l, 1), l.ink.accent)
         let heading = popup_heading(rows[at].group)
-        ui_text(x + popup_px(l, 16), top + popup_px(l, 7), row.w - popup_px(l, 20), popup_px(l, 11), 1, l.ink.subtle, heading)
+        ui_text(x + popup_px(l, 21), top + popup_px(l, 7), row.w - popup_px(l, 25), popup_px(l, 11), 1, l.ink.subtle, heading)
     }
     let lit = index == f.selected
     // The theme list has one highlight, which the pointer moves.
     let hovered = !lit && popup_typed(kind) && kind != .Themes && s.panel.hover == index
-    if hovered {
-        Canvas.rect(x, y, row.w, row.h, popup_px(l, 10), l.ink.hover)
-    }
-    if lit {
-        Canvas.rect(x, y, row.w, row.h, popup_px(l, 10), l.ink.raised)
+    // The selection tint fades between rows, so a row that just lost it still paints some.
+    let still = if hovered { l.ink.hover } else { l.ink.panel }
+    let tint = motion_choice(s, index, still, l.ink.raised)
+    if tint != l.ink.panel {
+        Canvas.rect(x, y, row.w, row.h, popup_px(l, 8), tint)
     }
 
-    let lead_x = x + popup_px(l, 10)
+    let lead_x = x + popup_px(l, 6)
     let size = popup_px(l, 28)
     let middle = y + (row.h - size) / 2
     let pick = rows[at].pick
     let clip = rows[at].clip
     let theme = rows[at].theme
+    // Words start further in past a thumbnail than past a square lead.
+    let words = popup_px(l, 40)
     if theme >= 0 {
-        popup_swatch(s, l, theme, lead_x + popup_px(l, 6), middle, size)
+        popup_swatch(s, l, theme, lead_x, middle, size)
     } else if clip < 0 {
         let well = if lit { l.ink.pressable } else if hovered { l.ink.raised } else { l.ink.hover }
         let inset = popup_px(l, 6)
-        Canvas.rect(lead_x + inset, middle, size, size, popup_px(l, 8), well)
-        popup_icon(l, pick, lead_x + 2 * inset, middle + inset, if lit { l.ink.accent } else { l.ink.subtle }, well)
+        Canvas.rect(lead_x, middle, size, size, popup_px(l, 8), well)
+        popup_icon(l, pick, lead_x + inset, middle + inset, if lit { l.ink.accent } else { l.ink.subtle }, well)
     } else if pick is .Channel(_) {
-        Canvas.art(clip, lead_x + popup_px(l, 6), middle, size, size, size / 2)
+        Canvas.art(clip, lead_x, middle, size, size, size / 2)
     } else {
+        words = popup_px(l, 52)
         let tall = popup_px(l, 24)
         Canvas.art(clip, lead_x, y + (row.h - tall) / 2, popup_px(l, 40), tall, popup_px(l, 5))
     }
 
-    let right = x + row.w - popup_px(l, 8)
+    let right = x + row.w - popup_px(l, 10)
     let queued_row = false
     if kind == .Queue {
         if pick is .Take(queued) {
@@ -953,16 +971,16 @@ priv fn popup_paint_row(s: Shell, l: ShellLayout, f: PopupFrame, rows: Vec<MenuR
         }
     }
     if !queued_row {
-        let cap_y = y + (row.h - popup_px(l, 20)) / 2
+        let cap_y = y + (row.h - popup_px(l, 18)) / 2
         if lit {
             let width = popup_px(l, 24)
             let cap_x = right - width
-            Canvas.rect(cap_x, cap_y, width, popup_px(l, 20), popup_px(l, 5), l.ink.pressable)
+            Canvas.rect(cap_x, cap_y, width, popup_px(l, 18), popup_px(l, 4), l.ink.pressable)
             // The return arrow.
-            popup_stroke(l, cap_x + popup_px(l, 4), cap_y + popup_px(l, 2), 13, 4, 13, 9, l.ink.text)
-            popup_stroke(l, cap_x + popup_px(l, 4), cap_y + popup_px(l, 2), 13, 9, 3, 9, l.ink.text)
-            popup_stroke(l, cap_x + popup_px(l, 4), cap_y + popup_px(l, 2), 3, 9, 6, 6, l.ink.text)
-            popup_stroke(l, cap_x + popup_px(l, 4), cap_y + popup_px(l, 2), 3, 9, 6, 12, l.ink.text)
+            popup_stroke(l, cap_x + popup_px(l, 4), cap_y + popup_px(l, 1), 13, 4, 13, 9, l.ink.text)
+            popup_stroke(l, cap_x + popup_px(l, 4), cap_y + popup_px(l, 1), 13, 9, 3, 9, l.ink.text)
+            popup_stroke(l, cap_x + popup_px(l, 4), cap_y + popup_px(l, 1), 3, 9, 6, 6, l.ink.text)
+            popup_stroke(l, cap_x + popup_px(l, 4), cap_y + popup_px(l, 1), 3, 9, 6, 12, l.ink.text)
             right = cap_x - popup_px(l, 6)
         }
         // A narrow row keeps its words rather than the shortcut, and the arrow already says Enter.
@@ -973,7 +991,7 @@ priv fn popup_paint_row(s: Shell, l: ShellLayout, f: PopupFrame, rows: Vec<MenuR
         }
     }
 
-    let text_x = lead_x + popup_px(l, 52)
+    let text_x = lead_x + words
     let room = right - text_x
     if room <= 0 {
         return

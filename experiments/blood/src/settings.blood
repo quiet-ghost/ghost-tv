@@ -9,6 +9,8 @@ priv struct SettingsFrame {
     box: BoxPx
     /// Width of the side rail, or 0 where the tabs sit on top.
     rail: i32
+    /// Left edge of the rail; the desktop page centres it with the content.
+    inset: i32
     /// The roomy layout that fills the page under the app header.
     desktop: bool
     head: i32
@@ -60,6 +62,14 @@ priv fn settings_inside(b: BoxPx, x: i32, y: i32) -> bool {
     x >= b.x && x < b.x + b.w && y >= b.y && y < b.y + b.h
 }
 
+/// Cards this wide pad their rows like the page's.
+priv fn settings_roomy(l: ShellLayout, width: i32) -> bool { width >= settings_px(l, 640) }
+
+/// Space between a row's edge and its control.
+priv fn settings_inset(l: ShellLayout, width: i32) -> i32 {
+    settings_px(l, if settings_roomy(l, width) { 20 } else { 12 })
+}
+
 priv fn settings_count(live: bool, searches: bool, tab: i32) -> i32 {
     match tab {
         0 => if !live { 6 } else if searches { 4 } else { 3 },
@@ -99,7 +109,9 @@ priv fn settings_row(l: ShellLayout, f: SettingsFrame, tab: i32, index: i32) -> 
     let top = settings_px(l, 4)
     let label = settings_px(l, 26)
     let tall = f.row + settings_px(l, 30)
+    let x: i32 = 0
     let y: i32 = 0
+    let w = f.content
     let h = f.row
     if tab == 0 {
         y = top + label + index * f.row
@@ -115,6 +127,12 @@ priv fn settings_row(l: ShellLayout, f: SettingsFrame, tab: i32, index: i32) -> 
         } else if index == 1 {
             y = top + first
             h = second
+        } else if f.desktop {
+            // The theme search shares the heading's line.
+            w = settings_px(l, 220)
+            x = f.content - w
+            y = top + first + second + settings_px(l, 26)
+            h = settings_px(l, 30)
         } else {
             y = top + first + second + settings_px(l, 8)
             h = settings_px(l, 40)
@@ -125,13 +143,13 @@ priv fn settings_row(l: ShellLayout, f: SettingsFrame, tab: i32, index: i32) -> 
             h = tall
         }
     }
-    BoxPx { x: 0, y, w: f.content, h }
+    BoxPx { x, y, w, h }
 }
 
 /// A theme's card in content coordinates.
 priv fn settings_card(l: ShellLayout, f: SettingsFrame, index: i32) -> BoxPx {
     let search = settings_row(l, f, 1, 2)
-    let top = search.y + search.h + settings_px(l, 14) + settings_px(l, 26)
+    let top = search.y + search.h + settings_px(l, if f.desktop { 10 } else { 40 })
     BoxPx {
         x: index % f.columns * (f.card_w + f.gap),
         y: top + index / f.columns * (f.card_h + f.gap),
@@ -149,7 +167,7 @@ priv fn settings_frame(s: Shell, l: ShellLayout) -> SettingsFrame {
     let margin = settings_px(l, if l.w < settings_px(l, 600) || l.h < settings_px(l, 400) { 8 } else { 24 })
     let desktop = l.w >= settings_px(l, 1100) && l.h >= settings_px(l, 660)
     let w = if desktop {
-        std.num.min(settings_px(l, 1080), l.w - 2 * settings_px(l, 8))
+        l.w - 2 * settings_px(l, 8)
     } else {
         std.num.max(std.num.min(settings_px(l, 1000), l.w - 2 * margin), 1)
     }
@@ -162,16 +180,18 @@ priv fn settings_frame(s: Shell, l: ShellLayout) -> SettingsFrame {
     let rail: i32 = if !wide {
         0
     } else if desktop {
-        settings_px(l, 268)
+        settings_px(l, 256)
     } else {
         settings_px(l, if w >= settings_px(l, 760) { 208 } else { 164 })
     }
-    let head = settings_px(l, if wide { 76 } else { 44 })
+    let head = settings_px(l, if desktop { 124 } else if wide { 76 } else { 44 })
     let foot = settings_px(l, if wide { 34 } else { 26 })
     let y = if desktop { l.top } else { std.num.max((l.h - h) / 2, 0) }
-    // The wider desktop margins hold the theme gallery at four columns.
-    let pad = settings_px(l, if desktop { 46 } else if wide { 24 } else { 12 })
-    let content = std.num.max(w - rail - 2 * pad, 1)
+    let pad = settings_px(l, if desktop { 4 } else if wide { 24 } else { 12 })
+    // The desktop rail and column are one centred block, however wide the page.
+    let inset: i32 = if desktop { (w - settings_px(l, 1008)) / 2 } else { 0 }
+    let left = if desktop { inset + rail + settings_px(l, 28) } else { rail }
+    let content = if desktop { settings_px(l, 720) } else { std.num.max(w - rail - 2 * pad, 1) }
     let gap = settings_px(l, if wide { 12 } else { 8 })
     let least = settings_px(l, if wide { 148 } else { 130 })
     let columns = std.num.clamp((content + gap) / (least + gap), 2, 6)
@@ -179,19 +199,25 @@ priv fn settings_frame(s: Shell, l: ShellLayout) -> SettingsFrame {
     let f = SettingsFrame {
         box: BoxPx { x: std.num.max((l.w - w) / 2, 0), y, w, h },
         rail,
+        inset,
         desktop,
         head,
         foot,
-        area: BoxPx { x: rail, y: head, w: w - rail, h: std.num.max(h - head - foot, 1) },
+        area: BoxPx {
+            x: left,
+            y: head,
+            w: if desktop { content + 2 * pad } else { w - rail },
+            h: std.num.max(h - head - foot, 1),
+        },
         pad,
         content,
-        row: settings_px(l, if wide { 58 } else { 48 }),
+        row: settings_px(l, if desktop { 76 } else if wide { 58 } else { 48 }),
         stacked: content < settings_px(l, 430),
         accent_stacked: content < settings_px(l, 500),
         columns,
         gap,
         card_w,
-        card_h: settings_px(l, if wide { 70 } else { 46 }) + settings_px(l, 34),
+        card_h: settings_px(l, if desktop { 72 } else if wide { 70 } else { 46 }) + settings_px(l, 34),
         height: 0,
         scroll: 0,
         last_scroll: 0,
@@ -215,7 +241,11 @@ priv fn settings_frame(s: Shell, l: ShellLayout) -> SettingsFrame {
     f
 }
 
+/// The desktop page leaves by Back above its rail; the panel by Esc in its corner.
 priv fn settings_close_box(l: ShellLayout, f: SettingsFrame) -> BoxPx {
+    if f.desktop {
+        return BoxPx { x: f.inset, y: settings_px(l, 50), w: settings_px(l, 80), h: settings_px(l, 32) }
+    }
     let w = settings_px(l, 40)
     let h = settings_px(l, 26)
     let y = if f.rail > 0 { settings_px(l, 16) } else { (f.head - h) / 2 }
@@ -223,6 +253,14 @@ priv fn settings_close_box(l: ShellLayout, f: SettingsFrame) -> BoxPx {
 }
 
 priv fn settings_tab_box(l: ShellLayout, f: SettingsFrame, tab: i32) -> BoxPx {
+    if f.desktop {
+        return BoxPx {
+            x: f.inset,
+            y: settings_px(l, 128) + tab * settings_px(l, 38),
+            w: f.rail - settings_px(l, 12),
+            h: settings_px(l, 36),
+        }
+    }
     if f.rail > 0 {
         let x = settings_px(l, 10)
         return BoxPx {
@@ -244,18 +282,19 @@ priv fn settings_tab_box(l: ShellLayout, f: SettingsFrame, tab: i32) -> BoxPx {
 priv fn settings_switch_box(l: ShellLayout, row: BoxPx) -> BoxPx {
     let w = settings_px(l, 36)
     let h = settings_px(l, 20)
-    BoxPx { x: row.x + row.w - settings_px(l, 14) - w, y: row.y + (row.h - h) / 2, w, h }
+    let inset = std.num.max(settings_inset(l, row.w), settings_px(l, 14))
+    BoxPx { x: row.x + row.w - inset - w, y: row.y + (row.h - h) / 2, w, h }
 }
 
 priv fn settings_action_box(l: ShellLayout, row: BoxPx) -> BoxPx {
     let w = settings_px(l, 72)
     let h = settings_px(l, 30)
-    BoxPx { x: row.x + row.w - settings_px(l, 12) - w, y: row.y + (row.h - h) / 2, w, h }
+    BoxPx { x: row.x + row.w - settings_inset(l, row.w) - w, y: row.y + (row.h - h) / 2, w, h }
 }
 
 /// A control strip of `width` at the end of a row, or filling its foot when stacked.
 priv fn settings_strip(l: ShellLayout, row: BoxPx, stacked: bool, width: i32) -> BoxPx {
-    let inset = settings_px(l, 12)
+    let inset = settings_inset(l, row.w)
     let h = settings_px(l, 30)
     if stacked {
         BoxPx { x: row.x + inset, y: row.y + row.h - h - settings_px(l, 8), w: row.w - 2 * inset, h }
@@ -689,7 +728,8 @@ priv fn settings_group(s: Shell, l: ShellLayout, f: SettingsFrame, first: i32, l
     settings_outline(card, 1, settings_px(l, 8), l.ink.edge, l.ink.hover)
     for index in first..last {
         let b = settings_place(f, settings_row(l, f, s.panel.tab, index))
-        Canvas.rect(b.x + settings_px(l, 12), b.y + b.h, b.w - settings_px(l, 24), 1, 0, l.ink.edge)
+        let inset = settings_inset(l, b.w)
+        Canvas.rect(b.x + inset, b.y + b.h, b.w - 2 * inset, 1, 0, l.ink.edge)
     }
 }
 
@@ -702,17 +742,20 @@ priv fn settings_words(s: Shell, l: ShellLayout, f: SettingsFrame, index: i32, r
     } else if s.panel.hover == index {
         Canvas.rect(b.x + 1, b.y + 1, b.w - 2, b.h - 2, settings_px(l, 11), l.ink.raised)
     }
-    let x = b.x + settings_px(l, 14)
+    let roomy = settings_roomy(l, b.w)
+    let x = b.x + std.num.max(settings_inset(l, b.w), settings_px(l, 14))
     // A stacked row keeps its words at the top; the rest centre them.
-    let top = if b.h > f.row { b.y + settings_px(l, 7) } else { b.y + (b.h - settings_px(l, 33)) / 2 }
+    let words = settings_px(l, if roomy { 37 } else { 33 })
+    let top = if b.h > f.row { b.y + settings_px(l, 7) } else { b.y + (b.h - words) / 2 }
     ui_text(x, top, room, settings_px(l, 14), 1, l.ink.text, title)
-    ui_text(x, top + settings_px(l, 19), room, settings_px(l, 11), 0, l.ink.subtle, detail)
+    let under = settings_px(l, if roomy { 22 } else { 19 })
+    ui_text(x, top + under, room, settings_px(l, if roomy { 12 } else { 11 }), 0, l.ink.subtle, detail)
 }
 
 priv fn settings_switch_row(s: Shell, l: ShellLayout, f: SettingsFrame, index: i32, on: bool, title: str, detail: str) needs { Canvas } {
     let row = settings_row(l, f, s.panel.tab, index)
     let control = settings_switch_box(l, row)
-    settings_words(s, l, f, index, control.x - row.x - settings_px(l, 24), title, detail)
+    settings_words(s, l, f, index, control.x - row.x - 2 * settings_inset(l, row.w), title, detail)
     let b = settings_place(f, control)
     let knob = b.h - settings_px(l, 6)
     let x = if on { b.x + b.w - knob - settings_px(l, 3) } else { b.x + settings_px(l, 3) }
@@ -723,7 +766,7 @@ priv fn settings_switch_row(s: Shell, l: ShellLayout, f: SettingsFrame, index: i
 priv fn settings_action_row(s: Shell, l: ShellLayout, f: SettingsFrame, index: i32, action: str, title: str, detail: str) needs { Canvas } {
     let row = settings_row(l, f, s.panel.tab, index)
     let control = settings_action_box(l, row)
-    settings_words(s, l, f, index, control.x - row.x - settings_px(l, 24), title, detail)
+    settings_words(s, l, f, index, control.x - row.x - 2 * settings_inset(l, row.w), title, detail)
     let b = settings_place(f, control)
     Canvas.rect(b.x, b.y, b.w, b.h, settings_px(l, 6), l.ink.pressable)
     settings_centred(l, b, 12, 1, l.ink.text, action)
@@ -759,7 +802,7 @@ priv fn settings_paint_general(s: Shell, l: ShellLayout, f: SettingsFrame) needs
 priv fn settings_paint_scheme(s: Shell, l: ShellLayout, f: SettingsFrame) needs { Canvas } {
     let row = settings_row(l, f, 1, 0)
     let first = settings_segment_box(l, f, 0)
-    let room = if f.stacked { row.w - settings_px(l, 28) } else { first.x - row.x - settings_px(l, 24) }
+    let room = if f.stacked { row.w - settings_px(l, 28) } else { first.x - row.x - 2 * settings_inset(l, row.w) }
     let detail = if s.prefs.scheme != 0 {
         "Ignores the system setting"
     } else if s.prefs.system_dark {
@@ -794,7 +837,7 @@ priv fn settings_paint_accent(s: Shell, l: ShellLayout, f: SettingsFrame) needs 
     let shown: i32 = if options.contains(stored) { stored } else { 0 }
     let row = settings_row(l, f, 1, 1)
     let first = settings_dot_box(l, f, 0, count)
-    let room = if f.accent_stacked { row.w - settings_px(l, 28) } else { first.x - row.x - settings_px(l, 24) }
+    let room = if f.accent_stacked { row.w - settings_px(l, 28) } else { first.x - row.x - 2 * settings_inset(l, row.w) }
     settings_words(s, l, f, 1, room, "Accent colour", hue_name(shown))
     for position in 0i32..count {
         let hue = options[position.to_u64()]
@@ -853,7 +896,8 @@ priv fn settings_paint_themes(s: Shell, l: ShellLayout, f: SettingsFrame) needs 
     settings_stroke(l, x, y, 8, 8, 12, 12, l.ink.subtle)
     ui_text(x + settings_px(l, 22), y - settings_px(l, 1), button.w - settings_px(l, 50), size, 0, l.ink.text, "Search all $THEME_COUNT themes")
 
-    settings_heading(l, f, search.y + search.h + settings_px(l, 14), "Theme: ${theme_name(s.prefs.theme)}")
+    let heading = if f.desktop { search.y + settings_px(l, 2) } else { search.y + search.h + settings_px(l, 14) }
+    settings_heading(l, f, heading, "Theme: ${theme_name(s.prefs.theme)}")
     let dark = is_dark(s.prefs)
     for index in 0i32..THEME_COUNT {
         let card = settings_place(f, settings_card(l, f, index))
@@ -869,13 +913,15 @@ priv fn settings_paint_themes(s: Shell, l: ShellLayout, f: SettingsFrame) needs 
             settings_outline(card, 1, settings_px(l, 11), l.ink.edge, back)
         }
         let pad = settings_px(l, 6)
-        let preview = BoxPx { x: card.x + pad, y: card.y + pad, w: card.w - 2 * pad, h: card.h - settings_px(l, 34) }
+        let caption = settings_px(l, if f.desktop { 42 } else { 34 })
+        let preview = BoxPx { x: card.x + pad, y: card.y + pad, w: card.w - 2 * pad, h: card.h - caption }
         let ink = theme_ink(index, dark, accent_for(s.prefs, index))
         settings_preview(l, preview, ink)
-        let top = preview.y + preview.h + settings_px(l, 7)
+        let top = preview.y + preview.h + settings_px(l, if f.desktop { 11 } else { 7 })
+        let name_size = settings_px(l, if f.desktop { 13 } else { 12 })
         let tick = if on { settings_px(l, 20) } else { 0 }
         let color = if on { l.ink.accent } else { l.ink.text }
-        ui_text(preview.x + settings_px(l, 2), top, preview.w - tick - settings_px(l, 2), settings_px(l, 12), if on { 1 } else { 0 }, color, theme_name(index))
+        ui_text(preview.x + settings_px(l, 2), top, preview.w - tick - settings_px(l, 2), name_size, if on { 1 } else { 0 }, color, theme_name(index))
         if on {
             let dot = settings_px(l, 16)
             let left = preview.x + preview.w - dot
@@ -890,7 +936,7 @@ priv fn settings_paint_volume(s: Shell, l: ShellLayout, f: SettingsFrame) needs 
     let at = settings_volume_row(f)
     let row = settings_row(l, f, 2, at)
     let strip = settings_volume_strip(l, f)
-    let room = if f.stacked { row.w - settings_px(l, 28) } else { strip.x - row.x - settings_px(l, 24) }
+    let room = if f.stacked { row.w - settings_px(l, 28) } else { strip.x - row.x - 2 * settings_inset(l, row.w) }
     settings_words(s, l, f, at, room, "Volume", "Left and Right step by 5")
     for part in [SETTINGS_QUIETER, SETTINGS_LOUDER] {
         let b = settings_place(f, settings_volume_box(l, f, part))
@@ -949,7 +995,7 @@ priv fn settings_paint_frame(s: Shell, l: ShellLayout, f: SettingsFrame) needs {
     Canvas.rect(1, h - f.foot, w - 2, f.foot - round - 1, 0, l.ink.panel)
     let tab = s.panel.tab
     let side = if f.desktop { l.ink.panel } else { l.ink.chrome }
-    if f.rail > 0 {
+    if f.rail > 0 && !f.desktop {
         Canvas.rect(1, 1, f.rail, h - 2, round, side)
         Canvas.rect(round + 1, 1, f.rail - round, h - 2, 0, side)
         ui_text(settings_px(l, 20), settings_px(l, 22), f.rail - settings_px(l, 26), settings_px(l, 17), 1, l.ink.text, "Settings")
@@ -966,11 +1012,11 @@ priv fn settings_paint_frame(s: Shell, l: ShellLayout, f: SettingsFrame) needs {
         } else {
             l.ink.panel
         }
-        Canvas.rect(b.x, b.y, b.w, b.h, settings_px(l, 6), back)
-        let color = if on { l.ink.text } else { l.ink.subtle }
+        Canvas.rect(b.x, b.y, b.w, b.h, settings_px(l, if f.desktop { 8 } else { 6 }), back)
+        let color = if on || f.desktop { l.ink.text } else { l.ink.subtle }
         let bold: i32 = if on { 1 } else { 0 }
         if f.rail > 0 {
-            if on {
+            if on && !f.desktop {
                 Canvas.rect(b.x, b.y + settings_px(l, 10), settings_px(l, 3), b.h - settings_px(l, 20), settings_px(l, 1), l.ink.accent)
             }
             settings_icon(l, at, b.x + settings_px(l, 12), b.y + settings_px(l, 10), if on { l.ink.accent } else { l.ink.subtle }, back)
@@ -983,32 +1029,52 @@ priv fn settings_paint_frame(s: Shell, l: ShellLayout, f: SettingsFrame) needs {
         }
     }
     if f.rail > 0 {
-        let badge = settings_px(l, 42)
-        let x = f.rail + f.pad
-        let y = settings_px(l, 17)
-        Canvas.rect(x, y, badge, badge, settings_px(l, 10), l.ink.raised)
-        settings_icon(l, tab, x + settings_px(l, 13), y + settings_px(l, 13), l.ink.accent, l.ink.raised)
-        let text_x = x + badge + settings_px(l, 14)
-        let room = settings_close_box(l, f).x - text_x - settings_px(l, 10)
-        ui_text(text_x, y + settings_px(l, 1), room, settings_px(l, 20), 1, l.ink.text, settings_tab_name(tab))
+        let badge = settings_px(l, if f.desktop { 44 } else { 42 })
+        let x = f.area.x + f.pad
+        let y = settings_px(l, if f.desktop { 48 } else { 17 })
+        let corner = settings_px(l, 10)
+        if f.desktop {
+            settings_outline(BoxPx { x, y, w: badge, h: badge }, 1, corner, l.ink.edge, l.ink.raised)
+        } else {
+            Canvas.rect(x, y, badge, badge, corner, l.ink.raised)
+        }
+        let glyph = (badge - settings_px(l, 16)) / 2
+        settings_icon(l, tab, x + glyph, y + glyph, l.ink.accent, l.ink.raised)
+        let text_x = x + badge + settings_px(l, if f.desktop { 16 } else { 14 })
+        let end = if f.desktop { x + f.content } else { settings_close_box(l, f).x - settings_px(l, 10) }
+        let room = end - text_x
+        let title = settings_px(l, if f.desktop { 24 } else { 20 })
+        let title_y = if f.desktop { y - settings_px(l, 1) } else { y + settings_px(l, 1) }
+        ui_text(text_x, title_y, room, title, 1, l.ink.text, settings_tab_name(tab))
         let about = match tab {
             0 => if f.live { "Layout for this session" } else { "Layout and stored data" },
             1 => "Colour scheme, accent and theme",
             _ => if f.live { "Looping and volume" } else { "Looping, resume and volume" },
         }
-        ui_text(text_x, y + settings_px(l, 27), room, settings_px(l, 12), 0, l.ink.subtle, about)
+        let about_y = y + settings_px(l, if f.desktop { 30 } else { 27 })
+        ui_text(text_x, about_y, room, settings_px(l, if f.desktop { 14 } else { 12 }), 0, l.ink.subtle, about)
     }
     let close = settings_close_box(l, f)
     let back = if s.panel.hover == SETTINGS_CLOSE { l.ink.pressable } else { l.ink.hover }
-    Canvas.rect(close.x, close.y, close.w, close.h, settings_px(l, 6), back)
-    settings_centred(l, close, 11, 1, l.ink.text, "Esc")
+    if f.desktop {
+        Canvas.rect(close.x, close.y, close.w, close.h, settings_px(l, 8), back)
+        let x = close.x + settings_px(l, 10)
+        let y = close.y + (close.h - settings_px(l, 16)) / 2
+        settings_stroke(l, x, y, 3, 8, 13, 8, l.ink.subtle)
+        settings_stroke(l, x, y, 3, 8, 7, 4, l.ink.subtle)
+        settings_stroke(l, x, y, 3, 8, 7, 12, l.ink.subtle)
+        ui_text(x + settings_px(l, 24), y + settings_px(l, 1), close.w - settings_px(l, 36), settings_px(l, 13), 1, l.ink.text, "Back")
+    } else {
+        Canvas.rect(close.x, close.y, close.w, close.h, settings_px(l, 6), back)
+        settings_centred(l, close, 11, 1, l.ink.text, "Esc")
+    }
 
     let status = match s.prefs.storage {
         1 if !f.live => "Saved on this device when you close",
         2 if !f.live => "Read-only: changes will not be saved",
         _ => "Not saved: changes end when you close",
     }
-    let x = f.rail + f.pad
+    let x = f.area.x + f.pad
     let middle = h - f.foot / 2
     let dot = settings_px(l, 6)
     Canvas.rect(f.area.x + 1, h - f.foot, f.area.w - 2, 1, 0, l.ink.edge)
@@ -1180,8 +1246,11 @@ test "settings panel fits small, large and dense windows" {
     let s = settings_sample(0)
     let l = shell_layout(s, 1280, 720, 100, false)
     let f = settings_frame(s, l)
-    assert f.box == BoxPx { x: 100, y: 56, w: 1080, h: 656 }
-    assert f.rail == 268 && f.columns == 4
+    assert f.box == BoxPx { x: 8, y: 56, w: 1264, h: 656 }
+    assert f.rail == 256 && f.columns == 4
+    assert f.inset == 128 && f.area.x + f.pad == 416 && f.content == 720
+    let left = settings_tap(mut s, l, settings_close_box(l, f))
+    assert left is .Dismiss
     // One step short of the desktop size keeps the floating panel.
     let short = shell_layout(s, 1280, 659, 100, false)
     let floating = settings_frame(s, short)
@@ -1193,10 +1262,10 @@ test "settings panel extends down a 1080p page" {
     let s = settings_sample(1)
     let l = shell_layout(s, 1920, 1080, 100, false)
     let f = settings_frame(s, l)
-    assert f.box == BoxPx { x: 420, y: 56, w: 1080, h: 1016 }
-    assert f.rail == 268 && f.columns == 4 && f.content == 720
-    // Six rows of themes show before any scrolling.
-    let card = settings_card(l, f, 23)
+    assert f.box == BoxPx { x: 8, y: 56, w: 1904, h: 1016 }
+    assert f.rail == 256 && f.columns == 4 && f.content == 720
+    // Five rows of themes show before any scrolling.
+    let card = settings_card(l, f, 19)
     assert card.y + card.h <= f.area.h
 }
 
