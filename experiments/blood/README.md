@@ -4,10 +4,11 @@ A side-by-side video player: Blood owns lifecycle, settings, controls and teleme
 linked in-process through a small C bridge, decodes and presents into a native window. It measures a
 **rendering path**, not a language, and is not a claim about GPU cost. The app is unaffected: this
 is not a port. A separate [offline demo](#offline-demo) tries an in-app mini-player, settings, themes
-and a locally saved library inside the lab.
+and a locally saved library inside the lab. An opt-in [provider mode](#provider-mode-opt-in-linux-only)
+puts the same interface over YouTube search and Twitch; it is the only mode that uses the network.
 
-Everything below describes Linux (X11) unless it says otherwise. For the experimental native Windows
-prototype, see [Windows](#windows-experimental).
+Everything below describes Linux (X11) unless it says otherwise. Provider mode is Linux only. The
+experimental native Windows prototype is offline only: see [Windows](#windows-experimental).
 
 ## Prerequisites
 
@@ -37,8 +38,8 @@ cd experiments/blood
 ```
 
 `--loop`, `--audio` and `--no-overlay` combine in any order. No other arguments, media paths or
-URLs are accepted. The only input is a generated, moving 15 s `fixture.mp4` (1920x1080, 30 fps
-H.264, 440 Hz AAC tone). The launcher builds what it needs.
+URLs are accepted ([provider mode](#provider-mode-opt-in-linux-only) is a separate command). The only input is a generated, moving 15 s
+`fixture.mp4` (1920x1080, 30 fps H.264, 440 Hz AAC tone). The launcher builds what it needs.
 
 The built player takes the same three flags. The harness instead starts it as `--measure FD`,
 optionally followed by one of `--no-overlay` or `--show-controls`. The offline demo has its own
@@ -100,8 +101,8 @@ excerpts from the films named beside them. [`DEMO-CREDITS.md`](DEMO-CREDITS.md) 
 
 ### Pages
 
-The header has the hamburger, back and forward, search, the queue, the command palette and settings.
-The hamburger collapses or expands the sidebar; the sidebar button beside it, or Ctrl+B, hides or
+The header has the hamburger, wordmark, navigation buttons, search, the queue and settings; Ctrl+K
+opens the command palette. A button that cannot act is not shown. The hamburger collapses or expands the sidebar; the sidebar button beside it, or Ctrl+B, hides or
 shows it. A narrow window has no sidebar button, and the hamburger hides or shows the sidebar. The
 YouTube/Twitch switch is at the top of the sidebar. Both sides use the same 12 local clips.
 
@@ -274,9 +275,23 @@ pass them on.
   normalise: `e` does not match `é`, nor do composed and decomposed spellings match each other.
 - The interface itself is in English.
 
-There are no accounts, network requests, live streams or real subscription data. The demo borrows
-ghost-tv's navigation and settings ideas; it is not the app and does not match it feature for
+The demo has no accounts, network requests, live streams or real subscription data. It borrows
+ghost-tv's look, navigation and settings ideas; it is not the app and does not match it feature for
 feature.
+
+### Layout
+
+The demo and provider mode share one layout, modelled on the desktop app's. Sizes are design pixels:
+
+- A 56 px header. The sidebar is 232 px wide from a window width of 1100, and 150 px from 900 to 1099;
+  narrower windows fold or hide it.
+- From 1100: cards are 16:9, at least 270 px wide (170 with compact grid), 16 px apart and at most six
+  across. At 1280x720 that is three columns of 322x181.
+- At 1280x720 the watch video is 574x323 with further cards beside it, and the mini-player is 360x203.
+- The command palette, theme list, settings and sign-in dialogs darken the interface behind them. The
+  video is neither dimmed nor read.
+
+This is parity of layout and style only. Controls with nothing behind them here are left out.
 
 ### Settings and themes
 
@@ -435,6 +450,164 @@ input method, frame pacing, scrolling smoothness, a real display or Windows.
 Run it several times with other work stopped, report the median with the lowest and highest, and
 compare only runs made on the same machine with the same build settings. No results are recorded here.
 
+## Provider mode (opt-in, Linux only)
+
+The demo's interface over two real services: anonymous YouTube search and playback, and Twitch with
+a device code sign-in. It is an experiment beside the app, not a replacement for it, and it shares no
+sign-in, profile or settings with the app or the demo.
+
+**It has not been run against YouTube or Twitch.** See [what is and is not tested](#tested-and-deferred).
+
+```sh
+cd experiments/blood
+cargo build --manifest-path twitch/Cargo.toml --locked   # once, for Twitch
+./run --providers --allow-network                        # muted
+./run --providers --allow-network --audio                # with sound
+```
+
+`--allow-network` is required, and `--audio` is the only other flag: it cannot be combined with
+`--demo`, a benchmark or a smoke run. Starting it contacts neither service and reads no keyring;
+requests follow from what you do. Like the demo, it holds the GPU lock while open.
+
+### What it needs
+
+The [prerequisites](#prerequisites) for an interactive run, and:
+
+| For | Needed |
+|---|---|
+| both | `/usr/bin/curl`, and Pillow for `/usr/bin/python3` |
+| YouTube search | Node.js 22.18 or newer, with the repository's npm packages already installed (`npm ci` at the root) |
+| YouTube playback | a current `/usr/bin/yt-dlp` that accepts `--no-js-runtimes` and `--extractor-retries` |
+| Twitch sign-in and lists | `cargo` for the build above, `/usr/bin/secret-tool` (libsecret) and an unlocked Secret Service keyring on your session bus |
+| Twitch playback | `/usr/bin/streamlink` 7.5 or newer |
+
+The launcher installs and downloads no tools. It bundles the existing
+[`sidecars/youtube-worker`](../../sidecars/youtube-worker) into a temporary folder on each provider
+launch, and uses the helper only if it is at `twitch/target/debug/blood-twitch`. If your Cargo setup
+puts build output elsewhere, add `--target-dir twitch/target` to the build. A missing piece shows as
+an error when you use that feature; the other side keeps working.
+
+The helper signs in with ghost-tv's public Twitch client id; set `TWITCH_CLIENT_ID` to use another.
+It asks only to read the channels you follow (`user:read:follows`).
+
+### Using it
+
+**YouTube** opens signed out. Type a search and press Enter; nothing is sent while you type. Click a
+result to play it. The whole clip is fetched before it starts, so expect a wait.
+
+**Twitch** opens signed out, and everything there needs a sign-in:
+
+1. Press the account button at the top right, or `a`, and pick Twitch.
+2. Choose **Sign in with device code**. A short code appears.
+3. In a browser of your choosing, open `twitch.tv/activate` yourself, check the address, enter the
+   code and approve. The player opens no browser and asks for no password.
+4. Following loads with your live followed channels. Streams lists top streams, and search looks for
+   live channels.
+
+On a later launch, choose **Use saved sign-in**; it is never restored by itself. An expiring sign-in
+is refreshed, and for the same account the new token pair can replace the saved one before Twitch has
+validated it. A saved pair is always validated before use. An interruption during the refresh or the
+keyring save can mean signing in again. After you approve a code, cancelling or quitting cannot
+guarantee that an already saved sign-in is rolled back.
+
+**Sign out** in the account menu deletes the saved sign-in from your keyring. Sign out before
+quitting and wait for it to succeed: closing during sign-out can leave the sign-in saved. Signing out
+does not revoke the authorisation at Twitch: do that under Connections in your Twitch settings, which
+may also disconnect other apps using the same client id, including ghost-tv.
+
+| Input | Action |
+|---|---|
+| Account button, `a` | sign in, or the account menu |
+| `r` | retry what failed; nothing retries by itself |
+| Escape | cancel a pending request or sign-in, then as in the demo |
+| Ctrl+K, `i`, `+`, Shift+N | palette, mini-player, queue and next, as in the demo |
+
+`a` and `r` type normally in a text field. The queue works as in the demo; the playing video
+continues until the next one is ready. Switching between YouTube and Twitch, or signing out, stops
+playback and clears what was loaded, including the queue.
+
+### Limits
+
+- **No YouTube sign-in**, so no subscriptions, personal Home, history or likes. The app's worker signs
+  in with cookies taken from a browser, which this experiment does not do.
+- **YouTube playback is narrow.** yt-dlp runs with no external JavaScript runtimes and no extractor
+  retries, so some videos will not play. It needs public videos that offer one MP4 file with both
+  picture and sound, often at low resolution, up to 96 MiB. No live streams or playlists. Videos that
+  need sign-in, age checks or other verification fail, and nothing tries to get around that.
+- **Twitch is live only,** with no past broadcasts, clips or chat. A live stream arrives through a
+  pipe, so seeking and resume do not apply.
+- **Twitch playback is anonymous** even when you are signed in: ads play, subscription and Turbo perks
+  do not apply, and subscriber-only streams do not play.
+- A search or list shows at most eight results, with no further pages. At most 12 items are held,
+  counting the queue and what is playing; remove queued items if a new page does not fit.
+- Save, Like, Follow, history and saved positions are not available.
+- Proxies are ignored, so a network that requires one will not work.
+- There is no Windows version.
+
+YouTube or Twitch may refuse requests or change how they answer. Treat that as the end of the attempt:
+there is no bypass.
+
+### Where your data goes
+
+The launcher and player talk over a private socket pair; nothing listens for connections. Separate
+processes do the network work, without your configuration, cookies or browser profiles:
+
+| What you do | Who contacts what |
+|---|---|
+| search YouTube | the bundled worker asks YouTube; `curl` fetches thumbnails from its image hosts |
+| play a YouTube result | `yt-dlp` asks YouTube, then `curl` fetches the file from its media hosts |
+| sign in, list or search on Twitch | the Rust helper talks to Twitch's sign-in and API hosts; `curl` fetches thumbnails |
+| play a Twitch channel | Streamlink, not signed in, relays the stream to the player through a pipe |
+
+Each service sees your IP address and what you ask it for. Of these processes, only the Rust helper
+handles session tokens. It stores them in your keyring under service `ghost-tv-blood.twitch-v1`,
+account `twitch`, separate from the app's sign-in, and passes them to `secret-tool` on standard
+input. There is no file fallback: without a usable keyring, sign-in fails. As with any keyring entry,
+other programs running as you may be able to read it while the keyring is unlocked.
+
+### What is left behind
+
+- Thumbnails and fetched video sit in a private temporary folder, removed when the run exits normally.
+  Killing the launcher can leave a `gtv-blood-run.*` folder in `/tmp/opencode`; delete it once
+  nothing is using it.
+- Searches, results, queue, theme and settings last for the session only. No profile is read or
+  written.
+- The Twitch sign-in stays in your keyring until you sign out.
+- `twitch/target/` holds the helper you built.
+
+The window shows your account name, your followed channels and, briefly, a sign-in code. Keep those
+out of screenshots, recordings, issues and commits.
+
+### Tested and deferred
+
+The automated checks use stand-in tools, generated media and an in-memory keyring. They are built to
+exercise the wire protocol, input validation, cancellation, the sign-in states and native playback of
+local files and a local live pipe.
+
+```sh
+cd experiments/blood
+./run provider-smoke NEW_DIR                              # NEW_DIR must not exist yet
+/usr/bin/python3 -B -m unittest discover
+cargo test --manifest-path twitch/Cargo.toml --locked
+```
+
+`provider-smoke` needs what [`smoke`](#smoke) does, runs in the private Sway, muted, and replaces
+every provider tool with a local stand-in: no worker, helper build, account or keyring. Its screenshots
+hold made-up data only. Passing says nothing about the real services.
+
+**Deferred to you**, because it needs your network, accounts and desktop. Nothing here is verified
+until you have tried it:
+
+- [ ] Launch: both sides are signed out and empty, with no keyring prompt.
+- [ ] YouTube, signed out: search, see thumbnails, play a short public video with `--audio`.
+- [ ] Watch, mini-player and back; queue a second result and press Shift+N.
+- [ ] Twitch: sign in with a device code, approve it yourself, and see Following load.
+- [ ] Play a live channel, try the mini-player, then stop it; try Streams and a search.
+- [ ] Cancel a sign-in with Escape, and confirm that no code stays on screen.
+- [ ] Quit and relaunch: choose **Use saved sign-in** and confirm the right account.
+- [ ] Sign out, relaunch and choose **Use saved sign-in**: it should report that you are signed out.
+- [ ] After quitting, no `streamlink`, `yt-dlp`, worker or helper process of the run remains.
+
 ## How the controls are drawn
 
 Blood lays the controls out in the window's physical pixels and builds them as ASS vector events.
@@ -458,16 +631,17 @@ window inside its own interface instead.
 
 ## Safety
 
-- Players get a private working directory, `HOME` and XDG folders: no mpv config, scripts, ytdl,
-  ghost-tv settings or keyring. The only file kept is the interactive demo's
-  [profile](#what-is-saved), and mpv is not told where it is.
+- Players get a private working directory, `HOME` and XDG folders: no mpv config, scripts, ytdl or
+  ghost-tv settings. Only [provider mode](#where-your-data-goes) uses a keyring, through its Twitch
+  helper. A player run keeps no file but the interactive demo's [profile](#what-is-saved), and mpv is
+  not told where it is.
 - Automated runs never read or write your clipboard, buses or input method settings. An interactive
   demo does use your session: it asks the session bus for [portal settings](#reduced-motion) and the
   [accessibility bus](#accessibility), and uses the clipboard when you copy, cut or paste.
 - `bench` and `smoke` run inside a private headless Sway, so they take no focus. Interactive
   runs open a window on your desktop.
-- Every visible run lasts under 20 s, paused or not, except `--loop` and `--demo`, which you asked
-  for.
+- Every visible run lasts under 20 s, paused or not, except `--loop`, `--demo` and `--providers`,
+  which you asked for.
 - GPU runs take a lock at `/tmp/opencode/ghost-tv-gpu.lock`, one per measurement. If it is held,
   the launcher fails at once; run it again when the other run ends.
 

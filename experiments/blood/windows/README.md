@@ -6,6 +6,9 @@ video frame passes through the player's own code. It plays only generated local 
 (15 s, 1920x1080 at 30 fps, H.264 and a 440 Hz tone), or the clips of the
 [offline demo](#offline-demo). It is not a port of ghost-tv; only the demo has a mini-player.
 
+The experiment's YouTube and Twitch provider mode is **Linux only**. The Windows player rejects
+`--providers`, `Play.cmd` has no command for it, and nothing here signs in or uses the network to play.
+
 ## What you need
 
 - 64-bit Windows 10 or 11 on a CPU with AVX2 (Intel Haswell, AMD Zen or newer).
@@ -79,6 +82,10 @@ Liked) and a Twitch side (Following, Browse, Streams, Channels), both built from
 clips, with Studio and Space pages on both. Shorts is empty, as there are no vertical clips, and
 nothing is live. There are no accounts, network requests or real data; the two channels a new
 profile follows are synthetic samples.
+
+The demo's layout is the same as on Linux: a 56 px header, a sidebar of 232 px from a window width of
+1100 design pixels (150 px from 900 to 1099), 16:9 cards, and a darkened background behind the palette,
+theme list and settings. At 1280x720 the grid has three columns. The video is not dimmed.
 
 | Input | Action |
 |---|---|
