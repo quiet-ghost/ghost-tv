@@ -115,10 +115,10 @@ pub fn page_slug(page: Page) -> str {
     }
 }
 
-/// Whether every word of the query occurs in the text, ignoring ASCII case. An empty query matches.
+/// Whether every word of the query occurs in the text, ignoring letter case. An empty query matches.
 pub fn catalog_matches(text: str, query: str) -> bool {
-    let hay = std.text.ascii_lower_str(text)
-    let needle = std.text.ascii_lower_str(query)
+    let hay = std.text.lower(text)
+    let needle = std.text.lower(query)
     let words = std.text.split_whitespace(needle)
     for word in words {
         if !hay.contains(word) {
@@ -199,7 +199,7 @@ priv fn catalog_push(mut steps: Vec<CatalogPlace>, move place: CatalogPlace) {
 priv fn catalog_remember(mut c: Catalog, term: str) {
     let recent: Vec<str> = [term.clone()]
     for old in c.recent {
-        if recent.len() < CATALOG_RECENT && !std.text.eq_ignore_ascii_case(old, term) {
+        if recent.len() < CATALOG_RECENT && !std.text.eq_fold(old, term) {
             recent.push(old.clone())
         }
     }
@@ -304,6 +304,18 @@ test "catalog starts on home and matches all words in any case" {
     assert catalog_find("space") == [1, 5]
     assert catalog_find("apollo space") == [5]
     assert catalog_find("nothing here").is_empty()
+}
+
+test "catalog matches and remembers Unicode words in any case" {
+    assert catalog_matches("Été à Paris", "ÉTÉ PARIS")
+    assert catalog_matches("ΣΙΓΜΑ 日本語", "σιγμα 日本")
+    assert !catalog_matches("Ete", "été")
+    assert catalog_find("sintél").is_empty() && catalog_find("日本語").is_empty()
+    let c = Catalog {}
+    catalog_open(mut c, .Search, "éclair 🚀", -1)
+    catalog_open(mut c, .Search, " ÉCLAIR 🚀 ", -1)
+    assert c.term == "ÉCLAIR 🚀" && c.cards.is_empty()
+    assert c.recent == ["ÉCLAIR 🚀"]
 }
 
 test "catalog pages set the mode and list honest content" {

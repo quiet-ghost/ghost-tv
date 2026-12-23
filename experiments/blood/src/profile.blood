@@ -103,18 +103,9 @@ pub fn resume_position(s: Shell, item: i32) -> i32 {
     if profile_resumable(ms) { ms } else { 0 }
 }
 
-/// Printable ASCII as the search field takes it, trimmed, so it stays on its own line.
+/// What the search field accepts, trimmed and not empty; it can never break a record's line.
 priv fn profile_term(term: str) -> bool {
-    if term.is_empty() || term.len() > 64 {
-        return false
-    }
-    for at in 0..term.len() {
-        let byte = term.byte(at)
-        if byte < 32 || byte > 126 {
-            return false
-        }
-    }
-    term.trim() == term
+    !term.is_empty() && edit_valid(term) && term.trim() == term
 }
 
 priv fn profile_bit(on: bool) -> i32 { if on { 1 } else { 0 } }
@@ -197,10 +188,10 @@ pub fn encode_profile(s: Shell) -> str {
     out
 }
 
-/// Recent searches differ by more than ASCII case.
+/// Recent searches differ by more than letter case.
 priv fn profile_listed(terms: Vec<str>, term: str) -> bool {
     for old in terms {
-        if std.text.eq_ignore_ascii_case(old, term) {
+        if std.text.eq_fold(old, term) {
             return true
         }
     }
@@ -596,6 +587,104 @@ test "profile refuses oversized text and more searches than it keeps" {
     let crowded = restore_profile(mut s, many)
     let oversized = restore_profile(mut s, huge)
     assert !crowded && !oversized
+}
+
+test "profile round trips Unicode searches unchanged" {
+    let s = Shell {}
+    s.catalog.recent = ["café crème", "日本語　検索", "👩‍🚀 orbit", "Ελληνικά עברית"]
+    let text = encode_profile(s)
+    assert text.contains("\nrecent=café crème\nrecent=日本語　検索\nrecent=👩‍🚀 orbit\nrecent=Ελληνικά עברית\n")
+    let back = Shell {}
+    let restored = restore_profile(mut back, text)
+    assert restored
+    assert back.catalog.recent == s.catalog.recent
+    assert encode_profile(back) == text
+}
+
+test "profile with Unicode searches cut at any character changes nothing" {
+    let s = Shell {}
+    s.catalog.recent = ["café", "日本語", "👩‍🚀"]
+    let text = encode_profile(s)
+    let back = Shell {}
+    let before = encode_profile(back)
+    for cut in 0..text.len() {
+        if text.is_char_boundary(cut) {
+            let restored = restore_profile(mut back, text[0..cut])
+            assert !restored
+        }
+    }
+    assert encode_profile(back) == before
+}
+
+test "profile keeps a full set of searches at the 1024 byte bound" {
+    let s = Shell {}
+    let terms: Vec<str> = []
+    for at in 0i32..6 {
+        let tail = std.text.repeat("x", 1023)
+        terms.push("$at$tail")
+    }
+    s.catalog.recent = terms
+    let text = encode_profile(s)
+    assert text.len() <= PROFILE_LIMIT
+    let back = Shell {}
+    let restored = restore_profile(mut back, text)
+    assert restored
+    assert back.catalog.recent == s.catalog.recent
+
+    let wide = std.text.repeat("é", 512)
+    assert wide.len() == 1024 && profile_term(wide)
+    assert !profile_term(std.text.repeat("é", 513))
+    assert !profile_term("${wide}a")
+}
+
+test "profile drops unusable searches when saving and rejects them when reading" {
+    let breaks: str = std.text.from_utf8_slice(b"a\xE2\x80\xA8b")?
+    let control: str = std.text.from_utf8_slice(b"a\xC2\x85b")?
+    let bad: Vec<str> = [
+        "",
+        " café",
+        "café ",
+        "a\tb",
+        "a\rb",
+        breaks,
+        control,
+        std.text.repeat("a", 1025),
+    ]
+    let s = Shell {}
+    let before = encode_profile(s)
+    for term in bad {
+        let writer = Shell {}
+        writer.catalog.recent = [term.clone()]
+        assert encode_profile(writer) == before
+        let text = before.replace("queue=\n", "recent=$term\nqueue=\n")
+        let restored = restore_profile(mut s, text)
+        assert !restored
+    }
+    let repeated = before.replace("queue=\n", "recent=Éclair\nrecent=éCLAIR\nqueue=\n")
+    let restored = restore_profile(mut s, repeated)
+    assert !restored && encode_profile(s) == before
+}
+
+test "profile rejects non-ASCII text outside searches" {
+    let good = encode_profile(profile_sample())
+    let bad: Vec<str> = [
+        good.replace("scheme=light", "schemé=light"),
+        good.replace("theme=dracula", "theme=drácula"),
+        good.replace("dracula:red", "dracula:réd"),
+        good.replace("volume=35", "volume=3é"),
+        good.replace("corner=0", "corner=０"),
+        good.replace("charge:13999", "charge:１３９９９"),
+        good.replace("liked=blue-marble", "liked=blue-marblé"),
+        good.replace("recent=apollo space", "recené=apollo space"),
+        "${good}é",
+    ]
+    let s = Shell {}
+    let before = encode_profile(s)
+    for text in bad {
+        let restored = restore_profile(mut s, text)
+        assert !restored
+    }
+    assert encode_profile(s) == before
 }
 
 test "profile skips retired clips and channels" {
