@@ -1,6 +1,7 @@
 """Windows CI smoke for the Blood player: software (WARP) rendering, silent, one private window.
 
-Usage: python smoke.py FOLDER, where FOLDER holds BloodPlayer.exe, fixture.mp4 and libmpv-2.dll.
+Usage: python smoke.py FOLDER, where FOLDER holds BloodPlayer.exe, fixture.mp4, libmpv-2.dll and the
+demo media in offline/. The player probe runs first, then the demo probe as a second process.
 
 Input is posted only to the window of the process started here, so focus, the pointer and the
 keyboard are never touched. Passing says nothing about GPU hardware, frame rate or scanout.
@@ -27,6 +28,10 @@ CAP = 18.0
 # takes two status lines, the volume step and the drag one each.
 FULLSCREEN_BEFORE = 11.5
 STEP_BEFORE = 13.0
+# The demo's extras are optional in the same way; watch, mini and restore always run.
+DEMO_DRAG_BEFORE = 11.0
+DEMO_PAUSE_BEFORE = 10.5
+DEMO_CLOSE_BEFORE = 13.0
 FIXTURE_SECONDS = 15.0
 MIN_FRAMES = 30
 
@@ -34,6 +39,8 @@ WM_CLOSE, WM_KEYDOWN, WM_KEYUP = 0x0010, 0x0100, 0x0101
 WM_MOUSEMOVE, WM_LBUTTONDOWN, WM_LBUTTONUP = 0x0200, 0x0201, 0x0202
 MK_LBUTTON = 0x0001
 VK_ESCAPE, VK_SPACE, VK_RIGHT, VK_DOWN, VK_F = 0x1B, 0x20, 0x27, 0x28, ord("F")
+VK_RETURN, VK_I = 0x0D, ord("I")
+DEMO_ITEMS = 12
 
 FIELDS = ("state", "time-pos", "current-vo", "current-gpu-context", "hwdec-current", "osd-width",
           "osd-height", "frame-drop-count", "decoder-frame-drop-count", "display-fps",
@@ -83,6 +90,7 @@ def load_user32():
         "GetClassNameW": (ct.c_int, [wt.HWND, wt.LPWSTR, ct.c_int]),
         "IsWindowVisible": (wt.BOOL, [wt.HWND]),
         "GetClientRect": (wt.BOOL, [wt.HWND, ct.POINTER(wt.RECT)]),
+        "GetDpiForWindow": (wt.UINT, [wt.HWND]),
         "PostMessageW": (wt.BOOL, [wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM]),
         "MapVirtualKeyW": (wt.UINT, [wt.UINT, wt.UINT]),
         "SetProcessDpiAwarenessContext": (wt.BOOL, [ct.c_void_p]),
@@ -95,14 +103,16 @@ def load_user32():
 
 
 class Player:
-    def __init__(self, executable, work, errors):
+    def __init__(self, executable, work, errors, arguments=("--probe",)):
         self.user32, self.callback = load_user32()
         self.errors = errors
         self.window = None
         self.lines = queue.Queue()
         self.history = deque(maxlen=6)
+        # The demo's latest view fields, which it may print apart from the status line.
+        self.shell = {}
         self.proc = subprocess.Popen(
-            [str(executable), "--probe"], cwd=work, env=private_environment(work),
+            [str(executable), *arguments], cwd=work, env=private_environment(work),
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=errors,
             text=True, encoding="utf-8", errors="replace")
         self.started = time.monotonic()
@@ -116,7 +126,7 @@ class Player:
 
     def read_output(self):
         for line in iter(self.proc.stdout.readline, ""):
-            if line.startswith("status "):
+            if line.startswith("status ") or "shell=" in line:
                 self.history.append(line.strip()[:600])
                 self.lines.put(line)
         self.lines.put(None)
@@ -178,6 +188,10 @@ class Player:
             self.fail("GetClientRect failed on the player's window")
         return rect.right, rect.bottom
 
+    def scale(self):
+        """The demo's layout scale in percent, limited as the bridge limits it."""
+        return max(100, min(self.user32.GetDpiForWindow(self.window) * 100 // 96, 200))
+
     def drain(self):
         """Forgets status lines printed before the next input."""
         while not self.lines.empty():
@@ -196,12 +210,17 @@ class Player:
                 continue
             if line is None:
                 self.fail(f"the player's output closed while waiting for {what}")
-            fields = dict(word.partition("=")[::2] for word in line.split()[1:])
+            fields = dict(word.partition("=")[::2] for word in line.split() if "=" in word)
+            self.shell.update((name, fields[name]) for name in ("shell", "item", "paints", "video")
+                              if name in fields)
+            if not line.startswith("status "):
+                continue
             missing = [name for name in FIELDS if name not in fields]
             if missing:
                 self.fail(f"the status line lacks {', '.join(missing)}")
             if fields["mute"] == "no" or fields["current-ao"] not in ("null", "unavailable"):
                 self.fail("the probe must stay muted on the null audio output")
+            fields = self.shell | fields
             if ready(fields):
                 return fields
 
@@ -220,6 +239,14 @@ class Player:
 
     def mouse(self, message, x, y, buttons=0):
         self.post(message, buttons, (x & 0xFFFF) | ((y & 0xFFFF) << 16))
+
+    def drag(self, start, end):
+        """A left button press at `start` released at `end`; the same point twice is a click."""
+        self.drain()
+        self.mouse(WM_MOUSEMOVE, *start)
+        self.mouse(WM_LBUTTONDOWN, *start, MK_LBUTTON)
+        self.mouse(WM_MOUSEMOVE, *end, MK_LBUTTON)
+        self.mouse(WM_LBUTTONUP, *end)
 
 
 def check_rendering(player, status):
@@ -363,6 +390,171 @@ def drive(player):
     return size, skipped
 
 
+def video_box(status):
+    """(x, y, width, height) of the demo's video in the window, or None before it is reported."""
+    found = re.fullmatch(r"(-?\d+),(-?\d+),(\d+),(\d+)", status.get("video", ""))
+    return tuple(map(int, found.groups())) if found else None
+
+
+def single_load(player, status):
+    """True once mpv reports the one file start a single choice allows; more means a reload."""
+    parts = status.get("user-data/blood-shell", "").strip('"').split(":")
+    count = parts[7] if len(parts) == 8 else None
+    if count not in (None, "0", "1"):
+        player.fail(f"one item was chosen but mpv started {count} files")
+    return count == "1"
+
+
+def placed(player, view, state, after=None):
+    """Ready once the demo reports `view` and mpv draws at that video's size, inside the window."""
+    def ready(status):
+        box, at = video_box(status), number(status, "time-pos")
+        if not single_load(player, status):
+            return False
+        if status.get("shell") != view or status["state"] != state or box is None or at is None:
+            return False
+        x, y, width, height = box
+        client_width, client_height = player.client_size()
+        return (width > 0 and height > 0 and x >= 0 and y >= 0
+                and x + width <= client_width and y + height <= client_height
+                and (number(status, "osd-width"), number(status, "osd-height")) == (width, height)
+                and (after is None or at > after))
+
+    return ready
+
+
+def header_point(player, box, from_right=None):
+    """A point in the mini header above `box`: a button by its distance from the right, or the grip."""
+    x, y, width, _ = box
+    scale = player.scale()
+    across = x + 24 * scale // 100 if from_right is None else x + width - from_right * scale // 100
+    return across, y - 24 * scale // 100
+
+
+def drag_mini(player, box):
+    """Drags the header to the left edge; the player must snap there and stay mini."""
+    grip = header_point(player, box)
+    player.drag(grip, (24 * player.scale() // 100, grip[1]))
+    ready = placed(player, "mini", "playing")
+    return player.status(
+        "a header drag to snap the mini player to the left",
+        lambda s: ready(s) and video_box(s)[0] < box[0] and video_box(s)[1:] == box[1:], 2.5)
+
+
+def pause_mini(player, box):
+    """Clicks the header's pause button twice and returns the status after playback resumes."""
+    button = header_point(player, box, 90)
+    player.drag(button, button)
+    paused = player.status("the mini pause button", placed(player, "mini", "paused"), 2.5)
+    player.drag(button, button)
+    return player.status("the mini button to resume",
+                         placed(player, "mini", "playing", after=number(paused, "time-pos") + 0.2), 2.5)
+
+
+def close_mini(player, playing_after):
+    player.tap(VK_I)
+    mini = player.status("I to return to the mini player",
+                         placed(player, "mini", "playing", after=playing_after), 2.5)
+    button = header_point(player, video_box(mini), 18)
+    player.drag(button, button)
+    player.status("the mini close button to stop and return to browse",
+                  lambda s: single_load(player, s) and s.get("shell") == "browse"
+                  and s.get("item") == "-1" and video_box(s) == (0, 0, 0, 0)
+                  and number(s, "time-pos") is None, 2.5)
+
+
+def drive_demo(player):
+    """Browse, watch, mini and watch again on one playing item, checking the video follows."""
+    player.wait_window(6)
+    player.status("the demo to show its browse view",
+                  lambda s: s.get("shell") == "browse" and s.get("item") == "-1", 6)
+
+    player.tap(VK_RETURN)
+    watch = player.status("Enter to play the first item in the watch view",
+                          placed(player, "watch", "playing", after=0), 5)
+    wanted = {"item": "0", "current-vo": "gpu", "current-gpu-context": "d3d11",
+              "hwdec-current": "no", "current-ao": "null", "mute": "yes"}
+    wrong = [f"{name}={watch.get(name)} (wanted {value})"
+             for name, value in wanted.items() if watch.get(name) != value]
+    width, height = player.client_size()
+    large = video_box(watch)
+    if large[2] >= width or large[3] >= height:
+        wrong.append(f"the video is {large[2]}x{large[3]}, not inside the {width}x{height} window")
+    if wrong:
+        player.fail("the demo probe setup is wrong: " + "; ".join(wrong))
+
+    player.tap(VK_I)
+    mini = player.status("I to shrink the video into the mini player",
+                         placed(player, "mini", "playing", after=number(watch, "time-pos")), 3)
+    small = video_box(mini)
+    # 360 wide per 100% of scaling, and less only in a window too small for it.
+    scale = player.scale()
+    full = 360 * scale // 100
+    roomy = width >= 960 * scale // 100 and height >= 540 * scale // 100
+    if (small[2] > full or (roomy and small[2] != full)
+            or small[2] >= large[2] or small[3] >= large[3]):
+        player.fail(f"the mini video is {small[2]}x{small[3]} after {large[2]}x{large[3]} "
+                    f"at {scale}% scaling")
+    latest = player.status("playback to advance in the mini player",
+                           placed(player, "mini", "playing", after=number(mini, "time-pos") + 0.5), 4)
+
+    skipped = []
+    if player.elapsed() < DEMO_DRAG_BEFORE:
+        latest = drag_mini(player, small)
+    else:
+        skipped.append("mini-drag")
+    if player.elapsed() < DEMO_PAUSE_BEFORE:
+        latest = pause_mini(player, video_box(latest))
+    else:
+        skipped.append("mini-pause")
+
+    player.tap(VK_I)
+    restored = player.status("I to restore the watch view without reloading",
+                             placed(player, "watch", "playing", after=number(latest, "time-pos")), 3)
+    if video_box(restored) != large or restored["item"] != "0":
+        player.fail(f"restore gave item={restored['item']} video={restored['video']}, "
+                    f"not item=0 video={watch['video']}")
+
+    if player.elapsed() < DEMO_CLOSE_BEFORE:
+        close_mini(player, number(restored, "time-pos"))
+    else:
+        skipped.append("mini-close")
+
+    player.post(WM_CLOSE)
+    try:
+        player.proc.wait(max(0.1, player.limit(4) - time.monotonic()))
+    except subprocess.TimeoutExpired:
+        player.fail("WM_CLOSE did not end the demo")
+    if player.proc.returncode != 0:
+        player.fail("the demo exited with an error after WM_CLOSE")
+    return large, small, skipped
+
+
+def demo_smoke(folder, executable):
+    media = [f"cover-{item}.bgra" for item in range(DEMO_ITEMS)]
+    media += [f"scene-{item}.mp4" for item in range(DEMO_ITEMS)]
+    for name in media:
+        if not (folder / "offline" / name).is_file():
+            raise SmokeError(f"{folder / 'offline' / name} is missing; build the folder with the demo media")
+    with tempfile.TemporaryDirectory(prefix="blood-demo-", ignore_cleanup_errors=True) as temporary:
+        work = Path(temporary)
+        shutil.copytree(folder / "offline", work / "offline")
+        with open(work / "stderr.txt", "w", encoding="utf-8") as errors:
+            player = Player(executable, work, errors, ("--demo", "--probe"))
+            try:
+                large, small, skipped = drive_demo(player)
+                seconds = player.elapsed()
+            finally:
+                player.stop()
+    checks = ["browse", "enter", "d3d11", "mini", "advance", "restore", "single-load", "close"]
+    checks += [name for name in ("mini-drag", "mini-pause", "mini-close") if name not in skipped]
+    print(f"demo smoke passed in {seconds:.1f} s: watch video {large[2]}x{large[3]}, "
+          f"mini {small[2]}x{small[3]}, checks: {' '.join(checks)}")
+    if skipped:
+        print(f"SKIPPED, not tested (slow run, no time left): {' '.join(skipped)}")
+    print("Not covered in the demo: browse and watch clicks, expand, EOF, a second item, audio.")
+
+
 def smoke(folder):
     executable = folder / "BloodPlayer.exe"
     for name in ("BloodPlayer.exe", "fixture.mp4", "libmpv-2.dll"):
@@ -391,6 +583,7 @@ def smoke(folder):
           f"checks: {' '.join(checks)}")
     if skipped:
         print(f"SKIPPED, not tested (slow run, no time left): {' '.join(skipped)}")
+    demo_smoke(folder, executable)
     print("WARP software rendering only; this measures no GPU, frame rate or scanout.")
 
 

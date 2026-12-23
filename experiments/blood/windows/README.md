@@ -2,9 +2,9 @@
 
 A prototype of the Blood player experiment for native Windows x64. It opens a Win32 window, and
 libmpv, loaded into the same process, decodes and draws into a child of it with Direct3D 11, so no
-video frame passes through the player's own code. It plays only the generated `fixture.mp4` next to
-it (15 s, 1920x1080 at 30 fps, H.264 and a 440 Hz tone). It is not a port of ghost-tv and has no
-mini-player.
+video frame passes through the player's own code. It plays only generated local media: `fixture.mp4`
+(15 s, 1920x1080 at 30 fps, H.264 and a 440 Hz tone), or the clips of the
+[offline demo](#offline-demo). It is not a port of ghost-tv; only the demo has a mini-player.
 
 ## What you need
 
@@ -39,6 +39,7 @@ Windows 10 1803 or later.
 | `Play.cmd once` | muted, the 15 s clip once, controls hide on their own |
 | `Play.cmd once-off` | muted, once, no on-screen controls |
 | `Play.cmd once-shown` | muted, once, controls always shown |
+| `Play.cmd demo` | the [offline demo](#offline-demo), muted and looping |
 
 `Play.cmd` checks the DLL's hash and runs the player with a private temporary profile and working
 folder, `%TEMP%\BloodPlayer-<number>-<number>`, which it removes on a normal exit. It passes no other
@@ -54,6 +55,44 @@ opens no sound output, and without `--loop` it quits at the end of the clip.
 decoding, so nothing it reports is a GPU measurement. The smoke test posts input to that window to
 check playback, the controls, pause, seek and close, and tries further controls only if time allows;
 its last lines say what ran. It does not test a GPU.
+
+## Offline demo
+
+```bat
+Play.cmd demo
+```
+
+It needs the same one-time `Play.cmd prepare`, then opens a collection of 12 clips you can watch,
+move into a draggable in-app mini-player and restore. It is muted, loops each clip and runs until
+you press `q` or close the window. Nothing is fetched while it runs.
+
+The clips are **motion studies**: a digital camera move over one openly licensed still, with a sine
+tone. They are not excerpts from the films named beside them. Credits are in `DEMO-CREDITS.md`,
+beside this file in the download and one folder up in the source tree.
+
+| Input | Action |
+|---|---|
+| Click a card; Tab or arrows, then Enter | play a clip |
+| Mouse wheel | scroll the collection |
+| Home, Studio, Space | filter the collection |
+| `I`, Backspace, or the "Mini player" button | watch to mini-player; `I` also returns |
+| Drag the mini header or video | move it; on release it snaps to the nearest corner |
+| Click the mini video, or its expand button | back to watch |
+| Mini pause and close buttons | pause or resume; stop and return to the collection |
+| `k`, Space, `m` | pause and mute |
+| Escape | leave fullscreen, then watch to mini, then close mini |
+| `q`, window close | quit |
+
+In watch, the [controls](#controls) below work too. One in-process libmpv and one video child window
+stay alive for the whole run. Switching between watch and mini, or dragging, moves that window and
+reloads nothing, so the playing clip keeps its decoder instance; stopping or choosing another clip
+ends that decoder's work. Direct3D 11 still draws into the window directly. The interface around it
+is drawn with GDI into a cached memory bitmap, apart from the video.
+
+With `--demo`, the player needs the generated `offline` folder in its working folder, which
+`Play.cmd demo` sets up. The automated Windows smoke test also runs the demo separately with
+`--demo --probe`, in software, so it says nothing about GPU performance. The virtual 4K demo
+benchmark is Linux only.
 
 ## Controls
 
@@ -188,8 +227,8 @@ The build takes two machines, or Linux under WSL2 and Windows on one, both with 
 same commit. CI does the same: an Ubuntu 24.04 job makes the intermediate files and a Windows job
 builds from them.
 
-1. On x86_64 Linux, from the repository root. You need `clang`, `curl`, `tar`, `unzip` and network
-   access to GitHub and PyPI:
+1. On x86_64 Linux, from the repository root. You need `clang`, `python3`, `curl`, `tar`, `unzip`
+   and network access to GitHub and PyPI:
 
    ```sh
    seed="$(mktemp -d)/seed"
@@ -197,8 +236,8 @@ builds from them.
    echo "$seed"
    ```
 
-   This writes the program as LLVM IR for Windows (`ir/`), `fixture.mp4` and Blood's licence notices
-   (`notices/blood/`).
+   This writes the program as LLVM IR for Windows (`ir/`), `fixture.mp4`, the demo's media
+   (`offline/`) and Blood's licence notices (`notices/blood/`).
 
 2. Copy that `seed` folder to Windows. You need PowerShell 7, Visual Studio Build Tools with the C++
    desktop workload and a Windows SDK, and LLVM (`clang` and `lld-link`); version 20 or newer is
@@ -216,7 +255,7 @@ The output folder is ready to run. Unlike the CI artifact, it already holds `lib
 | File | Used for | SHA-256 |
 |---|---|---|
 | [Blood 0.0.19, Linux x86_64](https://github.com/anomalyco/blood/releases/download/v0.0.19/blood-0.0.19-linux-x86_64.tar.gz) | step 1; Blood publishes no Windows archive for this version | `1ed9c1a22f26a5de04901a0cd2ac4e5dc86fc74dc1151231d30cc01f88a1b9c8` |
-| [imageio-ffmpeg 0.6.0 wheel](https://files.pythonhosted.org/packages/a0/2d/43c8522a2038e9d0e7dbdf3a61195ecc31ca576fb1527a528c877e87d973/imageio_ffmpeg-0.6.0-py3-none-manylinux2014_x86_64.whl) | FFmpeg that makes the clip in step 1; not shipped | `c7e46fcec401dd990405049d2e2f475e2b397779df2519b544b8aab515195282` |
+| [imageio-ffmpeg 0.6.0 wheel](https://files.pythonhosted.org/packages/a0/2d/43c8522a2038e9d0e7dbdf3a61195ecc31ca576fb1527a528c877e87d973/imageio_ffmpeg-0.6.0-py3-none-manylinux2014_x86_64.whl) | FFmpeg that makes the clip and demo media in step 1; not shipped | `c7e46fcec401dd990405049d2e2f475e2b397779df2519b544b8aab515195282` |
 | [libmpv 0.42.0, LGPL](https://github.com/mpv-player/mpv/releases/download/v0.42.0/libmpv-v0.42.0-x86_64-w64-mingw32-lgpl.zip) | step 2 and `Play.cmd prepare` | `8e5f77430efc53ef175804ba6618527e3af0448a0dcabf04d3cc72659d1a6fce` |
 | `libmpv-2.dll` inside it | checked before playing | `94fb87247732c59915cd59808bc582e843a71c22214b7b6c1e5563aa8149cef4` |
 | [mpv 0.42.0, full](https://github.com/mpv-player/mpv/releases/download/v0.42.0/mpv-v0.42.0-x86_64-w64-mingw32-full.zip) | manual reference only | `c7d4ff6a67dd33659f71d81efa56335fea2213c7522fd67235f3abf0d9ea1dbd` |
@@ -224,4 +263,4 @@ The output folder is ready to run. Unlike the CI artifact, it already holds `lib
 ## Licences
 
 `LICENSE` covers ghost-tv, `LICENSE.LGPL` covers libmpv and `notices/blood/` covers the Blood code
-built into the program.
+built into the program. `DEMO-CREDITS.md` credits the images the offline demo is made from.

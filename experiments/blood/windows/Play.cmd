@@ -14,6 +14,7 @@ set "FINDSTR=%SystemRoot%\System32\findstr.exe"
 
 rem Only these words are accepted, and none of the caller's text reaches the player.
 rem Brackets rather than %~2, so that an empty "" still counts as an argument.
+set "DEMO="
 if not [%2]==[] goto usage
 if [%1]==[] goto mode_default
 if /i "%~1"=="default" goto mode_default
@@ -23,6 +24,7 @@ if /i "%~1"=="audio" goto mode_audio
 if /i "%~1"=="once" goto mode_once
 if /i "%~1"=="once-off" goto mode_once_off
 if /i "%~1"=="once-shown" goto mode_once_shown
+if /i "%~1"=="demo" goto mode_demo
 if /i "%~1"=="prepare" goto mode_prepare
 goto usage
 
@@ -61,12 +63,18 @@ set "ACTION=play"
 set "ARGS=--show-controls"
 goto start
 
+:mode_demo
+set "ACTION=play"
+set "ARGS=--demo --loop"
+set "DEMO=1"
+goto start
+
 :mode_prepare
 set "ACTION=prepare"
 goto start
 
 :usage
-echo Usage: Play.cmd [prepare ^| default ^| off ^| shown ^| audio ^| once ^| once-off ^| once-shown]
+echo Usage: Play.cmd [prepare ^| default ^| off ^| shown ^| audio ^| once ^| once-off ^| once-shown ^| demo]
 echo   prepare     download and check libmpv-2.dll; needed once
 echo   default     loop, muted; the same as no argument
 echo   off         loop, muted, no on-screen controls
@@ -75,6 +83,7 @@ echo   audio       loop with sound
 echo   once        play the clip once, muted
 echo   once-off    once, muted, no on-screen controls
 echo   once-shown  once, muted, controls always shown
+echo   demo        offline browse, watch and mini player, loop, muted
 exit /b 2
 
 :start
@@ -120,11 +129,20 @@ exit /b 0
 :play
 if not exist "%APP%BloodPlayer.exe" goto incomplete
 if not exist "%APP%fixture.mp4" goto incomplete
+if defined DEMO for /l %%I in (0,1,11) do (
+    if not exist "%APP%offline\cover-%%I.bgra" goto incomplete
+    if not exist "%APP%offline\scene-%%I.mp4" goto incomplete
+)
 if not exist "%DLL%" goto need_prepare
 call :verify_dll || goto bad_dll
 rem The player gets its own folders, so it reads and writes none of your settings.
 mkdir "%WORK%\run" "%WORK%\home" "%WORK%\roaming" "%WORK%\local" "%WORK%\temp" "%WORK%\mpv" || goto no_temp
 copy /b "%APP%fixture.mp4" "%WORK%\run\fixture.mp4" >nul || goto no_temp
+if defined DEMO mkdir "%WORK%\run\offline" || goto no_temp
+if defined DEMO for /l %%I in (0,1,11) do (
+    copy /b "%APP%offline\cover-%%I.bgra" "%WORK%\run\offline\cover-%%I.bgra" >nul || goto no_temp
+    copy /b "%APP%offline\scene-%%I.mp4" "%WORK%\run\offline\scene-%%I.mp4" >nul || goto no_temp
+)
 set "HOME=%WORK%\home"
 set "USERPROFILE=%WORK%\home"
 set "APPDATA=%WORK%\roaming"
@@ -197,7 +215,7 @@ echo Could not copy a good libmpv-2.dll into "%APP%". Delete any libmpv-2.dll le
 exit /b 1
 
 :incomplete
-echo BloodPlayer.exe or fixture.mp4 is missing next to Play.cmd. Extract the whole download again.
+echo BloodPlayer.exe, fixture.mp4 or an offline demo file is missing next to Play.cmd. Extract the whole download again.
 exit /b 1
 
 :need_prepare

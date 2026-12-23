@@ -82,8 +82,9 @@ jobs:
           $expected = @(
             'BloodPlayer.exe', 'fixture.mp4', 'Play.cmd', 'README.md', 'LICENSE', 'LICENSE.LGPL',
             'notices/blood/LICENSE', 'notices/blood/THIRD-PARTY-NOTICES.md',
-            'notices/blood/UNICODE-LICENSE.txt'
+            'notices/blood/UNICODE-LICENSE.txt', 'DEMO-CREDITS.md'
           )
+          $expected += foreach ($i in 0..11) { "offline/cover-$i.bgra"; "offline/scene-$i.mp4" }
           $actual = @(Get-ChildItem -LiteralPath $package -Recurse -File -Force |
             ForEach-Object { [IO.Path]::GetRelativePath($package, $_.FullName).Replace('\', '/') })
           $difference = @(Compare-Object -ReferenceObject $expected -DifferenceObject $actual)

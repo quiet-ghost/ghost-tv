@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Writes what the Windows job builds from: the player's LLVM IR, the test clip and Blood's notices.
+# Writes what the Windows job builds from: the player's LLVM IR, test and demo media, Blood's notices.
 # Blood has no Windows release, so the Linux compiler emits for Windows. Needs Linux x86-64 with clang.
 set -euo pipefail
 
@@ -32,7 +32,7 @@ fetch() {
 
 fetch https://github.com/anomalyco/blood/releases/download/v0.0.19/blood-0.0.19-linux-x86_64.tar.gz \
     1ed9c1a22f26a5de04901a0cd2ac4e5dc86fc74dc1151231d30cc01f88a1b9c8 "$work/blood.tar.gz"
-# Only used to generate the clip; never shipped.
+# Only used to generate media; never shipped.
 fetch https://files.pythonhosted.org/packages/a0/2d/43c8522a2038e9d0e7dbdf3a61195ecc31ca576fb1527a528c877e87d973/imageio_ffmpeg-0.6.0-py3-none-manylinux2014_x86_64.whl \
     c7e46fcec401dd990405049d2e2f475e2b397779df2519b544b8aab515195282 "$work/ffmpeg.whl"
 
@@ -60,3 +60,4 @@ chmod +x "$work/ffmpeg/ffmpeg-linux-x86_64-v7.0.2"
     -f lavfi -i testsrc2=size=1920x1080:rate=30 \
     -f lavfi -i sine=frequency=440:sample_rate=48000 \
     -t 15 -c:v libx264 -preset veryfast -pix_fmt yuv420p -threads 4 -c:a aac "$seed/fixture.mp4"
+python3 "$lab/demo_media.py" "$seed/offline" "$work/ffmpeg/ffmpeg-linux-x86_64-v7.0.2"

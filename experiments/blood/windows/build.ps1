@@ -70,9 +70,15 @@ $copies = @(
     $fixture
     Join-Path $PSScriptRoot 'README.md'
     Join-Path $repo 'LICENSE'
+    Join-Path $lab 'DEMO-CREDITS.md'
 )
+# Named one by one, so nothing else in the seed reaches the package.
+$demoMedia = @(foreach ($i in 0..11) {
+        Join-Path $Seed "offline/cover-$i.bgra"
+        Join-Path $Seed "offline/scene-$i.mp4"
+    })
 
-$required = @($manifestPath, $playCmd) + $sources + $copies + @($notices | ForEach-Object { Join-Path $noticeDir $_ })
+$required = @($manifestPath, $playCmd) + $sources + $copies + $demoMedia + @($notices | ForEach-Object { Join-Path $noticeDir $_ })
 foreach ($path in $required) {
     if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
         throw "build: $path is missing. Check -Seed and that the checkout is complete."
@@ -185,6 +191,11 @@ try {
     New-Item -ItemType Directory -Path $outNotices -Force | Out-Null
     foreach ($path in @($exe, $dll, (Join-Path $mpv 'LICENSE.LGPL')) + $copies) {
         Copy-Item -LiteralPath $path -Destination $OutDir
+    }
+    $outOffline = Join-Path $OutDir 'offline'
+    New-Item -ItemType Directory -Path $outOffline | Out-Null
+    foreach ($path in $demoMedia) {
+        Copy-Item -LiteralPath $path -Destination $outOffline
     }
     # git stores LF, but cmd.exe can miss labels in an LF batch file.
     $batch = [IO.File]::ReadAllText($playCmd) -replace "`r?`n", "`r`n"
