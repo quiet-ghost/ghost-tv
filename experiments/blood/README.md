@@ -1,9 +1,12 @@
 # Blood player experiment
 
 A side-by-side video player: Blood owns lifecycle, settings, controls and telemetry, while libmpv,
-linked in-process through a small C bridge, decodes and presents into an X11 window. It measures a
+linked in-process through a small C bridge, decodes and presents into a native window. It measures a
 **rendering path**, not a language, and is not a claim about GPU cost. The app is unaffected: this
-is not a port, and there is no Windows build or mini-player.
+is not a port, and there is no mini-player.
+
+Everything below describes Linux (X11) unless it says otherwise. For the experimental native Windows
+prototype, see [Windows](#windows-experimental).
 
 ## Prerequisites
 
@@ -192,41 +195,14 @@ scanout, so these runs do not show that any path holds 144 Hz on a real screen. 
 1080p30 in every case: larger cases test scaling and composition, not 4K or 144 fps video. One
 short clip on one GPU with `ao=null` supports descriptive comparisons only.
 
-## Windows, by hand
+## Windows (experimental)
 
-The harness is Linux only. Nothing in this section has been run or verified, and it claims no
-Windows support. Use the same generated `fixture.mp4` on one device with the same display settings
-for every player. Pair `play` with standalone mpv: both muted on the same system audio output.
-To make the clip:
+A native Windows x64 prototype uses the same Blood controls, state and ASS overlay, with a Win32
+window and an in-process libmpv drawing with Direct3D 11. It plays only the generated fixture. Its
+CI smoke test renders in software (WARP), so it says nothing about GPU performance, and no
+measurements from Windows hardware are recorded here. The Linux harness (`./run`, `bench`, `smoke`)
+does not run it.
 
-```sh
-ffmpeg -nostdin -v error -f lavfi -i testsrc2=size=1920x1080:rate=30 -f lavfi \
-  -i sine=frequency=440:sample_rate=48000 -t 15 -c:v libx264 -preset veryfast \
-  -pix_fmt yuv420p -threads 4 -c:a aac fixture.mp4
-```
-
-- **Size:** match 1280x720 physical pixels of video, not DPI-scaled points. Set display scale to
-  100% or measure the client area, and record what each player actually renders.
-- **Larger sizes:** a 2560x1440 test on a 4K 144 Hz system means 2560x1440 physical pixels.
-  `play` fixes its render target at 1280x720, so it cannot measure an identical larger target;
-  enlarging its window does not give parity.
-- **Timing:** 4 s idle baseline, 3 s warm-up from the first moving frame, then 4 s playing. Where
-  pause works, also 1 s to settle and 4 s paused. Sample once a second.
-- **Limit:** give `play` `--secs 13`; end every other visible run within 18 s.
-- **Record:** decoder, VO or frame path, output size, per-process CPU, GPU 3D, video decode and
-  copy engines, and dropped frames. Mark whatever a player does not report as unavailable.
-
-| Player | How | Caveats |
-|---|---|---|
-| Current Rust path | `play` example, set up as in [`docs/windows-port.md`](../../docs/windows-port.md); run with `--release` and `--secs 13`; record `gpu-only` or `readback` | muted through the system audio output; no pause controls, so compare playing only |
-| Standalone mpv | `mpv --no-config --mute=yes --hwdec=auto-safe --geometry=1280x720 --no-border fixture.mp4` | no `--ao=null`, to match `play`; check the actual size, decoder and VO |
-| Blood HWND | not written | nothing to measure yet |
-| VLC | optional local-file reference | different decoder and renderer |
-
-A Windows bridge would have to own a Win32 parent window and pass a child to libmpv as `wid`, run
-its message loop, turn keys, pointer, resize and close into the same event codes and cached window
-state, do fullscreen itself, and submit the same overlay and status property. Blood's controls
-would sit unchanged above that, but none of this has been tried.
-
-Hand measurements sample differently from the Linux harness, so do not set the two side by side.
-A real 4K 144 Hz windowed run belongs in a separate test on real hardware with its own results.
+[`windows/README.md`](windows/README.md) covers setup, the two-machine build, pinned downloads and how
+to measure it by hand. Those hand measurements sample differently from the Linux harness, so do not
+set the two side by side.

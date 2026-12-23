@@ -1,0 +1,227 @@
+# Blood player for Windows (experimental)
+
+A prototype of the Blood player experiment for native Windows x64. It opens a Win32 window, and
+libmpv, loaded into the same process, decodes and draws into a child of it with Direct3D 11, so no
+video frame passes through the player's own code. It plays only the generated `fixture.mp4` next to
+it (15 s, 1920x1080 at 30 fps, H.264 and a 440 Hz tone). It is not a port of ghost-tv and has no
+mini-player.
+
+## What you need
+
+- 64-bit Windows 10 or 11 on a CPU with AVX2 (Intel Haswell, AMD Zen or newer).
+- The Microsoft Visual C++ Redistributable for x64.
+- A GPU with Direct3D 11. If it cannot decode the clip in hardware, the status line shows
+  `hwdec-current=no`.
+
+There is no installer and nothing needs administrator rights. You need to be allowed to download
+from GitHub and to run the downloaded programs. If Windows, antivirus or your organisation's policy
+blocks one, stop there; do not work around it.
+
+## Run
+
+The `ghost-tv-blood-windows-x64` test artifact of the **Blood Windows prototype** workflow expires
+after 14 days. Extract it into a new folder of its own. It does not include libmpv, so fetch that once:
+
+```bat
+Play.cmd prepare
+```
+
+This downloads the official LGPL libmpv build listed under [Pinned downloads](#pinned-downloads),
+checks the SHA-256 of the archive and of the DLL, and puts only `libmpv-2.dll` beside the program. It needs the `curl.exe` and `tar.exe` that ship with
+Windows 10 1803 or later.
+
+| Command | What it runs |
+|---|---|
+| `Play.cmd` | muted, looping, controls hide on their own |
+| `Play.cmd off` | muted, looping, no on-screen controls |
+| `Play.cmd shown` | muted, looping, controls always shown |
+| `Play.cmd audio` | looping **with sound** |
+| `Play.cmd once` | muted, the 15 s clip once, controls hide on their own |
+| `Play.cmd once-off` | muted, once, no on-screen controls |
+| `Play.cmd once-shown` | muted, once, controls always shown |
+
+`Play.cmd` checks the DLL's hash and runs the player with a private temporary profile and working
+folder, `%TEMP%\BloodPlayer-<number>-<number>`, which it removes on a normal exit. It passes no other
+arguments on. If you stop it from the console (Ctrl+C or closing the console window), that folder
+can stay behind: once the player has ended, delete it by hand.
+
+After `prepare` you can also start the program from this folder yourself:
+`.\BloodPlayer.exe [--loop] [--audio] [--no-overlay | --show-controls]`. A direct run skips the hash
+check and the private profile; the player still loads no mpv config or scripts. Without `--audio` it
+opens no sound output, and without `--loop` it quits at the end of the clip.
+
+`--probe` is for the CI smoke test only. It forces WARP (Direct3D in software) and software
+decoding, so nothing it reports is a GPU measurement. The smoke test posts input to that window to
+check playback, the controls, pause, seek and close, and tries further controls only if time allows;
+its last lines say what ran. It does not test a GPU.
+
+## Controls
+
+| Input | Action |
+|---|---|
+| `k`, Space, play button | pause or resume |
+| Left / Right | seek 2 s back or forward |
+| Up / Down | volume up or down 5 points |
+| `m`, speaker button | mute or unmute |
+| Volume bar, seek bar | click or drag |
+| `f`, corner button | fullscreen |
+| Esc | leave fullscreen, otherwise quit |
+| `q`, window close | quit |
+
+## Read the status line
+
+The player prints one line a second.
+
+| Field | Meaning |
+|---|---|
+| `client` | window client area in physical pixels |
+| `osd-width`, `osd-height` | the size mpv draws at |
+| `current-vo`, `current-gpu-context` | expected `gpu` and `d3d11` |
+| `hwdec-current` | decoder in use; `d3d11va` when hardware decoding works, `no` for the software fallback |
+| `mute`, `volume`, `current-ao` | muted runs show `mute=yes` and `current-ao=null` |
+| `user-data/blood-overlay` | `on:N` or `off:N`: whether the controls are up, and how many times they have been submitted to mpv (drawn or cleared) since start |
+| `display-fps` | refresh rate mpv reports for the display, not a count of presented frames |
+| `time-pos` | playback clock; while playing it should advance one second per second |
+| `frame-drop-count`, `decoder-frame-drop-count` | running totals; subtract the first line of a window from its last to get its drops |
+| `cpu-tenths` | this process's CPU since the previous line, in tenths of a percent of one core: `250` is 25% |
+
+A value that cannot be read shows as `unavailable`, which is not zero.
+
+Subtract the `N` in `user-data/blood-overlay` the same way. It should not grow with `--no-overlay` or
+while the controls stay hidden, grows several times a second while they are shown during playback,
+and should be nearly still while paused without input.
+
+The window opens with a 2560x1440 client area if that fits the desktop's work area, and smaller if it
+does not. Check `client=` before calling a run 2560x1440.
+
+## Measure by hand
+
+This compares 2560x1440 physical pixels of video in a window, for example on a 4K 144 Hz desktop.
+Use the monitor as it is already set, without changing its mode, and record the resolution, refresh
+rate and scaling that Windows shows. The clip stays 1080p30, so this tests scaling and composition,
+not 4K or 144 fps video.
+
+### Reference player
+
+Standalone mpv 0.42.0 is a separate download (GPL). In PowerShell, fetch it into a fresh folder:
+
+```powershell
+$ref = (New-Item -ItemType Directory "$env:TEMP\mpv-ref-$([guid]::NewGuid())").FullName
+Invoke-WebRequest https://github.com/mpv-player/mpv/releases/download/v0.42.0/mpv-v0.42.0-x86_64-w64-mingw32-full.zip -OutFile "$ref\mpv.zip"
+if ((Get-FileHash "$ref\mpv.zip" -Algorithm SHA256).Hash -ne 'c7d4ff6a67dd33659f71d81efa56335fea2213c7522fd67235f3abf0d9ea1dbd') { throw 'SHA-256 mismatch; do not use this download' }
+Expand-Archive "$ref\mpv.zip" "$ref\mpv"
+```
+
+Do this in a PowerShell window used for nothing else, starting in the player's folder. The changed
+variables last only until that window closes; your global and user settings are not touched. mpv gets
+a private profile, config folder and working folder, with a copy of the same clip:
+
+```powershell
+$app = (Get-Location).Path
+New-Item -ItemType Directory "$ref\run", "$ref\config", "$ref\home", "$ref\temp" | Out-Null
+Copy-Item "$app\fixture.mp4" "$ref\run"
+$env:HOME = $env:USERPROFILE = $env:APPDATA = $env:LOCALAPPDATA = "$ref\home"
+$env:TEMP = $env:TMP = "$ref\temp"
+$env:MPV_HOME = "$ref\config"
+Set-Location "$ref\run"
+& "$ref\mpv\mpv.com" --no-config "--config-dir=$ref\config" --load-scripts=no --ytdl=no --osc=no `
+  --osd-level=0 --osd-bar=no --vo=gpu --gpu-api=d3d11 --gpu-context=d3d11 --d3d11-warp=no `
+  --hwdec=d3d11va --mute=yes --ao=null --hidpi-window-scale=no --geometry=2560x1440 `
+  '--term-status-msg=t=${time-pos} vo=${current-vo} ctx=${current-gpu-context} hwdec=${hwdec-current} size=${osd-width}x${osd-height} drops=${frame-drop-count}/${decoder-frame-drop-count} fps=${display-fps} mute=${mute} current-ao=${current-ao}' `
+  .\fixture.mp4
+```
+
+When you have finished with the reference, run `Set-Location $app; Remove-Item -Recurse -Force $ref`
+and close that window.
+
+VLC can be an optional extra reference, but its decoder, renderer and settings differ: report it
+separately, not as a like-for-like result.
+
+### Timeline
+
+Run one player at a time, with other work closed, and leave the mouse alone.
+
+1. 4 s idle baseline, before starting the player.
+2. 3 s warm-up from the first moving frame.
+3. 4 s playing.
+4. Press Space, let it settle for 1 s, then 4 s paused.
+5. Press `q`.
+
+Sample once a second, and do not loop, so that `time-pos` never wraps. Start the player through
+`Play.cmd`, which checks the DLL's hash and gives it a private profile. Compare these arms:
+
+| Arm | Command |
+|---|---|
+| off | `Play.cmd once-off` |
+| hidden | `Play.cmd once` (controls show again while paused) |
+| visible | `Play.cmd once-shown` |
+| reference | the mpv command above |
+
+Repeat each arm five times and report the median with the lowest and highest. Compare runs only if
+size, decoder, VO, GPU context, mute and audio output (`current-ao=null`) match.
+
+### CPU and GPU
+
+For CPU, use `cpu-tenths` for the player. To compare it with mpv, read both processes the same way,
+on Task Manager's **Details** tab, whose CPU column is a share of all cores.
+
+For per-process GPU use by engine, run this in a second PowerShell window once the video is moving:
+
+```powershell
+$id = (Get-Process BloodPlayer).Id   # for the reference, use the PID of mpv.exe
+Get-Counter "\GPU Engine(pid_${id}_*)\Utilization Percentage" -SampleInterval 1 -MaxSamples 10 |
+  ForEach-Object { $_.CounterSamples | Where-Object CookedValue -gt 0 | Format-Table InstanceName, CookedValue -AutoSize }
+```
+
+Instance names end in the engine type, such as `3D`, `VideoDecode` or `Copy`; keep them apart
+rather than adding them up. Counter names are translated on non-English Windows. Task Manager's
+**Performance** tab shows the same engines for the whole GPU.
+
+These counters do not give a player's full cost: composition is charged to `dwm.exe`, adapter-wide
+graphs include every other program, and short bursts can fall between samples. Record `dwm.exe` too
+if you can, and mark anything you cannot read as unavailable. None of this shows what reached the
+screen: `display-fps` and low drop counts do not prove that every refresh was met.
+
+## Build it yourself
+
+The build takes two machines, or Linux under WSL2 and Windows on one, both with a checkout of the
+same commit. CI does the same: an Ubuntu 24.04 job makes the intermediate files and a Windows job
+builds from them.
+
+1. On x86_64 Linux, from the repository root. You need `clang`, `curl`, `tar`, `unzip` and network
+   access to GitHub and PyPI:
+
+   ```sh
+   seed="$(mktemp -d)/seed"
+   bash experiments/blood/windows/emit.sh "$seed"
+   echo "$seed"
+   ```
+
+   This writes the program as LLVM IR for Windows (`ir/`), `fixture.mp4` and Blood's licence notices
+   (`notices/blood/`).
+
+2. Copy that `seed` folder to Windows. You need PowerShell 7, Visual Studio Build Tools with the C++
+   desktop workload and a Windows SDK, and LLVM (`clang` and `lld-link`); version 20 or newer is
+   recommended for this route, and the linker must apply `/dependentloadflag`, which the build
+   checks. From the repository root, naming a new or empty output folder:
+
+   ```powershell
+   pwsh -File experiments/blood/windows/build.ps1 -Seed C:\path\to\seed -OutDir C:\path\to\BloodPlayer
+   ```
+
+The output folder is ready to run. Unlike the CI artifact, it already holds `libmpv-2.dll`.
+
+## Pinned downloads
+
+| File | Used for | SHA-256 |
+|---|---|---|
+| [Blood 0.0.19, Linux x86_64](https://github.com/anomalyco/blood/releases/download/v0.0.19/blood-0.0.19-linux-x86_64.tar.gz) | step 1; Blood publishes no Windows archive for this version | `1ed9c1a22f26a5de04901a0cd2ac4e5dc86fc74dc1151231d30cc01f88a1b9c8` |
+| [imageio-ffmpeg 0.6.0 wheel](https://files.pythonhosted.org/packages/a0/2d/43c8522a2038e9d0e7dbdf3a61195ecc31ca576fb1527a528c877e87d973/imageio_ffmpeg-0.6.0-py3-none-manylinux2014_x86_64.whl) | FFmpeg that makes the clip in step 1; not shipped | `c7e46fcec401dd990405049d2e2f475e2b397779df2519b544b8aab515195282` |
+| [libmpv 0.42.0, LGPL](https://github.com/mpv-player/mpv/releases/download/v0.42.0/libmpv-v0.42.0-x86_64-w64-mingw32-lgpl.zip) | step 2 and `Play.cmd prepare` | `8e5f77430efc53ef175804ba6618527e3af0448a0dcabf04d3cc72659d1a6fce` |
+| `libmpv-2.dll` inside it | checked before playing | `94fb87247732c59915cd59808bc582e843a71c22214b7b6c1e5563aa8149cef4` |
+| [mpv 0.42.0, full](https://github.com/mpv-player/mpv/releases/download/v0.42.0/mpv-v0.42.0-x86_64-w64-mingw32-full.zip) | manual reference only | `c7d4ff6a67dd33659f71d81efa56335fea2213c7522fd67235f3abf0d9ea1dbd` |
+
+## Licences
+
+`LICENSE` covers ghost-tv, `LICENSE.LGPL` covers libmpv and `notices/blood/` covers the Blood code
+built into the program.
