@@ -1,0 +1,365 @@
+namespace player
+
+// The offline library: what each page lists and where the viewer has been. It lives only in memory.
+
+@derive(Copy, Eq)
+pub enum Page { Home, Shorts, Subscriptions, History, Later, Liked, Following, Browse, Streams, Channels, Studio, Space, Channel, Search }
+
+/// One visited view, as back and forward restore it.
+@derive(Eq)
+pub struct CatalogPlace {
+    pub page: Page
+    pub twitch: bool
+    pub term: str
+    pub channel: i32
+}
+
+pub struct Catalog {
+    pub page: Page = .Home
+    pub twitch: bool = false
+    /// The query of the search page, otherwise empty.
+    pub term: str = ""
+    /// The representative clip of the channel page, otherwise -1.
+    pub channel: i32 = -1
+    pub cards: Vec<i32> = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+    pub history: Vec<i32> = []
+    pub recent: Vec<str> = []
+    pub saved: Vec<i32> = []
+    pub liked: Vec<i32> = []
+    /// Representative clips of followed channels; two samples so the page has something to show.
+    pub followed: Vec<i32> = [0, 5]
+    pub back: Vec<CatalogPlace> = []
+    pub forward: Vec<CatalogPlace> = []
+}
+
+priv const CATALOG_ITEMS: i32 = 12
+priv const CATALOG_STEPS: u64 = 32
+priv const CATALOG_RECENT: u64 = 6
+
+pub fn clip_title(item: i32) -> str {
+    match item {
+        0 => "Big Buck Bunny meadow",
+        1 => "Artemis I at night",
+        2 => "ISS over Earth",
+        3 => "Sintel dragon",
+        4 => "Caminandes Llamigos",
+        5 => "Earthrise Apollo 8",
+        6 => "Cosmos Laundromat",
+        7 => "Charge",
+        8 => "Aurora australis",
+        9 => "Tears of Steel city",
+        10 => "Sprite Fright concept art",
+        11 => "Blue Marble",
+        _ => "",
+    }
+}
+
+pub fn clip_author(item: i32) -> str {
+    match item {
+        0 | 3 | 7 => "Open Movie Studio",
+        1 | 5 => "Space Archive",
+        2 | 8 | 11 => "Orbital Views",
+        4 => "Llama Lab",
+        6 => "Short Film Vault",
+        9 | 10 => "Render Club",
+        _ => "",
+    }
+}
+
+/// One clip stands for each channel, so its avatar is the same on every card.
+pub fn clip_avatar(item: i32) -> i32 {
+    match item {
+        0 | 3 | 7 => 0,
+        1 | 5 => 5,
+        2 | 8 | 11 => 11,
+        9 | 10 => 9,
+        _ => item,
+    }
+}
+
+pub fn page_name(page: Page) -> str {
+    match page {
+        .Home => "Home",
+        .Shorts => "Shorts",
+        .Subscriptions => "Subscriptions",
+        .History => "History",
+        .Later => "Watch later",
+        .Liked => "Liked videos",
+        .Following => "Following",
+        .Browse => "Browse",
+        .Streams => "Streams",
+        .Channels => "Channels",
+        .Studio => "Studio",
+        .Space => "Space",
+        .Channel => "Channel",
+        .Search => "Search",
+    }
+}
+
+pub fn page_slug(page: Page) -> str {
+    match page {
+        .Home => "home",
+        .Shorts => "shorts",
+        .Subscriptions => "subscriptions",
+        .History => "history",
+        .Later => "later",
+        .Liked => "liked",
+        .Following => "following",
+        .Browse => "browse",
+        .Streams => "streams",
+        .Channels => "channels",
+        .Studio => "studio",
+        .Space => "space",
+        .Channel => "channel",
+        .Search => "search",
+    }
+}
+
+/// Whether every word of the query occurs in the text, ignoring ASCII case. An empty query matches.
+pub fn catalog_matches(text: str, query: str) -> bool {
+    let hay = std.text.ascii_lower_str(text)
+    let needle = std.text.ascii_lower_str(query)
+    let words = std.text.split_whitespace(needle)
+    for word in words {
+        if !hay.contains(word) {
+            return false
+        }
+    }
+    true
+}
+
+/// Clips whose title and channel together match the query, in library order.
+pub fn catalog_find(query: str) -> Vec<i32> {
+    let found: Vec<i32> = []
+    for item in 0i32..CATALOG_ITEMS {
+        let text = "${clip_title(item)} ${clip_author(item)}"
+        if catalog_matches(text, query) {
+            found.push(item)
+        }
+    }
+    found
+}
+
+priv fn catalog_space(item: i32) -> bool {
+    item == 1 || item == 2 || item == 5 || item == 8 || item == 11
+}
+
+priv fn catalog_cards(c: Catalog) -> Vec<i32> {
+    match c.page {
+        .History => c.history.clone(),
+        .Later => c.saved.clone(),
+        .Liked => c.liked.clone(),
+        // Category tiles, standing for Studio and Space.
+        .Browse => [0, 1],
+        .Channels => [0, 5, 11, 4, 6, 9],
+        .Search => catalog_find(c.term),
+        _ => {
+            let cards: Vec<i32> = []
+            for item in 0i32..CATALOG_ITEMS {
+                let listed = match c.page {
+                    .Home | .Streams => true,
+                    .Subscriptions | .Following => c.followed.contains(clip_avatar(item)),
+                    .Studio => !catalog_space(item),
+                    .Space => catalog_space(item),
+                    .Channel => clip_avatar(item) == c.channel,
+                    // No local clip is vertical, so Shorts stays empty.
+                    _ => false,
+                }
+                if listed {
+                    cards.push(item)
+                }
+            }
+            cards
+        }
+    }
+}
+
+priv fn catalog_here(c: Catalog) -> CatalogPlace {
+    CatalogPlace { page: c.page, twitch: c.twitch, term: c.term.clone(), channel: c.channel }
+}
+
+priv fn catalog_show(mut c: Catalog, move place: CatalogPlace) {
+    c.page = place.page
+    c.twitch = place.twitch
+    c.term = place.term.clone()
+    c.channel = place.channel
+    c.cards = catalog_cards(c)
+}
+
+/// Keeps the newest steps only.
+priv fn catalog_push(mut steps: Vec<CatalogPlace>, move place: CatalogPlace) {
+    steps.push(move place)
+    if steps.len() > CATALOG_STEPS {
+        steps.reverse()
+        steps.truncate(CATALOG_STEPS)
+        steps.reverse()
+    }
+}
+
+priv fn catalog_remember(mut c: Catalog, term: str) {
+    let recent: Vec<str> = [term.clone()]
+    for old in c.recent {
+        if recent.len() < CATALOG_RECENT && !std.text.eq_ignore_ascii_case(old, term) {
+            recent.push(old.clone())
+        }
+    }
+    c.recent = recent
+}
+
+/// Visits a page. `term` only applies to Search and `channel`, any clip of it, only to Channel.
+pub fn catalog_open(mut c: Catalog, page: Page, term: str, channel: i32) {
+    let twitch = match page {
+        .Following | .Browse | .Streams | .Channels => true,
+        .Home | .Shorts | .Subscriptions | .History | .Later | .Liked => false,
+        .Studio | .Space | .Channel | .Search => c.twitch,
+    }
+    let query = if page == .Search { term.trim().clone() } else { "" }
+    let author = if page == .Channel { clip_avatar(channel) } else { -1 }
+    if !query.is_empty() {
+        catalog_remember(mut c, query)
+    }
+    let next = CatalogPlace { page, twitch, term: query, channel: author }
+    let here = catalog_here(c)
+    if here != next {
+        catalog_push(mut c.back, move here)
+        c.forward.clear()
+    }
+    catalog_show(mut c, move next)
+}
+
+pub fn catalog_can(c: Catalog, forward: bool) -> bool {
+    if forward { !c.forward.is_empty() } else { !c.back.is_empty() }
+}
+
+/// Steps back or forward; false when there is nowhere to go.
+pub fn catalog_travel(mut c: Catalog, forward: bool) -> bool {
+    if !catalog_can(c, forward) {
+        return false
+    }
+    let here = catalog_here(c)
+    if forward {
+        let last = c.forward.len() - 1
+        let place = c.forward[last].clone()
+        c.forward.truncate(last)
+        catalog_push(mut c.back, move here)
+        catalog_show(mut c, move place)
+    } else {
+        let last = c.back.len() - 1
+        let place = c.back[last].clone()
+        c.back.truncate(last)
+        catalog_push(mut c.forward, move here)
+        catalog_show(mut c, move place)
+    }
+    true
+}
+
+/// Records a watched clip, newest first and once each.
+pub fn catalog_visit(mut c: Catalog, item: i32) {
+    if item < 0 || item >= CATALOG_ITEMS {
+        return
+    }
+    let history: Vec<i32> = [item]
+    for seen in c.history {
+        if seen != item {
+            history.push(seen)
+        }
+    }
+    c.history = history
+    c.cards = catalog_cards(c)
+}
+
+priv fn catalog_toggle(mut list: Vec<i32>, item: i32) {
+    if list.contains(item) {
+        list.retain { other => other != item }
+    } else {
+        list.push(item)
+    }
+}
+
+/// Toggles a clip in Watch later or Liked, or its channel in Following.
+pub fn catalog_mark(mut c: Catalog, item: i32, page: Page) {
+    if item < 0 || item >= CATALOG_ITEMS {
+        return
+    }
+    match page {
+        .Later => catalog_toggle(mut c.saved, item),
+        .Liked => catalog_toggle(mut c.liked, item),
+        .Following => catalog_toggle(mut c.followed, clip_avatar(item)),
+        _ => {}
+    }
+    c.cards = catalog_cards(c)
+}
+
+/// Clears the recent searches.
+pub fn catalog_forget(mut c: Catalog) {
+    c.recent.clear()
+}
+
+test "catalog starts on home and matches all words in any case" {
+    let c = Catalog {}
+    assert c.page == .Home && !c.twitch
+    assert c.cards.len() == 12
+    assert catalog_find("sintel") == [3]
+    assert catalog_find("BUNNY") == [0]
+    assert catalog_find("space") == [1, 5]
+    assert catalog_find("apollo space") == [5]
+    assert catalog_find("nothing here").is_empty()
+}
+
+test "catalog pages set the mode and list honest content" {
+    let c = Catalog {}
+    catalog_open(mut c, .Browse, "", -1)
+    assert c.twitch && c.cards == [0, 1]
+    catalog_open(mut c, .Space, "", -1)
+    assert c.twitch && c.cards == [1, 2, 5, 8, 11]
+    catalog_open(mut c, .Channel, "", 7)
+    assert c.channel == 0 && c.cards == [0, 3, 7]
+    catalog_open(mut c, .Shorts, "", -1)
+    assert !c.twitch && c.cards.is_empty()
+    catalog_open(mut c, .Subscriptions, "", -1)
+    assert c.cards == [0, 1, 3, 5, 7]
+}
+
+test "catalog travels back and forward and a new visit drops forward" {
+    let c = Catalog {}
+    assert !catalog_travel(mut c, false)
+    catalog_open(mut c, .Search, " dragon ", -1)
+    catalog_open(mut c, .Search, "dragon", -1)
+    assert c.back.len() == 1 && c.recent.len() == 1
+    assert catalog_travel(mut c, false)
+    assert c.page == .Home && c.cards.len() == 12
+    assert catalog_can(c, true)
+    assert catalog_travel(mut c, true)
+    assert c.page == .Search && c.cards == [3]
+    assert catalog_travel(mut c, false)
+    catalog_open(mut c, .Later, "", -1)
+    assert !catalog_can(c, true)
+    catalog_forget(mut c)
+    assert c.recent.is_empty()
+}
+
+test "catalog bounds its steps" {
+    let c = Catalog {}
+    for _ in 0i32..40 {
+        catalog_open(mut c, .Later, "", -1)
+        catalog_open(mut c, .Liked, "", -1)
+    }
+    assert c.back.len() == 32
+}
+
+test "catalog visits and marks refresh the open page" {
+    let c = Catalog {}
+    catalog_open(mut c, .History, "", -1)
+    catalog_visit(mut c, 2)
+    catalog_visit(mut c, 4)
+    catalog_visit(mut c, 2)
+    assert c.cards == [2, 4]
+    catalog_open(mut c, .Later, "", -1)
+    catalog_mark(mut c, 6, .Later)
+    assert c.cards == [6]
+    catalog_mark(mut c, 6, .Later)
+    assert c.cards.is_empty()
+    catalog_open(mut c, .Following, "", -1)
+    catalog_mark(mut c, 3, .Following)
+    assert c.cards == [1, 5]
+}
