@@ -25,6 +25,17 @@ enum {
     TV_STATE = 14,
     TV_LEAVE = 15,
     TV_RESTART = 16,
+    // Only the demo acts on the codes from here on.
+    TV_MINI = 17,
+    TV_ENTER = 18,
+    TV_TAB = 19,
+    TV_WHEEL_UP = 20,
+    TV_WHEEL_DOWN = 21,
+    // The demo's current file played to its end.
+    TV_END = 22,
+    TV_BACK = 23,
+    // The pointer grab was lost, so no release will follow.
+    TV_CANCEL = 24,
 };
 
 // Shared libmpv client, in mpv_client.c.
@@ -38,7 +49,12 @@ void tv_mpv_close(void);
 int32_t tv_mpv_event(void);
 
 int32_t tv_option(const char *key, const char *value);
-int32_t tv_start(void);
+// Initializes mpv and shows the window. 0 plays fixture.mp4; 1 idles until tv_load.
+int32_t tv_start(int32_t demo);
+// Demo only: plays offline/scene-<item>.mp4 (0 to 11) unpaused, or stops for -1.
+int32_t tv_load(int32_t item);
+// Sets user-data/blood-shell to `message`, ":" and the number of files mpv has started.
+int32_t tv_publish(const char *message);
 int32_t tv_command(const char *cmd);
 // Returns the number of bytes copied, without a terminator, or -1.
 int32_t tv_read(const char *property, uint8_t *out, size_t capacity);
@@ -46,10 +62,11 @@ int32_t tv_overlay(const char *ass, int32_t w, int32_t h);
 
 // Implemented once by each platform host.
 
-// Puts the window on screen; tv_start calls it just before loading the file.
+// Puts the window on screen; tv_start calls it once mpv is initialized.
 void tv_show_window(void);
 
-int32_t tv_open(void);
+// With `demo` set, mpv draws into a video slot that tv_place positions inside the window.
+int32_t tv_open(int32_t demo);
 // Safe after a failed or partial tv_open, and safe to repeat.
 void tv_close(void);
 // Waits for the next event code; a negative timeout waits indefinitely.
@@ -65,5 +82,25 @@ uint64_t tv_now_ms(void);
 int32_t tv_windows(void);
 // Process CPU since the last call in tenths of a percent of one core, or -1 if unavailable.
 int32_t tv_cpu_tenths(void);
+
+// The demo's in-window layout and static drawing. Coordinates are physical pixels.
+
+// DPI scale in percent.
+int32_t tv_scale(void);
+// Moves the video frame to (x, y): a header of height `header` above a w by h picture.
+// A zero size hides it. Returns 0 or -1.
+int32_t tv_place(int32_t x, int32_t y, int32_t w, int32_t h, int32_t header);
+// Starts a cached drawing of layer 0 (window) or 1 (frame header); returns 0 or -1.
+int32_t tv_paint_begin(int32_t layer, int32_t w, int32_t h);
+// Colors are 0xRRGGBB.
+void tv_rect(int32_t x, int32_t y, int32_t w, int32_t h, int32_t radius, int32_t rgb);
+void tv_line(int32_t x1, int32_t y1, int32_t x2, int32_t y2, int32_t thickness, int32_t rgb);
+// One line of UTF-8 with its top-left at (x, y), cut with an ellipsis at `max_width`.
+void tv_text(int32_t x, int32_t y, int32_t max_width, int32_t size, int32_t bold, int32_t rgb,
+             const char *text);
+// Draws offline/cover-<index>.bgra cropped to fill the rounded box.
+void tv_art(int32_t index, int32_t x, int32_t y, int32_t w, int32_t h, int32_t radius);
+// Shows the drawing; the host keeps it until the next one. Returns 0 or -1.
+int32_t tv_paint_end(void);
 
 #endif

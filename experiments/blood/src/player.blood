@@ -2,9 +2,10 @@ namespace player
 
 /// The native bridge: one X11 or Win32 window and one in-process libmpv, driven from the main thread.
 pub extern service Native {
-    fn open() -> i32 = "tv_open"
+    /// 1 opens the demo shell, whose video lives in its own child window; 0 fills the window.
+    fn open(demo: i32) -> i32 = "tv_open"
     fn set_option(key: std.ffi.CStr, value: std.ffi.CStr) -> i32 = "tv_option"
-    fn start() -> i32 = "tv_start"
+    fn start(demo: i32) -> i32 = "tv_start"
     fn command(line: std.ffi.CStr) -> i32 = "tv_command"
     fn close() -> () = "tv_close"
     fn now_ms() -> u64 = "tv_now_ms"
@@ -22,6 +23,14 @@ pub extern service Native {
     fn windows() -> i32 = "tv_windows"
     /// Process CPU since the previous call, in tenths of a percent of one core; -1 if unknown.
     fn cpu_tenths() -> i32 = "tv_cpu_tenths"
+    /// Replaces the file with a demo item, or stops it for -1.
+    fn load(item: i32) -> i32 = "tv_load"
+    /// Publishes the demo state for harnesses; the bridge appends its load count.
+    fn publish(message: std.ffi.CStr) -> i32 = "tv_publish"
+    /// Moves the video frame; a zero size hides it.
+    fn place(x: i32, y: i32, w: i32, h: i32, header: i32) -> i32 = "tv_place"
+    /// Window DPI in percent.
+    fn scale() -> i32 = "tv_scale"
 }
 
 priv const REPORT_MS: u64 = 1000
@@ -32,8 +41,8 @@ priv const MOTION_MS: u64 = 33
 priv const NEVER: u64 = std.u64.MAX
 priv const VALUE_CAP: u64 = 256
 priv const MAX_FD: u64 = 2147483647
-priv const USAGE: str = "usage: player [--loop] [--audio] [--no-overlay] | --measure FD [--no-overlay | --show-controls]; nothing was started. Use ./run in experiments/blood."
-priv const WINDOWS_USAGE: str = "usage: BloodPlayer.exe [--loop] [--audio] [--no-overlay | --show-controls] | --probe; nothing was started. See README.md beside it."
+priv const USAGE: str = "usage: player [--loop] [--audio] [--no-overlay] | --measure FD [--no-overlay | --show-controls] | --demo [--loop] [--audio] | --demo --measure FD; nothing was started. Use ./run in experiments/blood."
+priv const WINDOWS_USAGE: str = "usage: BloodPlayer.exe [--loop] [--audio] [--no-overlay | --show-controls] | --probe | --demo [--loop] [--audio] | --demo --probe; nothing was started. See README.md beside it."
 
 @derive(Copy, Eq)
 pub enum Platform {
@@ -65,6 +74,8 @@ pub struct PlayerOptions {
     pub mode: Mode
     pub overlay: OverlayMode
     pub looping: bool
+    /// The offline browse, watch and mini player shell.
+    pub demo: bool = false
 }
 
 @derive(Copy)
@@ -73,16 +84,43 @@ pub struct Setting {
     pub value: std.ffi.CStr
 }
 
-/// The Linux command line: the interactive flags once each, or the harness form led by `--measure FD`.
+/// The Linux command line: the interactive flags once each, or the harness form led by `--measure FD`,
+/// either of them optionally led by `--demo`.
 pub fn parse_options(args: Vec<str>) -> Option<PlayerOptions> {
+    if args.len() > 0 && args[0] == "--demo" {
+        return demo_options(parse_player_options(args.slice(1, args.len())))
+    }
+    parse_player_options(args)
+}
+
+priv fn parse_player_options(args: Vec<str>) -> Option<PlayerOptions> {
     if args.len() > 0 && args[0] == "--measure" {
         return parse_measured(args)
     }
     parse_interactive(args, false)
 }
 
-/// The Windows command line: the interactive flags once each, or `--probe` alone.
+/// The Windows command line: the interactive flags once each, or `--probe` alone, either optionally
+/// led by `--demo`.
 pub fn parse_windows_options(args: Vec<str>) -> Option<PlayerOptions> {
+    if args.len() > 0 && args[0] == "--demo" {
+        return demo_options(parse_windows_player_options(args.slice(1, args.len())))
+    }
+    parse_windows_player_options(args)
+}
+
+priv fn demo_options(parsed: Option<PlayerOptions>) -> Option<PlayerOptions> {
+    let .Some(options) = parsed else {
+        return .None
+    }
+    // The demo depends on its own controls, so they are neither forced on nor off.
+    if options.overlay != .Auto {
+        return .None
+    }
+    .Some(PlayerOptions { demo: true, ..options })
+}
+
+priv fn parse_windows_player_options(args: Vec<str>) -> Option<PlayerOptions> {
     if args.len() == 1 && args[0] == "--probe" {
         return .Some(PlayerOptions { mode: .Probe, overlay: .Auto, looping: false })
     }
@@ -334,7 +372,8 @@ priv fn property(name: std.ffi.CStr) -> Option<str> needs { Native } {
     decode_value(out.view_of(), length)
 }
 
-priv fn report() needs { Native, std.sys.Stdio } {
+/// Prints one status line; `extra` holds further fields, each led by a space.
+priv fn report(extra: str) needs { Native, std.sys.Stdio } {
     let pause = property(c"pause")
     let position = property(c"time-pos")
     let line = "status state=${playback_state(pause, position)}"
@@ -349,6 +388,7 @@ priv fn report() needs { Native, std.sys.Stdio } {
         push_field(mut line, "user-data/blood-overlay", unquoted(property(c"user-data/blood-overlay")))
         push_window_state(mut line, Native.width(), Native.height(), Native.is_fullscreen() != 0, Native.cpu_tenths())
     }
+    line.push(extra)
     line.push("\n")
     try { std.sys.Stdio.write_out(line)? } catch {
         std.sys.IoError { .. } => std.sys.Stdio.eprintln("could not write the status line; playback continues"),
@@ -409,6 +449,16 @@ priv fn redraw_overlay(mut screen: OverlayScreen, mode: OverlayMode, now: u64) -
         .Off => false,
     }
     let ass = if wanted && screen.loaded { draw_controls(screen.controls, playback) } else { "" }
+    if submit_screen(mut screen, move ass, now) {
+        return true
+    }
+    complain(current_platform(), "mpv could not draw the controls; run ./run --no-overlay to play with keys only", "mpv could not draw the controls; run Play.cmd off to play with keys only")
+    false
+}
+
+/// Submits ASS only when it or its canvas size differs from what mpv holds; false if mpv refused it.
+priv fn submit_screen(mut screen: OverlayScreen, move ass: str, now: u64) -> bool needs { Native } {
+    let playback = screen.playback
     screen.drawn_ms = now
     let resized = playback.width != screen.sent_width || playback.height != screen.sent_height
     // An empty overlay is the same at every size.
@@ -416,7 +466,6 @@ priv fn redraw_overlay(mut screen: OverlayScreen, mode: OverlayMode, now: u64) -
         return true
     }
     if !submit_overlay(ass, playback.width, playback.height) {
-        complain(current_platform(), "mpv could not draw the controls; run ./run --no-overlay to play with keys only", "mpv could not draw the controls; run Play.cmd off to play with keys only")
         return false
     }
     screen.sent = ass
@@ -436,9 +485,9 @@ priv fn send(command: str) needs { Native, std.sys.Stdio } {
     }
 }
 
-priv fn play(mode: OverlayMode) -> bool needs { Native, std.sys.Stdio } {
-    let start = Native.now_ms()
-    let screen = OverlayScreen {
+/// Nothing sampled or drawn yet.
+priv fn blank_screen(now: u64) -> OverlayScreen needs { Native } {
+    OverlayScreen {
         playback: Playback {
             width: Native.width(),
             height: Native.height(),
@@ -454,10 +503,15 @@ priv fn play(mode: OverlayMode) -> bool needs { Native, std.sys.Stdio } {
         sent: "",
         sent_width: 0,
         sent_height: 0,
-        sampled_ms: start,
-        drawn_ms: start,
+        sampled_ms: now,
+        drawn_ms: now,
         stale: false,
     }
+}
+
+priv fn play(mode: OverlayMode) -> bool needs { Native, std.sys.Stdio } {
+    let start = Native.now_ms()
+    let screen = blank_screen(start)
     // Counts as pointer motion, so the controls introduce themselves at launch.
     let initial = screen.playback
     control_event(mut screen.controls, initial, 10, -1, -1, start)
@@ -481,7 +535,7 @@ priv fn play(mode: OverlayMode) -> bool needs { Native, std.sys.Stdio } {
         let due = std.num.min(std.num.min(report_due, progress_due), std.num.min(hide_due, motion_due))
         if now >= due {
             if now >= report_due {
-                report()
+                report("")
                 report_due = now + REPORT_MS
                 // Until a position exists, no playback notice is guaranteed to bring one.
                 if mode != .Off && !screen.loaded {
@@ -508,8 +562,12 @@ priv fn play(mode: OverlayMode) -> bool needs { Native, std.sys.Stdio } {
         if code == 4 {
             break true
         }
-        if code < 0 || code > 16 {
+        if code < 0 || code > 24 {
             break false
+        }
+        // 17 and up only drive the demo shell.
+        if code > 16 {
+            continue
         }
         // 10 to 12 and 15 are the pointer; without an overlay there is nothing for it to press.
         let pointer = (code >= 10 && code <= 12) || code == 15
@@ -554,6 +612,352 @@ priv fn play(mode: OverlayMode) -> bool needs { Native, std.sys.Stdio } {
     }
 }
 
+/// The demo's state between events: the shell, its layout and the video overlay.
+priv struct DemoScreen {
+    shell: Shell
+    layout: ShellLayout
+    screen: OverlayScreen
+    /// Root rebuilds so far; it stays still during playback and drags.
+    paints: u64
+    /// The pause state the mini header was last painted with.
+    header_paused: bool
+}
+
+priv fn demo_layout(shell: Shell) -> ShellLayout needs { Native } {
+    shell_layout(shell, Native.width(), Native.height(), Native.scale(), Native.is_fullscreen() != 0)
+}
+
+/// The video box in window pixels, all zero while there is none.
+priv fn demo_video(l: ShellLayout) -> BoxPx {
+    if l.video.w > 0 && l.video.h > 0 { l.video } else { BoxPx {} }
+}
+
+priv fn demo_scene_name(scene: Scene) -> str {
+    match scene {
+        .Browse => "browse",
+        .Watch => "watch",
+        .Mini => "mini",
+    }
+}
+
+priv fn demo_item(shell: Shell) -> i32 {
+    if shell.scene == .Browse { -1 } else { shell.item }
+}
+
+/// The published state: view, item, root repaint count and video box. The bridge appends its load count.
+pub fn demo_message(scene: str, item: i32, paints: u64, video: BoxPx) -> str {
+    "$scene:$item:$paints:${video.x}:${video.y}:${video.w}:${video.h}"
+}
+
+/// The same state as status line fields, led by a space.
+pub fn demo_fields(scene: str, item: i32, paints: u64, video: BoxPx) -> str {
+    " shell=$scene item=$item paints=$paints video=${video.x},${video.y},${video.w},${video.h}"
+}
+
+priv fn demo_status(demo: DemoScreen) -> str needs { Native } {
+    let line = demo_fields(demo_scene_name(demo.shell.scene), demo_item(demo.shell), demo.paints, demo_video(demo.layout))
+    // Carries the load count, which Windows harnesses cannot query over IPC.
+    push_field(mut line, "user-data/blood-shell", unquoted(property(c"user-data/blood-shell")))
+    line
+}
+
+priv fn demo_publish(demo: DemoScreen) needs { Native, std.sys.Stdio } {
+    let message = demo_message(demo_scene_name(demo.shell.scene), demo_item(demo.shell), demo.paints, demo_video(demo.layout))
+    provide { std.mem.Arena } {
+        let status = try { Native.publish(std.ffi.CStr.from_str(message)?) } catch {
+            std.Malformed { .. } => -1,
+        }
+        if status != 0 {
+            std.sys.Stdio.eprintln("could not publish the demo state; the demo continues")
+        }
+    }
+}
+
+/// The overlay lives in mpv's child window, so it is sized by the video box, not the window.
+priv fn demo_size(mut demo: DemoScreen) {
+    let video = demo_video(demo.layout)
+    if video.w > 0 {
+        demo.screen.playback.width = video.w
+        demo.screen.playback.height = video.h
+    }
+}
+
+priv fn demo_sample(mut demo: DemoScreen, now: u64) needs { Native } {
+    refresh_playback(mut demo.screen, now)
+    demo_size(mut demo)
+}
+
+priv fn demo_place(l: ShellLayout) -> bool needs { Native } {
+    let video = demo_video(l)
+    if video.w == 0 {
+        return Native.place(0, 0, 0, 0, 0) == 0
+    }
+    // The frame starts at the mini header, above the video.
+    Native.place(video.x, video.y - l.header, video.w, video.h, l.header) == 0
+}
+
+priv fn demo_header(mut demo: DemoScreen) -> bool needs { Canvas } {
+    demo.header_paused = demo.screen.playback.paused
+    paint_header(demo.shell, demo.layout, demo.header_paused)
+}
+
+/// Rebuilds the cached root and header and places the video; only structural changes come here.
+priv fn demo_repaint(mut demo: DemoScreen) -> bool needs { Canvas, Native, std.sys.Stdio } {
+    demo.paints += 1
+    let painted = paint_shell(demo.shell, demo.layout) && demo_place(demo.layout) && demo_header(mut demo)
+    if !painted {
+        std.sys.Stdio.eprintln("the demo window could not be drawn; it is closing")
+        return false
+    }
+    demo_publish(demo)
+    true
+}
+
+/// Brings what follows playback up to date: the mini header's pause button and the ASS overlay.
+priv fn demo_draw(mut demo: DemoScreen, now: u64) -> bool needs { Canvas, Native, std.sys.Stdio } {
+    let playback = demo.screen.playback
+    if demo.shell.scene == .Mini && playback.paused != demo.header_paused && !demo_header(mut demo) {
+        std.sys.Stdio.eprintln("the mini player header could not be drawn; the demo is closing")
+        return false
+    }
+    let ass = match demo.shell.scene {
+        .Watch => if demo.screen.loaded && controls_visible(demo.screen.controls, playback, now) {
+            draw_controls(demo.screen.controls, playback)
+        } else {
+            ""
+        },
+        .Mini => if demo.screen.loaded { mini_progress(playback) } else { "" },
+        .Browse => "",
+    }
+    if submit_screen(mut demo.screen, move ass, now) {
+        return true
+    }
+    complain(current_platform(), "mpv could not draw over the video; the demo is closing. ./run --no-overlay still plays with keys only", "mpv could not draw over the video; the demo is closing. Play.cmd off still plays with keys only")
+    false
+}
+
+/// Carries out a load, stop or repaint the shell asked for; false if the demo has to close.
+priv fn demo_apply(mut demo: DemoScreen, action: ShellAction, code: i32, was: Scene, now: u64) -> bool needs { Canvas, Native, std.sys.Stdio } {
+    // At the end of a file (22) mpv is already idle.
+    if action == .Stop && code != 22 && Native.load(-1) != 0 {
+        // Browse hides the video, so it must not keep playing there.
+        std.sys.Stdio.eprintln("could not stop the video; the demo is closing so nothing plays unseen. Run the demo again.")
+        return false
+    }
+    if action == .Load && Native.load(demo.shell.item) != 0 {
+        // The previous or a partly started file may still be decoding.
+        if Native.load(-1) != 0 {
+            std.sys.Stdio.eprintln("could not load that video or stop playback; the demo is closing so nothing plays unseen. Run the demo again.")
+            return false
+        }
+        std.sys.Stdio.eprintln("could not load that video; browsing still works. Choose another or restart the demo.")
+        demo.shell.scene = .Browse
+        demo.shell.item = -1
+    }
+    let scene = demo.shell.scene
+    let replaced = action == .Load || action == .Stop
+    if replaced {
+        // Mute and volume carry over to the next file; its position and length do not.
+        demo.screen.loaded = false
+        demo.screen.playback.position_ms = 0
+        demo.screen.playback.duration_ms = 0
+        demo.screen.playback.paused = false
+    }
+    if replaced || scene != was {
+        // A press, hover or pending seek belongs to the view it was made in.
+        demo.screen.controls = Controls {}
+        demo.screen.stale = false
+    }
+    // Only the watch view fills the screen; leaving it must not strand the window there.
+    if was == .Watch && scene != .Watch && Native.is_fullscreen() != 0 && Native.fullscreen(0) != 0 {
+        std.sys.Stdio.eprintln("fullscreen could not be left; use the window manager's fullscreen key")
+    }
+    demo.layout = demo_layout(demo.shell)
+    demo_size(mut demo)
+    if !replaced && scene != was && scene != .Browse {
+        demo_sample(mut demo, now)
+    }
+    if scene == .Watch && (replaced || was != .Watch) {
+        // Counts as pointer motion, so the controls introduce themselves.
+        let playback = demo.screen.playback
+        control_event(mut demo.screen.controls, playback, 10, -1, -1, now)
+    }
+    demo_repaint(mut demo)
+}
+
+/// Gives the player controls their share of an event, in video coordinates, and returns their reply.
+/// The pointer reaches them only over the watch video, and other views pass only playback keys.
+priv fn demo_reply(mut demo: DemoScreen, code: i32, x: i32, y: i32, pass: bool, now: u64) -> str needs { Native } {
+    let scene = demo.shell.scene
+    demo.screen.playback.fullscreen = Native.is_fullscreen() != 0
+    let playback = demo.screen.playback
+    // Playback restarted, so a pending seek is settled in any view.
+    if code == 16 {
+        return control_event(mut demo.screen.controls, playback, code, -1, -1, now)
+    }
+    if (code >= 10 && code <= 12) || code == 15 {
+        if scene != .Watch {
+            return ""
+        }
+        let video = demo_video(demo.layout)
+        let left = x - video.x
+        let top = y - video.y
+        let inside = left >= 0 && top >= 0 && left < video.w && top < video.h
+        // A drag may leave the video; otherwise the pointer outside it has left the controls.
+        if code == 15 || (!inside && demo.screen.controls.press == .Idle) {
+            return control_event(mut demo.screen.controls, playback, 15, -1, -1, now)
+        }
+        return control_event(mut demo.screen.controls, playback, code, left, top, now)
+    }
+    let transport = (code >= 1 && code <= 3) || (code >= 7 && code <= 9)
+    let screen_key = (code == 5 || code == 6) && scene == .Watch
+    if !pass || !((transport && scene != .Browse) || screen_key) {
+        return ""
+    }
+    let reply = control_event(mut demo.screen.controls, playback, code, -1, -1, now)
+    // Only the shell decides when to quit.
+    if reply == "quit" { "" } else { reply }
+}
+
+/// The demo's event loop. Like `play` it sleeps until input, a notice or a timer.
+priv fn demo_play() -> bool needs { Canvas, Native, std.sys.Stdio } {
+    let start = Native.now_ms()
+    let demo = DemoScreen {
+        shell: Shell {},
+        layout: demo_layout(Shell {}),
+        screen: blank_screen(start),
+        paints: 0,
+        header_paused: false,
+    }
+    if !demo_repaint(mut demo) {
+        return false
+    }
+    let report_due = start + REPORT_MS
+    let motion_due = NEVER
+    loop {
+        let now = Native.now_ms()
+        let scene = demo.shell.scene
+        let visible = demo.screen.sent != ""
+        let animating = scene == .Mini || (scene == .Watch && visible)
+        let progress_due = if animating && demo.screen.loaded && !demo.screen.playback.paused {
+            demo.screen.sampled_ms + PROGRESS_MS
+        } else {
+            NEVER
+        }
+        let hide_due = if scene == .Watch && visible {
+            hide_deadline(demo.screen.controls, demo.screen.playback)
+        } else {
+            NEVER
+        }
+        let due = std.num.min(std.num.min(report_due, progress_due), std.num.min(hide_due, motion_due))
+        if now >= due {
+            if now >= report_due {
+                report(demo_status(demo))
+                report_due = now + REPORT_MS
+                if scene != .Browse && !demo.screen.loaded {
+                    demo.screen.stale = true
+                }
+            }
+            if now >= progress_due {
+                demo.screen.stale = true
+            }
+            if !demo.screen.stale && now < hide_due && now < motion_due {
+                continue
+            }
+            if demo.screen.stale {
+                demo_sample(mut demo, now)
+            }
+            motion_due = NEVER
+            if !demo_draw(mut demo, now) {
+                break false
+            }
+            continue
+        }
+        let code = Native.event((due - now).to_i32())
+        // mpv may already be tearing down, so nothing may read from or draw to it again.
+        if code == 4 {
+            break true
+        }
+        if code < 0 || code > 24 {
+            break false
+        }
+        if code == 0 {
+            continue
+        }
+        let at = Native.now_ms()
+        if code == 13 {
+            demo.layout = demo_layout(demo.shell)
+            demo_size(mut demo)
+        }
+        // A lost pointer grab never delivers its release.
+        if code == 24 {
+            demo.screen.controls.press = .Idle
+        }
+        let x = Native.x()
+        let y = Native.y()
+        let layout = demo.layout
+        let action = shell_event(mut demo.shell, layout, code, x, y)
+        if action == .Quit {
+            break true
+        }
+        let replaced = action == .Load || action == .Stop
+        if replaced || action == .Paint {
+            if !demo_apply(mut demo, action, code, scene, at) {
+                break false
+            }
+        } else if action == .Move {
+            // A drag only moves the native frame.
+            demo.layout = demo_layout(demo.shell)
+            if !demo_place(demo.layout) {
+                std.sys.Stdio.eprintln("the mini player could not be moved; the demo is closing")
+                break false
+            }
+            demo_publish(demo)
+        } else if action == .Header {
+            if !demo_header(mut demo) {
+                std.sys.Stdio.eprintln("the mini player header could not be drawn; the demo is closing")
+                break false
+            }
+        } else if action == .Pause {
+            send("cycle pause")
+        }
+        // A volume drag draws from the pointer, so its motion and the notices it causes need no sample each.
+        let coalesced = (code == 10 || code == 14) && volume_dragging(demo.screen.controls)
+        // Pointer travel and the wheel change nothing mpv reports; only the video can reveal hidden controls.
+        let reveals = action == .Pass && demo.shell.scene == .Watch && demo.screen.sent == ""
+        let travel = code == 15 || code == 20 || code == 21 || (code == 10 && !reveals)
+        if !replaced && !coalesced && !travel && demo.shell.scene != .Browse {
+            demo_sample(mut demo, at)
+        }
+        // An event that changed the view or the file is spent; the new controls start clean.
+        if !replaced && demo.shell.scene == scene {
+            let reply = demo_reply(mut demo, code, x, y, action == .Pass, at)
+            if reply == "fullscreen" {
+                let active: i32 = if demo.screen.playback.fullscreen { 0 } else { 1 }
+                if Native.fullscreen(active) != 0 {
+                    std.sys.Stdio.eprintln("fullscreen could not be changed; playback continues in this window")
+                }
+            } else if reply != "" {
+                send(reply)
+                if !coalesced {
+                    demo_sample(mut demo, at)
+                }
+            }
+        }
+        if coalesced && code == 14 {
+            demo.screen.stale = true
+        }
+        if demo.screen.stale || (code == 10 && at < demo.screen.drawn_ms + MOTION_MS) {
+            motion_due = demo.screen.drawn_ms + MOTION_MS
+            continue
+        }
+        motion_due = NEVER
+        if !demo_draw(mut demo, at) {
+            break false
+        }
+    }
+}
+
 priv fn connect_control(fd: i32) -> bool needs { Native } {
     provide { std.mem.Arena } {
         try { Native.set_option(c"input-ipc-client", std.ffi.CStr.from_str("fd://$fd")?) == 0 } catch {
@@ -574,7 +978,7 @@ priv fn configure(options: PlayerOptions) -> bool needs { Native } {
     }
 }
 
-priv fn run(args: Vec<str>) -> u8 needs { Native, std.sys.Stdio } {
+priv fn run(args: Vec<str>) -> u8 needs { Canvas, Native, std.sys.Stdio } {
     let system = current_platform()
     let parsed = if system == .Win32 { parse_windows_options(args) } else { parse_options(args) }
     let .Some(options) = parsed else {
@@ -586,7 +990,8 @@ priv fn run(args: Vec<str>) -> u8 needs { Native, std.sys.Stdio } {
     }
     // Registered before opening because close also has to clean up a half-built window.
     defer Native.close()
-    if Native.open() != 0 {
+    let demo: i32 = if options.demo { 1 } else { 0 }
+    if Native.open(demo) != 0 {
         complain(system, "could not create the player; nothing was started. Check that DISPLAY reaches X11 or Xwayland.", "could not create the player; nothing was started. Check the message above and run it from a signed-in desktop session.")
         return 1
     }
@@ -594,11 +999,16 @@ priv fn run(args: Vec<str>) -> u8 needs { Native, std.sys.Stdio } {
         std.sys.Stdio.eprintln("mpv refused a setting; playback was not started. Check the message above and the libmpv version.")
         return 1
     }
-    if Native.start() != 0 {
-        complain(system, "could not start fixture.mp4; the window is closing. Run ./run so the fixture is generated.", "could not start fixture.mp4; the window is closing. Start it with Play.cmd from the folder that holds fixture.mp4.")
+    if Native.start(demo) != 0 {
+        if options.demo {
+            complain(system, "could not start the demo; the window is closing. Check the message above, then run ./run --demo again.", "could not start the demo; the window is closing. Check the message above, then run Play.cmd demo again.")
+        } else {
+            complain(system, "could not start fixture.mp4; the window is closing. Run ./run so the fixture is generated.", "could not start fixture.mp4; the window is closing. Start it with Play.cmd from the folder that holds fixture.mp4.")
+        }
         return 1
     }
-    if play(options.overlay) {
+    let finished = if options.demo { demo_play() } else { play(options.overlay) }
+    if finished {
         0
     } else {
         complain(system, "playback failed; the window is closing. Check the message above, then run ./run again.", "playback failed; the window is closing. Check the message above, then run Play.cmd again.")
@@ -607,13 +1017,17 @@ priv fn run(args: Vec<str>) -> u8 needs { Native, std.sys.Stdio } {
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, Native } {
+    provide { std.sys.Host, Native, Canvas } {
         run(std.os.args())
     }
 }
 
 priv fn options_for(mode: Mode, overlay: OverlayMode, looping: bool) -> Option<PlayerOptions> {
     .Some(PlayerOptions { mode, overlay, looping })
+}
+
+priv fn demo_for(mode: Mode, looping: bool) -> Option<PlayerOptions> {
+    .Some(PlayerOptions { mode, overlay: .Auto, looping, demo: true })
 }
 
 priv fn setting_lines(mode: Mode, looping: bool) -> Vec<str> {
@@ -652,6 +1066,28 @@ test "measurement takes one private socket and at most one overlay flag" {
     assert parse_options(["--measure", "3", "--audio"]).is_none()
     assert parse_options(["--measure", "3", "--no-overlay", "--show-controls"]).is_none()
     assert parse_options(["--audio", "--measure", "3"]).is_none()
+}
+
+test "the demo flag leads the interactive, measured and probe forms" {
+    assert parse_options(["--demo"]) == demo_for(.Muted, false)
+    assert parse_options(["--demo", "--audio", "--loop"]) == demo_for(.Audible, true)
+    assert parse_options(["--demo", "--measure", "3"]) == demo_for(.Measured(3), false)
+    assert parse_windows_options(["--demo", "--loop"]) == demo_for(.Muted, true)
+    assert parse_windows_options(["--demo", "--probe"]) == demo_for(.Probe, false)
+    assert parse_options(["--demo", "--no-overlay"]).is_none()
+    assert parse_options(["--demo", "--measure", "3", "--show-controls"]).is_none()
+    assert parse_windows_options(["--demo", "--show-controls"]).is_none()
+    assert parse_windows_options(["--demo", "--no-overlay"]).is_none()
+    assert parse_options(["--loop", "--demo"]).is_none()
+    assert parse_options(["--demo", "--demo"]).is_none()
+    assert parse_options(["--demo", "--probe"]).is_none()
+}
+
+test "the demo state is published and reported field by field" {
+    let video = BoxPx { x: 904, y: 501, w: 360, h: 203 }
+    assert demo_message("mini", 0, 2, video) == "mini:0:2:904:501:360:203"
+    assert demo_message("browse", -1, 1, BoxPx {}) == "browse:-1:1:0:0:0:0"
+    assert demo_fields("mini", 0, 2, video) == " shell=mini item=0 paints=2 video=904,501,360,203"
 }
 
 test "only audible playback opens a system audio output" {

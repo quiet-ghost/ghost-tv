@@ -13,6 +13,14 @@ static int state_changed;
 static int playback_restarted;
 static uint64_t overlay_writes;
 
+enum { DEMO_ITEMS = 12 };
+static int demo_mode;
+// The playlist entry the demo is playing, or 0 when it asked for none.
+static int64_t demo_entry;
+static char demo_path[32];
+static char shell_state[128];
+static uint64_t file_starts;
+
 static int fail_mpv(const char *what, const char *detail, int code, const char *next)
 {
     fprintf(stderr, "blood bridge: %s%s%s failed: %s; %s\n", what, detail[0] ? " " : "", detail,
@@ -40,6 +48,10 @@ int32_t tv_mpv_open(int64_t wid, void (*wake)(void *))
     state_changed = 0;
     playback_restarted = 0;
     overlay_writes = 0;
+    demo_mode = 0;
+    demo_entry = 0;
+    shell_state[0] = '\0';
+    file_starts = 0;
 
     mpv = mpv_create();
     if (!mpv) {
@@ -134,12 +146,99 @@ int32_t tv_overlay(const char *ass, int32_t w, int32_t h)
     return publish_overlay(shown);
 }
 
-int32_t tv_start(void)
+static int publish_shell(void)
+{
+    char text[sizeof shell_state + 24];
+    snprintf(text, sizeof text, "%s:%" PRIu64, shell_state, file_starts);
+    mpv_node node = string_node(text);
+    int status = mpv_set_property(mpv, "user-data/blood-shell", MPV_FORMAT_NODE, &node);
+    if (status < 0)
+        return fail_mpv("publishing the demo status", "", status,
+                        "playback continues; check the libmpv version");
+    return 0;
+}
+
+int32_t tv_publish(const char *message)
+{
+    if (!mpv) {
+        fprintf(stderr, "blood bridge: cannot publish the demo status before the player is open\n");
+        return -1;
+    }
+    size_t length = strlen(message);
+    if (length >= sizeof shell_state) {
+        fprintf(stderr, "blood bridge: demo status is %zu bytes, limit %zu; the old one stays\n",
+                length, sizeof shell_state - 1);
+        return -1;
+    }
+    memcpy(shell_state, message, length + 1);
+    return publish_shell();
+}
+
+static int64_t loaded_entry(const mpv_node *result)
+{
+    if (result->format != MPV_FORMAT_NODE_MAP)
+        return 0;
+    const mpv_node_list *map = result->u.list;
+    for (int i = 0; i < map->num; i++) {
+        if (strcmp(map->keys[i], "playlist_entry_id") == 0 &&
+            map->values[i].format == MPV_FORMAT_INT64)
+            return map->values[i].u.int64;
+    }
+    return 0;
+}
+
+int32_t tv_load(int32_t item)
+{
+    if (!mpv || !demo_mode) {
+        fprintf(stderr, "blood bridge: files can only be chosen in a started demo\n");
+        return -1;
+    }
+    if (item < -1 || item >= DEMO_ITEMS) {
+        fprintf(stderr, "blood bridge: no demo item %d; choose 0 to %d, or -1 to stop\n", (int)item,
+                DEMO_ITEMS - 1);
+        return -1;
+    }
+    if (item == -1) {
+        if (tv_command("stop") < 0)
+            return -1;
+        demo_entry = 0;
+        return 0;
+    }
+
+    char path[sizeof demo_path];
+    snprintf(path, sizeof path, "offline/scene-%d.mp4", (int)item);
+    const char *args[] = {"loadfile", path, "replace", NULL};
+    mpv_node result;
+    int status = mpv_command_ret(mpv, args, &result);
+    if (status < 0)
+        return fail_mpv("loading", path, status, "playback state is unchanged");
+    demo_entry = loaded_entry(&result);
+    mpv_free_node_contents(&result);
+    memcpy(demo_path, path, sizeof demo_path);
+    if (demo_entry == 0) {
+        fprintf(stderr, "blood bridge: mpv did not identify %s, so its end would be missed; "
+                        "check the libmpv version\n",
+                path);
+        return -1;
+    }
+    // Pause outlives a file, so a new choice would otherwise start frozen.
+    int paused = 0;
+    status = mpv_set_property(mpv, "pause", MPV_FORMAT_FLAG, &paused);
+    if (status < 0)
+        return fail_mpv("unpausing", path, status, "press space to play it");
+    return 0;
+}
+
+int32_t tv_start(int32_t demo)
 {
     if (!mpv) {
         fprintf(stderr, "blood bridge: cannot start before the player is open\n");
         return -1;
     }
+    demo_mode = demo != 0;
+    // A forced window keeps one video child alive while nothing is playing.
+    if (demo_mode && (tv_option("idle", "yes") < 0 || tv_option("force-window", "yes") < 0))
+        return -1;
     int status = mpv_initialize(mpv);
     if (status < 0)
         return fail_mpv("mpv_initialize", "", status, "check the options and GPU driver");
@@ -162,7 +261,7 @@ int32_t tv_start(void)
     if (publish_overlay(0) < 0)
         return -1;
     tv_show_window();
-    return tv_command("loadfile fixture.mp4");
+    return demo_mode ? 0 : tv_command("loadfile fixture.mp4");
 }
 
 static int message_code(const mpv_event_client_message *message)
@@ -216,13 +315,28 @@ int32_t tv_mpv_event(void)
             fprintf(stderr, "mpv %s: %s", log->prefix, log->text);
             break;
         }
+        case MPV_EVENT_START_FILE:
+            file_starts++;
+            if (shell_state[0] != '\0')
+                publish_shell();
+            break;
         case MPV_EVENT_END_FILE: {
             const mpv_event_end_file *end = event->data;
+            // A replaced or stopped file reports late and must not end the current choice.
+            if (demo_mode && end->playlist_entry_id != demo_entry)
+                break;
             if (end->reason == MPV_END_FILE_REASON_ERROR)
-                return fail_mpv("playing", "fixture.mp4", end->error,
+                return fail_mpv("playing", demo_mode ? demo_path : "fixture.mp4", end->error,
                                 "check the file and the video and audio drivers");
-            if (end->reason != MPV_END_FILE_REASON_REDIRECT)
+            if (!demo_mode) {
+                if (end->reason != MPV_END_FILE_REASON_REDIRECT)
+                    return TV_CLOSE;
+            } else if (end->reason == MPV_END_FILE_REASON_EOF) {
+                demo_entry = 0;
+                code = TV_END;
+            } else if (end->reason == MPV_END_FILE_REASON_QUIT) {
                 return TV_CLOSE;
+            }
             break;
         }
         case MPV_EVENT_CLIENT_MESSAGE:

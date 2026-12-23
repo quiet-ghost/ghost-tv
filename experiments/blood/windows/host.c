@@ -17,18 +17,23 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <string.h>
 #include <windows.h>
 
 #include "../player_host.h"
+#include "canvas.h"
 
 #define WINDOW_CLASS L"GhostTvBloodPlayer"
 #define WINDOW_TITLE L"ghost-tv Blood player (Windows)"
 // Clipping keeps the parent's background off the video child.
 #define WINDOW_STYLE (WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN)
+#define VIDEO_CLASS L"GhostTvBloodVideo"
+// Mouse input over a disabled child goes to the main window, so all hit testing stays there.
+#define VIDEO_STYLE (WS_CHILD | WS_DISABLED | WS_CLIPCHILDREN | WS_CLIPSIBLINGS)
 // Motion and resizes coalesce, so only a long stall of the Blood thread can fill this.
 #define CAPACITY 1024
 
-enum { APP_SHOW = WM_APP, APP_FULLSCREEN, APP_STOP };
+enum { APP_SHOW = WM_APP, APP_FULLSCREEN, APP_STOP, APP_PLACE, APP_COMMIT };
 
 typedef struct {
     int32_t x;
@@ -44,16 +49,29 @@ typedef struct {
     State state;
 } Event;
 
+typedef struct {
+    int32_t x;
+    int32_t y;
+    int32_t width;
+    int32_t height;
+    int32_t header;
+} Place;
+
 // Set up before the window thread starts, or by it before it reports ready.
 static HANDLE ui_thread;
 static HANDLE wake_event;
 static HWND window;
+static int demo_mode;
+// Demo only: the movable video frame, and the window inside it that mpv fills.
+static HWND frame;
+static HWND slot;
 
 // Owned by the window thread.
 static State live;
 static WINDOWPLACEMENT windowed;
 static int button_down;
 static int pointer_inside;
+static int wheel;
 
 // Shared, under the lock.
 static SRWLOCK lock = SRWLOCK_INIT;
@@ -209,6 +227,22 @@ static void set_fullscreen(int active)
     push(TV_RESIZE);
 }
 
+static int demo_key_code(WPARAM key)
+{
+    switch (key) {
+    case 'I':
+        return TV_MINI;
+    case VK_RETURN:
+        return TV_ENTER;
+    case VK_TAB:
+        return TV_TAB;
+    case VK_BACK:
+        return TV_BACK;
+    default:
+        return TV_NONE;
+    }
+}
+
 static int key_code(WPARAM key)
 {
     switch (key) {
@@ -232,7 +266,7 @@ static int key_code(WPARAM key)
     case VK_DOWN:
         return TV_DOWN;
     default:
-        return TV_NONE;
+        return demo_mode ? demo_key_code(key) : TV_NONE;
     }
 }
 
@@ -247,7 +281,9 @@ static void mouse_move(HWND hwnd, LPARAM position)
 {
     POINT cursor;
     // Posted messages can arrive while the real cursor is elsewhere.
-    int over = GetCursorPos(&cursor) && WindowFromPoint(cursor) == hwnd;
+    HWND under = GetCursorPos(&cursor) ? WindowFromPoint(cursor) : NULL;
+    // The demo's video windows are part of the client area.
+    int over = under == hwnd || (demo_mode && under && IsChild(hwnd, under));
     // Windows repeats moves under a still cursor, which would keep the controls up.
     if (over && pointer_inside && (short)LOWORD(position) == live.x &&
         (short)HIWORD(position) == live.y)
@@ -262,12 +298,49 @@ static void mouse_move(HWND hwnd, LPARAM position)
     push(TV_MOTION);
 }
 
-static void end_press(void)
+static void end_press(int code)
 {
     if (!button_down)
         return;
     button_down = 0;
-    push(TV_RELEASE);
+    push(code);
+}
+
+static void turn_wheel(int delta)
+{
+    // Precise touchpads send fractions of a notch.
+    wheel += delta;
+    for (; wheel >= WHEEL_DELTA; wheel -= WHEEL_DELTA)
+        push(TV_WHEEL_UP);
+    for (; wheel <= -WHEEL_DELTA; wheel += WHEEL_DELTA)
+        push(TV_WHEEL_DOWN);
+}
+
+static int place_video(const Place *place)
+{
+    if (place->width == 0 && place->height == 0) {
+        ShowWindow(frame, SW_HIDE);
+        return 1;
+    }
+    // The slot keeps its place inside the frame during a drag, so only the frame moves.
+    return SetWindowPos(slot, NULL, 0, place->header, place->width, place->height,
+                        SWP_NOZORDER | SWP_NOACTIVATE) &&
+           SetWindowPos(frame, HWND_TOP, place->x, place->y, place->width,
+                        place->height + place->header, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+}
+
+// The frame shows the mini header; the slot stays black until mpv covers it.
+static LRESULT CALLBACK video_proc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam)
+{
+    if (hwnd == frame) {
+        if (message == WM_ERASEBKGND)
+            return 1;
+        if (message == WM_PAINT) {
+            canvas_present(hwnd, LAYER_HEADER);
+            return 0;
+        }
+    }
+    return DefWindowProcW(hwnd, message, wparam, lparam);
 }
 
 static LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam)
@@ -304,13 +377,33 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wparam, LPAR
         if (button_down) {
             move_pointer(lparam);
             // Ends the press first, so the capture change this causes is ignored.
-            end_press();
+            end_press(TV_RELEASE);
             ReleaseCapture();
         }
         return 0;
     case WM_CAPTURECHANGED:
         // Another window took the pointer, so the real release will never arrive.
-        end_press();
+        end_press(demo_mode ? TV_CANCEL : TV_RELEASE);
+        return 0;
+    case WM_MOUSEWHEEL: {
+        // Unlike other mouse messages, this one carries screen coordinates.
+        POINT point = {(short)LOWORD(lparam), (short)HIWORD(lparam)};
+        if (!demo_mode || !ScreenToClient(hwnd, &point))
+            break;
+        live.x = point.x;
+        live.y = point.y;
+        turn_wheel(GET_WHEEL_DELTA_WPARAM(wparam));
+        return 0;
+    }
+    case WM_ERASEBKGND:
+        if (!demo_mode)
+            break;
+        // Painting covers the whole area, and erasing first would flicker.
+        return 1;
+    case WM_PAINT:
+        if (!demo_mode)
+            break;
+        canvas_present(hwnd, LAYER_ROOT);
         return 0;
     case WM_SIZE:
         // A minimized window reports zero; keep the size it will come back to.
@@ -329,6 +422,9 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wparam, LPAR
             SetWindowPos(hwnd, NULL, area->left, area->top, area->right - area->left,
                          area->bottom - area->top, SWP_NOZORDER | SWP_NOACTIVATE);
         }
+        // The demo lays out by scale, which can change without the size changing.
+        if (demo_mode)
+            push(TV_RESIZE);
         return 0;
     case WM_DISPLAYCHANGE:
         if (live.fullscreen)
@@ -352,6 +448,14 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wparam, LPAR
     case APP_STOP:
         DestroyWindow(hwnd);
         return 0;
+    case APP_PLACE:
+        return demo_mode && place_video((const Place *)lparam);
+    case APP_COMMIT:
+        if (!demo_mode)
+            return 0;
+        canvas_keep((int)wparam, (const Surface *)lparam);
+        InvalidateRect(wparam == LAYER_ROOT ? hwnd : frame, NULL, FALSE);
+        return 1;
     default:
         break;
     }
@@ -367,7 +471,13 @@ static int fits(int width, int height, UINT dpi, const RECT *work, RECT *outer)
            outer->bottom - outer->top <= work->bottom - work->top;
 }
 
+static int scale_percent(UINT dpi)
+{
+    return bounded((int)(dpi * 100 / 96), 100, 200);
+}
+
 // 2560x1440 physical pixels where possible, otherwise 960x540 or the next 16:9 size that fits.
+// The demo lays out by DPI, so its fallback grows with it.
 static void place_window(void)
 {
     MONITORINFO monitor = {.cbSize = sizeof monitor};
@@ -381,8 +491,10 @@ static void place_window(void)
     int height = 1440;
     RECT outer;
     if (!fits(width, height, dpi, &work, &outer)) {
-        width = 960;
-        height = 540;
+        // Sixtieths of 960x540 keep the size exactly 16:9.
+        int units = demo_mode ? 60 * scale_percent(dpi) / 100 : 60;
+        width = 16 * units;
+        height = 9 * units;
         while (!fits(width, height, dpi, &work, &outer) && width > 160) {
             width -= 16;
             height -= 9;
@@ -393,6 +505,26 @@ static void place_window(void)
     SetWindowPos(window, NULL, work.left + (work.right - work.left - outer_width) / 2,
                  work.top + (work.bottom - work.top - outer_height) / 2, outer_width, outer_height,
                  SWP_NOZORDER | SWP_NOACTIVATE);
+}
+
+// Both start with a real size for mpv to open into, and stay hidden until the first tv_place.
+static int create_video(HINSTANCE instance)
+{
+    WNDCLASSEXW video_class = {
+        .cbSize = sizeof video_class,
+        .lpfnWndProc = video_proc,
+        .hInstance = instance,
+        .hbrBackground = (HBRUSH)GetStockObject(BLACK_BRUSH),
+        .lpszClassName = VIDEO_CLASS,
+    };
+    if (!RegisterClassExW(&video_class) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS)
+        return 0;
+    frame = CreateWindowExW(0, VIDEO_CLASS, NULL, VIDEO_STYLE, 0, 0, 640, 360, window, NULL,
+                            instance, NULL);
+    if (frame)
+        slot = CreateWindowExW(0, VIDEO_CLASS, NULL, VIDEO_STYLE | WS_VISIBLE, 0, 0, 640, 360,
+                               frame, NULL, instance, NULL);
+    return slot != NULL;
 }
 
 static int create_window(void)
@@ -421,7 +553,7 @@ static int create_window(void)
     place_window();
 
     RECT client;
-    if (!GetClientRect(window, &client)) {
+    if ((demo_mode && !create_video(instance)) || !GetClientRect(window, &client)) {
         DestroyWindow(window);
         return 0;
     }
@@ -478,19 +610,24 @@ void tv_close(void)
         ui_thread = NULL;
     }
     window = NULL;
+    frame = NULL;
+    slot = NULL;
+    canvas_close();
     if (wake_event) {
         CloseHandle(wake_event);
         wake_event = NULL;
     }
 }
 
-int32_t tv_open(void)
+int32_t tv_open(int32_t demo)
 {
     if (ui_thread || wake_event) {
         fprintf(stderr, "blood bridge: player is already open; close it before opening again\n");
         return -1;
     }
 
+    demo_mode = demo != 0;
+    wheel = 0;
     live = (State){.x = -1, .y = -1};
     button_down = 0;
     pointer_inside = 0;
@@ -517,7 +654,8 @@ int32_t tv_open(void)
         tv_close();
         return -1;
     }
-    if (tv_mpv_open((int64_t)(intptr_t)window, wake) != 0) {
+    HWND target = demo_mode ? slot : window;
+    if (tv_mpv_open((int64_t)(intptr_t)target, wake) != 0) {
         tv_close();
         return -1;
     }
@@ -590,6 +728,33 @@ int32_t tv_fullscreen(int32_t active)
 {
     if (!window || !PostMessageW(window, APP_FULLSCREEN, active != 0, 0)) {
         fprintf(stderr, "blood bridge: fullscreen request failed; maximize the window instead\n");
+        return -1;
+    }
+    return 0;
+}
+
+static int canvas_ready(void)
+{
+    return demo_mode && window;
+}
+
+// Sent, not posted: the surface lives on this stack until the window thread has taken it.
+static int canvas_post(int layer, const Surface *surface)
+{
+    return canvas_ready() && SendMessageW(window, APP_COMMIT, (WPARAM)layer, (LPARAM)surface) != 0;
+}
+
+int32_t tv_scale(void)
+{
+    return window ? scale_percent(GetDpiForWindow(window)) : 100;
+}
+
+int32_t tv_place(int32_t x, int32_t y, int32_t w, int32_t h, int32_t header)
+{
+    Place place = {x, y, w, h, header};
+    int valid = header >= 0 && ((w == 0 && h == 0) || (w > 0 && h > 0));
+    if (!valid || !demo_mode || !window || !SendMessageW(window, APP_PLACE, 0, (LPARAM)&place)) {
+        fprintf(stderr, "blood bridge: cannot place the demo video; restart the demo\n");
         return -1;
     }
     return 0;

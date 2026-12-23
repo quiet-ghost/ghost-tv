@@ -1,0 +1,873 @@
+namespace player
+
+/// Pure state, layout and input decisions for the offline demo shell. All boxes are physical client pixels.
+@derive(Copy, Eq)
+pub enum Scene { Browse, Watch, Mini }
+
+@derive(Copy, Eq)
+pub struct BoxPx {
+    pub x: i32 = 0
+    pub y: i32 = 0
+    pub w: i32 = 0
+    pub h: i32 = 0
+}
+
+@derive(Copy, Eq)
+pub struct Shell {
+    pub scene: Scene = .Browse
+    pub item: i32 = -1
+    pub filter: i32 = 0
+    pub focus: i32 = 0
+    /// Whole grid rows, so no card ever slides under the top bar.
+    pub scroll: i32 = 0
+    pub hover: i32 = -1
+    /// Mini player corner: 0 top left, 1 top right, 2 bottom left, 3 bottom right.
+    pub corner: i32 = 3
+    /// What the held button started on, or -1.
+    pub press: i32 = -1
+    /// The last pointer sample was on the watch video, so the controls still need to see it leave.
+    pub inside: bool = false
+    pub dragging: bool = false
+    pub press_x: i32 = 0
+    pub press_y: i32 = 0
+    pub grab_x: i32 = 0
+    pub grab_y: i32 = 0
+    pub drag_x: i32 = 0
+    pub drag_y: i32 = 0
+}
+
+/// `Pass` hands the event to the video controls; `Header` repaints only the mini header; `Move`
+/// repositions the video without repainting.
+@derive(Copy, Eq)
+pub enum ShellAction { None, Pass, Load, Stop, Paint, Header, Move, Pause, Quit }
+
+@derive(Copy)
+pub struct ShellLayout {
+    pub w: i32
+    pub h: i32
+    pub scale: i32
+    pub rail: i32
+    pub top: i32
+    pub cols: i32
+    /// The picture itself; the mini header sits directly above it.
+    pub video: BoxPx
+    pub header: i32
+    pub minimize: BoxPx
+    pub full: bool
+}
+
+priv const SHELL_ITEMS: i32 = 12
+// Press targets besides card ids 0..11, filters 20..22 and buttons 30..33.
+priv const SHELL_HEADER: i32 = 40
+priv const SHELL_PICTURE: i32 = 41
+priv const SHELL_VIDEO: i32 = 42
+
+priv fn shell_px(scale: i32, units: i32) -> i32 { units * scale / 100 }
+
+priv fn shell_tall(width: i32) -> i32 { (width * 9 + 8) / 16 }
+
+priv fn shell_inside(b: BoxPx, x: i32, y: i32) -> bool {
+    x >= b.x && x < b.x + b.w && y >= b.y && y < b.y + b.h
+}
+
+/// Too narrow for a labelled rail or the "Up next" column.
+priv fn shell_narrow(w: i32, scale: i32) -> bool { w < shell_px(scale, 900) }
+
+/// Small enough that margins give way to the picture.
+priv fn shell_compact(w: i32, h: i32, scale: i32) -> bool { w < shell_px(scale, 600) || h < shell_px(scale, 400) }
+
+priv fn shell_pad(w: i32, h: i32, scale: i32) -> i32 {
+    shell_px(scale, if shell_compact(w, h, scale) { 10 } else { 20 })
+}
+
+pub fn shell_layout(s: Shell, w: i32, h: i32, dpi: i32, full: bool) -> ShellLayout {
+    // A high DPI in a small window would leave no room, so never go below 640x360 design pixels.
+    let room_scale = std.num.min(w * 100 / 640, h * 100 / 360)
+    let scale = std.num.clamp(std.num.min(dpi, room_scale), 100, 200)
+    let narrow = shell_narrow(w, scale)
+    let compact = shell_compact(w, h, scale)
+    let rail = shell_px(scale, if narrow { 62 } else if w < shell_px(scale, 1100) { 150 } else { 190 })
+    let top = shell_px(scale, if compact { 44 } else { 56 })
+    let pad = shell_pad(w, h, scale)
+    let gap = shell_px(scale, 16)
+    let content = w - rail - 2 * pad
+    let cols = std.num.clamp((content + gap) / (shell_px(scale, 220) + gap), 2, 6)
+    let l = ShellLayout { w, h, scale, rail, top, cols, video: BoxPx {}, header: 0, minimize: BoxPx {}, full: false }
+    match s.scene {
+        .Browse => {}
+        .Watch => if full {
+            l.full = true
+            l.video = BoxPx { x: 0, y: 0, w, h }
+        } else {
+            let side = if narrow {
+                0
+            } else {
+                shell_px(scale, if content < shell_px(scale, 900) { 270 } else { 340 }) + pad
+            }
+            // Title, channel and the mini button stay below the picture.
+            let room = h - top - pad - shell_px(scale, if compact { 96 } else { 114 })
+            let width = std.num.max(std.num.min(content - side, room * 16 / 9), 1)
+            let height = shell_tall(width)
+            let y = std.num.min(top + pad, std.num.max(h - height, 0))
+            let video = BoxPx { x: rail + pad, y, w: width, h: height }
+            l.video = video
+            // Under 90 design pixels the button is drawn as its icon alone.
+            let button = shell_px(scale, if width < shell_px(scale, 300) { 44 } else { 124 })
+            let tall = shell_px(scale, 36)
+            let under = video.y + video.h + gap
+            if button <= width && under + tall <= h - shell_px(scale, 6) {
+                l.minimize = BoxPx { x: video.x + video.w - button, y: under, w: button, h: tall }
+            }
+        },
+        .Mini => {
+            let margin = shell_px(scale, 16)
+            let header = shell_px(scale, 48)
+            let width = std.num.min(shell_px(scale, 360), w - rail - 2 * margin)
+            let room = h - top - 2 * margin - header
+            if shell_tall(width) > room {
+                width = room * 16 / 9
+            }
+            width = std.num.max(width, 1)
+            let height = shell_tall(width)
+            let right = s.corner == 1 || s.corner == 3
+            let x = if right { w - margin - width } else { rail + margin }
+            let y = if s.corner >= 2 { h - margin - height - header } else { top + margin }
+            if s.dragging {
+                x = std.num.clamp(s.drag_x, rail, std.num.max(w - width, rail))
+                y = std.num.clamp(s.drag_y, top, std.num.max(h - height - header, top))
+            }
+            l.header = header
+            l.video = BoxPx { x, y: y + header, w: width, h: height }
+        }
+    }
+    l
+}
+
+priv fn shell_matches(filter: i32, item: i32) -> bool {
+    let space = item == 1 || item == 2 || item == 5 || item == 8 || item == 11
+    filter == 0 || (filter == 1 && !space) || (filter == 2 && space)
+}
+
+/// How many cards the filter keeps before `end`.
+priv fn shell_rank(filter: i32, end: i32) -> i32 {
+    let count: i32 = 0
+    for item in 0i32..end {
+        if shell_matches(filter, item) {
+            count += 1
+        }
+    }
+    count
+}
+
+priv fn shell_nth(filter: i32, position: i32) -> i32 {
+    for item in 0i32..SHELL_ITEMS {
+        if shell_matches(filter, item) && shell_rank(filter, item) == position {
+            return item
+        }
+    }
+    0
+}
+
+@derive(Copy)
+priv struct ShellGrid {
+    width: i32
+    height: i32
+    gap: i32
+    label: i32
+    pitch: i32
+    /// Rows that fit entirely.
+    fit: i32
+}
+
+priv fn shell_grid(l: ShellLayout) -> ShellGrid {
+    let pad = shell_pad(l.w, l.h, l.scale)
+    let gap = shell_px(l.scale, 16)
+    let label = shell_px(l.scale, 56)
+    let width = std.num.max((l.w - l.rail - 2 * pad - (l.cols - 1) * gap) / l.cols, 16)
+    let height = shell_tall(width)
+    let pitch = height + label + gap
+    ShellGrid { width, height, gap, label, pitch, fit: std.num.max((l.h - l.top - pad + gap) / pitch, 1) }
+}
+
+priv fn shell_max_scroll(filter: i32, l: ShellLayout) -> i32 {
+    let rows = (shell_rank(filter, SHELL_ITEMS) + l.cols - 1) / l.cols
+    std.num.max(rows - shell_grid(l).fit, 0)
+}
+
+/// The thumbnail of a card; `w` is 0 when it is not on screen.
+pub fn shell_card(s: Shell, l: ShellLayout, item: i32) -> BoxPx {
+    if item < 0 || item >= SHELL_ITEMS || l.full {
+        return BoxPx {}
+    }
+    let pad = shell_pad(l.w, l.h, l.scale)
+    if s.scene == .Watch {
+        if item == s.item || shell_narrow(l.w, l.scale) {
+            return BoxPx {}
+        }
+        let index = if s.item >= 0 && item > s.item { item - 1 } else { item }
+        let tight = l.w - l.rail - 2 * pad < shell_px(l.scale, 900)
+        let width = shell_px(l.scale, if tight { 120 } else { 144 })
+        let height = shell_tall(width)
+        // The gap above the first one holds the "Up next" heading.
+        let y = l.top + pad + shell_px(l.scale, 28) + index * (height + shell_px(l.scale, 12))
+        if y + height > l.h - shell_px(l.scale, 8) {
+            return BoxPx {}
+        }
+        return BoxPx { x: l.video.x + l.video.w + pad, y, w: width, h: height }
+    }
+    if !shell_matches(s.filter, item) {
+        return BoxPx {}
+    }
+    let grid = shell_grid(l)
+    let position = shell_rank(s.filter, item)
+    let row = position / l.cols - std.num.min(s.scroll, shell_max_scroll(s.filter, l))
+    let y = l.top + pad + row * grid.pitch
+    if row < 0 || y >= l.h {
+        return BoxPx {}
+    }
+    BoxPx { x: l.rail + pad + position % l.cols * (grid.width + grid.gap), y, w: grid.width, h: grid.height }
+}
+
+/// A filter in the side rail: 0 all, 1 studio, 2 space.
+pub fn shell_nav(l: ShellLayout, filter: i32) -> BoxPx {
+    if l.full || filter < 0 || filter > 2 {
+        return BoxPx {}
+    }
+    BoxPx {
+        x: shell_px(l.scale, 10),
+        y: l.top + shell_px(l.scale, 12) + filter * shell_px(l.scale, 42),
+        w: l.rail - shell_px(l.scale, 20),
+        h: shell_px(l.scale, 36),
+    }
+}
+
+/// 30 is the watch page's mini button; 31 pause, 32 expand and 33 close are in the mini header.
+pub fn shell_button(l: ShellLayout, id: i32) -> BoxPx {
+    if id == 30 {
+        return l.minimize
+    }
+    if l.header == 0 || id < 31 || id > 33 {
+        return BoxPx {}
+    }
+    let size = shell_px(l.scale, 36)
+    let centre = l.video.x + l.video.w - shell_px(l.scale, 90 - (id - 31) * 36)
+    let x = centre - size / 2
+    if x < l.video.x {
+        return BoxPx {}
+    }
+    BoxPx { x, y: l.video.y - l.header + (l.header - size) / 2, w: size, h: size }
+}
+
+/// The whole card, including its text.
+priv fn shell_card_target(s: Shell, l: ShellLayout, item: i32) -> BoxPx {
+    let card = shell_card(s, l, item)
+    if card.w == 0 {
+        card
+    } else if s.scene == .Watch {
+        BoxPx { w: std.num.max(l.w - shell_px(l.scale, 20) - card.x, card.w), ..card }
+    } else {
+        BoxPx { h: card.h + shell_grid(l).label, ..card }
+    }
+}
+
+priv fn shell_hit(s: Shell, l: ShellLayout, x: i32, y: i32) -> i32 {
+    if l.full {
+        return SHELL_VIDEO
+    }
+    if s.scene == .Mini {
+        let frame = BoxPx { y: l.video.y - l.header, h: l.video.h + l.header, ..l.video }
+        // The mini player covers the grid, so nothing under it can be reached.
+        if shell_inside(frame, x, y) {
+            for id in 31i32..34 {
+                if shell_inside(shell_button(l, id), x, y) {
+                    return id
+                }
+            }
+            return if y < l.video.y { SHELL_HEADER } else { SHELL_PICTURE }
+        }
+    } else if s.scene == .Watch {
+        if shell_inside(l.minimize, x, y) {
+            return 30
+        }
+        if shell_inside(l.video, x, y) {
+            return SHELL_VIDEO
+        }
+    }
+    for filter in 0i32..3 {
+        if shell_inside(shell_nav(l, filter), x, y) {
+            return 20 + filter
+        }
+    }
+    if y >= l.top {
+        for item in 0i32..SHELL_ITEMS {
+            if shell_inside(shell_card_target(s, l, item), x, y) {
+                return item
+            }
+        }
+    }
+    -1
+}
+
+priv fn shell_show(mut s: Shell, scene: Scene) {
+    s.scene = scene
+    s.hover = -1
+    s.inside = false
+    s.dragging = false
+    // A held control drag still owes its release to the video controls.
+    if s.press != SHELL_VIDEO {
+        s.press = -1
+    }
+}
+
+priv fn shell_open(mut s: Shell, item: i32) -> ShellAction {
+    let same = s.item == item
+    s.item = item
+    if shell_matches(s.filter, item) {
+        s.focus = item
+    }
+    shell_show(mut s, .Watch)
+    if same { .Paint } else { .Load }
+}
+
+priv fn shell_stop(mut s: Shell) -> ShellAction {
+    s.item = -1
+    shell_show(mut s, .Browse)
+    .Stop
+}
+
+priv fn shell_minimize(mut s: Shell) -> ShellAction {
+    shell_show(mut s, .Mini)
+    .Paint
+}
+
+priv fn shell_activate(mut s: Shell, target: i32) -> ShellAction {
+    if target >= 0 && target < SHELL_ITEMS {
+        shell_open(mut s, target)
+    } else if target >= 20 && target <= 22 {
+        let filter = target - 20
+        if filter == s.filter && s.scene != .Watch {
+            return .None
+        }
+        if filter != s.filter {
+            s.filter = filter
+            s.scroll = 0
+            s.focus = shell_nth(filter, 0)
+        }
+        // Leaving the watch page for the grid keeps the video playing.
+        if s.scene == .Watch {
+            shell_show(mut s, .Mini)
+        }
+        .Paint
+    } else if target == 30 {
+        shell_minimize(mut s)
+    } else if target == 31 {
+        .Pause
+    } else if target == 32 {
+        shell_show(mut s, .Watch)
+        .Paint
+    } else if target == 33 {
+        shell_stop(mut s)
+    } else {
+        .None
+    }
+}
+
+/// Moves keyboard focus through the filtered grid and scrolls it into view.
+priv fn shell_focus(mut s: Shell, l: ShellLayout, code: i32) -> ShellAction {
+    let count = shell_rank(s.filter, SHELL_ITEMS)
+    let at = shell_rank(s.filter, s.focus)
+    let next = at
+    if !shell_matches(s.filter, s.focus) {
+        next = 0
+    } else if code == 19 {
+        next = (at + 1) % count
+    } else if code == 2 && at > 0 {
+        next = at - 1
+    } else if code == 3 && at + 1 < count {
+        next = at + 1
+    } else if code == 8 && at >= l.cols {
+        next = at - l.cols
+    } else if code == 9 && at / l.cols < (count - 1) / l.cols {
+        next = std.num.min(at + l.cols, count - 1)
+    }
+    let focus = shell_nth(s.filter, next)
+    let row = next / l.cols
+    let limit = shell_max_scroll(s.filter, l)
+    let current = std.num.min(s.scroll, limit)
+    let lowest = std.num.max(row - shell_grid(l).fit + 1, 0)
+    let scroll = std.num.min(std.num.clamp(current, std.num.min(lowest, row), row), limit)
+    if focus == s.focus && scroll == current {
+        return .None
+    }
+    s.focus = focus
+    s.scroll = scroll
+    .Paint
+}
+
+priv fn shell_wheel(mut s: Shell, l: ShellLayout, step: i32) -> ShellAction {
+    let limit = shell_max_scroll(s.filter, l)
+    let current = std.num.min(s.scroll, limit)
+    let scroll = std.num.clamp(current + step, 0, limit)
+    if scroll == current {
+        return .None
+    }
+    s.scroll = scroll
+    s.hover = -1
+    // Enter must not open a card that scrolled away.
+    let row = shell_rank(s.filter, s.focus) / l.cols
+    let fit = shell_grid(l).fit
+    if row < scroll || row >= scroll + fit {
+        let first = shell_nth(s.filter, scroll * l.cols)
+        s.focus = first
+    }
+    .Paint
+}
+
+priv fn shell_far(s: Shell, l: ShellLayout, x: i32, y: i32) -> bool {
+    let slack = shell_px(l.scale, 5)
+    x - s.press_x > slack || s.press_x - x > slack || y - s.press_y > slack || s.press_y - y > slack
+}
+
+/// Ends a mini player drag in the nearest corner of the content area.
+priv fn shell_snap(mut s: Shell, l: ShellLayout, x: i32, y: i32) -> ShellAction {
+    let left = std.num.clamp(x, l.rail, std.num.max(l.w - l.video.w, l.rail))
+    let top = std.num.clamp(y, l.top, std.num.max(l.h - l.video.h - l.header, l.top))
+    let east: i32 = if 2 * left + l.video.w > l.rail + l.w { 1 } else { 0 }
+    let south: i32 = if 2 * top + l.video.h + l.header > l.top + l.h { 2 } else { 0 }
+    s.corner = east + south
+    s.dragging = false
+    .Move
+}
+
+/// Repaints for a hover change, leaving the root alone when only header buttons are involved.
+priv fn shell_hover(mut s: Shell, hover: i32) -> ShellAction {
+    let header = (s.hover == -1 || (s.hover >= 31 && s.hover <= 33)) && (hover == -1 || (hover >= 31 && hover <= 33))
+    s.hover = hover
+    if header { .Header } else { .Paint }
+}
+
+priv fn shell_motion(mut s: Shell, l: ShellLayout, x: i32, y: i32) -> ShellAction {
+    if s.press == SHELL_HEADER || s.press == SHELL_PICTURE {
+        if !s.dragging && !shell_far(s, l, x, y) {
+            return .None
+        }
+        s.dragging = true
+        s.drag_x = x - s.grab_x
+        s.drag_y = y - s.grab_y
+        return .Move
+    }
+    if s.press == SHELL_VIDEO {
+        s.inside = shell_hit(s, l, x, y) == SHELL_VIDEO
+        return .Pass
+    }
+    let target = shell_hit(s, l, x, y)
+    let hover = if target < SHELL_HEADER { target } else { -1 }
+    let was_inside = s.inside
+    s.inside = target == SHELL_VIDEO
+    if hover != s.hover {
+        shell_hover(mut s, hover)
+    } else if s.inside || was_inside {
+        .Pass
+    } else {
+        .None
+    }
+}
+
+priv fn shell_press(mut s: Shell, l: ShellLayout, x: i32, y: i32) -> ShellAction {
+    let target = shell_hit(s, l, x, y)
+    s.press = target
+    s.press_x = x
+    s.press_y = y
+    if target == SHELL_HEADER || target == SHELL_PICTURE {
+        s.grab_x = x - l.video.x
+        s.grab_y = y - (l.video.y - l.header)
+    }
+    if target == SHELL_VIDEO {
+        s.inside = true
+        .Pass
+    } else {
+        .None
+    }
+}
+
+priv fn shell_release(mut s: Shell, l: ShellLayout, x: i32, y: i32) -> ShellAction {
+    let press = s.press
+    s.press = -1
+    if press == SHELL_VIDEO {
+        return .Pass
+    }
+    let target = shell_hit(s, l, x, y)
+    if press == SHELL_HEADER || press == SHELL_PICTURE {
+        if s.dragging || shell_far(s, l, x, y) {
+            let left = x - s.grab_x
+            let top = y - s.grab_y
+            return shell_snap(mut s, l, left, top)
+        }
+        // Only a click on the picture expands.
+        if press == SHELL_PICTURE && target == press {
+            shell_show(mut s, .Watch)
+            return .Paint
+        }
+        return .None
+    }
+    if target == press { shell_activate(mut s, press) } else { .None }
+}
+
+/// The pointer grab was lost, so nothing is clicked.
+priv fn shell_cancel(mut s: Shell, l: ShellLayout) -> ShellAction {
+    let press = s.press
+    s.press = -1
+    if s.dragging {
+        let left = s.drag_x
+        let top = s.drag_y
+        shell_snap(mut s, l, left, top)
+    } else if press == SHELL_VIDEO {
+        .Pass
+    } else {
+        .None
+    }
+}
+
+priv fn shell_leave(mut s: Shell) -> ShellAction {
+    if s.press == SHELL_VIDEO {
+        return .Pass
+    }
+    if s.press == SHELL_HEADER || s.press == SHELL_PICTURE {
+        return .None
+    }
+    let was_inside = s.inside
+    s.inside = false
+    if s.hover != -1 {
+        shell_hover(mut s, -1)
+    } else if was_inside {
+        .Pass
+    } else {
+        .None
+    }
+}
+
+/// Applies one bridge event. Pointer coordinates are client pixels; `l` is the layout on screen.
+pub fn shell_event(mut s: Shell, l: ShellLayout, code: i32, x: i32, y: i32) -> ShellAction {
+    if code == 4 {
+        return .Quit
+    }
+    if code == 13 {
+        return .Paint
+    }
+    if code == 22 {
+        return if s.scene == .Browse { .None } else { shell_stop(mut s) }
+    }
+    if code == 14 || code == 16 {
+        return if s.scene == .Browse { .None } else { .Pass }
+    }
+    // Full screen belongs to the video controls alone.
+    if l.full && s.scene == .Watch {
+        // The release or lost grab ends a press made before or during full screen.
+        if code == 12 || code == 24 {
+            s.press = -1
+        }
+        return if (code >= 1 && code <= 12) || code == 15 || code == 24 { .Pass } else { .None }
+    }
+    let scene = s.scene
+    let browsing = scene != .Watch
+    match code {
+        1 => match scene {
+            .Browse => .None,
+            .Watch => .Pass,
+            .Mini => .Pause,
+        },
+        2 | 3 | 8 | 9 => if scene == .Browse { shell_focus(mut s, l, code) } else { .Pass },
+        5 => match scene {
+            .Browse => .None,
+            .Watch => shell_minimize(mut s),
+            .Mini => shell_stop(mut s),
+        },
+        6 => if scene == .Watch { .Pass } else { .None },
+        7 => if scene == .Browse { .None } else { .Pass },
+        10 => shell_motion(mut s, l, x, y),
+        11 => shell_press(mut s, l, x, y),
+        12 => shell_release(mut s, l, x, y),
+        15 => shell_leave(mut s),
+        17 => match scene {
+            .Browse => .None,
+            .Watch => shell_minimize(mut s),
+            .Mini => {
+                shell_show(mut s, .Watch)
+                .Paint
+            }
+        },
+        18 => if browsing {
+            let item = if shell_matches(s.filter, s.focus) { s.focus } else { shell_nth(s.filter, 0) }
+            shell_open(mut s, item)
+        } else {
+            .None
+        },
+        19 => if browsing { shell_focus(mut s, l, code) } else { .None },
+        20 => if browsing { shell_wheel(mut s, l, -1) } else { .None },
+        21 => if browsing { shell_wheel(mut s, l, 1) } else { .None },
+        23 => if scene == .Watch { shell_minimize(mut s) } else { .None },
+        24 => shell_cancel(mut s, l),
+        _ => .None,
+    }
+}
+
+priv fn shell_sample(s: Shell) -> ShellLayout {
+    shell_layout(s, 1280, 720, 100, false)
+}
+
+priv fn shell_send(mut s: Shell, code: i32, x: i32, y: i32) -> ShellAction {
+    let l = shell_sample(s)
+    shell_event(mut s, l, code, x, y)
+}
+
+priv fn shell_click(mut s: Shell, x: i32, y: i32) -> ShellAction {
+    let down = shell_send(mut s, 11, x, y)
+    assert down is .None
+    shell_send(mut s, 12, x, y)
+}
+
+test "shell opens the first card by key or click" {
+    let keyed = Shell {}
+    let entered = shell_send(mut keyed, 18, -1, -1)
+    assert entered is .Load
+    assert keyed.item == 0 && keyed.scene == .Watch
+
+    let s = Shell {}
+    let card = shell_card(s, shell_sample(s), 0)
+    assert card.x == 210 && card.y == 76 && card.w == 250
+    let clicked = shell_click(mut s, 300, 130)
+    assert clicked is .Load
+    assert s.item == 0
+}
+
+test "shell changes view without loading the same item again" {
+    let s = Shell { scene: .Watch, item: 0 }
+    let watch = shell_sample(s)
+    assert watch.video == BoxPx { x: 210, y: 76, w: 690, h: 388 }
+    assert shell_card(s, watch, 0).w == 0
+    assert shell_card(s, watch, 1).x == 920
+    let button = shell_click(mut s, 838, 498)
+    assert button is .Paint
+    let mini = shell_sample(s)
+    assert mini.video == BoxPx { x: 904, y: 501, w: 360, h: 203 }
+    assert mini.header == 48
+    let restored = shell_send(mut s, 17, -1, -1)
+    assert restored is .Paint
+    assert s.scene == .Watch
+    let again = shell_send(mut s, 5, -1, -1)
+    assert again is .Paint
+    let same = shell_click(mut s, 300, 130)
+    assert same is .Paint
+    assert s.scene == .Watch && s.item == 0
+    let other = shell_click(mut s, 930, 110)
+    assert other is .Load
+    assert s.item == 1
+}
+
+test "shell drags the mini player to a content corner without expanding it" {
+    let s = Shell { scene: .Mini, item: 0 }
+    let down = shell_send(mut s, 11, 1000, 600)
+    let nudged = shell_send(mut s, 10, 1002, 601)
+    let moved = shell_send(mut s, 10, 20, 20)
+    assert down is .None
+    assert nudged is .None
+    assert moved is .Move
+    let held = shell_sample(s)
+    assert held.video.x == 190 && held.video.y == 104
+    let dropped = shell_send(mut s, 12, 20, 20)
+    assert dropped is .Move
+    assert s.scene == .Mini && s.corner == 0
+    let snapped = shell_sample(s)
+    assert snapped.video == BoxPx { x: 206, y: 120, w: 360, h: 203 }
+    let expanded = shell_click(mut s, 300, 200)
+    assert expanded is .Paint
+    assert s.scene == .Watch
+}
+
+test "shell mini header buttons pause, expand and close" {
+    let s = Shell { scene: .Mini, item: 3 }
+    let l = shell_sample(s)
+    let pause = shell_button(l, 31)
+    assert pause.x + pause.w / 2 == 1174
+    assert shell_button(l, 33).x + 18 == 1246
+    let paused = shell_click(mut s, 1174, 477)
+    assert paused is .Pause
+    let header = shell_click(mut s, 920, 470)
+    assert header is .None
+    let expanded = shell_click(mut s, 1210, 477)
+    assert expanded is .Paint
+    let small = shell_send(mut s, 17, -1, -1)
+    assert small is .Paint
+    let closed = shell_click(mut s, 1246, 477)
+    assert closed is .Stop
+    assert s.scene == .Browse && s.item == -1
+}
+
+test "shell filters, focuses and scrolls a small window" {
+    let s = Shell {}
+    let l = shell_layout(s, 960, 540, 100, false)
+    assert l.cols == 3 && l.rail == 150
+    let down = shell_event(mut s, l, 21, 0, 0)
+    assert down is .Paint
+    assert s.scroll == 1 && s.focus == 3
+    assert shell_card(s, l, 0).w == 0
+    let further = shell_event(mut s, l, 21, 0, 0)
+    let past = shell_event(mut s, l, 21, 0, 0)
+    assert further is .Paint
+    assert past is .None
+    let tabbed = shell_event(mut s, l, 19, 0, 0)
+    assert tabbed is .Paint
+    assert s.focus == 7 && shell_card(s, l, 7).w > 0
+
+    let nav = shell_nav(l, 2)
+    let pressed = shell_event(mut s, l, 11, nav.x + 4, nav.y + 4)
+    let released = shell_event(mut s, l, 12, nav.x + 4, nav.y + 4)
+    assert pressed is .None
+    assert released is .Paint
+    assert s.filter == 2 && s.focus == 1 && s.scroll == 0
+    assert shell_card(s, l, 0).w == 0
+    let right = shell_event(mut s, l, 3, 0, 0)
+    assert right is .Paint
+    assert s.focus == 2
+}
+
+test "shell repaints hover only when the target changes" {
+    let s = Shell {}
+    let onto = shell_send(mut s, 10, 300, 130)
+    let along = shell_send(mut s, 10, 310, 135)
+    let away = shell_send(mut s, 15, -1, -1)
+    assert onto is .Paint
+    assert along is .None
+    assert away is .Paint
+    assert s.hover == -1
+}
+
+test "shell routes video input, full screen and the end of the file" {
+    let s = Shell { scene: .Watch, item: 2 }
+    let down = shell_send(mut s, 11, 500, 300)
+    let outside = shell_send(mut s, 10, 1270, 700)
+    let up = shell_send(mut s, 12, 1270, 700)
+    assert down is .Pass
+    assert outside is .Pass
+    assert up is .Pass
+    let full = shell_layout(s, 1280, 720, 100, true)
+    assert full.full && full.video.w == 1280 && full.video.h == 720
+    let escape = shell_event(mut s, full, 5, 0, 0)
+    assert escape is .Pass
+    assert s.scene == .Watch
+    let ended = shell_event(mut s, full, 22, 0, 0)
+    assert ended is .Stop
+    assert s.scene == .Browse && s.item == -1
+    let idle = shell_send(mut s, 1, 0, 0)
+    let quit = shell_send(mut s, 4, 0, 0)
+    assert idle is .None
+    assert quit is .Quit
+}
+
+test "shell scales the mini player with DPI, not window size" {
+    let s = Shell { scene: .Mini, item: 0 }
+    let large = shell_layout(s, 2560, 1440, 100, false)
+    assert large.video.w == 360 && large.video.h == 203
+    let dense = shell_layout(s, 2560, 1440, 150, false)
+    assert dense.video.w == 540 && dense.header == 72
+}
+
+/// Watch and mini geometry of a small or dense window stays inside it without overlaps.
+priv fn shell_fits(w: i32, h: i32, dpi: i32, least: i32) {
+    let watch = Shell { scene: .Watch, item: 0 }
+    let l = shell_layout(watch, w, h, dpi, false)
+    let video = l.video
+    assert video.w >= least
+    assert video.x >= l.rail && video.x + video.w <= w
+    assert video.y >= l.top && video.y + video.h <= h
+    let button = l.minimize
+    assert button.w > 0
+    assert button.x >= l.rail && button.x + button.w <= w
+    assert button.y >= video.y + video.h && button.y + button.h <= h
+    for filter in 0i32..3 {
+        let nav = shell_nav(l, filter)
+        assert nav.w > 0 && nav.x + nav.w <= l.rail && nav.y >= l.top && nav.y + nav.h <= h
+    }
+    for item in 0i32..12 {
+        let card = shell_card(watch, l, item)
+        assert card.w == 0 || (card.x >= video.x + video.w && card.x + card.w <= w && card.y + card.h <= h)
+    }
+
+    let mini = shell_layout(Shell { scene: .Mini, item: 0 }, w, h, dpi, false)
+    let picture = mini.video
+    assert picture.x >= mini.rail && picture.x + picture.w <= w
+    assert picture.y - mini.header >= mini.top && picture.y + picture.h <= h
+    let edge = picture.x
+    for id in 31i32..34 {
+        let box = shell_button(mini, id)
+        assert box.w > 0 && box.x >= edge && box.x + box.w <= picture.x + picture.w
+        assert box.y >= picture.y - mini.header && box.y + box.h <= picture.y
+        edge = box.x + box.w
+    }
+}
+
+test "shell keeps small and dense windows usable" {
+    shell_fits(720, 450, 100, 400)
+    shell_fits(520, 320, 100, 300)
+    shell_fits(360, 300, 100, 240)
+    shell_fits(960, 540, 150, 480)
+    shell_fits(960, 540, 200, 480)
+    let s = Shell { scene: .Watch, item: 0 }
+    let narrow = shell_layout(s, 720, 450, 100, false)
+    assert narrow.rail == 62 && shell_card(s, narrow, 1).w == 0
+    assert shell_layout(s, 960, 540, 200, false).scale == 150
+    let tested = shell_layout(s, 960, 540, 100, false)
+    assert tested.video.w == 480 && tested.video.h == 270 && shell_card(s, tested, 1).w > 0
+}
+
+test "shell forgets a press released or cancelled in full screen" {
+    let s = Shell { scene: .Watch, item: 2 }
+    let full = shell_layout(s, 1280, 720, 100, true)
+    let down = shell_send(mut s, 11, 500, 300)
+    let up = shell_event(mut s, full, 12, 500, 300)
+    assert down is .Pass
+    assert up is .Pass
+    assert s.press == -1
+    let again = shell_send(mut s, 11, 500, 300)
+    let lost = shell_event(mut s, full, 24, 0, 0)
+    assert again is .Pass
+    assert lost is .Pass
+    assert s.press == -1
+}
+
+test "shell clicks nothing when the pointer grab is lost" {
+    let s = Shell { scene: .Mini, item: 3 }
+    let down = shell_send(mut s, 11, 1246, 477)
+    let lost = shell_send(mut s, 24, 0, 0)
+    let up = shell_send(mut s, 12, 1246, 477)
+    assert down is .None
+    assert lost is .None
+    assert up is .None
+    assert s.scene == .Mini && s.item == 3 && s.press == -1
+}
+
+test "shell goes from watch to mini with Backspace" {
+    let s = Shell { scene: .Watch, item: 1 }
+    let back = shell_send(mut s, 23, 0, 0)
+    assert back is .Paint
+    assert s.scene == .Mini && s.item == 1
+    let again = shell_send(mut s, 23, 0, 0)
+    assert again is .None
+    assert s.scene == .Mini
+}
+
+test "shell repaints only the header for header button hover" {
+    let s = Shell { scene: .Mini, item: 0 }
+    let onto = shell_send(mut s, 10, 1174, 477)
+    let along = shell_send(mut s, 10, 1210, 477)
+    let still = shell_send(mut s, 10, 1211, 477)
+    let away = shell_send(mut s, 15, -1, -1)
+    assert onto is .Header
+    assert along is .Header
+    assert still is .None
+    assert away is .Header
+    let card = shell_send(mut s, 10, 300, 130)
+    let button = shell_send(mut s, 10, 1174, 477)
+    assert card is .Paint
+    assert button is .Paint
+}

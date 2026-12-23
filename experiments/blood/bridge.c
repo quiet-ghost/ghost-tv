@@ -25,6 +25,18 @@ static Atom net_wm_state;
 static Atom net_wm_state_fullscreen;
 static int wake_fd = -1;
 
+// The demo draws its own shell around the video: `frame` holds the mini player's header and
+// `slot`, which mpv fills. Neither selects input, so their events reach `window`
+// in its coordinates.
+static int32_t demo_mode;
+static Window frame;
+static Window slot;
+static int frame_mapped;
+static int32_t video_width;
+static int32_t video_height;
+static int32_t video_top;
+static int button_down;
+
 // Last known pointer and window state, so reading it never costs an X round trip.
 static int32_t pointer_x;
 static int32_t pointer_y;
@@ -33,6 +45,11 @@ static int32_t window_height;
 static int32_t window_fullscreen;
 // Toggle keys already down, by keycode.
 static uint8_t held_keys[256];
+
+// Rosé Pine base.
+#define DEMO_BASE 0x191724
+
+#include "canvas_x11.h"
 
 // Runs on mpv's threads, where calling back into mpv is not allowed.
 static void wake(void *unused)
@@ -60,12 +77,18 @@ void tv_close(void)
         wake_fd = -1;
     }
     if (display) {
+        canvas_close();
+        // Destroying the window takes the demo's children with it.
         if (window)
             XDestroyWindow(display, window);
         XCloseDisplay(display);
         display = NULL;
         window = 0;
     }
+    frame = 0;
+    slot = 0;
+    frame_mapped = 0;
+    demo_mode = 0;
 }
 
 static void name_window(void)
@@ -95,7 +118,15 @@ static void name_window(void)
     net_wm_state_fullscreen = XInternAtom(display, "_NET_WM_STATE_FULLSCREEN", False);
 }
 
-int32_t tv_open(void)
+static void create_video_slot(unsigned long black)
+{
+    // Any starting size will do; tv_place sets the real one before the frame is shown.
+    frame = XCreateSimpleWindow(display, window, 0, 0, 640, 360, 0, black, black);
+    slot = XCreateSimpleWindow(display, frame, 0, 0, 640, 360, 0, black, black);
+    XMapWindow(display, slot);
+}
+
+int32_t tv_open(int32_t demo)
 {
     if (display) {
         fprintf(stderr, "blood bridge: player is already open; close it before opening again\n");
@@ -120,11 +151,17 @@ int32_t tv_open(void)
     window_height = 720;
     window_fullscreen = 0;
     memset(held_keys, 0, sizeof held_keys);
+    demo_mode = demo != 0;
+    video_width = 0;
+    video_height = 0;
+    video_top = 0;
+    button_down = 0;
 
     int screen = DefaultScreen(display);
     unsigned long black = BlackPixel(display, screen);
     window = XCreateSimpleWindow(display, RootWindow(display, screen), 0, 0,
-                                 (unsigned)window_width, (unsigned)window_height, 0, black, black);
+                                 (unsigned)window_width, (unsigned)window_height, 0, black,
+                                 demo_mode ? DEMO_BASE : black);
     // Keys and pointer events reach this window because mpv's child does not select them.
     XSelectInput(display, window,
                  KeyPressMask | KeyReleaseMask | FocusChangeMask | PointerMotionMask |
@@ -137,6 +174,8 @@ int32_t tv_open(void)
         fprintf(stderr, "blood bridge: the X server cannot report held keys; "
                         "holding a toggle key will repeat it\n");
     name_window();
+    if (demo_mode)
+        create_video_slot(black);
     // mpv uses a separate connection, so the window must already exist server-side.
     XSync(display, False);
 
@@ -148,7 +187,7 @@ int32_t tv_open(void)
         return -1;
     }
 
-    if (tv_mpv_open((int64_t)window, wake) < 0) {
+    if (tv_mpv_open((int64_t)(demo_mode ? slot : window), wake) < 0) {
         tv_close();
         return -1;
     }
@@ -183,6 +222,15 @@ static int key_code(XKeyEvent *event)
         return TV_UP;
     case XK_Down:
         return TV_DOWN;
+    case XK_i:
+        return demo_mode ? TV_MINI : TV_NONE;
+    case XK_Return:
+    case XK_KP_Enter:
+        return demo_mode ? TV_ENTER : TV_NONE;
+    case XK_Tab:
+        return demo_mode ? TV_TAB : TV_NONE;
+    case XK_BackSpace:
+        return demo_mode ? TV_BACK : TV_NONE;
     default:
         return TV_NONE;
     }
@@ -205,6 +253,15 @@ static void move_pointer(int x, int y)
 {
     pointer_x = x;
     pointer_y = y;
+}
+
+// The release will not arrive, so a demo drag has to end here.
+static int lose_button(void)
+{
+    if (!demo_mode || !button_down)
+        return TV_NONE;
+    button_down = 0;
+    return TV_CANCEL;
 }
 
 // Skips to the newest of a run of like events; stopping at any other type keeps releases in order.
@@ -272,17 +329,29 @@ static int next_x_event(void)
         case FocusOut:
             // The release may go to another window.
             memset(held_keys, 0, sizeof held_keys);
+            // A keyboard grab, such as a window manager shortcut, leaves the pointer alone.
+            if (event.xfocus.mode != NotifyGrab && event.xfocus.mode != NotifyUngrab &&
+                event.xfocus.detail != NotifyInferior && event.xfocus.detail != NotifyPointer)
+                code = lose_button();
             break;
         case MotionNotify:
             latest(&event);
             move_pointer(event.xmotion.x, event.xmotion.y);
             code = TV_MOTION;
+            if (!(event.xmotion.state & Button1Mask) && lose_button() != TV_NONE)
+                code = TV_CANCEL;
             break;
         case ButtonPress:
         case ButtonRelease:
+            // The press starts an implicit grab, so a drag keeps reporting outside the window.
             if (event.xbutton.button == Button1) {
                 move_pointer(event.xbutton.x, event.xbutton.y);
-                code = event.type == ButtonPress ? TV_PRESS : TV_RELEASE;
+                button_down = event.type == ButtonPress;
+                code = button_down ? TV_PRESS : TV_RELEASE;
+            } else if (demo_mode && event.type == ButtonPress &&
+                       (event.xbutton.button == Button4 || event.xbutton.button == Button5)) {
+                move_pointer(event.xbutton.x, event.xbutton.y);
+                code = event.xbutton.button == Button4 ? TV_WHEEL_UP : TV_WHEEL_DOWN;
             }
             break;
         case LeaveNotify:
@@ -290,7 +359,15 @@ static int next_x_event(void)
             if (event.xcrossing.mode == NotifyNormal && event.xcrossing.detail != NotifyInferior) {
                 move_pointer(event.xcrossing.x, event.xcrossing.y);
                 code = TV_LEAVE;
+            } else if (event.xcrossing.mode == NotifyGrab &&
+                       event.xcrossing.detail != NotifyInferior) {
+                // Someone else took the pointer.
+                code = lose_button();
             }
+            break;
+        case UnmapNotify:
+            if (event.xunmap.window == window)
+                code = lose_button();
             break;
         case ConfigureNotify:
             latest(&event);
@@ -311,6 +388,8 @@ static int next_x_event(void)
         case DestroyNotify:
             if (event.xdestroywindow.window == window) {
                 window = 0;
+                frame = 0;
+                slot = 0;
                 code = TV_CLOSE;
             }
             break;
@@ -365,6 +444,52 @@ int32_t tv_fullscreen(int32_t active)
         fprintf(stderr, "blood bridge: fullscreen request failed; "
                         "use the window manager's fullscreen key\n");
         return -1;
+    }
+    XFlush(display);
+    return 0;
+}
+
+int32_t tv_scale(void)
+{
+    return 100;
+}
+
+int32_t tv_place(int32_t x, int32_t y, int32_t w, int32_t h, int32_t header)
+{
+    if (!display || !frame) {
+        fprintf(stderr, "blood bridge: cannot place the video; nothing moved; "
+                        "open the player with --demo first\n");
+        return -1;
+    }
+    if (w == 0 && h == 0) {
+        if (frame_mapped) {
+            XUnmapWindow(display, frame);
+            frame_mapped = 0;
+            XFlush(display);
+        }
+        return 0;
+    }
+    if (w <= 0 || h <= 0 || header < 0 || w > LARGEST_SIDE || h > LARGEST_SIDE ||
+        header > LARGEST_SIDE - h) {
+        fprintf(stderr,
+                "blood bridge: cannot place a %dx%d video under a %d px header; "
+                "the video stays where it was; pass a positive size, or 0x0 to hide it\n",
+                (int)w, (int)h, (int)header);
+        return -1;
+    }
+    // A drag only moves the frame, which leaves mpv's window and its size untouched.
+    if (w != video_width || h != video_height || header != video_top) {
+        XMoveResizeWindow(display, frame, x, y, (unsigned)w, (unsigned)(h + header));
+        XMoveResizeWindow(display, slot, 0, header, (unsigned)w, (unsigned)h);
+        video_width = w;
+        video_height = h;
+        video_top = header;
+    } else {
+        XMoveWindow(display, frame, x, y);
+    }
+    if (!frame_mapped) {
+        XMapRaised(display, frame);
+        frame_mapped = 1;
     }
     XFlush(display);
     return 0;
