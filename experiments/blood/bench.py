@@ -1,4 +1,4 @@
-"""Measures one player in the launcher's private Sway session, and smoke-checks the Blood one.
+"""Measures one player in the launcher's private Sway session; smoke.py drives it through this too.
 
 Callers must have replaced os.environ with that session's and made a profile holding
 fixture.mp4 the working directory.
@@ -16,8 +16,23 @@ import tempfile
 import time
 from pathlib import Path
 
-ARMS = ("blood", "rust", "mpv")
+ARMS = ("blood", "hidden", "visible", "rust", "mpv")
 SIZE = (1280, 720)
+# Output width, height and Hz, then the player's client width and height.
+CASES = {
+    "small": (1280, 720, 60, 1280, 720),
+    "window60": (3840, 2160, 60, 2560, 1440),
+    "window144": (3840, 2160, 144, 2560, 1440),
+    "uhd144": (3840, 2160, 144, 3840, 2160),
+}
+BLOOD_FLAGS = {"blood": ("--no-overlay",), "hidden": (), "visible": ("--show-controls",)}
+OVERLAY_VISIBLE = {
+    "blood": {"playing": False, "paused": False},
+    "hidden": {"playing": False, "paused": True},
+    "visible": {"playing": True, "paused": True},
+}
+# Idle use of GPU 0 above this means something else is loading the device.
+NOISY_GPU_PCT = 10
 GPU_KEYS = ("gpu_util_pct", "decoder_util_pct", "power_w")
 WARMUP, SAMPLES, SETTLE = 3.0, 4, 1.0
 # Keeps every visible run under 20 s, cleanup included.
@@ -26,9 +41,10 @@ MPV_OPTIONS = (
     "--no-config", "--ytdl=no", "--load-scripts=no", "--osc=no", "--input-default-bindings=no",
     "--input-vo-keyboard=no", "--input-builtin-drag-and-drop=no", "--hwdec=auto-safe", "--vo=gpu",
     "--gpu-api=opengl", "--gpu-context=x11egl", "--keepaspect=yes", "--mute=yes", "--ao=null",
-    "--dump-stats=stats.txt", "--geometry=1280x720", "--no-border", "--no-input-terminal",
+    "--dump-stats=stats.txt", "--no-border", "--no-input-terminal",
     "--msg-level=all=error",
 )
+XRANDR_CURRENT = re.compile(r"^[ \t]+(\d+)x(\d+)\S*[ \t]+(?:.*[ \t])?(\d+\.\d+)\*", re.M)
 STAT = re.compile(r"^(\d+) value \S+ frame-duration\s*$", re.M)
 SPIKE_LINE = re.compile(
     r"^t=\s*[\d.]+s (\w+) .*?pushed=\s*([\d.]+)/s .*@(\d+x\d+) \| rune draws ([\d.]+)/s", re.M
@@ -66,7 +82,7 @@ def frame_summary(times, start_ns, end_ns):
     }
 
 
-def rust_evidence(stderr):
+def rust_evidence(stderr, size=SIZE):
     # A later fallback outranks the earlier self-test success.
     if "copying frames through the CPU" in stderr:
         path = "rune cpu-readback"
@@ -80,8 +96,9 @@ def rust_evidence(stderr):
     if len(playing) < 2:
         raise BenchError("the Rust spike printed too few steady playback lines to count pushes and draws")
     sizes = {r[2] for r in playing}
-    if sizes != {"1280x720"}:
-        raise BenchError(f"the Rust spike rendered at {sorted(sizes)}, not 1280x720")
+    wanted = f"{size[0]}x{size[1]}"
+    if sizes != {wanted}:
+        raise BenchError(f"the Rust spike rendered at {sorted(sizes)}, not {wanted}")
     paused = [float(r[3]) for r in rows if r[0] == "Paused"][1:]
     return {
         "path": path,
@@ -102,6 +119,62 @@ def check_evidence(props, arm):
         wrong.append("hwdec-current is unavailable")
     if wrong:
         raise BenchError(f"{arm} is not running the measured setup: {'; '.join(wrong)}")
+
+
+def tool_output(*command):
+    return subprocess.run(command, capture_output=True, text=True, timeout=3, check=True).stdout
+
+
+def check_display(case_name, outputs, listing):
+    """Both displays must report the case's mode; headless modes are virtual, never scanout."""
+    width, height, hz = CASES[case_name][:3]
+    output = outputs[0] if len(outputs) == 1 else {}
+    mode = output.get("current_mode") or {}
+    sway = (mode.get("width"), mode.get("height"), mode.get("refresh"), output.get("scale"))
+    if sway != (width, height, hz * 1000, 1):
+        raise BenchError(
+            f"{case_name} needs one {width}x{height} output at {hz * 1000} mHz and scale 1, but private Sway "
+            f"reports (width, height, mHz, scale) {sway}; nothing was measured"
+        )
+    current = [(int(w), int(h), float(rate)) for w, h, rate in XRANDR_CURRENT.findall(listing)]
+    # Xwayland derives its rate from CVT timings, so it lands slightly off the output's.
+    if len(current) != 1 or current[0][:2] != (width, height) or abs(current[0][2] - hz) > 0.5:
+        raise BenchError(
+            f"{case_name} needs Xwayland at {width}x{height} near {hz} Hz, but xrandr marks {current} "
+            "as current; nothing was measured"
+        )
+    return {
+        "kind": "virtual, not scanout",
+        "sway": {"width": width, "height": height, "refresh_mhz": mode["refresh"], "scale": 1},
+        "xwayland": {"width": width, "height": height, "refresh_hz": current[0][2]},
+    }
+
+
+def display_mode(case_name):
+    outputs = swaymsg("-t", "get_outputs")
+    try:
+        listing = tool_output("xrandr", "--current")
+    except (OSError, subprocess.SubprocessError) as error:
+        raise BenchError("xrandr failed, Xwayland's mode is unverified; check it is installed") from error
+    return check_display(case_name, outputs, listing)
+
+
+def classify_gl(report):
+    """Reduces glxinfo -B to a class, so no device identifiers reach the results."""
+    found = dict(re.findall(r"^[ \t]*OpenGL (vendor|renderer) string:(.*)$", report, re.M))
+    renderer = found.get("renderer", "").strip().lower()
+    if not renderer:
+        return None
+    if any(name in renderer for name in ("llvmpipe", "softpipe", "swrast", "software")):
+        return "software"
+    return "nvidia" if "nvidia" in found.get("vendor", "").lower() else "other"
+
+
+def gl_class():
+    try:
+        return classify_gl(tool_output("glxinfo", "-B"))
+    except (OSError, subprocess.SubprocessError):
+        return None
 
 
 def parse_gpu(line):
@@ -179,6 +252,21 @@ def sample(pids, sleep):
     return result
 
 
+def comparability_notes(gl, idle, playing, paused):
+    notes = []
+    if gl != "nvidia":
+        notes.append(f"Xwayland GL is {gl or 'unknown'}, not confirmed NVIDIA; do not compare with hardware runs")
+    busy = idle["gpu_util_pct"]
+    if busy is not None and busy > NOISY_GPU_PCT:
+        notes.append(f"GPU 0 was {busy}% busy at idle: its whole-device readings are noisy")
+    # A paused player draws next to nothing, so more load than playing hints at another client.
+    busy, baseline = paused["gpu_util_pct"], playing["gpu_util_pct"]
+    if busy is not None and baseline is not None and busy > max(NOISY_GPU_PCT, baseline):
+        notes.append(f"GPU 0 was {busy}% busy paused and {baseline}% playing: whole-device readings "
+                     "may include other load")
+    return notes
+
+
 def sampling_notes(xwayland, phases):
     notes = []
     if xwayland is None:
@@ -229,29 +317,30 @@ def view_nodes(node):
     return found
 
 
-def player_command(arm, executable, fd):
+def player_command(arm, executable, fd, case_name="small"):
     # Without a Wayland socket every player takes X11 (Xwayland).
     env = {k: v for k, v in os.environ.items() if k not in ("WAYLAND_DISPLAY", "WAYLAND_SOCKET")}
     ipc = f"input-ipc-client=fd://{fd}"
-    if arm == "blood":
-        return [executable, "--measure", str(fd)], env
+    size = "{}x{}".format(*CASES[case_name][3:])
+    if arm in BLOOD_FLAGS:
+        return [executable, "--measure", str(fd), *BLOOD_FLAGS[arm]], env
     if arm == "mpv":
-        return [executable, *MPV_OPTIONS, f"--{ipc}", "fixture.mp4"], env
+        return [executable, *MPV_OPTIONS, f"--geometry={size}", f"--{ipc}", "fixture.mp4"], env
     env["SPIKE_MPV_OPTS"] = f"ao=null;dump-stats=stats.txt;load-scripts=no;ytdl=no;{ipc}"
-    return [executable, "fixture.mp4", "--render", "1280x720", "--secs", "14",
+    return [executable, "fixture.mp4", "--render", size, "--secs", "14",
             "--hwdec", "auto-safe", "--mute"], env
 
 
 class Player:
     """A player process with mpv's JSON IPC on an inherited socket: nothing listens on disk."""
 
-    def __init__(self, arm, executable):
+    def __init__(self, arm, executable, case_name="small"):
         self.arm, self.buffer, self.sequence = arm, b"", 0
         self.sock, theirs = socket.socketpair()
         fd = fcntl.fcntl(theirs.fileno(), fcntl.F_DUPFD, 3)
         self.log = tempfile.TemporaryFile()
         try:
-            argv, env = player_command(arm, executable, fd)
+            argv, env = player_command(arm, executable, fd, case_name)
             self.proc = subprocess.Popen(argv, env=env, pass_fds=(fd,), stdin=subprocess.DEVNULL,
                                          stdout=subprocess.DEVNULL, stderr=self.log)
         except OSError as error:
@@ -375,8 +464,51 @@ class Player:
             self.fail(f"exited with status {status}")
 
 
+def overlay_status(player) -> tuple[bool, int]:
+    """Whether the Blood controls are on screen, and how many overlay commands it has submitted."""
+    value = player.get("user-data/blood-overlay")
+    found = re.fullmatch(r"(on|off):(\d+)", value) if isinstance(value, str) else None
+    if not found:
+        player.fail(f"user-data/blood-overlay is {value!r}, not on:N or off:N; rebuild the player and rerun")
+    return found[1] == "on", int(found[2])
+
+
+def check_overlay(player, phase, before, after):
+    wanted = OVERLAY_VISIBLE[player.arm][phase]
+    if before[0] != wanted or after[0] != wanted:
+        player.fail(f"the controls were not {'shown' if wanted else 'hidden'} throughout the {phase} sample")
+    if after[1] < before[1]:
+        player.fail(f"the overlay command count went backwards during the {phase} sample")
+    if player.arm == "blood" and after[1]:
+        player.fail(f"--no-overlay still submitted {after[1]} overlay commands")
+    return {"overlay_visible": wanted, "overlay_calls": after[1] - before[1]}
+
+
+def overlay_notes(playing, paused):
+    """Flags overlay traffic that contradicts what the phase should have drawn."""
+    notes = []
+    for name, phase in (("playing", playing), ("paused", paused)):
+        calls = phase.get("overlay_calls")
+        # Nothing should be redrawn while paused or hidden, but visible progress must advance.
+        if calls and (name == "paused" or not phase["overlay_visible"]):
+            notes.append(f"{name}: {calls} overlay commands while nothing should change")
+        elif calls == 0 and name == "playing" and phase["overlay_visible"]:
+            notes.append("playing: no overlay commands although visible progress should refresh")
+    return notes
+
+
+def quit_player(player):
+    # A raw quit while paused can crash libmpv's VO teardown under Blood; its own quit path does not.
+    if player.arm in OVERLAY_VISIBLE:
+        player.send("script-message", "blood-key", "quit")
+    elif player.arm == "mpv":
+        player.send("quit")
+    # The Rust spike quits on its own timer.
+
+
 def counters(player):
     return {
+        "overlay": overlay_status(player) if player.arm in OVERLAY_VISIBLE else None,
         "ns": player.command("get_time_us") * 1000,
         "dropped": player.get("frame-drop-count"),
         "decoder_dropped": player.get("decoder-frame-drop-count"),
@@ -384,7 +516,7 @@ def counters(player):
     }
 
 
-def measure_phase(player, servers):
+def measure_phase(player, servers, phase):
     before = counters(player)
     result = sample({"player": player.proc.pid, **servers}, player.sleep)
     after = counters(player)
@@ -393,6 +525,8 @@ def measure_phase(player, servers):
         known = before[name] is not None and after[name] is not None
         result[name] = after[name] - before[name] if known else None
     result["media_s"] = round(after["position"] - before["position"], 3)
+    if player.arm in OVERLAY_VISIBLE:
+        result.update(check_overlay(player, phase, before["overlay"], after["overlay"]))
     return result, (before["ns"], after["ns"])
 
 
@@ -410,38 +544,48 @@ def evidence(player):
     return props
 
 
-def measure(arm: str, executable: str) -> dict:
+def measure(arm: str, executable: str, case_name: str = "small") -> dict:
     if arm not in ARMS:
         raise BenchError(f"unknown arm {arm!r}; use one of {', '.join(ARMS)}")
+    if case_name not in CASES:
+        raise BenchError(f"unknown case {case_name!r}; use one of {', '.join(CASES)}")
+    size = CASES[case_name][3:]
     compositor, _ = private_session()
     # Sway may still be starting Xwayland, which would inflate the idle baseline.
     time.sleep(1.0)
+    mode = display_mode(case_name)
+    gl = gl_class()
     # Xwayland may have been re-parented to the launcher, so search from here, not from Sway.
     xwayland = find_xwayland(os.getpid())
     servers = {"compositor": compositor} | ({"xwayland": xwayland} if xwayland else {})
     idle = sample(servers, time.sleep)
     stats = Path("stats.txt")
     stale = modified(stats)
-    with Player(arm, executable) as player:
+    with Player(arm, executable, case_name) as player:
         player.wait_playing()
         playing_at = time.monotonic()
-        player.wait_surface(SIZE)
+        player.wait_surface(size)
         player.sleep(max(0.0, playing_at + WARMUP - time.monotonic()))
-        playing, playing_window = measure_phase(player, servers)
+        playing, playing_window = measure_phase(player, servers, "playing")
         if playing["media_s"] < SAMPLES - 1:
             player.fail(f"playback stalled: {playing['media_s']} s of video in a {SAMPLES} s sample")
         props = evidence(player)
+        display_fps = player.get("display-fps")
         player.command("set_property", "pause", True)
         player.wait_for("pause", lambda: player.get("pause") is True)
+        if arm in OVERLAY_VISIBLE:
+            # The controls appearing belongs to the transition, not to the paused sample.
+            shown = OVERLAY_VISIBLE[arm]["paused"]
+            player.wait_for("the paused controls", lambda: overlay_status(player)[0] == shown)
         player.sleep(SETTLE)
-        paused, paused_window = measure_phase(player, servers)
+        paused, paused_window = measure_phase(player, servers, "paused")
         if player.get("pause") is not True or abs(paused["media_s"]) > 0.1:
             player.fail("did not stay paused through the paused sample")
-        # The Rust spike quits on its own timer; a clean exit also flushes the stats.
-        if arm != "rust":
-            player.send("quit")
+        player.wait_surface(size)
+        # A clean exit also flushes the stats.
+        quit_player(player)
         player.wait_exit()
-        rust = rust_evidence(player.stderr()) if arm == "rust" else None
+        rust = rust_evidence(player.stderr(), size) if arm == "rust" else None
     if modified(stats) in (None, stale):
         raise BenchError(f"{arm} wrote no stats.txt, so there is no frame evidence")
     times = frame_times(stats.read_text(errors="replace"))
@@ -451,15 +595,21 @@ def measure(arm: str, executable: str) -> dict:
     if playing["frames_scheduled"] < 2:
         raise BenchError(f"{arm} recorded no frame events during playback; check its mpv version's stats format")
     notes = sampling_notes(xwayland, {"idle": idle, "playing": playing, "paused": paused})
+    notes += comparability_notes(gl, idle, playing, paused)
+    notes += overlay_notes(playing, paused)
     if playing["dropped"] is None or playing["decoder_dropped"] is None:
         notes.append("drop counters unavailable")
     result = {
         "arm": arm,
-        "size": "1280x720",
+        "case": case_name,
+        "size": "{}x{}".format(*size),
         "hwdec": props["hwdec-current"],
         "ao": props["current-ao"],
         "path": rust["path"] if rust else "native vo=gpu x11egl",
         "display": "Xwayland",
+        "display_mode": mode,
+        "display_fps": display_fps,
+        "gl": gl,
         "video_codec": props["video-codec"],
         "idle": idle,
         "playing": playing,
@@ -488,62 +638,3 @@ def brightness(image):
     from PIL import ImageStat
 
     return max(ImageStat.Stat(image).mean)
-
-
-def smoke(executable: str, output: Path) -> dict:
-    """Drives the Blood player's own key handling and saves PNGs into the empty `output`."""
-    from PIL import ImageChops
-
-    _, output_name = private_session()
-    if not output.is_dir() or any(output.iterdir()):
-        raise BenchError("smoke needs a new, empty directory so nothing gets overwritten")
-    with Player("blood", executable) as player:
-        def press(key):
-            player.command("script-message", "blood-key", key)
-
-        def paused(want):
-            player.wait_for(f"pause={want}", lambda: player.get("pause") is want)
-
-        player.wait_playing()
-        view = player.wait_surface(SIZE)
-        props = evidence(player)
-        first = screenshot(output_name, output / "play-a.png", view)
-        start = player.position()
-        player.sleep(0.6)
-        second = screenshot(output_name, output / "play-b.png", view)
-        if player.position() <= start or brightness(first) < 30 or not ImageChops.difference(first, second).getbbox():
-            player.fail("the picture is black or not moving")
-
-        press("space")
-        paused(True)
-        held = player.position()
-        player.sleep(0.4)
-        if abs(player.position() - held) > 0.05:
-            player.fail("Space did not hold the position")
-        for key, target in (("right", held + 2), ("left", held)):
-            press(key)
-            player.wait_for(f"{key} to seek to {target:.2f} s", lambda: abs(player.position() - target) < 0.25)
-        press("space")
-        paused(False)
-        player.wait_for("playback to resume", lambda: player.position() > held + 0.3)
-
-        # 4:3, so the 16:9 video must leave bars above and below.
-        swaymsg(f"[con_id={view['id']}] floating enable, resize set width 960 px height 720 px")
-        view = player.wait_surface((960, 720))
-        player.sleep(0.5)
-        boxed = screenshot(output_name, output / "letterbox.png", view)
-        bars = [boxed.crop((0, 0, 960, 80)), boxed.crop((0, 640, 960, 720))]
-        if any(brightness(bar) > 8 for bar in bars) or brightness(boxed.crop((0, 100, 960, 620))) < 30:
-            player.fail("the resized picture is not letterboxed; see letterbox.png")
-
-        player.send("script-message", "blood-key", "quit")
-        player.wait_exit()
-    return {
-        "arm": "blood",
-        "size": "1280x720",
-        "hwdec": props["hwdec-current"],
-        "ao": props["current-ao"],
-        "resized": "960x720",
-        "passed": ["motion", "pause", "seek", "resume", "resize", "letterbox", "quit"],
-        "images": ["play-a.png", "play-b.png", "letterbox.png"],
-    }

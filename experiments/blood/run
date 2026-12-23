@@ -1,5 +1,5 @@
 #!/usr/bin/python3 -B
-"""Build and launch the Blood player: ./run [--audio] | bench | smoke NEW_DIR"""
+"""Build and launch the Blood player: ./run [FLAGS] | bench [CASE] | smoke NEW_DIR (see USAGE)."""
 
 import contextlib
 import ctypes
@@ -20,7 +20,12 @@ from pathlib import Path
 LAB = Path(__file__).resolve().parent
 ROOT = LAB.parents[1]
 LOCK = Path("/tmp/opencode/ghost-tv-gpu.lock")
-ARMS = ("blood", "rust", "mpv")
+ARMS = ("blood", "hidden", "visible", "rust", "mpv")
+FLAGS = ("--loop", "--audio", "--no-overlay")
+USAGE = (
+    "usage: ./run [--loop] [--audio] [--no-overlay] | "
+    "./run bench [small|window60|window144|uhd144] | ./run smoke NEW_DIR"
+)
 SAFE_PATH = "/usr/local/bin:/usr/bin:/bin"
 # Seconds; keeps a player on screen for under 20 s even if it hangs.
 PLAY_CAP = 18
@@ -204,19 +209,50 @@ def private_socket(path):
     return stat.S_ISSOCK(info.st_mode) and info.st_uid == os.getuid()
 
 
+def sway_config(case_name):
+    import bench
+
+    width, height, hz, client_width, client_height = bench.CASES[case_name]
+    lines = [
+        f"output * mode {width}x{height}@{hz}Hz scale 1",
+        "xwayland force",
+        "default_border none",
+        "default_floating_border none",
+        'exec /usr/bin/printenv DISPLAY WAYLAND_DISPLAY SWAYSOCK > "$HOME/session"',
+    ]
+    # A tiled client fills the output, so only a smaller one has to float.
+    if (client_width, client_height) != (width, height):
+        lines.append(
+            'for_window [shell="xwayland"] floating enable, '
+            f"resize set width {client_width} px height {client_height} px, move position center"
+        )
+    return "".join(f"{line}\n" for line in lines)
+
+
+def check_output(case_name):
+    """Sway can accept a config and still run another mode, which would skew the numbers."""
+    import bench
+
+    width, height, hz = bench.CASES[case_name][:3]
+    wanted = (width, height, hz * 1000, 1)
+    found = []
+    for output in bench.swaymsg("-t", "get_outputs"):
+        mode = output.get("current_mode") or {}
+        found.append((mode.get("width"), mode.get("height"), mode.get("refresh"), output.get("scale")))
+    if found != [wanted]:
+        raise Fail(
+            f"private Sway did not take the {case_name} mode; no player was started. "
+            f"Wanted (width, height, mHz, scale) {wanted}, got {found}"
+        )
+
+
 @contextlib.contextmanager
-def private_sway(base, home, env):
+def private_sway(base, home, env, case_name):
     runtime = base / "runtime"
     runtime.mkdir(mode=0o700)
     env = env | {"XDG_RUNTIME_DIR": str(runtime)}
     config = base / "sway.conf"
-    config.write_text(
-        "output * mode 1280x720@60Hz scale 1\n"
-        "xwayland force\n"
-        "default_border none\n"
-        "default_floating_border none\n"
-        'exec /usr/bin/printenv DISPLAY WAYLAND_DISPLAY SWAYSOCK > "$HOME/session"\n'
-    )
+    config.write_text(sway_config(case_name))
     os.mkfifo(home / "session", 0o600)
     descriptor = os.open(home / "session", os.O_RDONLY | os.O_NONBLOCK)
     compositor = None
@@ -279,28 +315,29 @@ def process_state(env, cwd):
         os.environ.update(old_env)
 
 
-def isolated(work, fixture, cap, call):
+def isolated(work, fixture, cap, call, case_name="small"):
     with (
         profile(work, fixture) as (base, home, env),
         gpu_lock(),
-        private_sway(base, home, env) as session,
+        private_sway(base, home, env, case_name) as session,
         process_state(session, home),
     ):
         signal.setitimer(signal.ITIMER_REAL, cap)
         try:
+            check_output(case_name)
             return call()
         finally:
             signal.setitimer(signal.ITIMER_REAL, 0)
 
 
-def interactive(work, audio):
+def interactive(work, flags):
     if not os.environ.get("DISPLAY"):
         raise Fail("DISPLAY is unset; run from an X11 or Xwayland session, or use ./run bench")
     executable = build_blood(work)
     fixture = make_fixture(work)
     with profile(work, fixture) as (_base, home, env):
         keep = ["DISPLAY", "XAUTHORITY", "XDG_RUNTIME_DIR"]
-        if audio:
+        if "--audio" in flags:
             keep += ["PULSE_SERVER", "PIPEWIRE_REMOTE", "PIPEWIRE_RUNTIME_DIR"]
         env |= {key: os.environ[key] for key in keep if key in os.environ}
         # HOME is replaced, so the default X authority file has to be named.
@@ -308,11 +345,13 @@ def interactive(work, audio):
         if "XAUTHORITY" not in env and authority.is_file():
             env["XAUTHORITY"] = str(authority)
         with gpu_lock():
-            player = subprocess.Popen(
-                [executable, *(["--audio"] if audio else [])], cwd=home, env=env
-            )
+            # Only an explicit --loop may stay on screen, and hold the lock, without a limit.
+            cap = None if "--loop" in flags else PLAY_CAP
+            if cap is None:
+                print(f"run: looping until Q or window close; {LOCK} stays held", file=sys.stderr)
+            player = subprocess.Popen([executable, *flags], cwd=home, env=env)
             try:
-                code = player.wait(timeout=PLAY_CAP)
+                code = player.wait(timeout=cap)
             except subprocess.TimeoutExpired:
                 raise Fail(f"player still running after {PLAY_CAP} s; stopped it") from None
     if code:
@@ -329,18 +368,27 @@ def gaps(value, name=""):
         yield f"{name}={value}"
 
 
-def run_bench(work):
+def run_bench(work, case_name):
     import bench
 
-    executables = {"blood": build_blood(work), "rust": build_spike(), "mpv": shutil.which("mpv")}
-    if not executables["mpv"]:
+    size = "{}x{}".format(*bench.CASES[case_name][3:])
+    if not shutil.which("xrandr", path=SAFE_PATH):
+        raise Fail(f"bench needs xrandr in {SAFE_PATH} to verify Xwayland's mode; install it and rerun")
+    mpv = shutil.which("mpv")
+    if not mpv:
         raise Fail("mpv is not on PATH; the bench needs it as the reference arm")
+    blood = build_blood(work)
+    executables = dict.fromkeys(("blood", "hidden", "visible"), blood)
+    executables |= {"rust": build_spike(), "mpv": mpv}
     fixture = make_fixture(work)
     results, failed = {}, []
     for arm in ARMS:
         executable = str(Path(executables[arm]).absolute())
         try:
-            result = isolated(work, fixture, MEASURE_CAP, lambda: bench.measure(arm, executable))
+            result = isolated(
+                work, fixture, MEASURE_CAP,
+                lambda: bench.measure(arm, executable, case_name), case_name,
+            )
         except Busy:
             raise
         except (Exception, Expired) as error:
@@ -351,11 +399,26 @@ def run_bench(work):
         print(json.dumps(result), flush=True)
         for gap in gaps(result):
             print(f"bench: {arm}: {gap}", file=sys.stderr)
-        if result.get("size") != "1280x720":
-            print(f"bench: {arm}: unmatched size {result.get('size')}", file=sys.stderr)
+        for note in result.get("notes") or ():
+            print(f"bench: {arm}: {note}", file=sys.stderr)
 
     mismatches = [f"{arm} has no result" for arm in failed]
-    for key in ("size", "hwdec", "ao"):
+    mismatches += [
+        f"{arm} rendered at {result.get('size')}, not {size}"
+        for arm, result in results.items()
+        if result.get("size") != size
+    ]
+    mismatches += [
+        f"{arm} GL is {result.get('gl') or 'unknown'}, not NVIDIA"
+        for arm, result in results.items()
+        if result.get("gl") != "nvidia"
+    ]
+    mismatches += [
+        f"{arm} has no hardware decoder"
+        for arm, result in results.items()
+        if result.get("hwdec") in (None, "", "no")
+    ]
+    for key in ("hwdec", "ao"):
         values = {arm: result.get(key) for arm, result in results.items()}
         if None in values.values() or len(set(map(str, values.values()))) > 1:
             listed = ", ".join(f"{arm}={value}" for arm, value in values.items())
@@ -367,12 +430,18 @@ def run_bench(work):
         for arm, result in results.items()
         if result.get("path") == "rune cpu-readback"
     ]
+    # The --no-overlay baseline, both overlay arms and mpv must share one native path.
+    native = {str(result.get("path")) for arm, result in results.items() if arm != "rust"}
+    if len(native) > 1:
+        mismatches.append(f"native arms took different frame paths ({', '.join(sorted(native))})")
     if mismatches:
         print(f"bench: NOT comparable: {'; '.join(mismatches)}", file=sys.stderr)
     else:
         print("bench: size, hwdec and ao match; comparisons are descriptive only", file=sys.stderr)
     if failed:
         raise Fail(f"arms failed: {', '.join(failed)}; results above are incomplete")
+    if mismatches:
+        raise Fail("results are not comparable; see the reasons above")
 
 
 def run_smoke(work, output):
@@ -383,7 +452,7 @@ def run_smoke(work, output):
     if not shutil.which("grim", path=SAFE_PATH):
         raise Fail(f"smoke needs grim in {SAFE_PATH} for screenshots; install it and rerun")
 
-    import bench
+    import smoke
 
     output = Path(output).absolute()
     refusal = f"{output} already exists; name a new directory so nothing is overwritten"
@@ -395,21 +464,31 @@ def run_smoke(work, output):
         output.mkdir(mode=0o700)
     except FileExistsError:
         raise Fail(refusal) from None
-    result = isolated(work, fixture, SMOKE_CAP, lambda: bench.smoke(executable, output))
+    result = isolated(work, fixture, SMOKE_CAP, lambda: smoke.smoke(executable, output))
     print(json.dumps(result))
 
 
-def main(arguments):
+def parse(arguments):
+    """The action for these arguments, or None when they are not a valid command."""
     match arguments:
-        case [] | ["--audio"]:
-            action = lambda work: interactive(work, bool(arguments))
-        case ["bench"]:
-            action = run_bench
+        case ["bench", *rest] if len(rest) <= 1:
+            import bench
+
+            case_name = rest[0] if rest else "small"
+            if case_name in bench.CASES:
+                return lambda work: run_bench(work, case_name)
         case ["smoke", output] if output and not output.startswith("-"):
-            action = lambda work: run_smoke(work, output)
-        case _:
-            print("usage: ./run [--audio] | ./run bench | ./run smoke NEW_DIR", file=sys.stderr)
-            return 2
+            return lambda work: run_smoke(work, output)
+        case flags if set(flags) <= set(FLAGS) and len(set(flags)) == len(flags):
+            return lambda work: interactive(work, flags)
+    return None
+
+
+def main(arguments):
+    action = parse(arguments)
+    if action is None:
+        print(USAGE, file=sys.stderr)
+        return 2
     for number in SIGNALS:
         signal.signal(number, interrupted)
     signal.signal(signal.SIGALRM, expired)

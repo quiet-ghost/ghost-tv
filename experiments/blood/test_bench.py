@@ -124,5 +124,159 @@ class Gates(unittest.TestCase):
         self.assertEqual([node["pid"] for node in bench.view_nodes(tree)], [4])
 
 
+class Cases(unittest.TestCase):
+    def test_blood_arms_differ_only_by_overlay_flag(self):
+        for arm, flags in (("blood", ["--no-overlay"]), ("hidden", []), ("visible", ["--show-controls"])):
+            argv, _ = bench.player_command(arm, "/bin/player", 7)
+            self.assertEqual(argv, ["/bin/player", "--measure", "7", *flags])
+
+    def test_reference_players_follow_the_client_size(self):
+        for case, size in (("small", "1280x720"), ("window144", "2560x1440"), ("uhd144", "3840x2160")):
+            self.assertIn(f"--geometry={size}", bench.player_command("mpv", "/bin/mpv", 7, case)[0])
+            argv = bench.player_command("rust", "/bin/spike", 7, case)[0]
+            self.assertEqual(argv[argv.index("--render") + 1], size)
+        self.assertIn("--geometry=1280x720", bench.player_command("mpv", "/bin/mpv", 7)[0])
+
+    def test_spike_must_render_at_the_requested_size(self):
+        lines = GPU_LINE + spike_line("Playing", "2560x1440") * 4
+        self.assertEqual(bench.rust_evidence(lines, (2560, 1440))["path"], "rune gpu-only")
+        with self.assertRaises(bench.BenchError):
+            bench.rust_evidence(lines, (3840, 2160))
+
+    def test_unknown_case_is_refused(self):
+        with self.assertRaisesRegex(bench.BenchError, "unknown case"):
+            bench.measure("blood", "/bin/player", "huge")
+
+
+class Display(unittest.TestCase):
+    LISTING = ("Screen 0: minimum 16 x 16, current 3840 x 2160, maximum 32767 x 32767\n"
+               "HEADLESS-1 connected 3840x2160+0+0 0mm x 0mm\n"
+               "   3840x2160    143.94*+\n"
+               "   1920x1080    143.88\n")
+
+    def output(self, refresh=144000, scale=1.0):
+        return {"name": "HEADLESS-1", "scale": scale,
+                "current_mode": {"width": 3840, "height": 2160, "refresh": refresh}}
+
+    def test_the_requested_virtual_mode_passes(self):
+        mode = bench.check_display("window144", [self.output()], self.LISTING)
+        self.assertEqual(mode["sway"]["refresh_mhz"], 144000)
+        self.assertEqual(mode["xwayland"]["refresh_hz"], 143.94)
+        self.assertIn("not scanout", mode["kind"])
+
+    def test_a_substituted_mode_is_refused(self):
+        for outputs, listing in (
+            ([self.output(refresh=60000)], self.LISTING),
+            ([self.output(scale=2.0)], self.LISTING),
+            ([self.output(), self.output()], self.LISTING),
+            ([self.output()], self.LISTING.replace("143.94*", "59.96*")),
+            ([self.output()], self.LISTING.replace("3840x2160    1", "2560x1440    1")),
+            ([self.output()], self.LISTING.replace("*", "")),
+        ):
+            with self.assertRaises(bench.BenchError):
+                bench.check_display("window144", outputs, listing)
+
+    def test_gl_is_reduced_to_a_class(self):
+        def report(vendor, renderer):
+            return f"    OpenGL vendor string: {vendor}\n    OpenGL renderer string: {renderer}\n"
+
+        self.assertEqual(bench.classify_gl(report("NVIDIA Corporation", "NVIDIA GeForce/PCIe/SSE2")), "nvidia")
+        self.assertEqual(bench.classify_gl(report("Mesa", "llvmpipe (LLVM 20.1, 256 bits)")), "software")
+        self.assertEqual(bench.classify_gl(report("AMD", "AMD Radeon")), "other")
+        self.assertIsNone(bench.classify_gl("Error: unable to open display\n"))
+
+    def test_software_gl_and_a_busy_gpu_are_noted(self):
+        def gpu(pct):
+            return {"gpu_util_pct": pct}
+
+        self.assertEqual(bench.comparability_notes("nvidia", gpu(1.0), gpu(20.0), gpu(1.0)), [])
+        self.assertEqual(len(bench.comparability_notes("software", gpu(60.0), gpu(None), gpu(None))), 2)
+
+    def test_a_paused_gpu_busier_than_playing_is_noted(self):
+        def notes(playing, paused):
+            return bench.comparability_notes("nvidia", {"gpu_util_pct": 1.0}, {"gpu_util_pct": playing},
+                                             {"gpu_util_pct": paused})
+
+        self.assertIn("may include other load", notes(12.0, 45.0)[0])
+        self.assertEqual(notes(2.0, 8.0), [])
+        self.assertEqual(notes(45.0, 30.0), [])
+        self.assertEqual(notes(None, 45.0), [])
+
+
+class FakePlayer:
+    proc = mock.Mock(pid=1)
+
+    def __init__(self, arm, *overlay):
+        self.arm, self.overlay = arm, list(overlay)
+
+    def get(self, name):
+        return self.overlay.pop(0) if name == "user-data/blood-overlay" else 0
+
+    def command(self, *_):
+        return 1_000_000
+
+    def position(self):
+        return 1.0
+
+    def sleep(self, _):
+        pass
+
+    def send(self, *command):
+        self.sent = getattr(self, "sent", []) + [command]
+
+    def fail(self, what):
+        raise bench.BenchError(what)
+
+
+class Overlay(unittest.TestCase):
+    def phase(self, arm, phase, *overlay):
+        with mock.patch.object(bench, "sample", return_value={}):
+            return bench.measure_phase(FakePlayer(arm, *overlay), {}, phase)[0]
+
+    def test_status_is_parsed_strictly(self):
+        self.assertEqual(bench.overlay_status(FakePlayer("hidden", "on:12")), (True, 12))
+        self.assertEqual(bench.overlay_status(FakePlayer("hidden", "off:0")), (False, 0))
+        for value in (None, "on", "maybe:1", "on:-1"):
+            with self.assertRaises(bench.BenchError):
+                bench.overlay_status(FakePlayer("hidden", value))
+
+    def test_calls_are_counted_within_the_sample(self):
+        result = self.phase("visible", "playing", "on:5", "on:21")
+        self.assertEqual((result["overlay_visible"], result["overlay_calls"]), (True, 16))
+        result = self.phase("hidden", "paused", "on:3", "on:3")
+        self.assertEqual((result["overlay_visible"], result["overlay_calls"]), (True, 0))
+        self.assertNotIn("overlay_calls", self.phase("mpv", "playing"))
+
+    def test_unexpected_overlay_traffic_is_noted(self):
+        def phase(calls, visible):
+            return {"overlay_calls": calls, "overlay_visible": visible}
+
+        self.assertEqual(bench.overlay_notes(phase(16, True), phase(0, True)), [])
+        self.assertEqual(bench.overlay_notes(phase(0, False), phase(0, False)), [])
+        self.assertEqual(bench.overlay_notes({}, {}), [])
+        self.assertIn("playing: no overlay commands", bench.overlay_notes(phase(0, True), phase(0, True))[0])
+        self.assertEqual(len(bench.overlay_notes(phase(2, False), phase(1, True))), 2)
+
+    def test_each_arm_quits_its_own_way(self):
+        own_quit = [("script-message", "blood-key", "quit")]
+        expected = {"blood": own_quit, "hidden": own_quit, "visible": own_quit, "mpv": [("quit",)], "rust": []}
+        for arm in bench.ARMS:
+            with self.subTest(arm=arm):
+                player = FakePlayer(arm)
+                bench.quit_player(player)
+                self.assertEqual(getattr(player, "sent", []), expected[arm])
+
+    def test_wrong_visibility_or_submissions_without_overlay_fail(self):
+        for arm, phase, before, after in (
+            ("hidden", "playing", "on:1", "off:2"),
+            ("hidden", "paused", "off:2", "off:2"),
+            ("visible", "playing", "on:4", "off:5"),
+            ("blood", "playing", "off:1", "off:1"),
+            ("visible", "paused", "on:9", "on:8"),
+        ):
+            with self.assertRaises(bench.BenchError):
+                self.phase(arm, phase, before, after)
+
+
 if __name__ == "__main__":
     unittest.main()
