@@ -2,12 +2,16 @@
 
 Usage: python smoke.py FOLDER, where FOLDER holds BloodPlayer.exe, fixture.mp4, libmpv-2.dll and the
 demo media in offline/. The player probe runs first, then two demo probes as separate processes:
-views and the mini player, then search and the queue.
+views and the mini player, then search and the queue. Then two demo launches share a temporary
+profile: the first changes preferences and the library, the second must restore them without playing.
+Last, two short launches find that profile locked, then from an unsupported version, and must leave it
+as it is.
 
 Input is posted only to the window of the process started here, so focus, the pointer and the
 keyboard are never touched. Passing says nothing about GPU hardware, frame rate or scanout.
 """
 
+import contextlib
 import ctypes as ct
 import os
 import queue
@@ -39,14 +43,20 @@ NAV_END_BEFORE = 14.0
 FIXTURE_SECONDS = 15.0
 MIN_FRAMES = 30
 
-WM_CLOSE, WM_KEYDOWN, WM_KEYUP = 0x0010, 0x0100, 0x0101
+WM_CLOSE, WM_KEYDOWN, WM_KEYUP, WM_CHAR = 0x0010, 0x0100, 0x0101, 0x0102
 WM_MOUSEMOVE, WM_LBUTTONDOWN, WM_LBUTTONUP = 0x0200, 0x0201, 0x0202
 MK_LBUTTON = 0x0001
 VK_ESCAPE, VK_SPACE, VK_RIGHT, VK_DOWN, VK_F = 0x1B, 0x20, 0x27, 0x28, ord("F")
 VK_RETURN, VK_I = 0x0D, ord("I")
+VK_TAB, VK_LEFT = 0x09, 0x25
 # The "=" and "/" keys of the US layout.
 VK_EQUALS, VK_SLASH = 0xBB, 0xBF
 DEMO_ITEMS = 12
+# The only profile folder name the player accepts, and the largest state file it writes.
+PROFILE_DIR = "ghost-tv-blood-demo"
+STATE_LIMIT = 32768
+# Far enough into a clip that playback from the start cannot pass for a resume.
+RESUME_AT = 9.0
 
 FIELDS = ("state", "time-pos", "current-vo", "current-gpu-context", "hwdec-current", "osd-width",
           "osd-height", "frame-drop-count", "decoder-frame-drop-count", "display-fps",
@@ -109,7 +119,7 @@ def load_user32():
 
 
 class Player:
-    def __init__(self, executable, work, errors, arguments=("--probe",)):
+    def __init__(self, executable, work, errors, arguments=("--probe",), extra=None):
         self.user32, self.callback = load_user32()
         self.errors = errors
         self.window = None
@@ -118,7 +128,8 @@ class Player:
         # The demo's latest view fields, which it may print apart from the status line.
         self.shell = {}
         self.proc = subprocess.Popen(
-            [str(executable), *arguments], cwd=work, env=private_environment(work),
+            [str(executable), *arguments], cwd=work,
+            env=private_environment(work) | (extra or {}),
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=errors,
             text=True, encoding="utf-8", errors="replace")
         self.started = time.monotonic()
@@ -132,7 +143,7 @@ class Player:
 
     def read_output(self):
         for line in iter(self.proc.stdout.readline, ""):
-            if line.startswith("status ") or "shell=" in line or "nav=" in line:
+            if line.startswith("status ") or any(name in line for name in ("shell=", "nav=", "look=")):
                 self.history.append(line.strip()[:600])
                 self.lines.put(line)
         self.lines.put(None)
@@ -218,8 +229,8 @@ class Player:
             if line is None:
                 self.fail(f"the player's output closed while waiting for {what}")
             fields = dict(word.partition("=")[::2] for word in line.split() if "=" in word)
-            self.shell.update((name, fields[name]) for name in ("shell", "item", "paints", "video", "nav")
-                              if name in fields)
+            views = ("shell", "item", "paints", "video", "nav", "look")
+            self.shell.update((name, fields[name]) for name in views if name in fields)
             if not line.startswith("status "):
                 continue
             missing = [name for name in FIELDS if name not in fields]
@@ -248,6 +259,12 @@ class Player:
         """Plain unshifted letters and spaces; VK codes of letters are their capitals."""
         for letter in text.upper():
             self.tap(ord(letter))
+
+    def text(self, text):
+        """Posts characters themselves, which keeps their order against later keys and clicks."""
+        self.drain()
+        for letter in text:
+            self.post(WM_CHAR, ord(letter), 1)
 
     def mouse(self, message, x, y, buttons=0):
         self.post(message, buttons, (x & 0xFFFF) | ((y & 0xFFFF) << 16))
@@ -278,23 +295,24 @@ def check_rendering(player, status):
     return width, height
 
 
-def drag_seek(player, size, current, wanted):
-    """Drags along the seek bar, placed as src/controls.blood lays it out; returns the target."""
+def drag_seek(player, size, current, wanted, origin=(0, 0)):
+    """Drags along the seek bar, placed as src/controls.blood lays it out in a video of `size`
+    at `origin`; returns the target."""
     width, height = size
     scale = max(100, min(width * 100 // 1280, height * 100 // 720, 300))
     left = 24 * scale // 100
     right = max(width - left, left + 1)
-    seek_y = height - 66 * scale // 100
+    seek_y = origin[1] + height - 66 * scale // 100
 
     def at(seconds):
-        return left + round((right - left) * seconds / FIXTURE_SECONDS)
+        return origin[0] + left + round((right - left) * seconds / FIXTURE_SECONDS)
 
     player.drain()
     player.mouse(WM_MOUSEMOVE, at(current), seek_y)
     player.mouse(WM_LBUTTONDOWN, at(current), seek_y, MK_LBUTTON)
     player.mouse(WM_MOUSEMOVE, at(wanted), seek_y, MK_LBUTTON)
     player.mouse(WM_LBUTTONUP, at(wanted), seek_y)
-    return (at(wanted) - left) * FIXTURE_SECONDS / (right - left)
+    return (at(wanted) - origin[0] - left) * FIXTURE_SECONDS / (right - left)
 
 
 def check_fullscreen(player, windowed):
@@ -478,8 +496,10 @@ def close_mini(player, playing_after):
 def drive_demo(player):
     """Browse, watch, mini and watch again on one playing item, checking the video follows."""
     player.wait_window(6)
-    player.status("the demo to show its browse view",
-                  lambda s: s.get("shell") == "browse" and s.get("item") == "-1", 6)
+    # Without a profile folder the demo must report that nothing is stored.
+    player.status("the demo to show its browse view with no stored profile",
+                  lambda s: s.get("shell") == "browse" and s.get("item") == "-1"
+                  and look_fields(s)[7:8] == ["0"], 6)
 
     player.tap(VK_RETURN)
     watch = player.status("Enter to play the first item in the watch view",
@@ -630,13 +650,223 @@ def drive_navigation(player):
     return checks, skipped
 
 
-def run_demo(folder, executable, drive_probe):
+def look_fields(status):
+    """The demo's appearance status: committed theme, shown theme, scheme, dark, accent, tab,
+    confirmation, storage, history, saved, liked, followed and recent counts, volume and resume."""
+    return status.get("look", "").strip('"').split(":")
+
+
+def layout_scale(player):
+    """The shell's scale, which a small window holds below the DPI scale."""
+    width, height = player.client_size()
+    return max(100, min(player.scale(), width * 100 // 640, height * 100 // 360))
+
+
+def click(player, point):
+    """Clicks, then parks the pointer on nothing so hover cannot steal a keyboard selection."""
+    player.drag(point, point)
+    width, height = player.client_size()
+    player.mouse(WM_MOUSEMOVE, width - 2, height - 2)
+
+
+def open_settings(player):
+    """Clicks the top bar's settings button: posted keys cannot hold Control for Ctrl+P."""
+    scale = layout_scale(player)
+
+    def px(units):
+        return units * scale // 100
+
+    width, height = player.client_size()
+    wide = width >= px(900)
+    size = px(36 if wide else 32)
+    top = px(44 if width < px(600) or height < px(400) else 56)
+    left = width - px(50) if wide else width - size - px(6)
+    click(player, (left + size // 2, (top - size) // 2 + size // 2))
+
+
+def save_and_like(player, box):
+    """Clicks Save and Like under the watch video, where src/chrome.blood puts labelled buttons."""
+    x, y, width, height = box
+    scale = layout_scale(player)
+
+    def px(units):
+        return units * scale // 100
+
+    below = y + height + px(102)
+    if width < px(322) or below + px(34) > player.client_size()[1] - px(6):
+        player.fail(f"the watch page has no room for Save and Like under a {width}x{height} video")
+    across = x + px(120) + px(8)
+    click(player, (across + px(96) // 2, below + px(17)))
+    click(player, (across + px(96) + px(8) + px(90) // 2, below + px(17)))
+
+
+def drive_profile_change(player):
+    """Changes the theme and settings and builds a small library; returns what must come back."""
+    player.wait_window(6)
+    fresh = "rosepine:rosepine:0:1:0:0:0:1:0:0:0:2:0:100:1".split(":")
+    home = navigated("home")
+    player.status("a new profile with default preferences",
+                  lambda s: s.get("shell") == "browse" and home(s) and look_fields(s) == fresh, 6)
+
+    # Appearance: Light scheme, then the theme list.
+    open_settings(player)
+    for key in (VK_TAB, VK_RETURN, VK_DOWN, VK_DOWN, VK_RETURN):
+        player.tap(key)
+    player.text("dracula")
+    player.status("a light preview of Dracula that leaves the committed theme alone",
+                  lambda s: look_fields(s)[:4] == ["rosepine", "dracula", "1", "0"]
+                  and nav_fields(s)[2:4] == ["themes", "7"], 3)
+    player.tap(VK_RETURN)
+    player.status("Enter to apply Dracula and return to the Appearance tab",
+                  lambda s: look_fields(s)[:4] == ["dracula", "dracula", "1", "0"]
+                  and look_fields(s)[5:6] == ["1"] and nav_fields(s)[2:3] == ["settings"], 2.5)
+    player.tap(VK_ESCAPE)
+
+    open_settings(player)
+    # Next accent; then Playback: loop on and volume down; then General: compact grid.
+    for key in (VK_TAB, VK_DOWN, VK_RETURN, VK_TAB, VK_RETURN, VK_DOWN, VK_DOWN, VK_LEFT, VK_TAB,
+                VK_RETURN, VK_ESCAPE):
+        player.tap(key)
+    changed = ["yt", "home", "closed", "0", "0", "-1", "0", "1", "1"]
+    themed = player.status(
+        "the accent, loop, volume and compact settings to apply",
+        lambda s: nav_fields(s) == changed and look_fields(s)[4:5] not in ([], ["0"])
+        and look_fields(s)[13:] == ["95", "1"], 3)
+    accent = look_fields(themed)[4]
+
+    # Search, queue the first result and play the second.
+    player.text("/space")
+    player.tap(VK_RETURN)
+    player.text("=")
+    player.tap(VK_RIGHT)
+    player.tap(VK_RETURN)
+    watching = placed(player, "watch", "playing", after=0)
+    watch = player.status(
+        "a search, a queued clip and another playing",
+        lambda s: watching(s) and s.get("item") == "5"
+        and nav_fields(s) == ["yt", "search", "closed", "0", "1", "1", "0", "1", "1"]
+        and number(s, "volume") == 95, 3.5)
+
+    box = video_box(watch)
+    player.text(" ")
+    drag_seek(player, box[2:], number(watch, "time-pos"), RESUME_AT, box[:2])
+    save_and_like(player, box)
+
+    def kept(status):
+        at = number(status, "time-pos")
+        return (status["state"] == "paused" and at is not None and abs(at - RESUME_AT) <= 0.5
+                and look_fields(status)[8:13] == ["1", "1", "1", "2", "1"])
+
+    player.status("pause, seek, Save and Like", kept, 3)
+    # The position is recorded once a second, so wait for a report after the seek settled.
+    player.drain()
+    position = number(player.status("a second paused report", kept, 2.5), "time-pos")
+    close_demo(player)
+    return accent, position
+
+
+def drive_profile_restore(player, accent, position):
+    """The restart shows the saved state without playing, then resumes the chosen clip."""
+    player.wait_window(6)
+    look = ["dracula", "dracula", "1", "0", accent, "0", "0", "1", "1", "1", "1", "2", "1", "95", "1"]
+    nav = ["yt", "home", "closed", "0", "1", "1", "0", "1", "1"]
+
+    def idle(status):
+        return (single_load(player, status, 0) and status.get("shell") == "browse"
+                and status.get("item") == "-1" and number(status, "time-pos") is None
+                and look_fields(status) == look and nav_fields(status) == nav)
+
+    player.status("the saved preferences and library on the browse view", idle, 6)
+    seen = time.monotonic()
+    player.status("the restored queue to stay idle",
+                  lambda s: time.monotonic() - seen >= 1.5 and idle(s), 3)
+
+    # The only recent search leads back to the same results.
+    player.text("/")
+    for key in (VK_RETURN, VK_RIGHT, VK_RETURN):
+        player.tap(key)
+    resumed = placed(player, "watch", "playing", after=position - 1)
+    status = player.status("the clip to resume at its saved position",
+                           lambda s: resumed(s) and s.get("item") == "5"
+                           and number(s, "volume") == 95, 3.5)
+    if number(status, "time-pos") > position + 4:
+        player.fail(f"resumed at {status['time-pos']} s, far past the saved {position:.1f} s")
+    close_demo(player)
+
+
+@contextlib.contextmanager
+def held_unshared(file):
+    """Holds `file` open without sharing, as a running player holds its lock."""
+    kernel32 = ct.WinDLL("kernel32", use_last_error=True)
+    kernel32.CreateFileW.restype = wt.HANDLE
+    kernel32.CreateFileW.argtypes = [wt.LPCWSTR, wt.DWORD, wt.DWORD, ct.c_void_p, wt.DWORD,
+                                     wt.DWORD, wt.HANDLE]
+    kernel32.CloseHandle.restype, kernel32.CloseHandle.argtypes = wt.BOOL, [wt.HANDLE]
+    # GENERIC_READ | GENERIC_WRITE, share nothing, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL.
+    handle = kernel32.CreateFileW(str(file), 0xC0000000, 0, None, 4, 0x80, None)
+    if handle == wt.HANDLE(-1).value:
+        raise SmokeError(f"could not hold the temporary lock file: Win32 error {ct.get_last_error()}")
+    try:
+        yield
+    finally:
+        kernel32.CloseHandle(handle)
+
+
+def drive_read_only(player):
+    """Defaults and read-only storage, then a change that a writable run would save."""
+    player.wait_window(6)
+    look = "rosepine:rosepine:0:1:0:0:0:2:0:0:0:2:0:100:1".split(":")
+    home = navigated("home")
+    player.status("default preferences and a read-only profile",
+                  lambda s: s.get("shell") == "browse" and home(s) and look_fields(s) == look, 6)
+    # The first General setting is the compact grid.
+    open_settings(player)
+    player.tap(VK_RETURN)
+    player.status("the compact grid setting to apply",
+                  lambda s: nav_fields(s)[7:8] == ["1"], 2.5)
+    close_demo(player)
+
+
+def check_read_only(folder, executable, profile, what):
+    state = profile / "state.txt"
+    before = state.read_bytes()
+    _, seconds = run_demo(folder, executable, drive_read_only, {"GTV_BLOOD_PROFILE": str(profile)})
+    if state.read_bytes() != before or (profile / "state.tmp").exists():
+        raise SmokeError(f"the demo wrote to {what}")
+    return seconds
+
+
+def profile_smoke(folder, executable):
+    """Launches that share nothing but a temporary profile folder."""
+    with tempfile.TemporaryDirectory(prefix="blood-profile-", ignore_cleanup_errors=True) as temporary:
+        # Resolved, so the player is not handed a short 8.3 form of the path.
+        profile = Path(temporary).resolve() / PROFILE_DIR
+        profile.mkdir()
+        extra = {"GTV_BLOOD_PROFILE": str(profile)}
+        (accent, position), first = run_demo(folder, executable, drive_profile_change, extra)
+        state = profile / "state.txt"
+        if not state.is_file() or not 0 < state.stat().st_size <= STATE_LIMIT:
+            raise SmokeError(f"closing the demo left no state.txt of 1 to {STATE_LIMIT} bytes "
+                             "in its temporary profile")
+        _, second = run_demo(folder, executable,
+                             lambda player: drive_profile_restore(player, accent, position), extra)
+        # The state is still good here, so only the held lock can make it read-only.
+        with held_unshared(profile / "state.lock"):
+            locked = check_read_only(folder, executable, profile, "a locked profile")
+        state.write_bytes(b"ghost-tv-blood-profile 2\nend\n")
+        unsupported = check_read_only(folder, executable, profile, "an unsupported profile")
+    print(f"profile smoke passed in {first:.1f} s, {second:.1f} s, {locked:.1f} s and "
+          f"{unsupported:.1f} s, checks: fresh-defaults theme-preview theme scheme accent settings "
+          "library restore no-autoplay resume locked-read-only unsupported-read-only")
+
+
+def run_demo(folder, executable, drive_probe, extra=None):
     """Runs one demo probe on a fresh copy of the media; returns its result and duration."""
     with tempfile.TemporaryDirectory(prefix="blood-demo-", ignore_cleanup_errors=True) as temporary:
         work = Path(temporary)
         shutil.copytree(folder / "offline", work / "offline")
         with open(work / "stderr.txt", "w", encoding="utf-8") as errors:
-            player = Player(executable, work, errors, ("--demo", "--probe"))
+            player = Player(executable, work, errors, ("--demo", "--probe"), extra)
             try:
                 result = drive_probe(player)
                 return result, player.elapsed()
@@ -661,8 +891,9 @@ def demo_smoke(folder, executable):
     print(f"navigation smoke passed in {seconds:.1f} s, checks: {' '.join(checks)}")
     if skipped:
         print(f"SKIPPED, not tested (slow run, no time left): {' '.join(skipped)}")
-    print("Not covered in the demo: clicks on cards, the top bar or panels, the palette, shortcuts "
-          "with modifiers, expand, audio.")
+    profile_smoke(folder, executable)
+    print("Not covered in the demo: clicks on cards or inside panels, the palette, shortcuts with "
+          "modifiers, expand, audio.")
 
 
 def smoke(folder):

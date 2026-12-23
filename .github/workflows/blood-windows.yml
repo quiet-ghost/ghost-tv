@@ -82,7 +82,7 @@ jobs:
           $expected = @(
             'BloodPlayer.exe', 'fixture.mp4', 'Play.cmd', 'README.md', 'LICENSE', 'LICENSE.LGPL',
             'notices/blood/LICENSE', 'notices/blood/THIRD-PARTY-NOTICES.md',
-            'notices/blood/UNICODE-LICENSE.txt', 'DEMO-CREDITS.md'
+            'notices/blood/UNICODE-LICENSE.txt', 'DEMO-CREDITS.md', 'LICENSE.opencode-rune'
           )
           $expected += foreach ($i in 0..11) { "offline/cover-$i.bgra"; "offline/scene-$i.mp4" }
           $actual = @(Get-ChildItem -LiteralPath $package -Recurse -File -Force |
@@ -91,6 +91,13 @@ jobs:
           if ($difference) {
             $list = ($difference | ForEach-Object { "$($_.SideIndicator) $($_.InputObject)" }) -join '; '
             throw "package not uploaded; fix build.ps1 or smoke.py (<= missing, => unexpected): $list"
+          }
+          # The themes' licence has to ship unchanged.
+          $license = 'LICENSE.opencode-rune'
+          $source = Join-Path $env:GITHUB_WORKSPACE "experiments/blood/$license"
+          $shipped = Join-Path $package $license
+          if ((Get-FileHash -LiteralPath $shipped).Hash -ne (Get-FileHash -LiteralPath $source).Hash) {
+            throw "package not uploaded; $license differs from experiments/blood/$license, fix build.ps1."
           }
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

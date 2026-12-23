@@ -18,8 +18,10 @@ from smoke import (ACCENT, HELD, KEY_DOWN, KEY_UP, KEYS, MASKS, MOTION, PRESS, R
 
 SIZE, RESIZED = (1280, 720), (960, 540)
 MINI, HEADER = (360, 203), 48
-# The mini rail's colour; ACCENT is the fill of the full controls, so the two cannot be confused.
+# The initial theme's accent fills both the mini rail and the seek bar, so only the height tells them
+# apart: the rail hugs the bottom edge, the seek bar is SEEK_UP above it. ACCENT is the unthemed fill.
 RAIL = (235, 188, 186)
+SEEK_UP = 66
 # Where the video sits at 1280x720: the watch view, and the mini player in two corners.
 WATCH_AT, MINI_AT, SNAPPED_AT = (210, 76), (904, 501), (206, 120)
 FIRST_CARD = (300, 130)
@@ -304,6 +306,13 @@ def demo_smoke(executable: str, output: Path) -> dict:
         # Full controls on screen when minimizing, so leftovers would show up in the mini player.
         demo.send(MOTION, watch.x + watch.w // 2, watch.y + watch.h // 2)
         player.wait_for("the watch controls", lambda: overlay_status(player)[0])
+        image = shot("controls.png")
+        left, _, right, bottom = box(watch)
+        seek = bottom - SEEK_UP
+        if colour_run(image, (left, seek - 8, right, seek + 8), RAIL) < 16:
+            player.fail("the watch controls show no themed seek bar; see controls.png")
+        if colour_run(image, (left, bottom - 5, right, bottom), RAIL) >= 8:
+            player.fail("the mini rail shows along the bottom of the watch view; see controls.png")
         demo.key("i")
         mini = demo.settled("mini", item=0, loads=1)
         if (mini.w, mini.h) != MINI or not near((mini.x, mini.y), MINI_AT, 1):
@@ -318,7 +327,8 @@ def demo_smoke(executable: str, output: Path) -> dict:
             player.fail("the mini picture is black or not moving; see mini.png")
         if colour_run(small, (left, bottom - 5, right, bottom), RAIL) < 8:
             player.fail("the mini player shows no progress rail; see mini.png")
-        if colour_run(small, (left, top, right, bottom - 8), ACCENT) >= 16:
+        above = (left, top, right, bottom - 8)
+        if colour_run(small, above, RAIL) >= 16 or colour_run(small, above, ACCENT) >= 16:
             player.fail("the full controls were left over in the mini player; see mini.png")
 
         for muted in (False, True):
@@ -440,7 +450,7 @@ def demo_smoke(executable: str, output: Path) -> dict:
     return {"arm": "demo", "size": "{}x{}".format(*SIZE), "resized": "{}x{}".format(*RESIZED),
             "mini": "{}x{}".format(*MINI), "hwdec": props["hwdec-current"], "ao": props["current-ao"],
             "passed": passed.split(),
-            "images": ["browse.png", "watch.png", "mini.png", "dragged.png", "restored.png"]}
+            "images": ["browse.png", "watch.png", "controls.png", "mini.png", "dragged.png", "restored.png"]}
 
 
 @contextlib.contextmanager

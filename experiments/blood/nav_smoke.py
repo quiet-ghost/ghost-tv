@@ -19,7 +19,7 @@ SECOND_RAISE = (1212, 171)
 HEADING = 32
 
 Nav = namedtuple("Nav", "mode page panel draft queued first sidebar compact loop")
-NAV = re.compile(r"(yt|tw):([a-z]+):(closed|search|palette|queue|settings)"
+NAV = re.compile(r"(yt|tw):([a-z]+):(closed|search|palette|queue|settings|themes)"
                  r":(\d+):(\d+):(-?\d+):([012]):([01]):([01])")
 
 
