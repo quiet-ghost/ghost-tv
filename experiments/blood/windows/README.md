@@ -87,6 +87,15 @@ The demo's layout is the same as on Linux: a 56 px header, a sidebar of 232 px f
 1100 design pixels (150 px from 900 to 1099), 16:9 cards, and a darkened background behind the palette,
 theme list and settings. At 1280x720 the grid has three columns. The video is not dimmed.
 
+### Watch and theater
+
+In watch, a control strip under the video, never over it, has play or pause, next (only with something
+queued), mute, volume, a seek bar, mini-player, theater and fullscreen. Where the page is at least
+1000 design pixels wide, recommendations sit beside the video, queued clips first; edit the queue in
+its panel. In theater view (`t`) the video area spans the window beside the sidebar and the rest moves
+below it, without reloading the clip. Fullscreen uses the on-video [controls](#controls) instead. On a
+short window, scroll to reach what does not fit.
+
 | Input | Action |
 |---|---|
 | Click a card; Tab, Shift+Tab or arrows, then Enter | play a clip, or open its category or channel tile; Tab also reaches the header and sidebar controls |
@@ -99,7 +108,9 @@ theme list and settings. At 1280x720 the grid has three columns. The video is no
 | Alt+Left, Alt+Right | back and forward; back from watch moves the clip to mini first |
 | Card queue button, `+` or `=` | queue or unqueue a clip |
 | Shift+N | play the next queued clip, staying in watch or mini |
-| `i`, Backspace, or the "Mini player" button | watch to mini-player; `i` also returns |
+| `i`, Backspace, or the mini-player button | watch to mini-player; `i` also returns |
+| `t`, or the theater button | in watch, switch between the default and theater view |
+| Click the watch video (not in fullscreen) | pause or resume |
 | Drag the mini header or video | move it; on release it snaps to the nearest corner |
 | Click the mini video, or its expand button | back to watch |
 | Mini pause and close buttons | pause or resume; stop and return to browsing |
@@ -138,9 +149,12 @@ and decomposed spellings match each other.
 ### Menus, messages and accessibility
 
 The clip menu has queue, Save, Like and Follow. Resting on a control names it, and actions and
-failures show a short message; both stay off the video, expire and are hidden in fullscreen. The slide
-they use is dropped when Windows has client area animations turned off, or when
-`GTV_BLOOD_REDUCED_MOTION=1` is set for `Play.cmd` or the player.
+failures show a short message; both stay off the video, expire and are hidden in fullscreen.
+
+The sidebar, the move between watch and mini-player, selection and hover tints and messages are
+animated; nothing animates at rest. All of it is immediate when Windows has client area animations
+turned off, or when `GTV_BLOOD_REDUCED_MOTION=1` is set for `Play.cmd` or the player. How the motion
+looks has not been judged on Windows hardware.
 
 Through MSAA the demo exposes the names, roles, focus and selection of at most 48 visible items, with
 notifications. This is not full accessibility. It is read-only: nothing can be activated through it,
@@ -169,7 +183,7 @@ alone.
 `%LOCALAPPDATA%`. `Play.cmd demo-temp`, the other modes and `BloodPlayer.exe` run directly keep
 nothing.
 
-It holds appearance and layout choices, loop, volume, resume, history, playback positions, Save, Like
+It holds appearance and layout choices (theater view included), loop, volume, resume, history, playback positions, Save, Like
 and Follow marks, recent searches and queue order, but not what was playing, mute or sound. It uses
 schema version 1 and is at most 32768 bytes. An empty `state.lock` beside it keeps a second demo out
 and can remain after the demo closes. It is not
@@ -178,7 +192,8 @@ is used.
 
 Recent searches may contain Unicode. Earlier builds read printable ASCII up to 64 bytes only, and
 treat a profile with a longer or non-ASCII search as damaged: they open read-only and leave it as it
-is. Clear recent searches before going back to one.
+is. Clear recent searches before going back to one. The same applies to a profile saved with theater
+view on: switch it off and quit before going back.
 
 It is written once, when the demo closes cleanly, and only if something changed: stopping from the
 console loses that run's changes. With the controls hidden, progress is noted in memory once a
@@ -197,7 +212,8 @@ characters, with no junction, symbolic link or other reparse point along it; oth
 read-only. A read-only `state.txt` still loads; saving then fails at exit, with a message, and the
 file is left intact.
 
-In watch, the [controls](#controls) below work too, except that Escape follows the table above.
+In watch, the keys under [Controls](#controls) below work too, except that Escape follows the table
+above.
 While a clip plays, including in the mini-player, the arrow keys seek and change volume; Tab still
 moves through the page behind the mini-player. One in-process libmpv and one video child window stay
 alive for the whole run. Switching between watch and mini, or dragging, moves that window and
@@ -218,7 +234,8 @@ and `./run input-bench` are Linux only, so no input timing is measured on Window
 
 ## Controls
 
-For the fixture player, and for the offline demo's watch view as noted [above](#offline-demo).
+On-video controls of the fixture player. The offline demo takes the same keys in watch, and shows
+these controls in fullscreen only; see [Watch and theater](#watch-and-theater).
 
 | Input | Action |
 |---|---|

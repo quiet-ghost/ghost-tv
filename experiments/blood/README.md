@@ -15,7 +15,8 @@ experimental native Windows prototype is offline only: see [Windows](#windows-ex
 Linux x86_64 on an NVIDIA desktop (X11 or Xwayland) with:
 
 - libmpv 0.42.0, libX11 and Cairo (with its Xlib surface) with headers, Blood 0.0.19,
-  `/usr/bin/python3` 3.10 or newer, `ffmpeg` with libx264
+  `/usr/bin/python3` 3.10 or newer ([provider mode](#what-it-needs), `provider-smoke`, `handoff-smoke` and
+  `motion-smoke` need 3.11), `ffmpeg` with libx264
 - PangoCairo and GLib/GIO (`gio-2.0`) with headers, for text fields and accessibility. The include
   paths in `package.blood` are Arch Linux's
 - for `bench` and `smoke`: Sway, Xwayland, `/dev/dri/renderD128`
@@ -46,6 +47,10 @@ optionally followed by one of `--no-overlay` or `--show-controls`. The offline d
 [commands](#offline-demo). These runs, `smoke` and `bench` save nothing.
 
 ## Controls
+
+These are the on-video controls of the fixture player, which `smoke` and `bench` run. The offline
+demo and provider mode show them in fullscreen only; otherwise their watch page has a
+[control strip](#watch-and-theater) under the video.
 
 | Input | Action |
 |---|---|
@@ -141,6 +146,8 @@ When a clip ends, the next queued clip plays, in watch or mini as before. With a
 | `+` or `=` | queue or unqueue the focused or hovered clip |
 | Shift+N | play the next queued clip, staying in watch or mini |
 | `i` | switch between watch and mini |
+| `t`, or the theater button | in watch, switch between the default and [theater](#watch-and-theater) view |
+| Click the watch video (not in fullscreen) | pause or resume |
 | Backspace, or the "Mini player" button | watch to mini |
 | Drag the mini header or video | move it; on release it snaps to the nearest corner |
 | Click the mini video, or its expand button | back to watch |
@@ -151,12 +158,12 @@ When a clip ends, the next queued clip plays, in watch or mini as before. With a
 | `q`, window close | quit |
 
 While search, the palette or the theme list is open, typing goes to its [text field](#text-fields),
-including `q`, Space and Shift+N, and unrelated shortcuts are blocked. Ctrl+K still toggles the
+including `q`, `t`, Space and Shift+N, and unrelated shortcuts are blocked. Ctrl+K still toggles the
 palette, or returns from the theme list to the commands, unless text is being composed. Up, Down and
 Tab move the selection (Shift+Tab goes back), and Enter runs it. In the queue, Delete removes the
-selected row. A click outside a panel only closes it. Watch keeps the player controls and fullscreen
-described above, except that Escape follows this table, and while a clip plays the arrow keys seek
-and change volume as usual.
+selected row. A click outside a panel only closes it. The [keys above](#controls) work in watch too,
+except that Escape follows this table, and while a clip plays the arrow keys seek and change volume
+as usual.
 
 With a clip open, the palette can also pause, mute, minimize or expand, stop, Save, Like, Follow
 and, if clips are queued, play the next one.
@@ -222,8 +229,8 @@ Empty space has no menu.
 ### Keyboard focus
 
 Tab and Shift+Tab move through the cards and on to the controls in the header and sidebar; Shift+Tab
-from the first card goes to the Settings button. A focused control has a ring, and Enter activates
-it. Closing a panel puts focus back.
+from the first card goes to the Settings button. The watch control strip's buttons are included. A
+focused control has a ring, and Enter activates it. Closing a panel puts focus back.
 
 ### Tooltips and messages
 
@@ -252,17 +259,20 @@ tested.
 
 ### Reduced motion
 
-Messages slide in briefly. With reduced motion they appear without the slide and still expire. It is
-on with `GTV_BLOOD_REDUCED_MOTION=1`, and also:
+The sidebar glides as it collapses or expands, the video moves between watch and mini-player as the
+same window, the sign-in dialogs and account menu ease in and out, selection and hover tints fade,
+and messages slide in briefly. The command palette itself appears at once. Nothing animates at rest.
+With reduced motion these changes are immediate, and messages still expire. It is on with
+`GTV_BLOOD_REDUCED_MOTION=1`, and also:
 
-- **Linux:** with `GTK_ENABLE_ANIMATIONS=0`. An interactive `./run --demo`, including with `--no-save`,
-  also asks the desktop portal, and turns it on if the portal reports reduced motion or GNOME's
-  animations turned off. There, `GTV_BLOOD_REDUCED_MOTION` set to any other value overrides these
-  hints. The built player run directly asks no portal.
+- **Linux:** with `GTK_ENABLE_ANIMATIONS=0`. An interactive `./run --demo` (including with
+  `--no-save`) or `./run --providers` also asks the desktop portal, and turns it on if the portal
+  reports reduced motion or GNOME's animations turned off. There, `GTV_BLOOD_REDUCED_MOTION` set to
+  any other value overrides these hints. The built player run directly asks no portal.
 - **Windows:** when client area animations are turned off.
 
-The launcher reads these from your environment for an interactive demo only; its automated runs do not
-pass them on.
+The launcher reads these from your environment for interactive demo and provider runs only; its
+automated runs do not pass them on.
 
 ### Unicode limits
 
@@ -287,11 +297,45 @@ The demo and provider mode share one layout, modelled on the desktop app's. Size
   narrower windows fold or hide it.
 - From 1100: cards are 16:9, at least 270 px wide (170 with compact grid), 16 px apart and at most six
   across. At 1280x720 that is three columns of 322x181.
-- At 1280x720 the watch video is 574x323 with further cards beside it, and the mini-player is 360x203.
+- At 1280x720, with the sidebar expanded, the watch video is 566x318 (1040x544 in theater view), and
+  the mini-player is 360x203.
 - The command palette, theme list, settings and sign-in dialogs darken the interface behind them. The
-  video is neither dimmed nor read.
+  video is neither dimmed nor read. In a desktop-size window, at least 1100x660, Settings is a page
+  under the header, and the header is not darkened.
 
 This is parity of layout and style only. Controls with nothing behind them here are left out.
+
+On Linux, an interactive demo or provider run picks its scale once, at startup, from the first of
+these that applies:
+
+1. `GTV_BLOOD_UI_SCALE`, a whole percentage from 100 to 200, for example
+   `GTV_BLOOD_UI_SCALE=150 ./run --demo`. Any other value stops the launch with a message.
+2. On Hyprland with `xwayland:force_zero_scaling` on, the scale of the focused output.
+3. The X display's `Xft.dpi`.
+4. 100%.
+
+The result is held to 100 to 200%. A window too small for it draws the interface smaller, down to
+100%, to keep room for at least 640x360 design pixels. Changing the desktop's scaling takes effect at
+the next launch.
+
+### Watch and theater
+
+The offline demo and provider mode share this page.
+
+- **Default view:** the video, with its control strip, title and author below it. Where the page is
+  at least 1000 px wide, recommendations sit in a column beside them.
+- **Theater view:** `t` or the theater button. The video area spans the window beside the sidebar, and
+  the rest, recommendations included, moves below it. `t` or the button switches back. The clip is
+  not reloaded. In a text field, `t` is just a letter.
+- **Control strip:** always shown under the video, never over it: play or pause, next (only with
+  something queued), mute, volume, a seek bar (not for a live stream), mini-player, theater and
+  fullscreen. There are no quality, chat or rewind-live controls.
+- **Queue:** queued items come first in the recommendations, as small numbered rows. Reorder, remove
+  or clear them in the queue panel. The mini-player keeps its own header buttons and progress line.
+- **Fullscreen:** the [on-video controls](#controls) replace the strip.
+
+On a short window, scroll to reach what does not fit. In theater view, where the content overflows,
+the picture may become compact while you scroll.
 
 ### Settings and themes
 
@@ -342,8 +386,8 @@ On Windows it is under [`%LOCALAPPDATA%`](windows/README.md#what-is-saved). The 
 1 and is at most 32768 bytes. An empty `state.lock` beside it keeps a second demo out and can remain
 after the demo closes.
 
-- **Saved:** theme, color scheme, accent picks, loop, compact grid, sidebar state, mini-player corner,
-  the YouTube/Twitch side, volume, resume, history, playback positions, Save, Like and Follow marks,
+- **Saved:** theme, color scheme, accent picks, loop, compact grid, sidebar state, theater view,
+  mini-player corner, the YouTube/Twitch side, volume, resume, history, playback positions, Save, Like and Follow marks,
   recent searches and queue order.
 - **Not saved:** what was playing, `--loop`, `--audio`, mute, anything half-typed, an open panel or a
   theme preview.
@@ -374,6 +418,9 @@ builds of the demo read printable ASCII up to 64 bytes only: they treat a profil
 non-ASCII search as damaged, open read-only and leave the file as it is. Clear recent searches in this
 build before going back to one.
 
+Theater view adds a line to the profile only while it is on. Earlier builds do not know it and treat
+such a profile as damaged, as above: switch theater view off and quit before going back to one.
+
 ### How the video stays put
 
 - One libmpv handle and one video child window live for the whole run. Watch and mini only move or
@@ -386,11 +433,13 @@ build before going back to one.
   video pixels, draws nothing in the parent per frame and does not poll for events.
 - The interface around the video is drawn separately and cached: Cairo into an X11 background pixmap
   on Linux, GDI into a memory bitmap on Windows. It is repainted for changes such as view, selection,
-  hover or pause, not on playback ticks or while the mini-player is dragged.
+  hover or pause, not on playback ticks or while the mini-player is dragged. The control strip is the
+  exception: while a seekable clip plays, it alone is redrawn four times a second.
 - Blood owns the layout, styling, hit testing, editing, input and transitions; C only provides
   windows, drawing primitives and the system's text input, shaping, clipboard and accessibility.
-- Tooltips and messages wake the player only to appear, slide and expire. Nothing is redrawn
-  periodically once they are gone. This is not Blood's `pkg/ui`, whose Linux external texture hooks are stubs.
+- Tooltips, messages and [animations](#reduced-motion) wake the player only while they need to.
+  Apart from the control strip, nothing is redrawn periodically once they are done. This is not
+  Blood's `pkg/ui`, whose Linux external texture hooks are stubs.
 
 ### Automated demo runs
 
@@ -414,6 +463,9 @@ These run in the private Sway, muted, under the same GPU lock, and fail at once 
   1080p30 `fixture.mp4` in place of the first clip, so that watch and mini play the same video. It
   prints JSON; read it as [Reading the numbers](#reading-the-numbers) describes. Nothing is
   established about a physical screen or about real-world media.
+- `./run motion-smoke` checks the [animations](#reduced-motion) with synthetic input. It takes no
+  other arguments, runs on Linux only and needs Python 3.11 or newer. It takes no action on your
+  desktop and uses no network.
 
 Each second the demo prints a `shell=` line with the view, item, count of interface repaints and the
 video's rectangle beside the usual status. The harness reads the same state, plus the number of
@@ -456,7 +508,10 @@ The demo's interface over two real services: anonymous YouTube search and playba
 a device code sign-in. It is an experiment beside the app, not a replacement for it, and it shares no
 sign-in, profile or settings with the app or the demo.
 
-**It has not been run against YouTube or Twitch.** See [what is and is not tested](#tested-and-deferred).
+**Against the real services, only Twitch sign-in has been checked, by hand, and not with the current
+sign-in dialogs.** Opening the activation page, **Copy code** and **Open again** have not been
+verified there. Treat everything else as unverified too. See
+[what is and is not tested](#tested-and-deferred).
 
 ```sh
 cd experiments/blood
@@ -468,10 +523,11 @@ cargo build --manifest-path twitch/Cargo.toml --locked   # once, for Twitch
 `--allow-network` is required, and `--audio` is the only other flag: it cannot be combined with
 `--demo`, a benchmark or a smoke run. Starting it contacts neither service and reads no keyring;
 requests follow from what you do. Like the demo, it holds the GPU lock while open.
+[`GTV_BLOOD_UI_SCALE`](#layout) enlarges its interface too.
 
 ### What it needs
 
-The [prerequisites](#prerequisites) for an interactive run, and:
+The [prerequisites](#prerequisites) for an interactive run, `/usr/bin/python3` 3.11 or newer, and:
 
 | For | Needed |
 |---|---|
@@ -480,6 +536,7 @@ The [prerequisites](#prerequisites) for an interactive run, and:
 | YouTube playback | a current `/usr/bin/yt-dlp` that accepts `--no-js-runtimes` and `--extractor-retries` |
 | Twitch sign-in and lists | `cargo` for the build above, `/usr/bin/secret-tool` (libsecret) and an unlocked Secret Service keyring on your session bus |
 | Twitch playback | `/usr/bin/streamlink` 7.5 or newer |
+| opening Twitch's activation page | PyGObject (`gi`) for `/usr/bin/python3`, and a desktop portal that can open links, on a local session bus |
 
 The launcher installs and downloads no tools. It bundles the existing
 [`sidecars/youtube-worker`](../../sidecars/youtube-worker) into a temporary folder on each provider
@@ -492,20 +549,37 @@ It asks only to read the channels you follow (`user:read:follows`).
 
 ### Using it
 
-**YouTube** opens signed out. Type a search and press Enter; nothing is sent while you type. Click a
-result to play it. The whole clip is fetched before it starts, so expect a wait.
+**YouTube** is always signed out; its entry in the account dialog only explains why. Type a search
+and press Enter; nothing is sent while you type. Click a result to play it. The whole clip is fetched
+before it starts, so expect a wait.
 
 **Twitch** opens signed out, and everything there needs a sign-in:
 
 1. Press the account button at the top right, or `a`, and pick Twitch.
-2. Choose **Sign in with device code**. A short code appears.
-3. In a browser of your choosing, open `twitch.tv/activate` yourself, check the address, enter the
-   code and approve. The player opens no browser and asks for no password.
+2. Choose **Sign in with device code**. A short code appears, and your desktop portal is asked, once,
+   to open Twitch's activation page with that code in your default browser.
+3. In the browser, check that the address is `twitch.tv` and the code matches, sign in there if asked,
+   and approve only if you agree to what it lists. Nothing is approved for you, and the player asks
+   for no password.
 4. Following loads with your live followed channels. Streams lists top streams, and search looks for
    live channels.
 
-On a later launch, choose **Use saved sign-in**; it is never restored by itself. An expiring sign-in
-is refreshed, and for the same account the new token pair can replace the saved one before Twitch has
+While the code is shown, the dialog offers:
+
+- **Cancel**, selected at first. Escape does the same. Clicking outside does not cancel.
+- **Copy code**, which puts the code on your X11 clipboard (`CLIPBOARD`) only when you choose it. A
+  clipboard manager may keep it; without one, it may not outlive the player.
+- **Open again**, which asks the portal once more, for example after you closed the page.
+
+Arrows, Tab and Shift+Tab move between them, and Enter activates the selected one.
+
+If no page opens, type `twitch.tv/activate` into a browser yourself and enter the code. The automatic
+page's address is `https://www.twitch.tv/activate?public=true&device-code=` followed by the short code
+on screen. Your browser may keep that address in its history, and browser sync or extensions may see
+it. A failed sign-in is not retried by itself: go back and choose again.
+
+On a later launch, choose **Use saved sign-in**, which reads the sign-in this experiment saved in your
+keyring and needs no new code. It is never restored by itself. An expiring sign-in is refreshed, and for the same account the new token pair can replace the saved one before Twitch has
 validated it. A saved pair is always validated before use. An interruption during the refresh or the
 keyring save can mean signing in again. After you approve a code, cancelling or quitting cannot
 guarantee that an already saved sign-in is rolled back.
@@ -528,8 +602,10 @@ playback and clears what was loaded, including the queue.
 
 ### Limits
 
-- **No YouTube sign-in**, so no subscriptions, personal Home, history or likes. The app's worker signs
-  in with cookies taken from a browser, which this experiment does not do.
+- **No YouTube sign-in**, so no subscriptions, personal Home, history or likes. The worker available
+  to this experiment has no sanctioned way to sign in. A useful one would need an integration that
+  Google approves for this use, with consent given in your own browser, support for it in the worker,
+  and official access to the data each page shows, which may not exist for all of them.
 - **YouTube playback is narrow.** yt-dlp runs with no external JavaScript runtimes and no extractor
   retries, so some videos will not play. It needs public videos that offer one MP4 file with both
   picture and sound, often at low resolution, up to 96 MiB. No live streams or playlists. Videos that
@@ -559,6 +635,9 @@ processes do the network work, without your configuration, cookies or browser pr
 | sign in, list or search on Twitch | the Rust helper talks to Twitch's sign-in and API hosts; `curl` fetches thumbnails |
 | play a Twitch channel | Streamlink, not signed in, relays the stream to the player through a pipe |
 
+The exception is Twitch's activation page: the launcher hands its address, code included, to your
+desktop portal, and your own browser opens it with your usual profile.
+
 Each service sees your IP address and what you ask it for. Of these processes, only the Rust helper
 handles session tokens. It stores them in your keyring under service `ghost-tv-blood.twitch-v1`,
 account `twitch`, separate from the app's sign-in, and passes them to `secret-tool` on standard
@@ -570,13 +649,16 @@ other programs running as you may be able to read it while the keyring is unlock
 - Thumbnails and fetched video sit in a private temporary folder, removed when the run exits normally.
   Killing the launcher can leave a `gtv-blood-run.*` folder in `/tmp/opencode`; delete it once
   nothing is using it.
-- Searches, results, queue, theme and settings last for the session only. No profile is read or
-  written.
+- Searches, results, queue, theme and settings last for the session only, and the demo's profile is
+  never read or written. The one exception is theater view: an interactive provider run remembers
+  whether it is on, in a `ghost-tv-blood-viewer` folder of its own that holds no account data. If
+  that cannot be saved, the choice lasts for the session.
 - The Twitch sign-in stays in your keyring until you sign out.
 - `twitch/target/` holds the helper you built.
 
 The window shows your account name, your followed channels and, briefly, a sign-in code. Keep those
-out of screenshots, recordings, issues and commits.
+out of screenshots, recordings, issues and commits. As in the demo, the player may publish what is on
+screen to your [accessibility bus](#accessibility); the sign-in code is left out.
 
 ### Tested and deferred
 
@@ -587,13 +669,20 @@ local files and a local live pipe.
 ```sh
 cd experiments/blood
 ./run provider-smoke NEW_DIR                              # NEW_DIR must not exist yet
+./run handoff-smoke                                       # no other arguments
 /usr/bin/python3 -B -m unittest discover
 cargo test --manifest-path twitch/Cargo.toml --locked
 ```
 
 `provider-smoke` needs what [`smoke`](#smoke) does, runs in the private Sway, muted, and replaces
-every provider tool with a local stand-in: no worker, helper build, account or keyring. Its screenshots
+every provider tool with a local stand-in: no worker, helper build, account, keyring, browser or
+clipboard. Its screenshots
 hold made-up data only. Passing says nothing about the real services.
+
+`handoff-smoke` checks the sign-in dialogs' hand-off to the browser and clipboard on Linux, with
+Python 3.11 or newer. It runs in the private Sway with a stand-in account helper, and only counts what
+would have been opened or copied. It takes no screenshots, takes no action on your desktop and uses
+no network.
 
 **Deferred to you**, because it needs your network, accounts and desktop. Nothing here is verified
 until you have tried it:
@@ -601,9 +690,13 @@ until you have tried it:
 - [ ] Launch: both sides are signed out and empty, with no keyring prompt.
 - [ ] YouTube, signed out: search, see thumbnails, play a short public video with `--audio`.
 - [ ] Watch, mini-player and back; queue a second result and press Shift+N.
-- [ ] Twitch: sign in with a device code, approve it yourself, and see Following load.
+- [ ] Twitch: sign in with a device code, see the activation page open, approve it yourself, and see
+      Following load.
+- [ ] While a code is shown, try **Copy code** and **Open again**.
 - [ ] Play a live channel, try the mini-player, then stop it; try Streams and a search.
 - [ ] Cancel a sign-in with Escape, and confirm that no code stays on screen.
+- [ ] Try theater view, the control strip and fullscreen at your own scale; quit, relaunch and check
+      that theater view was remembered.
 - [ ] Quit and relaunch: choose **Use saved sign-in** and confirm the right account.
 - [ ] Sign out, relaunch and choose **Use saved sign-in**: it should report that you are signed out.
 - [ ] After quitting, no `streamlink`, `yt-dlp`, worker or helper process of the run remains.
@@ -633,11 +726,13 @@ window inside its own interface instead.
 
 - Players get a private working directory, `HOME` and XDG folders: no mpv config, scripts, ytdl or
   ghost-tv settings. Only [provider mode](#where-your-data-goes) uses a keyring, through its Twitch
-  helper. A player run keeps no file but the interactive demo's [profile](#what-is-saved), and mpv is
-  not told where it is.
+  helper. A run keeps no file but the interactive demo's [profile](#what-is-saved) and provider
+  mode's [theater setting](#what-is-left-behind), and mpv is told where neither is.
 - Automated runs never read or write your clipboard, buses or input method settings. An interactive
   demo does use your session: it asks the session bus for [portal settings](#reduced-motion) and the
-  [accessibility bus](#accessibility), and uses the clipboard when you copy, cut or paste.
+  [accessibility bus](#accessibility), and uses the clipboard when you copy, cut or paste. Provider
+  mode also asks the portal to open the [activation page](#using-it) and writes the clipboard when you
+  choose **Copy code**.
 - `bench` and `smoke` run inside a private headless Sway, so they take no focus. Interactive
   runs open a window on your desktop.
 - Every visible run lasts under 20 s, paused or not, except `--loop`, `--demo` and `--providers`,
