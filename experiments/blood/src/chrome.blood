@@ -1,0 +1,933 @@
+namespace player
+
+// The frame around the content: top bar, side guide and the watch page's library actions.
+// Painting and hit testing share the same boxes, so nothing drawn is dead and nothing hidden clicks.
+
+priv const CHROME_BACK_RGB: i32 = 0x0D0C14
+priv const CHROME_PANEL_RGB: i32 = 0x191823
+priv const CHROME_HOVER_RGB: i32 = 0x232230
+priv const CHROME_RAISED_RGB: i32 = 0x2A283B
+priv const CHROME_TEXT_RGB: i32 = 0xF2F0FA
+priv const CHROME_SUBTLE_RGB: i32 = 0x908CAA
+priv const CHROME_FAINT_RGB: i32 = 0x55516B
+priv const CHROME_ACCENT_RGB: i32 = 0xEBBCBA
+
+// Hit ids. Guide rows are CHROME_ROW plus their position in the current mode's list.
+priv const CHROME_MENU: i32 = 100
+priv const CHROME_BACK: i32 = 101
+priv const CHROME_FORWARD: i32 = 102
+priv const CHROME_SIDEBAR: i32 = 103
+priv const CHROME_SEARCH: i32 = 104
+priv const CHROME_PALETTE: i32 = 105
+priv const CHROME_QUEUE: i32 = 106
+priv const CHROME_SETTINGS: i32 = 107
+priv const CHROME_YOUTUBE: i32 = 108
+priv const CHROME_TWITCH: i32 = 109
+priv const CHROME_MODE: i32 = 110
+priv const CHROME_FOLLOW: i32 = 111
+priv const CHROME_SAVE: i32 = 112
+priv const CHROME_LIKE: i32 = 113
+priv const CHROME_ROW: i32 = 120
+priv const CHROME_END: i32 = 128
+
+priv fn chrome_px(l: ShellLayout, units: i32) -> i32 { units * l.scale / 100 }
+
+priv fn chrome_inside(b: BoxPx, x: i32, y: i32) -> bool {
+    x >= b.x && x < b.x + b.w && y >= b.y && y < b.y + b.h
+}
+
+/// Room for the wordmark and labelled top buttons; the shell narrows its rail at the same width.
+priv fn chrome_wide(l: ShellLayout) -> bool { l.w >= chrome_px(l, 900) }
+
+priv fn chrome_labelled(l: ShellLayout) -> bool { l.rail >= chrome_px(l, 130) }
+
+/// A square top bar button whose left edge is `x`.
+priv fn chrome_tool(l: ShellLayout, x: i32) -> BoxPx {
+    let size = chrome_px(l, if chrome_wide(l) { 36 } else { 32 })
+    BoxPx { x, y: (l.top - size) / 2, w: size, h: size }
+}
+
+priv fn chrome_top(l: ShellLayout, id: i32) -> BoxPx {
+    let wide = chrome_wide(l)
+    let size = chrome_tool(l, 0).w
+    if id == CHROME_MENU {
+        chrome_tool(l, chrome_px(l, if wide { 24 } else { 22 }) - size / 2)
+    } else if id == CHROME_BACK {
+        chrome_tool(l, if wide { chrome_px(l, 212) - size / 2 } else { chrome_px(l, 42) })
+    } else if id == CHROME_FORWARD {
+        chrome_tool(l, if wide { chrome_px(l, 248) - size / 2 } else { chrome_px(l, 42) + size })
+    } else if id == CHROME_SIDEBAR {
+        if wide { chrome_tool(l, chrome_px(l, 164) - size / 2) } else { BoxPx {} }
+    } else if id == CHROME_SETTINGS {
+        chrome_tool(l, if wide { l.w - chrome_px(l, 50) } else { l.w - size - chrome_px(l, 6) })
+    } else if id == CHROME_QUEUE {
+        let width = chrome_px(l, if wide { 100 } else { 48 })
+        let x = if wide {
+            l.w - chrome_px(l, 165)
+        } else {
+            chrome_top(l, CHROME_SETTINGS).x - chrome_px(l, 4) - width
+        }
+        BoxPx { w: width, ..chrome_tool(l, x) }
+    } else if id == CHROME_PALETTE {
+        let width = if wide { chrome_px(l, 64) } else { size }
+        let x = if wide {
+            l.w - chrome_px(l, 252)
+        } else {
+            chrome_top(l, CHROME_QUEUE).x - chrome_px(l, 4) - width
+        }
+        BoxPx { w: width, ..chrome_tool(l, x) }
+    } else {
+        BoxPx {}
+    }
+}
+
+/// The search input: centred when there is room, otherwise whatever the buttons leave free.
+pub fn search_field(l: ShellLayout) -> BoxPx {
+    if l.full {
+        return BoxPx {}
+    }
+    let gap = chrome_px(l, if chrome_wide(l) { 12 } else { 6 })
+    let forward = chrome_top(l, CHROME_FORWARD)
+    let left = forward.x + forward.w + gap
+    let right = chrome_top(l, CHROME_PALETTE).x - gap
+    let half = std.num.min(chrome_px(l, 260), std.num.min(l.w / 2 - left, right - l.w / 2))
+    let height = chrome_px(l, 34)
+    let y = (l.top - height) / 2
+    if half >= chrome_px(l, 100) {
+        BoxPx { x: l.w / 2 - half, y, w: 2 * half, h: height }
+    } else {
+        BoxPx { x: left, y, w: std.num.max(right - left, 0), h: height }
+    }
+}
+
+/// The add-to-queue control in a thumbnail's top right corner.
+pub fn queue_button(l: ShellLayout, box: BoxPx) -> BoxPx {
+    if box.w <= 0 {
+        return BoxPx {}
+    }
+    let size = chrome_px(l, 28)
+    let inset = chrome_px(l, 6)
+    BoxPx { x: box.x + box.w - inset - size, y: box.y + inset, w: size, h: size }
+}
+
+/// The mode switch: two tabs in a labelled rail, one button in a folded one.
+priv fn chrome_mode(l: ShellLayout, id: i32) -> BoxPx {
+    if l.rail <= 0 {
+        return BoxPx {}
+    }
+    let x = chrome_px(l, 10)
+    let inner = l.rail - 2 * x
+    if !chrome_labelled(l) {
+        return if id == CHROME_MODE {
+            BoxPx { x, y: l.top + chrome_px(l, 10), w: inner, h: chrome_px(l, 34) }
+        } else {
+            BoxPx {}
+        }
+    }
+    if id == CHROME_MODE {
+        return BoxPx {}
+    }
+    let width = (inner - chrome_px(l, 4)) / 2
+    let left = if id == CHROME_TWITCH { x + inner - width } else { x }
+    BoxPx { x: left, y: l.top + chrome_px(l, 14), w: width, h: chrome_px(l, 32) }
+}
+
+priv fn chrome_count(twitch: bool) -> i32 { if twitch { 6 } else { 8 } }
+
+priv fn chrome_page(twitch: bool, row: i32) -> Page {
+    if twitch {
+        match row {
+            0 => .Following,
+            1 => .Browse,
+            2 => .Streams,
+            3 => .Channels,
+            4 => .Studio,
+            _ => .Space,
+        }
+    } else {
+        match row {
+            0 => .Home,
+            1 => .Shorts,
+            2 => .Subscriptions,
+            3 => .History,
+            4 => .Later,
+            5 => .Liked,
+            6 => .Studio,
+            _ => .Space,
+        }
+    }
+}
+
+/// Whether a row opens a new section of the guide.
+priv fn chrome_opens(twitch: bool, row: i32) -> bool {
+    if twitch { row == 4 } else { row == 3 || row == 6 }
+}
+
+/// Distance from the first row to `row` in an unscrolled guide.
+priv fn chrome_offset(l: ShellLayout, twitch: bool, row: i32) -> i32 {
+    let extra = chrome_px(l, if chrome_labelled(l) { 44 } else { 12 })
+    let offset = row * chrome_px(l, 40)
+    for next in 1i32..row + 1 {
+        if chrome_opens(twitch, next) {
+            offset += extra
+        }
+    }
+    offset
+}
+
+priv fn chrome_list_top(l: ShellLayout) -> i32 {
+    let mode = chrome_mode(l, if chrome_labelled(l) { CHROME_YOUTUBE } else { CHROME_MODE })
+    mode.y + mode.h + chrome_px(l, 8)
+}
+
+/// Rows the guide must be able to skip to show its last one.
+priv fn chrome_max_scroll(l: ShellLayout, twitch: bool) -> i32 {
+    let count = chrome_count(twitch)
+    let room = l.h - chrome_px(l, 6) - chrome_list_top(l) - chrome_px(l, 36)
+    let last = chrome_offset(l, twitch, count - 1)
+    for skip in 0i32..count {
+        if last - chrome_offset(l, twitch, skip) <= room {
+            return skip
+        }
+    }
+    count - 1
+}
+
+/// A guide row; `w` is 0 when it is scrolled away or does not fit whole.
+priv fn chrome_row(s: Shell, l: ShellLayout, row: i32) -> BoxPx {
+    let twitch = s.catalog.twitch
+    if l.rail <= 0 || row < 0 || row >= chrome_count(twitch) {
+        return BoxPx {}
+    }
+    let skip = std.num.clamp(s.rail_scroll, 0, chrome_max_scroll(l, twitch))
+    if row < skip {
+        return BoxPx {}
+    }
+    let y = chrome_list_top(l) + chrome_offset(l, twitch, row) - chrome_offset(l, twitch, skip)
+    let height = chrome_px(l, 36)
+    if y + height > l.h - chrome_px(l, 6) {
+        return BoxPx {}
+    }
+    BoxPx { x: chrome_px(l, 10), y, w: l.rail - chrome_px(l, 20), h: height }
+}
+
+/// Follow, save and like. They sit under the channel line, or in short windows shrink to icons
+/// below the mini player button.
+priv fn chrome_action(s: Shell, l: ShellLayout, id: i32) -> BoxPx {
+    let video = l.video
+    if s.scene != .Watch || s.item < 0 || video.w <= 0 {
+        return BoxPx {}
+    }
+    let index = id - CHROME_FOLLOW
+    let bottom = video.y + video.h
+    let y = bottom + chrome_px(l, 102)
+    let height = chrome_px(l, 34)
+    if y + height <= l.h - chrome_px(l, 6) {
+        let gap = chrome_px(l, 8)
+        let follow = chrome_px(l, 120)
+        let save = chrome_px(l, 96)
+        let like = chrome_px(l, 90)
+        if follow + save + like + 2 * gap <= video.w {
+            let x = match index {
+                0 => video.x,
+                1 => video.x + follow + gap,
+                _ => video.x + follow + save + 2 * gap,
+            }
+            let width = match index {
+                0 => follow,
+                1 => save,
+                _ => like,
+            }
+            return BoxPx { x, y, w: width, h: height }
+        }
+        return BoxPx { x: video.x + index * (height + gap), y, w: height, h: height }
+    }
+    let size = chrome_px(l, if video.w < chrome_px(l, 300) { 28 } else { 32 })
+    let gap = chrome_px(l, 4)
+    let low = bottom + chrome_px(l, 61)
+    if low + size > l.h {
+        return BoxPx {}
+    }
+    let x = video.x + video.w - 3 * size - 2 * gap + index * (size + gap)
+    BoxPx { x, y: low, w: size, h: size }
+}
+
+/// Where the follow button sits, so text beside it can stop short.
+pub fn chrome_follow_box(s: Shell, l: ShellLayout) -> BoxPx {
+    chrome_action(s, l, CHROME_FOLLOW)
+}
+
+priv fn chrome_box(s: Shell, l: ShellLayout, id: i32) -> BoxPx {
+    if l.full {
+        BoxPx {}
+    } else if id == CHROME_SEARCH {
+        search_field(l)
+    } else if id >= CHROME_MENU && id <= CHROME_SETTINGS {
+        chrome_top(l, id)
+    } else if id >= CHROME_YOUTUBE && id <= CHROME_MODE {
+        chrome_mode(l, id)
+    } else if id >= CHROME_FOLLOW && id <= CHROME_LIKE {
+        chrome_action(s, l, id)
+    } else {
+        chrome_row(s, l, id - CHROME_ROW)
+    }
+}
+
+/// Back also leaves the watch page, and forward returns to it, without any page history.
+priv fn chrome_enabled(s: Shell, id: i32) -> bool {
+    if id == CHROME_BACK {
+        s.scene == .Watch || catalog_can(s.catalog, false)
+    } else if id == CHROME_FORWARD {
+        (s.return_watch && s.item >= 0) || catalog_can(s.catalog, true)
+    } else {
+        true
+    }
+}
+
+/// The control under a point, or -1.
+pub fn chrome_hit(s: Shell, l: ShellLayout, x: i32, y: i32) -> i32 {
+    for id in CHROME_MENU..CHROME_END {
+        if chrome_enabled(s, id) && chrome_inside(chrome_box(s, l, id), x, y) {
+            return id
+        }
+    }
+    -1
+}
+
+pub fn chrome_pick(s: Shell, l: ShellLayout, id: i32) -> Pick {
+    if !chrome_enabled(s, id) || chrome_box(s, l, id).w <= 0 {
+        return .Ignore
+    }
+    let twitch = s.catalog.twitch
+    if id == CHROME_MENU {
+        // A narrow or hidden guide has nothing to fold, so the button shows and hides it.
+        if s.hidden || !chrome_wide(l) { .Hide } else { .Fold }
+    } else if id == CHROME_BACK {
+        .Back
+    } else if id == CHROME_FORWARD {
+        .Forward
+    } else if id == CHROME_SIDEBAR {
+        .Hide
+    } else if id == CHROME_SEARCH {
+        .Search
+    } else if id == CHROME_PALETTE {
+        .Palette
+    } else if id == CHROME_QUEUE {
+        .Queue
+    } else if id == CHROME_SETTINGS {
+        .Settings
+    } else if id == CHROME_YOUTUBE {
+        // The selected tab leads to its mode's first page.
+        if twitch { .Switch } else { .Route(.Home) }
+    } else if id == CHROME_TWITCH {
+        if twitch { .Route(.Following) } else { .Switch }
+    } else if id == CHROME_MODE {
+        .Switch
+    } else if id == CHROME_FOLLOW {
+        .Follow
+    } else if id == CHROME_SAVE {
+        .Save
+    } else if id == CHROME_LIKE {
+        .Like
+    } else {
+        .Route(chrome_page(twitch, id - CHROME_ROW))
+    }
+}
+
+/// Scrolls a guide too tall for the window; true when the wheel belonged to it.
+pub fn chrome_wheel(mut s: Shell, l: ShellLayout, code: i32, x: i32, y: i32) -> bool {
+    if l.full || (code != 20 && code != 21) || x < 0 || x >= l.rail || y < l.top {
+        return false
+    }
+    let limit = chrome_max_scroll(l, s.catalog.twitch)
+    if limit <= 0 {
+        return false
+    }
+    let current = std.num.clamp(s.rail_scroll, 0, limit)
+    let step: i32 = if code == 20 { -1 } else { 1 }
+    s.rail_scroll = std.num.clamp(current + step, 0, limit)
+    s.hover = -1
+    true
+}
+
+@derive(Copy, Eq)
+priv enum ChromeIcon {
+    Home,
+    Shorts,
+    Subscriptions,
+    History,
+    Later,
+    Liked,
+    Following,
+    Browse,
+    Streams,
+    Channels,
+    Studio,
+    Space,
+    Menu,
+    Sidebar,
+    Back,
+    Forward,
+    Search,
+    Queue,
+    Settings,
+    Follow,
+    Followed,
+    Save,
+    Saved,
+    YouTube,
+    Twitch,
+}
+
+/// Strokes in an 18 unit square whose top left corner is at `x`, `y`.
+@derive(Copy)
+priv struct ChromePen {
+    x: i32
+    y: i32
+    scale: i32
+    color: i32
+}
+
+priv fn chrome_seg(p: ChromePen, x1: i32, y1: i32, x2: i32, y2: i32) needs { Canvas } {
+    let stroke = std.num.max(2 * p.scale / 100, 1)
+    Canvas.line(p.x + x1 * p.scale / 100, p.y + y1 * p.scale / 100, p.x + x2 * p.scale / 100, p.y + y2 * p.scale / 100, stroke, p.color)
+}
+
+priv fn chrome_fill(p: ChromePen, x: i32, y: i32, w: i32, h: i32, radius: i32) needs { Canvas } {
+    Canvas.rect(p.x + x * p.scale / 100, p.y + y * p.scale / 100, w * p.scale / 100, h * p.scale / 100, radius * p.scale / 100, p.color)
+}
+
+priv fn chrome_frame(p: ChromePen, left: i32, top: i32, right: i32, bottom: i32) needs { Canvas } {
+    chrome_seg(p, left, top, right, top)
+    chrome_seg(p, right, top, right, bottom)
+    chrome_seg(p, right, bottom, left, bottom)
+    chrome_seg(p, left, bottom, left, top)
+}
+
+/// An eight sided circle, so the middle needs no background colour.
+priv fn chrome_ring(p: ChromePen, cx: i32, cy: i32, r: i32) needs { Canvas } {
+    let a = r * 2 / 5
+    chrome_seg(p, cx - a, cy - r, cx + a, cy - r)
+    chrome_seg(p, cx + a, cy - r, cx + r, cy - a)
+    chrome_seg(p, cx + r, cy - a, cx + r, cy + a)
+    chrome_seg(p, cx + r, cy + a, cx + a, cy + r)
+    chrome_seg(p, cx + a, cy + r, cx - a, cy + r)
+    chrome_seg(p, cx - a, cy + r, cx - r, cy + a)
+    chrome_seg(p, cx - r, cy + a, cx - r, cy - a)
+    chrome_seg(p, cx - r, cy - a, cx - a, cy - r)
+}
+
+priv fn chrome_triangle(p: ChromePen, left: i32, top: i32, size: i32) needs { Canvas } {
+    chrome_seg(p, left, top, left + size, top + size / 2)
+    chrome_seg(p, left + size, top + size / 2, left, top + size)
+    chrome_seg(p, left, top + size, left, top)
+}
+
+priv fn chrome_icon(l: ShellLayout, icon: ChromeIcon, x: i32, y: i32, color: i32) needs { Canvas } {
+    let p = ChromePen { x, y, scale: l.scale, color }
+    match icon {
+        .Home => {
+            chrome_seg(p, 1, 8, 9, 1)
+            chrome_seg(p, 9, 1, 17, 8)
+            chrome_seg(p, 3, 7, 3, 16)
+            chrome_seg(p, 3, 16, 15, 16)
+            chrome_seg(p, 15, 16, 15, 7)
+        },
+        .Shorts => {
+            chrome_frame(p, 4, 1, 14, 17)
+            chrome_triangle(p, 7, 6, 6)
+        },
+        .Subscriptions => {
+            chrome_seg(p, 5, 1, 13, 1)
+            chrome_seg(p, 3, 4, 15, 4)
+            chrome_frame(p, 1, 7, 17, 17)
+            chrome_triangle(p, 7, 9, 6)
+        },
+        .History => {
+            chrome_ring(p, 10, 9, 7)
+            chrome_seg(p, 10, 5, 10, 9)
+            chrome_seg(p, 10, 9, 13, 11)
+            chrome_seg(p, 0, 7, 3, 10)
+            chrome_seg(p, 3, 10, 6, 7)
+        },
+        .Later => {
+            chrome_ring(p, 9, 9, 8)
+            chrome_seg(p, 9, 4, 9, 9)
+            chrome_seg(p, 9, 9, 12, 12)
+        },
+        .Liked => {
+            chrome_frame(p, 1, 8, 4, 16)
+            chrome_seg(p, 4, 8, 7, 7)
+            chrome_seg(p, 7, 7, 10, 1)
+            chrome_seg(p, 10, 1, 12, 3)
+            chrome_seg(p, 12, 3, 11, 7)
+            chrome_seg(p, 11, 7, 16, 7)
+            chrome_seg(p, 16, 7, 17, 9)
+            chrome_seg(p, 17, 9, 14, 16)
+            chrome_seg(p, 14, 16, 4, 16)
+        },
+        .Following => {
+            chrome_seg(p, 9, 16, 1, 8)
+            chrome_seg(p, 1, 8, 1, 4)
+            chrome_seg(p, 1, 4, 4, 2)
+            chrome_seg(p, 4, 2, 9, 5)
+            chrome_seg(p, 9, 5, 14, 2)
+            chrome_seg(p, 14, 2, 17, 4)
+            chrome_seg(p, 17, 4, 17, 8)
+            chrome_seg(p, 17, 8, 9, 16)
+        },
+        .Browse => {
+            chrome_frame(p, 1, 1, 7, 7)
+            chrome_frame(p, 11, 1, 17, 7)
+            chrome_frame(p, 1, 11, 7, 17)
+            chrome_frame(p, 11, 11, 17, 17)
+        },
+        .Streams => {
+            chrome_fill(p, 7, 7, 4, 4, 2)
+            chrome_seg(p, 5, 5, 3, 9)
+            chrome_seg(p, 3, 9, 5, 13)
+            chrome_seg(p, 13, 5, 15, 9)
+            chrome_seg(p, 15, 9, 13, 13)
+            chrome_seg(p, 3, 2, 0, 9)
+            chrome_seg(p, 0, 9, 3, 16)
+            chrome_seg(p, 15, 2, 18, 9)
+            chrome_seg(p, 18, 9, 15, 16)
+        },
+        .Channels => {
+            chrome_ring(p, 7, 5, 4)
+            chrome_seg(p, 1, 16, 3, 12)
+            chrome_seg(p, 3, 12, 11, 12)
+            chrome_seg(p, 11, 12, 13, 16)
+            chrome_seg(p, 12, 2, 15, 5)
+            chrome_seg(p, 15, 5, 12, 8)
+            chrome_seg(p, 14, 11, 17, 15)
+        },
+        .Studio => {
+            chrome_frame(p, 1, 3, 17, 15)
+            chrome_triangle(p, 7, 6, 6)
+        },
+        .Space => {
+            chrome_ring(p, 9, 9, 6)
+            chrome_seg(p, 0, 13, 18, 5)
+        },
+        .Menu => {
+            chrome_seg(p, 2, 4, 16, 4)
+            chrome_seg(p, 2, 9, 16, 9)
+            chrome_seg(p, 2, 14, 16, 14)
+        },
+        .Sidebar => {
+            chrome_frame(p, 2, 3, 16, 15)
+            chrome_fill(p, 3, 4, 5, 10, 1)
+        },
+        .Back => {
+            chrome_seg(p, 2, 9, 16, 9)
+            chrome_seg(p, 2, 9, 8, 3)
+            chrome_seg(p, 2, 9, 8, 15)
+        },
+        .Forward => {
+            chrome_seg(p, 2, 9, 16, 9)
+            chrome_seg(p, 16, 9, 10, 3)
+            chrome_seg(p, 16, 9, 10, 15)
+        },
+        .Search => {
+            chrome_ring(p, 7, 7, 5)
+            chrome_seg(p, 11, 11, 16, 16)
+        },
+        .Queue => {
+            chrome_seg(p, 1, 4, 15, 4)
+            chrome_seg(p, 1, 9, 9, 9)
+            chrome_seg(p, 1, 14, 9, 14)
+            chrome_triangle(p, 12, 8, 7)
+        },
+        .Settings => {
+            chrome_ring(p, 9, 9, 5)
+            chrome_fill(p, 7, 7, 4, 4, 2)
+            chrome_seg(p, 9, 1, 9, 4)
+            chrome_seg(p, 9, 14, 9, 17)
+            chrome_seg(p, 1, 9, 4, 9)
+            chrome_seg(p, 14, 9, 17, 9)
+            chrome_seg(p, 3, 3, 5, 5)
+            chrome_seg(p, 13, 13, 15, 15)
+            chrome_seg(p, 15, 3, 13, 5)
+            chrome_seg(p, 5, 13, 3, 15)
+        },
+        .Follow => {
+            chrome_seg(p, 9, 3, 9, 15)
+            chrome_seg(p, 3, 9, 15, 9)
+        },
+        .Followed => {
+            chrome_seg(p, 3, 9, 7, 13)
+            chrome_seg(p, 7, 13, 15, 5)
+        },
+        .Save => {
+            chrome_seg(p, 4, 2, 14, 2)
+            chrome_seg(p, 14, 2, 14, 16)
+            chrome_seg(p, 14, 16, 9, 12)
+            chrome_seg(p, 9, 12, 4, 16)
+            chrome_seg(p, 4, 16, 4, 2)
+        },
+        .Saved => {
+            chrome_fill(p, 4, 2, 11, 10, 1)
+            chrome_seg(p, 4, 11, 4, 16)
+            chrome_seg(p, 4, 16, 9, 12)
+            chrome_seg(p, 9, 12, 14, 16)
+            chrome_seg(p, 14, 16, 14, 11)
+        },
+        .YouTube => {
+            chrome_frame(p, 1, 3, 17, 15)
+            chrome_triangle(p, 7, 6, 6)
+        },
+        .Twitch => {
+            chrome_seg(p, 2, 2, 16, 2)
+            chrome_seg(p, 16, 2, 16, 10)
+            chrome_seg(p, 16, 10, 12, 13)
+            chrome_seg(p, 12, 13, 8, 13)
+            chrome_seg(p, 8, 13, 4, 17)
+            chrome_seg(p, 4, 17, 4, 13)
+            chrome_seg(p, 4, 13, 2, 13)
+            chrome_seg(p, 2, 13, 2, 2)
+            chrome_seg(p, 7, 5, 7, 9)
+            chrome_seg(p, 11, 5, 11, 9)
+        },
+    }
+}
+
+priv fn chrome_page_icon(page: Page) -> ChromeIcon {
+    match page {
+        .Home => .Home,
+        .Shorts => .Shorts,
+        .Subscriptions => .Subscriptions,
+        .History => .History,
+        .Later => .Later,
+        .Liked => .Liked,
+        .Following => .Following,
+        .Browse => .Browse,
+        .Streams => .Streams,
+        .Channels => .Channels,
+        .Studio => .Studio,
+        .Space => .Space,
+        .Channel => .Channels,
+        .Search => .Search,
+    }
+}
+
+/// An icon in the middle of a button.
+priv fn chrome_centred(l: ShellLayout, box: BoxPx, icon: ChromeIcon, color: i32) needs { Canvas } {
+    let size = chrome_px(l, 18)
+    chrome_icon(l, icon, box.x + (box.w - size) / 2, box.y + (box.h - size) / 2, color)
+}
+
+priv fn chrome_back_plate(l: ShellLayout, box: BoxPx, color: i32) needs { Canvas } {
+    Canvas.rect(box.x, box.y, box.w, box.h, chrome_px(l, 10), color)
+}
+
+priv fn chrome_button(s: Shell, l: ShellLayout, id: i32, icon: ChromeIcon) needs { Canvas } {
+    let box = chrome_box(s, l, id)
+    if box.w <= 0 {
+        return
+    }
+    let enabled = chrome_enabled(s, id)
+    if enabled && s.hover == id {
+        chrome_back_plate(l, box, CHROME_HOVER_RGB)
+    }
+    let color = if enabled { CHROME_TEXT_RGB } else { CHROME_FAINT_RGB }
+    chrome_centred(l, box, icon, color)
+}
+
+priv fn chrome_paint_search(s: Shell, l: ShellLayout) needs { Canvas } {
+    let box = search_field(l)
+    if box.w <= 0 {
+        return
+    }
+    let radius = chrome_px(l, 10)
+    Canvas.rect(box.x, box.y, box.w, box.h, radius, if s.hover == CHROME_SEARCH { CHROME_HOVER_RGB } else { CHROME_PANEL_RGB })
+    let size = chrome_px(l, 18)
+    if box.w < chrome_px(l, 90) {
+        chrome_centred(l, box, .Search, CHROME_SUBTLE_RGB)
+        return
+    }
+    chrome_icon(l, .Search, box.x + chrome_px(l, 10), box.y + (box.h - size) / 2, CHROME_SUBTLE_RGB)
+    let x = box.x + chrome_px(l, 36)
+    let y = box.y + (box.h - chrome_px(l, 17)) / 2
+    let room = box.x + box.w - x - chrome_px(l, 8)
+    if s.catalog.page == .Search && !s.catalog.term.is_empty() {
+        ui_text(x, y, room, chrome_px(l, 13), 0, CHROME_TEXT_RGB, s.catalog.term)
+    } else {
+        let hint = if box.w >= chrome_px(l, 210) { c"Search offline videos" } else { c"Offline" }
+        Canvas.text(x, y, room, chrome_px(l, 13), 0, CHROME_SUBTLE_RGB, hint)
+    }
+}
+
+priv fn chrome_paint_queue(s: Shell, l: ShellLayout) needs { Canvas } {
+    let box = chrome_box(s, l, CHROME_QUEUE)
+    let back = if s.hover == CHROME_QUEUE { CHROME_HOVER_RGB } else { CHROME_PANEL_RGB }
+    chrome_back_plate(l, box, back)
+    let size = chrome_px(l, 18)
+    let top = box.y + (box.h - size) / 2
+    let count = s.queue.len()
+    let labelled = chrome_wide(l)
+    let inset = chrome_px(l, if labelled { 10 } else if count > 0 { 6 } else { 15 })
+    chrome_icon(l, .Queue, box.x + inset, top, if count > 0 { CHROME_ACCENT_RGB } else { CHROME_TEXT_RGB })
+    let text_top = box.y + (box.h - chrome_px(l, 17)) / 2
+    if labelled {
+        Canvas.text(box.x + chrome_px(l, 34), text_top, chrome_px(l, 42), chrome_px(l, 13), 1, CHROME_TEXT_RGB, c"Queue")
+    }
+    if count > 0 {
+        let width = chrome_px(l, 20)
+        let left = box.x + box.w - width - chrome_px(l, if labelled { 4 } else { 2 })
+        Canvas.rect(left, box.y + (box.h - size) / 2, width, size, size / 2, CHROME_RAISED_RGB)
+        let indent = chrome_px(l, if count < 10 { 7 } else { 3 })
+        ui_text(left + indent, top + chrome_px(l, 1), width - indent, chrome_px(l, 11), 1, CHROME_ACCENT_RGB, "${count}")
+    }
+}
+
+priv fn chrome_paint_top(s: Shell, l: ShellLayout) needs { Canvas } {
+    Canvas.rect(0, 0, l.w, l.top, 0, CHROME_BACK_RGB)
+    chrome_button(s, l, CHROME_MENU, .Menu)
+    chrome_button(s, l, CHROME_BACK, .Back)
+    chrome_button(s, l, CHROME_FORWARD, .Forward)
+    chrome_button(s, l, CHROME_SIDEBAR, .Sidebar)
+    if chrome_wide(l) {
+        let x = chrome_px(l, 44)
+        let y = (l.top - chrome_px(l, 27)) / 2
+        let width = chrome_px(l, 100)
+        // Drawing "ghost" again over the whole word leaves only "tv" tinted, whatever the font's widths.
+        Canvas.text(x, y, width, chrome_px(l, 20), 1, CHROME_ACCENT_RGB, c"ghosttv")
+        Canvas.text(x, y, width, chrome_px(l, 20), 1, CHROME_TEXT_RGB, c"ghost")
+    }
+    chrome_paint_search(s, l)
+
+    let palette = chrome_box(s, l, CHROME_PALETTE)
+    let back = if s.hover == CHROME_PALETTE { CHROME_HOVER_RGB } else { CHROME_PANEL_RGB }
+    chrome_back_plate(l, palette, back)
+    let wide = chrome_wide(l)
+    let inset = chrome_px(l, if wide { 12 } else { 7 })
+    Canvas.text(palette.x + inset, palette.y + (palette.h - chrome_px(l, 16)) / 2, palette.w - inset, chrome_px(l, 12), 1, CHROME_SUBTLE_RGB, if wide { c"Ctrl K" } else { c"^K" })
+
+    chrome_paint_queue(s, l)
+    chrome_button(s, l, CHROME_SETTINGS, .Settings)
+}
+
+priv fn chrome_paint_mode(s: Shell, l: ShellLayout) needs { Canvas } {
+    let twitch = s.catalog.twitch
+    if !chrome_labelled(l) {
+        let box = chrome_box(s, l, CHROME_MODE)
+        chrome_back_plate(l, box, if s.hover == CHROME_MODE { CHROME_HOVER_RGB } else { CHROME_PANEL_RGB })
+        chrome_centred(l, box, if twitch { .Twitch } else { .YouTube }, CHROME_ACCENT_RGB)
+        return
+    }
+    let first = chrome_box(s, l, CHROME_YOUTUBE)
+    let second = chrome_box(s, l, CHROME_TWITCH)
+    let pad = chrome_px(l, 2)
+    Canvas.rect(first.x - pad, first.y - pad, second.x + second.w - first.x + 2 * pad, first.h + 2 * pad, chrome_px(l, 10), CHROME_PANEL_RGB)
+    for id in CHROME_YOUTUBE..CHROME_MODE {
+        let box = chrome_box(s, l, id)
+        let selected = (id == CHROME_TWITCH) == twitch
+        if selected {
+            chrome_back_plate(l, box, CHROME_RAISED_RGB)
+        } else if s.hover == id {
+            chrome_back_plate(l, box, CHROME_HOVER_RGB)
+        }
+        // The host only draws from the left, so centre on each word's approximate width.
+        let word = chrome_px(l, if id == CHROME_TWITCH { 40 } else { 49 })
+        let inset = std.num.max((box.w - word) / 2, chrome_px(l, 3))
+        let label = if id == CHROME_TWITCH { c"Twitch" } else { c"YouTube" }
+        Canvas.text(box.x + inset, box.y + (box.h - chrome_px(l, 16)) / 2, box.w - inset, chrome_px(l, 12), if selected { 1 } else { 0 }, if selected { CHROME_ACCENT_RGB } else { CHROME_TEXT_RGB }, label)
+    }
+}
+
+priv fn chrome_paint_guide(s: Shell, l: ShellLayout) needs { Canvas } {
+    if l.rail <= 0 {
+        return
+    }
+    Canvas.rect(0, l.top, l.rail, l.h - l.top, 0, CHROME_BACK_RGB)
+    chrome_paint_mode(s, l)
+    let twitch = s.catalog.twitch
+    let labelled = chrome_labelled(l)
+    let list_top = chrome_list_top(l)
+    let bottom = list_top
+    for row in 0i32..chrome_count(twitch) {
+        let id = CHROME_ROW + row
+        let box = chrome_box(s, l, id)
+        if box.w <= 0 {
+            continue
+        }
+        bottom = box.y + box.h
+        let above = box.y - chrome_px(l, if labelled { 44 } else { 12 })
+        if chrome_opens(twitch, row) && above >= list_top {
+            let rule = box.y - chrome_px(l, if labelled { 34 } else { 8 })
+            Canvas.rect(box.x, rule, box.w, 1, 0, CHROME_RAISED_RGB)
+            if labelled {
+                let heading = if !twitch && row == 3 { c"You" } else { c"Collections" }
+                Canvas.text(box.x + chrome_px(l, 8), box.y - chrome_px(l, 22), box.w - chrome_px(l, 8), chrome_px(l, 11), 1, CHROME_SUBTLE_RGB, heading)
+            }
+        }
+        let page = chrome_page(twitch, row)
+        let selected = s.catalog.page == page
+        if selected {
+            chrome_back_plate(l, box, CHROME_RAISED_RGB)
+            Canvas.rect(box.x, box.y + chrome_px(l, 9), chrome_px(l, 3), box.h - chrome_px(l, 18), chrome_px(l, 1), CHROME_ACCENT_RGB)
+        } else if s.hover == id {
+            chrome_back_plate(l, box, CHROME_HOVER_RGB)
+        }
+        let size = chrome_px(l, 18)
+        let icon_x = if labelled { box.x + chrome_px(l, 12) } else { box.x + (box.w - size) / 2 }
+        chrome_icon(l, chrome_page_icon(page), icon_x, box.y + (box.h - size) / 2, if selected { CHROME_ACCENT_RGB } else { CHROME_SUBTLE_RGB })
+        if labelled {
+            let x = box.x + chrome_px(l, 44)
+            ui_text(x, box.y + (box.h - chrome_px(l, 19)) / 2, box.x + box.w - x, chrome_px(l, 14), if selected { 1 } else { 0 }, CHROME_TEXT_RGB, page_name(page))
+        }
+    }
+    let note = l.h - chrome_px(l, 32)
+    if labelled && bottom + chrome_px(l, 12) <= note {
+        let dot = chrome_px(l, 8)
+        Canvas.rect(chrome_px(l, 22), note + chrome_px(l, 4), dot, dot, dot / 2, CHROME_ACCENT_RGB)
+        Canvas.text(chrome_px(l, 38), note, l.rail - chrome_px(l, 44), chrome_px(l, 12), 0, CHROME_SUBTLE_RGB, c"Offline collection")
+    }
+}
+
+priv fn chrome_paint_action(s: Shell, l: ShellLayout, id: i32, icon: ChromeIcon, on: bool, label: std.ffi.CStr) needs { Canvas } {
+    let box = chrome_box(s, l, id)
+    if box.w <= 0 {
+        return
+    }
+    // Following is the one call to action, so it is filled until taken.
+    let prominent = id == CHROME_FOLLOW && !on
+    let back = if prominent {
+        CHROME_ACCENT_RGB
+    } else if s.hover == id {
+        CHROME_RAISED_RGB
+    } else {
+        CHROME_HOVER_RGB
+    }
+    Canvas.rect(box.x, box.y, box.w, box.h, box.h / 2, back)
+    let ink = if prominent { CHROME_BACK_RGB } else { CHROME_TEXT_RGB }
+    let color = if on { CHROME_ACCENT_RGB } else { ink }
+    if box.w < chrome_px(l, 80) {
+        chrome_centred(l, box, icon, color)
+        return
+    }
+    let size = chrome_px(l, 18)
+    chrome_icon(l, icon, box.x + chrome_px(l, 12), box.y + (box.h - size) / 2, color)
+    let x = box.x + chrome_px(l, 38)
+    Canvas.text(x, box.y + (box.h - chrome_px(l, 17)) / 2, box.x + box.w - x - chrome_px(l, 6), chrome_px(l, 13), 1, ink, label)
+}
+
+priv fn chrome_paint_actions(s: Shell, l: ShellLayout) needs { Canvas } {
+    if s.scene != .Watch || s.item < 0 {
+        return
+    }
+    let followed = s.catalog.followed.contains(clip_avatar(s.item))
+    chrome_paint_action(s, l, CHROME_FOLLOW, if followed { .Followed } else { .Follow }, followed, if followed { c"Following" } else { c"Follow" })
+    let saved = s.catalog.saved.contains(s.item)
+    chrome_paint_action(s, l, CHROME_SAVE, if saved { .Saved } else { .Save }, saved, if saved { c"Saved" } else { c"Save" })
+    let liked = s.catalog.liked.contains(s.item)
+    chrome_paint_action(s, l, CHROME_LIKE, .Liked, liked, if liked { c"Liked" } else { c"Like" })
+}
+
+/// Draws over the content, so scrolled cards pass under the top bar.
+pub fn paint_chrome(s: Shell, l: ShellLayout) needs { Canvas } {
+    if l.full {
+        return
+    }
+    chrome_paint_guide(s, l)
+    chrome_paint_top(s, l)
+    chrome_paint_actions(s, l)
+}
+
+test "chrome answers at its 1280 anchors" {
+    let s = Shell {}
+    let l = shell_layout(s, 1280, 720, 100, false)
+    let menu = chrome_hit(s, l, 24, 28)
+    assert chrome_pick(s, l, menu) == .Fold
+    let search = chrome_hit(s, l, 640, 28)
+    assert chrome_pick(s, l, search) == .Search
+    let palette = chrome_hit(s, l, 1060, 28)
+    assert chrome_pick(s, l, palette) == .Palette
+    let queue = chrome_hit(s, l, 1165, 28)
+    assert chrome_pick(s, l, queue) == .Queue
+    let settings = chrome_hit(s, l, 1248, 28)
+    assert chrome_pick(s, l, settings) == .Settings
+    let youtube = chrome_hit(s, l, 51, 86)
+    assert chrome_pick(s, l, youtube) == .Route(.Home)
+    let twitch = chrome_hit(s, l, 140, 86)
+    assert chrome_pick(s, l, twitch) == .Switch
+    let home = chrome_hit(s, l, 60, 128)
+    assert chrome_pick(s, l, home) == .Route(.Home)
+    // Nothing to go back to yet, and content is not chrome.
+    assert chrome_hit(s, l, 212, 28) == -1
+    assert chrome_hit(s, l, 300, 130) == -1
+    let watching = Shell { scene: .Watch, item: 0 }
+    let back = chrome_hit(watching, l, 212, 28)
+    assert chrome_pick(watching, l, back) == .Back
+}
+
+test "chrome lists the pages of the current mode" {
+    let s = Shell {}
+    s.catalog.twitch = true
+    let l = shell_layout(s, 1280, 720, 100, false)
+    let first = chrome_hit(s, l, 60, 128)
+    assert chrome_pick(s, l, first) == .Route(.Following)
+    let youtube = chrome_hit(s, l, 51, 86)
+    assert chrome_pick(s, l, youtube) == .Switch
+}
+
+test "chrome keeps the watch actions clear of the video and mini button" {
+    let s = Shell { scene: .Watch, item: 0 }
+    let large = shell_layout(s, 1280, 720, 100, false)
+    let follow = chrome_hit(s, large, 260, 580)
+    assert chrome_pick(s, large, follow) == .Follow
+    let short = shell_layout(s, 720, 450, 100, false)
+    for l in [large, short] {
+        for id in CHROME_FOLLOW..CHROME_LIKE + 1 {
+            let box = chrome_box(s, l, id)
+            assert box.w > 0 && box.x >= l.video.x && box.x + box.w <= l.video.x + l.video.w
+            assert box.y >= l.video.y + l.video.h && box.y + box.h <= l.h
+            assert box.y >= l.minimize.y + l.minimize.h
+        }
+    }
+}
+
+test "chrome finds the follow button across window sizes and DPI" {
+    let s = Shell { scene: .Watch, item: 0 }
+    for dpi in [100i32, 150, 200] {
+        for height in [300i32, 450, 720] {
+            let width: i32 = if height == 300 { 360 } else if height == 450 { 720 } else { 1280 }
+            let l = shell_layout(s, width, height, dpi, false)
+            let box = chrome_follow_box(s, l)
+            assert box.w > 0 && box.x >= l.video.x && box.x + box.w <= l.video.x + l.video.w
+            assert box.y >= l.video.y + l.video.h && box.y + box.h <= height
+            let id = chrome_hit(s, l, box.x + box.w / 2, box.y + box.h / 2)
+            assert chrome_pick(s, l, id) == .Follow
+        }
+    }
+}
+
+test "chrome keeps every control reachable in small windows" {
+    for height in [450i32, 320, 300] {
+        let width: i32 = if height == 450 { 720 } else if height == 320 { 520 } else { 360 }
+        let s = Shell {}
+        let l = shell_layout(s, width, height, 100, false)
+        let edge: i32 = 0
+        for id in [CHROME_MENU, CHROME_BACK, CHROME_FORWARD, CHROME_SEARCH, CHROME_PALETTE, CHROME_QUEUE, CHROME_SETTINGS] {
+            let box = chrome_box(s, l, id)
+            assert box.w > 0 && box.x >= edge && box.x + box.w <= width
+            edge = box.x + box.w
+        }
+        for step in 0i32..8 {
+            let used = chrome_wheel(mut s, l, 21, 20, height - 20)
+            if !used {
+                break
+            }
+        }
+        let last = chrome_row(s, l, 7)
+        assert last.w > 0 && last.y + last.h <= height
+    }
+}
+
+test "chrome puts the queue control inside the thumbnail corner" {
+    let l = shell_layout(Shell {}, 1280, 720, 100, false)
+    let button = queue_button(l, BoxPx { x: 210, y: 76, w: 250, h: 141 })
+    assert button == BoxPx { x: 426, y: 82, w: 28, h: 28 }
+    assert queue_button(l, BoxPx {}).w == 0
+}

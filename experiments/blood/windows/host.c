@@ -33,7 +33,7 @@
 // Motion and resizes coalesce, so only a long stall of the Blood thread can fill this.
 #define CAPACITY 1024
 
-enum { APP_SHOW = WM_APP, APP_FULLSCREEN, APP_STOP, APP_PLACE, APP_COMMIT };
+enum { APP_SHOW = WM_APP, APP_FULLSCREEN, APP_STOP, APP_PLACE, APP_COMMIT, APP_POPUP };
 
 typedef struct {
     int32_t x;
@@ -65,6 +65,8 @@ static int demo_mode;
 // Demo only: the movable video frame, and the window inside it that mpv fills.
 static HWND frame;
 static HWND slot;
+// Demo only: drawn menus, kept above the video.
+static HWND popup;
 
 // Owned by the window thread.
 static State live;
@@ -227,22 +229,6 @@ static void set_fullscreen(int active)
     push(TV_RESIZE);
 }
 
-static int demo_key_code(WPARAM key)
-{
-    switch (key) {
-    case 'I':
-        return TV_MINI;
-    case VK_RETURN:
-        return TV_ENTER;
-    case VK_TAB:
-        return TV_TAB;
-    case VK_BACK:
-        return TV_BACK;
-    default:
-        return TV_NONE;
-    }
-}
-
 static int key_code(WPARAM key)
 {
     switch (key) {
@@ -266,8 +252,70 @@ static int key_code(WPARAM key)
     case VK_DOWN:
         return TV_DOWN;
     default:
-        return demo_mode ? demo_key_code(key) : TV_NONE;
+        return TV_NONE;
     }
+}
+
+// Demo only: shortcuts and keys that type nothing. Characters arrive as WM_CHAR, which has already
+// applied Shift and the keyboard layout.
+static int demo_key_code(WPARAM key)
+{
+    if (GetKeyState(VK_CONTROL) < 0) {
+        // Control with Alt is AltGr, which types characters.
+        if (GetKeyState(VK_MENU) < 0)
+            return TV_NONE;
+        switch (key) {
+        case 'K':
+            return TV_PALETTE;
+        case 'B':
+            return TV_SIDEBAR;
+        case 'P':
+            return TV_SETTINGS;
+        case 'A':
+            return TV_SELECT_ALL;
+        default:
+            return TV_NONE;
+        }
+    }
+    switch (key) {
+    case VK_LEFT:
+        return TV_LEFT;
+    case VK_RIGHT:
+        return TV_RIGHT;
+    case VK_UP:
+        return TV_UP;
+    case VK_DOWN:
+        return TV_DOWN;
+    case VK_ESCAPE:
+        return TV_ESCAPE;
+    case VK_RETURN:
+        return TV_ENTER;
+    case VK_TAB:
+        return TV_TAB;
+    case VK_BACK:
+        return TV_BACK;
+    case VK_DELETE:
+        return TV_DELETE;
+    case VK_HOME:
+        return TV_HOME;
+    case VK_END:
+        return TV_END_KEY;
+    default:
+        return TV_NONE;
+    }
+}
+
+// Seeking, volume and erasing repeat while a key is held; other keys fire once per press.
+static int key_repeats(int code)
+{
+    return code == TV_LEFT || code == TV_RIGHT || code == TV_UP || code == TV_DOWN ||
+           code == TV_BACK || code == TV_DELETE;
+}
+
+// Characters that toggle playback or open something must not flicker while held.
+static int text_repeats(WPARAM character)
+{
+    return !strchr(" fFiIkKmMNqQ/+=", (int)character);
 }
 
 static void move_pointer(LPARAM position)
@@ -325,18 +373,33 @@ static int place_video(const Place *place)
     // The slot keeps its place inside the frame during a drag, so only the frame moves.
     return SetWindowPos(slot, NULL, 0, place->header, place->width, place->height,
                         SWP_NOZORDER | SWP_NOACTIVATE) &&
-           SetWindowPos(frame, HWND_TOP, place->x, place->y, place->width,
+           // Behind the popup, so moving the video never covers an open menu.
+           SetWindowPos(frame, popup, place->x, place->y, place->width,
                         place->height + place->header, SWP_NOACTIVATE | SWP_SHOWWINDOW);
 }
 
-// The frame shows the mini header; the slot stays black until mpv covers it.
+static int place_popup(const Place *place)
+{
+    if (place->width == 0 && place->height == 0) {
+        ShowWindow(popup, SW_HIDE);
+        return 1;
+    }
+    if (!SetWindowPos(popup, HWND_TOP, place->x, place->y, place->width, place->height,
+                      SWP_NOACTIVATE | SWP_SHOWWINDOW))
+        return 0;
+    // Windows would otherwise keep pixels from the previous size or position.
+    InvalidateRect(popup, NULL, FALSE);
+    return 1;
+}
+
+// The frame shows the mini header and the popup its menu; the slot stays black under mpv.
 static LRESULT CALLBACK video_proc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam)
 {
-    if (hwnd == frame) {
+    if (hwnd == frame || hwnd == popup) {
         if (message == WM_ERASEBKGND)
             return 1;
         if (message == WM_PAINT) {
-            canvas_present(hwnd, LAYER_HEADER);
+            canvas_present(hwnd, hwnd == frame ? LAYER_HEADER : LAYER_POPUP);
             return 0;
         }
     }
@@ -350,15 +413,34 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wparam, LPAR
         window = hwnd;
         break;
     case WM_KEYDOWN: {
-        int code = key_code(wparam);
+        int code = demo_mode ? demo_key_code(wparam) : key_code(wparam);
         if (code == TV_NONE)
             break;
-        // Seeking and volume repeat while a key is held; everything else fires once per press.
-        int repeats = code == TV_LEFT || code == TV_RIGHT || code == TV_UP || code == TV_DOWN;
-        if (repeats || !(lparam & (1L << 30)))
+        if (key_repeats(code) || !(lparam & (1L << 30)))
             push(code);
         return 0;
     }
+    case WM_CHAR:
+        if (!demo_mode)
+            break;
+        // Control alone makes a shortcut, not typing; AltGr holds Alt as well.
+        if (wparam >= ' ' && wparam <= '~' &&
+            (GetKeyState(VK_CONTROL) >= 0 || GetKeyState(VK_MENU) < 0) &&
+            (text_repeats(wparam) || !(lparam & (1L << 30))))
+            push(TV_TEXT + (int)wparam);
+        return 0;
+    case WM_SYSKEYDOWN:
+        // Only Alt+arrows are the demo's; Alt+F4 and the window menu stay with Windows.
+        if (!demo_mode || !(lparam & (1L << 29)) || (wparam != VK_LEFT && wparam != VK_RIGHT))
+            break;
+        if (!(lparam & (1L << 30)))
+            push(wparam == VK_LEFT ? TV_PREV : TV_FORWARD);
+        return 0;
+    case WM_SYSCOMMAND:
+        // Releasing Alt after a handled arrow must not enter the menu and swallow the next key.
+        if (demo_mode && (wparam & 0xFFF0) == SC_KEYMENU && lparam == 0)
+            return 0;
+        break;
     case WM_MOUSEMOVE:
         mouse_move(hwnd, lparam);
         return 0;
@@ -454,8 +536,11 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wparam, LPAR
         if (!demo_mode)
             return 0;
         canvas_keep((int)wparam, (const Surface *)lparam);
-        InvalidateRect(wparam == LAYER_ROOT ? hwnd : frame, NULL, FALSE);
+        InvalidateRect(wparam == LAYER_ROOT ? hwnd : wparam == LAYER_HEADER ? frame : popup, NULL,
+                       FALSE);
         return 1;
+    case APP_POPUP:
+        return demo_mode && place_popup((const Place *)lparam);
     default:
         break;
     }
@@ -507,7 +592,8 @@ static void place_window(void)
                  SWP_NOZORDER | SWP_NOACTIVATE);
 }
 
-// Both start with a real size for mpv to open into, and stay hidden until the first tv_place.
+// The video windows start with a real size for mpv to open into. The frame and popup stay hidden
+// until first placed.
 static int create_video(HINSTANCE instance)
 {
     WNDCLASSEXW video_class = {
@@ -524,7 +610,10 @@ static int create_video(HINSTANCE instance)
     if (frame)
         slot = CreateWindowExW(0, VIDEO_CLASS, NULL, VIDEO_STYLE | WS_VISIBLE, 0, 0, 640, 360,
                                frame, NULL, instance, NULL);
-    return slot != NULL;
+    if (slot)
+        popup = CreateWindowExW(0, VIDEO_CLASS, NULL, VIDEO_STYLE, 0, 0, 1, 1, window, NULL,
+                                instance, NULL);
+    return popup != NULL;
 }
 
 static int create_window(void)
@@ -612,6 +701,7 @@ void tv_close(void)
     window = NULL;
     frame = NULL;
     slot = NULL;
+    popup = NULL;
     canvas_close();
     if (wake_event) {
         CloseHandle(wake_event);
@@ -755,6 +845,17 @@ int32_t tv_place(int32_t x, int32_t y, int32_t w, int32_t h, int32_t header)
     int valid = header >= 0 && ((w == 0 && h == 0) || (w > 0 && h > 0));
     if (!valid || !demo_mode || !window || !SendMessageW(window, APP_PLACE, 0, (LPARAM)&place)) {
         fprintf(stderr, "blood bridge: cannot place the demo video; restart the demo\n");
+        return -1;
+    }
+    return 0;
+}
+
+int32_t tv_popup(int32_t x, int32_t y, int32_t w, int32_t h)
+{
+    Place place = {x, y, w, h, 0};
+    int valid = (w == 0 && h == 0) || (w > 0 && h > 0);
+    if (!valid || !demo_mode || !window || !SendMessageW(window, APP_POPUP, 0, (LPARAM)&place)) {
+        fprintf(stderr, "blood bridge: cannot place the demo menu; restart the demo\n");
         return -1;
     }
     return 0;

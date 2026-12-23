@@ -12,11 +12,9 @@ pub struct BoxPx {
     pub h: i32 = 0
 }
 
-@derive(Copy, Eq)
 pub struct Shell {
     pub scene: Scene = .Browse
     pub item: i32 = -1
-    pub filter: i32 = 0
     pub focus: i32 = 0
     /// Whole grid rows, so no card ever slides under the top bar.
     pub scroll: i32 = 0
@@ -34,12 +32,26 @@ pub struct Shell {
     pub grab_y: i32 = 0
     pub drag_x: i32 = 0
     pub drag_y: i32 = 0
+    pub catalog: Catalog = Catalog {}
+    pub panel: Panel = Panel {}
+    /// Clips waiting to play, each once.
+    pub queue: Vec<i32> = []
+    /// The side rail is down to its icons.
+    pub collapsed: bool = false
+    /// The side rail is gone altogether.
+    pub hidden: bool = false
+    /// Denser grid.
+    pub compact: bool = false
+    /// Repeat the current clip while nothing is queued.
+    pub looping: bool = false
+    pub rail_scroll: i32 = 0
+    pub return_watch: bool = false
 }
 
 /// `Pass` hands the event to the video controls; `Header` repaints only the mini header; `Move`
-/// repositions the video without repainting.
+/// repositions the video without repainting; `Popup` repaints only the popup.
 @derive(Copy, Eq)
-pub enum ShellAction { None, Pass, Load, Stop, Paint, Header, Move, Pause, Quit }
+pub enum ShellAction { None, Pass, Load, Stop, Paint, Header, Move, Pause, Quit, Popup, Mute }
 
 @derive(Copy)
 pub struct ShellLayout {
@@ -57,10 +69,13 @@ pub struct ShellLayout {
 }
 
 priv const SHELL_ITEMS: i32 = 12
-// Press targets besides card ids 0..11, filters 20..22 and buttons 30..33.
+// Press targets besides card ids 0..11 and buttons 30..33. Ids from 100 up belong to the chrome.
 priv const SHELL_HEADER: i32 = 40
 priv const SHELL_PICTURE: i32 = 41
 priv const SHELL_VIDEO: i32 = 42
+/// Plus the card id: its queue button.
+priv const SHELL_QUEUE: i32 = 60
+priv const SHELL_CHROME: i32 = 100
 
 priv fn shell_px(scale: i32, units: i32) -> i32 { units * scale / 100 }
 
@@ -85,13 +100,16 @@ pub fn shell_layout(s: Shell, w: i32, h: i32, dpi: i32, full: bool) -> ShellLayo
     let room_scale = std.num.min(w * 100 / 640, h * 100 / 360)
     let scale = std.num.clamp(std.num.min(dpi, room_scale), 100, 200)
     let narrow = shell_narrow(w, scale)
-    let compact = shell_compact(w, h, scale)
-    let rail = shell_px(scale, if narrow { 62 } else if w < shell_px(scale, 1100) { 150 } else { 190 })
-    let top = shell_px(scale, if compact { 44 } else { 56 })
+    let tight = shell_compact(w, h, scale)
+    let labelled: i32 = if narrow || s.collapsed { 62 } else if w < shell_px(scale, 1100) { 150 } else { 190 }
+    let rail = if s.hidden { 0 } else { shell_px(scale, labelled) }
+    let top = shell_px(scale, if tight { 44 } else { 56 })
     let pad = shell_pad(w, h, scale)
     let gap = shell_px(scale, 16)
     let content = w - rail - 2 * pad
-    let cols = std.num.clamp((content + gap) / (shell_px(scale, 220) + gap), 2, 6)
+    let least: i32 = if s.compact { 170 } else { 220 }
+    let most: i32 = if s.compact { 8 } else { 6 }
+    let cols = std.num.clamp((content + gap) / (shell_px(scale, least) + gap), 2, most)
     let l = ShellLayout { w, h, scale, rail, top, cols, video: BoxPx {}, header: 0, minimize: BoxPx {}, full: false }
     match s.scene {
         .Browse => {}
@@ -105,7 +123,7 @@ pub fn shell_layout(s: Shell, w: i32, h: i32, dpi: i32, full: bool) -> ShellLayo
                 shell_px(scale, if content < shell_px(scale, 900) { 270 } else { 340 }) + pad
             }
             // Title, channel and the mini button stay below the picture.
-            let room = h - top - pad - shell_px(scale, if compact { 96 } else { 114 })
+            let room = h - top - pad - shell_px(scale, if tight { 96 } else { 114 })
             let width = std.num.max(std.num.min(content - side, room * 16 / 9), 1)
             let height = shell_tall(width)
             let y = std.num.min(top + pad, std.num.max(h - height, 0))
@@ -143,29 +161,28 @@ pub fn shell_layout(s: Shell, w: i32, h: i32, dpi: i32, full: bool) -> ShellLayo
     l
 }
 
-priv fn shell_matches(filter: i32, item: i32) -> bool {
-    let space = item == 1 || item == 2 || item == 5 || item == 8 || item == 11
-    filter == 0 || (filter == 1 && !space) || (filter == 2 && space)
-}
-
-/// How many cards the filter keeps before `end`.
-priv fn shell_rank(filter: i32, end: i32) -> i32 {
-    let count: i32 = 0
-    for item in 0i32..end {
-        if shell_matches(filter, item) {
-            count += 1
+priv fn shell_position(order: [i32], item: i32) -> i32 {
+    for position in 0..order.len() {
+        if order[position] == item {
+            return position.to_i32()
         }
     }
-    count
+    -1
 }
 
-priv fn shell_nth(filter: i32, position: i32) -> i32 {
-    for item in 0i32..SHELL_ITEMS {
-        if shell_matches(filter, item) && shell_rank(filter, item) == position {
-            return item
-        }
-    }
-    0
+/// The cards on screen, in order: up next while watching, otherwise the page.
+priv fn shell_order(s: Shell) -> Vec<i32> {
+    if s.scene == .Watch { queue_order(s) } else { s.catalog.cards.clone() }
+}
+
+/// Category and channel tiles lead to a page, so they cannot be queued.
+priv fn shell_tiles(s: Shell) -> bool {
+    s.scene != .Watch && (s.catalog.page == .Browse || s.catalog.page == .Channels)
+}
+
+/// Room above the grid for the page heading, which Home does without.
+pub fn page_inset(s: Shell, l: ShellLayout) -> i32 {
+    if s.scene == .Watch || s.catalog.page == .Home { 0 } else { shell_px(l.scale, 32) }
 }
 
 @derive(Copy)
@@ -179,66 +196,56 @@ priv struct ShellGrid {
     fit: i32
 }
 
-priv fn shell_grid(l: ShellLayout) -> ShellGrid {
+priv fn shell_grid(s: Shell, l: ShellLayout) -> ShellGrid {
     let pad = shell_pad(l.w, l.h, l.scale)
     let gap = shell_px(l.scale, 16)
     let label = shell_px(l.scale, 56)
     let width = std.num.max((l.w - l.rail - 2 * pad - (l.cols - 1) * gap) / l.cols, 16)
     let height = shell_tall(width)
     let pitch = height + label + gap
-    ShellGrid { width, height, gap, label, pitch, fit: std.num.max((l.h - l.top - pad + gap) / pitch, 1) }
+    let room = l.h - l.top - pad - page_inset(s, l) + gap
+    ShellGrid { width, height, gap, label, pitch, fit: std.num.max(room / pitch, 1) }
 }
 
-priv fn shell_max_scroll(filter: i32, l: ShellLayout) -> i32 {
-    let rows = (shell_rank(filter, SHELL_ITEMS) + l.cols - 1) / l.cols
-    std.num.max(rows - shell_grid(l).fit, 0)
+priv fn shell_max_scroll(s: Shell, l: ShellLayout) -> i32 {
+    let rows = (s.catalog.cards.len().to_i32() + l.cols - 1) / l.cols
+    std.num.max(rows - shell_grid(s, l).fit, 0)
 }
 
-/// The thumbnail of a card; `w` is 0 when it is not on screen.
-pub fn shell_card(s: Shell, l: ShellLayout, item: i32) -> BoxPx {
-    if item < 0 || item >= SHELL_ITEMS || l.full {
-        return BoxPx {}
-    }
+/// The thumbnail at a position of `shell_order`; `w` is 0 when it is not on screen.
+priv fn shell_place(s: Shell, l: ShellLayout, position: i32) -> BoxPx {
     let pad = shell_pad(l.w, l.h, l.scale)
     if s.scene == .Watch {
-        if item == s.item || shell_narrow(l.w, l.scale) {
+        if shell_narrow(l.w, l.scale) {
             return BoxPx {}
         }
-        let index = if s.item >= 0 && item > s.item { item - 1 } else { item }
         let tight = l.w - l.rail - 2 * pad < shell_px(l.scale, 900)
         let width = shell_px(l.scale, if tight { 120 } else { 144 })
         let height = shell_tall(width)
         // The gap above the first one holds the "Up next" heading.
-        let y = l.top + pad + shell_px(l.scale, 28) + index * (height + shell_px(l.scale, 12))
+        let y = l.top + pad + shell_px(l.scale, 28) + position * (height + shell_px(l.scale, 12))
         if y + height > l.h - shell_px(l.scale, 8) {
             return BoxPx {}
         }
         return BoxPx { x: l.video.x + l.video.w + pad, y, w: width, h: height }
     }
-    if !shell_matches(s.filter, item) {
-        return BoxPx {}
-    }
-    let grid = shell_grid(l)
-    let position = shell_rank(s.filter, item)
-    let row = position / l.cols - std.num.min(s.scroll, shell_max_scroll(s.filter, l))
-    let y = l.top + pad + row * grid.pitch
+    let grid = shell_grid(s, l)
+    let row = position / l.cols - std.num.min(s.scroll, shell_max_scroll(s, l))
+    let y = l.top + pad + page_inset(s, l) + row * grid.pitch
     if row < 0 || y >= l.h {
         return BoxPx {}
     }
     BoxPx { x: l.rail + pad + position % l.cols * (grid.width + grid.gap), y, w: grid.width, h: grid.height }
 }
 
-/// A filter in the side rail: 0 all, 1 studio, 2 space.
-pub fn shell_nav(l: ShellLayout, filter: i32) -> BoxPx {
-    if l.full || filter < 0 || filter > 2 {
+/// The thumbnail of a card; `w` is 0 when it is not on screen.
+pub fn shell_card(s: Shell, l: ShellLayout, item: i32) -> BoxPx {
+    if l.full {
         return BoxPx {}
     }
-    BoxPx {
-        x: shell_px(l.scale, 10),
-        y: l.top + shell_px(l.scale, 12) + filter * shell_px(l.scale, 42),
-        w: l.rail - shell_px(l.scale, 20),
-        h: shell_px(l.scale, 36),
-    }
+    let order = shell_order(s)
+    let position = shell_position(order, item)
+    if position < 0 { BoxPx {} } else { shell_place(s, l, position) }
 }
 
 /// 30 is the watch page's mini button; 31 pause, 32 expand and 33 close are in the mini header.
@@ -258,15 +265,12 @@ pub fn shell_button(l: ShellLayout, id: i32) -> BoxPx {
     BoxPx { x, y: l.video.y - l.header + (l.header - size) / 2, w: size, h: size }
 }
 
-/// The whole card, including its text.
-priv fn shell_card_target(s: Shell, l: ShellLayout, item: i32) -> BoxPx {
-    let card = shell_card(s, l, item)
-    if card.w == 0 {
-        card
-    } else if s.scene == .Watch {
+/// A visible card's whole click area, including its text.
+priv fn shell_target(s: Shell, l: ShellLayout, card: BoxPx) -> BoxPx {
+    if s.scene == .Watch {
         BoxPx { w: std.num.max(l.w - shell_px(l.scale, 20) - card.x, card.w), ..card }
     } else {
-        BoxPx { h: card.h + shell_grid(l).label, ..card }
+        BoxPx { h: card.h + shell_grid(s, l).label, ..card }
     }
 }
 
@@ -293,22 +297,32 @@ priv fn shell_hit(s: Shell, l: ShellLayout, x: i32, y: i32) -> i32 {
             return SHELL_VIDEO
         }
     }
-    for filter in 0i32..3 {
-        if shell_inside(shell_nav(l, filter), x, y) {
-            return 20 + filter
-        }
+    let chrome = chrome_hit(s, l, x, y)
+    if chrome >= 0 {
+        return chrome
     }
     if y >= l.top {
-        for item in 0i32..SHELL_ITEMS {
-            if shell_inside(shell_card_target(s, l, item), x, y) {
-                return item
+        let order = shell_order(s)
+        let tiles = shell_tiles(s)
+        for position in 0..order.len() {
+            let card = shell_place(s, l, position.to_i32())
+            if card.w == 0 {
+                continue
+            }
+            // The playing clip shows no queue button, so its corner is just the card.
+            if !tiles && order[position] != s.item && shell_inside(queue_button(l, card), x, y) {
+                return SHELL_QUEUE + order[position]
+            }
+            if shell_inside(shell_target(s, l, card), x, y) {
+                return order[position]
             }
         }
     }
     -1
 }
 
-priv fn shell_show(mut s: Shell, scene: Scene) {
+/// Changes the view and forgets what the pointer was doing in the old one.
+pub fn shell_show(mut s: Shell, scene: Scene) {
     s.scene = scene
     s.hover = -1
     s.inside = false
@@ -319,82 +333,75 @@ priv fn shell_show(mut s: Shell, scene: Scene) {
     }
 }
 
-priv fn shell_open(mut s: Shell, item: i32) -> ShellAction {
-    let same = s.item == item
-    s.item = item
-    if shell_matches(s.filter, item) {
-        s.focus = item
-    }
-    shell_show(mut s, .Watch)
-    if same { .Paint } else { .Load }
-}
-
-priv fn shell_stop(mut s: Shell) -> ShellAction {
-    s.item = -1
-    shell_show(mut s, .Browse)
-    .Stop
-}
-
-priv fn shell_minimize(mut s: Shell) -> ShellAction {
-    shell_show(mut s, .Mini)
-    .Paint
-}
-
-priv fn shell_activate(mut s: Shell, target: i32) -> ShellAction {
-    if target >= 0 && target < SHELL_ITEMS {
-        shell_open(mut s, target)
-    } else if target >= 20 && target <= 22 {
-        let filter = target - 20
-        if filter == s.filter && s.scene != .Watch {
-            return .None
-        }
-        if filter != s.filter {
-            s.filter = filter
-            s.scroll = 0
-            s.focus = shell_nth(filter, 0)
-        }
-        // Leaving the watch page for the grid keeps the video playing.
-        if s.scene == .Watch {
-            shell_show(mut s, .Mini)
-        }
-        .Paint
-    } else if target == 30 {
-        shell_minimize(mut s)
-    } else if target == 31 {
-        .Pause
-    } else if target == 32 {
-        shell_show(mut s, .Watch)
-        .Paint
-    } else if target == 33 {
-        shell_stop(mut s)
+/// What activating a card means: a tile opens its page, anything else plays.
+priv fn shell_pick(s: Shell, item: i32) -> Pick {
+    if !shell_tiles(s) {
+        .Play(item)
+    } else if s.catalog.page == .Channels {
+        .Channel(item)
+    } else if item == 0 {
+        .Route(.Studio)
     } else {
-        .None
+        .Route(.Space)
     }
 }
 
-/// Moves keyboard focus through the filtered grid and scrolls it into view.
-priv fn shell_focus(mut s: Shell, l: ShellLayout, code: i32) -> ShellAction {
-    let count = shell_rank(s.filter, SHELL_ITEMS)
-    let at = shell_rank(s.filter, s.focus)
-    let next = at
-    if !shell_matches(s.filter, s.focus) {
-        next = 0
-    } else if code == 19 {
-        next = (at + 1) % count
-    } else if code == 2 && at > 0 {
-        next = at - 1
-    } else if code == 3 && at + 1 < count {
-        next = at + 1
-    } else if code == 8 && at >= l.cols {
-        next = at - l.cols
-    } else if code == 9 && at / l.cols < (count - 1) / l.cols {
-        next = std.num.min(at + l.cols, count - 1)
+priv fn shell_activate(mut s: Shell, l: ShellLayout, target: i32) -> ShellAction {
+    let pick: Pick = if target >= SHELL_CHROME {
+        chrome_pick(s, l, target)
+    } else if target >= SHELL_QUEUE && target < SHELL_QUEUE + SHELL_ITEMS {
+        .Enqueue(target - SHELL_QUEUE)
+    } else if target >= 0 && target < SHELL_ITEMS {
+        shell_pick(s, target)
+    } else {
+        match target {
+            30 | 32 => .ToggleMini,
+            31 => .Pause,
+            33 => .Stop,
+            _ => .Ignore,
+        }
     }
-    let focus = shell_nth(s.filter, next)
+    navigate(mut s, pick)
+}
+
+/// The focused card, else the first one; -1 on an empty page.
+priv fn shell_focused(s: Shell) -> i32 {
+    if s.catalog.cards.contains(s.focus) {
+        s.focus
+    } else if s.catalog.cards.is_empty() {
+        -1
+    } else {
+        s.catalog.cards[0]
+    }
+}
+
+/// Moves keyboard focus through the page's cards and scrolls it into view.
+priv fn shell_focus(mut s: Shell, l: ShellLayout, code: i32) -> ShellAction {
+    let count = s.catalog.cards.len().to_i32()
+    if count == 0 {
+        return .None
+    }
+    let at = shell_position(s.catalog.cards, s.focus)
+    let next = std.num.max(at, 0)
+    // Focus left on another page starts over at the first card.
+    if at >= 0 {
+        if code == 19 {
+            next = (at + 1) % count
+        } else if code == 2 && at > 0 {
+            next = at - 1
+        } else if code == 3 && at + 1 < count {
+            next = at + 1
+        } else if code == 8 && at >= l.cols {
+            next = at - l.cols
+        } else if code == 9 && at / l.cols < (count - 1) / l.cols {
+            next = std.num.min(at + l.cols, count - 1)
+        }
+    }
+    let focus = s.catalog.cards[next.to_u64()]
     let row = next / l.cols
-    let limit = shell_max_scroll(s.filter, l)
+    let limit = shell_max_scroll(s, l)
     let current = std.num.min(s.scroll, limit)
-    let lowest = std.num.max(row - shell_grid(l).fit + 1, 0)
+    let lowest = std.num.max(row - shell_grid(s, l).fit + 1, 0)
     let scroll = std.num.min(std.num.clamp(current, std.num.min(lowest, row), row), limit)
     if focus == s.focus && scroll == current {
         return .None
@@ -405,7 +412,7 @@ priv fn shell_focus(mut s: Shell, l: ShellLayout, code: i32) -> ShellAction {
 }
 
 priv fn shell_wheel(mut s: Shell, l: ShellLayout, step: i32) -> ShellAction {
-    let limit = shell_max_scroll(s.filter, l)
+    let limit = shell_max_scroll(s, l)
     let current = std.num.min(s.scroll, limit)
     let scroll = std.num.clamp(current + step, 0, limit)
     if scroll == current {
@@ -414,13 +421,42 @@ priv fn shell_wheel(mut s: Shell, l: ShellLayout, step: i32) -> ShellAction {
     s.scroll = scroll
     s.hover = -1
     // Enter must not open a card that scrolled away.
-    let row = shell_rank(s.filter, s.focus) / l.cols
-    let fit = shell_grid(l).fit
+    let row = shell_position(s.catalog.cards, s.focus) / l.cols
+    let fit = shell_grid(s, l).fit
     if row < scroll || row >= scroll + fit {
-        let first = shell_nth(s.filter, scroll * l.cols)
+        let first = s.catalog.cards[(scroll * l.cols).to_u64()]
         s.focus = first
     }
     .Paint
+}
+
+/// Queues or unqueues the card under the pointer, else the focused one.
+priv fn shell_enqueue(mut s: Shell) -> ShellAction {
+    let item = if s.hover >= 0 && s.hover < SHELL_ITEMS {
+        s.hover
+    } else if s.hover >= SHELL_QUEUE && s.hover < SHELL_QUEUE + SHELL_ITEMS {
+        s.hover - SHELL_QUEUE
+    } else if s.scene != .Watch {
+        shell_focused(s)
+    } else {
+        -1
+    }
+    if item < 0 || shell_tiles(s) {
+        return .None
+    }
+    navigate(mut s, .Enqueue(item))
+}
+
+/// Opens a popup from its shortcut, or closes it when it is already open.
+priv fn shell_summon(mut s: Shell, l: ShellLayout, kind: PanelKind, pick: Pick) -> ShellAction {
+    if s.panel.kind == kind {
+        return navigate(mut s, .Dismiss)
+    }
+    // A held drag keeps the pointer until its release, and full screen has no search field.
+    if s.dragging || s.press == SHELL_VIDEO || (kind == .Search && l.full && s.scene == .Watch) {
+        return .None
+    }
+    navigate(mut s, pick)
 }
 
 priv fn shell_far(s: Shell, l: ShellLayout, x: i32, y: i32) -> bool {
@@ -461,7 +497,7 @@ priv fn shell_motion(mut s: Shell, l: ShellLayout, x: i32, y: i32) -> ShellActio
         return .Pass
     }
     let target = shell_hit(s, l, x, y)
-    let hover = if target < SHELL_HEADER { target } else { -1 }
+    let hover = if target >= SHELL_HEADER && target <= SHELL_VIDEO { -1 } else { target }
     let was_inside = s.inside
     s.inside = target == SHELL_VIDEO
     if hover != s.hover {
@@ -496,6 +532,10 @@ priv fn shell_release(mut s: Shell, l: ShellLayout, x: i32, y: i32) -> ShellActi
     if press == SHELL_VIDEO {
         return .Pass
     }
+    // Nothing is held, for instance after a press dismissed a popup.
+    if press < 0 {
+        return .None
+    }
     let target = shell_hit(s, l, x, y)
     if press == SHELL_HEADER || press == SHELL_PICTURE {
         if s.dragging || shell_far(s, l, x, y) {
@@ -505,12 +545,11 @@ priv fn shell_release(mut s: Shell, l: ShellLayout, x: i32, y: i32) -> ShellActi
         }
         // Only a click on the picture expands.
         if press == SHELL_PICTURE && target == press {
-            shell_show(mut s, .Watch)
-            return .Paint
+            return navigate(mut s, .ToggleMini)
         }
         return .None
     }
-    if target == press { shell_activate(mut s, press) } else { .None }
+    if target == press { shell_activate(mut s, l, press) } else { .None }
 }
 
 /// The pointer grab was lost, so nothing is clicked.
@@ -555,15 +594,50 @@ pub fn shell_event(mut s: Shell, l: ShellLayout, code: i32, x: i32, y: i32) -> S
         return .Paint
     }
     if code == 22 {
-        return if s.scene == .Browse { .None } else { shell_stop(mut s) }
+        return queue_end(mut s)
     }
     if code == 14 || code == 16 {
         return if s.scene == .Browse { .None } else { .Pass }
     }
-    // Full screen belongs to the video controls alone.
-    if l.full && s.scene == .Watch {
-        // The release or lost grab ends a press made before or during full screen.
-        if code == 12 || code == 24 {
+    // The shortcuts work over an open popup too.
+    if code == 25 {
+        return shell_summon(mut s, l, .Palette, .Palette)
+    }
+    if code == 27 {
+        return shell_summon(mut s, l, .Settings, .Settings)
+    }
+    if code == 35 && s.panel.kind != .Search && s.panel.kind != .Palette {
+        return shell_summon(mut s, l, .Search, .Search)
+    }
+    let full = l.full && s.scene == .Watch
+    if code == 26 {
+        // Hiding the rail would drop what is being typed, and full screen has none to hide.
+        if full || s.panel.kind == .Search || s.panel.kind == .Palette {
+            return .None
+        }
+        return navigate(mut s, .Hide)
+    }
+    // Back also docks a full screen video.
+    if code == 28 {
+        return navigate(mut s, .Back)
+    }
+    if code == 29 {
+        return if full { .None } else { navigate(mut s, .Forward) }
+    }
+    // An open popup takes every key and the pointer, so nothing reaches what it covers.
+    if s.panel.kind != .Closed {
+        let pick = popup_event(mut s, l, code, x, y)
+        return navigate(mut s, pick)
+    }
+    // Apart from skipping ahead, full screen belongs to the video controls.
+    if full {
+        if code == 30 {
+            return navigate(mut s, .Next)
+        }
+        // A held control drag is tracked here too, so no popup can take its release.
+        if code == 11 {
+            s.press = SHELL_VIDEO
+        } else if code == 12 || code == 24 {
             s.press = -1
         }
         return if (code >= 1 && code <= 12) || code == 15 || code == 24 { .Pass } else { .None }
@@ -579,8 +653,8 @@ pub fn shell_event(mut s: Shell, l: ShellLayout, code: i32, x: i32, y: i32) -> S
         2 | 3 | 8 | 9 => if scene == .Browse { shell_focus(mut s, l, code) } else { .Pass },
         5 => match scene {
             .Browse => .None,
-            .Watch => shell_minimize(mut s),
-            .Mini => shell_stop(mut s),
+            .Watch => navigate(mut s, .ToggleMini),
+            .Mini => navigate(mut s, .Stop),
         },
         6 => if scene == .Watch { .Pass } else { .None },
         7 => if scene == .Browse { .None } else { .Pass },
@@ -588,25 +662,28 @@ pub fn shell_event(mut s: Shell, l: ShellLayout, code: i32, x: i32, y: i32) -> S
         11 => shell_press(mut s, l, x, y),
         12 => shell_release(mut s, l, x, y),
         15 => shell_leave(mut s),
-        17 => match scene {
-            .Browse => .None,
-            .Watch => shell_minimize(mut s),
-            .Mini => {
-                shell_show(mut s, .Watch)
-                .Paint
+        17 => if scene == .Browse { .None } else { navigate(mut s, .ToggleMini) },
+        18 => {
+            let item = if browsing { shell_focused(s) } else { -1 }
+            if item < 0 {
+                .None
+            } else {
+                let pick = shell_pick(s, item)
+                navigate(mut s, pick)
             }
         },
-        18 => if browsing {
-            let item = if shell_matches(s.filter, s.focus) { s.focus } else { shell_nth(s.filter, 0) }
-            shell_open(mut s, item)
+        19 => if browsing { shell_focus(mut s, l, code) } else { .None },
+        20 | 21 => if chrome_wheel(mut s, l, code, x, y) {
+            .Paint
+        } else if browsing {
+            shell_wheel(mut s, l, if code == 20 { -1 } else { 1 })
         } else {
             .None
         },
-        19 => if browsing { shell_focus(mut s, l, code) } else { .None },
-        20 => if browsing { shell_wheel(mut s, l, -1) } else { .None },
-        21 => if browsing { shell_wheel(mut s, l, 1) } else { .None },
-        23 => if scene == .Watch { shell_minimize(mut s) } else { .None },
+        23 => if scene == .Watch { navigate(mut s, .ToggleMini) } else { .None },
         24 => shell_cancel(mut s, l),
+        30 => navigate(mut s, .Next),
+        36 => shell_enqueue(mut s),
         _ => .None,
     }
 }
@@ -703,32 +780,166 @@ test "shell mini header buttons pause, expand and close" {
     assert s.scene == .Browse && s.item == -1
 }
 
-test "shell filters, focuses and scrolls a small window" {
+test "shell focuses and scrolls a small window" {
     let s = Shell {}
     let l = shell_layout(s, 960, 540, 100, false)
     assert l.cols == 3 && l.rail == 150
-    let down = shell_event(mut s, l, 21, 0, 0)
+    let down = shell_event(mut s, l, 21, 500, 300)
     assert down is .Paint
     assert s.scroll == 1 && s.focus == 3
     assert shell_card(s, l, 0).w == 0
-    let further = shell_event(mut s, l, 21, 0, 0)
-    let past = shell_event(mut s, l, 21, 0, 0)
+    let further = shell_event(mut s, l, 21, 500, 300)
+    let past = shell_event(mut s, l, 21, 500, 300)
     assert further is .Paint
     assert past is .None
     let tabbed = shell_event(mut s, l, 19, 0, 0)
     assert tabbed is .Paint
     assert s.focus == 7 && shell_card(s, l, 7).w > 0
+}
 
-    let nav = shell_nav(l, 2)
-    let pressed = shell_event(mut s, l, 11, nav.x + 4, nav.y + 4)
-    let released = shell_event(mut s, l, 12, nav.x + 4, nav.y + 4)
-    assert pressed is .None
-    assert released is .Paint
-    assert s.filter == 2 && s.focus == 1 && s.scroll == 0
+test "shell moves focus through a page and leaves room for its heading" {
+    let s = Shell {}
+    catalog_open(mut s.catalog, .Space, "", -1)
+    let l = shell_sample(s)
+    assert page_inset(s, l) == 32
     assert shell_card(s, l, 0).w == 0
-    let right = shell_event(mut s, l, 3, 0, 0)
+    assert shell_card(s, l, 1).y == 108
+    let first = shell_send(mut s, 19, 0, 0)
+    let right = shell_send(mut s, 3, 0, 0)
+    assert first is .Paint
     assert right is .Paint
     assert s.focus == 2
+    let entered = shell_send(mut s, 18, 0, 0)
+    assert entered is .Load
+    assert s.item == 2
+}
+
+test "shell lays out the side rail and a denser grid" {
+    assert shell_layout(Shell { collapsed: true }, 1280, 720, 100, false).rail == 62
+    assert shell_layout(Shell { hidden: true }, 1280, 720, 100, false).rail == 0
+    assert shell_layout(Shell {}, 1280, 720, 100, false).cols == 4
+    assert shell_layout(Shell { compact: true }, 1280, 720, 100, false).cols == 5
+}
+
+test "shell queues from a card corner or the plus key without playing" {
+    let s = Shell {}
+    let clicked = shell_click(mut s, 440, 96)
+    assert clicked is .Paint
+    assert s.queue == [0]
+    assert s.scene == .Browse && s.item == -1
+    let again = shell_send(mut s, 36, 0, 0)
+    assert again is .Paint
+    assert s.queue.is_empty()
+}
+
+test "shell plays the next queued clip once when a file ends" {
+    let s = Shell { scene: .Mini, item: 0, queue: [3] }
+    let ended = shell_send(mut s, 22, 0, 0)
+    assert ended is .Load
+    assert s.scene == .Mini && s.item == 3 && s.queue.is_empty()
+    let last = shell_send(mut s, 22, 0, 0)
+    assert last is .Stop
+    assert s.scene == .Browse && s.item == -1
+}
+
+test "shell tiles open their page" {
+    let s = Shell {}
+    catalog_open(mut s.catalog, .Channels, "", -1)
+    shell_click(mut s, 300, 150)
+    assert s.catalog.page == .Channel && s.item == -1
+    catalog_open(mut s.catalog, .Browse, "", -1)
+    shell_click(mut s, 576, 150)
+    assert s.catalog.page == .Space && s.item == -1
+}
+
+test "shell popup shortcuts toggle and Escape closes the popup first" {
+    let s = Shell { scene: .Watch, item: 0 }
+    let opened = shell_send(mut s, 25, 0, 0)
+    assert opened is .Popup
+    assert s.panel.kind == .Palette
+    // Shift+N typed into the palette is text, not the next clip.
+    shell_send(mut s, 1078, 0, 0)
+    assert s.item == 0 && s.panel.kind == .Palette
+    let closed = shell_send(mut s, 25, 0, 0)
+    assert closed is .Popup
+    assert s.panel.kind == .Closed
+    shell_send(mut s, 27, 0, 0)
+    assert s.panel.kind == .Settings
+    shell_send(mut s, 5, 0, 0)
+    assert s.panel.kind == .Closed && s.scene == .Watch
+}
+
+test "shell popup swallows the click that dismisses it" {
+    let s = Shell {}
+    shell_send(mut s, 25, 0, 0)
+    shell_send(mut s, 11, 20, 700)
+    shell_send(mut s, 12, 20, 700)
+    assert s.panel.kind == .Closed
+    assert s.scene == .Browse && s.item == -1
+}
+
+test "shell opens the palette and settings over full screen, closing them before it" {
+    let s = Shell { scene: .Watch, item: 2 }
+    let full = shell_layout(s, 1280, 720, 100, true)
+    let search = shell_event(mut s, full, 35, 0, 0)
+    assert search is .None
+    let palette = shell_event(mut s, full, 25, 0, 0)
+    assert palette is .Popup
+    assert s.panel.kind == .Palette
+    let escaped = shell_event(mut s, full, 5, 0, 0)
+    assert escaped is .Popup
+    assert s.panel.kind == .Closed && s.scene == .Watch
+    let settings = shell_event(mut s, full, 27, 0, 0)
+    assert settings is .Popup
+    assert s.panel.kind == .Settings
+}
+
+test "shell leaves a full screen control drag with the video controls" {
+    let s = Shell { scene: .Watch, item: 2 }
+    let full = shell_layout(s, 1280, 720, 100, true)
+    let down = shell_event(mut s, full, 11, 500, 300)
+    let refused = shell_event(mut s, full, 25, 0, 0)
+    assert down is .Pass
+    assert refused is .None
+    assert s.panel.kind == .Closed
+    let docked = shell_event(mut s, full, 28, 0, 0)
+    assert docked is .Paint
+    assert s.scene == .Mini && s.item == 2
+    let moved = shell_send(mut s, 10, 20, 20)
+    let up = shell_send(mut s, 12, 20, 20)
+    assert moved is .Pass
+    assert up is .Pass
+    assert s.press == -1
+}
+
+test "shell keeps a text popup open through the sidebar shortcut" {
+    for shortcut in [25i32, 35] {
+        let s = Shell {}
+        shell_send(mut s, shortcut, 0, 0)
+        shell_send(mut s, 1113, 0, 0)
+        let ignored = shell_send(mut s, 26, 0, 0)
+        assert ignored is .None
+        assert s.panel.kind != .Closed && s.panel.text == "q" && !s.hidden
+    }
+}
+
+test "shell opens no popup during a drag" {
+    let s = Shell { scene: .Mini, item: 0 }
+    shell_send(mut s, 11, 1000, 600)
+    shell_send(mut s, 10, 500, 300)
+    let refused = shell_send(mut s, 25, 0, 0)
+    assert refused is .None
+    assert s.panel.kind == .Closed && s.dragging
+}
+
+test "shell travels back and forward between pages" {
+    let s = Shell {}
+    navigate(mut s, .Route(.History))
+    assert s.catalog.page == .History
+    shell_send(mut s, 28, 0, 0)
+    assert s.catalog.page == .Home
+    shell_send(mut s, 29, 0, 0)
+    assert s.catalog.page == .History
 }
 
 test "shell repaints hover only when the target changes" {
@@ -784,10 +995,6 @@ priv fn shell_fits(w: i32, h: i32, dpi: i32, least: i32) {
     assert button.w > 0
     assert button.x >= l.rail && button.x + button.w <= w
     assert button.y >= video.y + video.h && button.y + button.h <= h
-    for filter in 0i32..3 {
-        let nav = shell_nav(l, filter)
-        assert nav.w > 0 && nav.x + nav.w <= l.rail && nav.y >= l.top && nav.y + nav.h <= h
-    }
     for item in 0i32..12 {
         let card = shell_card(watch, l, item)
         assert card.w == 0 || (card.x >= video.x + video.w && card.x + card.w <= w && card.y + card.h <= h)

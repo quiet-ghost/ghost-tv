@@ -15,7 +15,7 @@
 // Bounds the memory one cached cover can take.
 #define CACHE_MAX_SIDE 2048
 
-enum { LAYER_ROOT, LAYER_HEADER, LAYERS };
+enum { LAYER_ROOT, LAYER_HEADER, LAYER_POPUP, LAYERS };
 
 typedef struct {
     HBITMAP bitmap;

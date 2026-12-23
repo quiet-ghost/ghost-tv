@@ -31,6 +31,8 @@ static int wake_fd = -1;
 static int32_t demo_mode;
 static Window frame;
 static Window slot;
+// The demo's menus and palette: a sibling above the frame that exists only while one is open.
+static Window popup;
 static int frame_mapped;
 static int32_t video_width;
 static int32_t video_height;
@@ -87,6 +89,7 @@ void tv_close(void)
     }
     frame = 0;
     slot = 0;
+    popup = 0;
     frame_mapped = 0;
     demo_mode = 0;
 }
@@ -200,6 +203,7 @@ void tv_show_window(void)
     XSync(display, False);
 }
 
+// Direct playback's keys; the demo has its own map.
 static int key_code(XKeyEvent *event)
 {
     switch (XLookupKeysym(event, 0)) {
@@ -222,31 +226,91 @@ static int key_code(XKeyEvent *event)
         return TV_UP;
     case XK_Down:
         return TV_DOWN;
-    case XK_i:
-        return demo_mode ? TV_MINI : TV_NONE;
-    case XK_Return:
-    case XK_KP_Enter:
-        return demo_mode ? TV_ENTER : TV_NONE;
-    case XK_Tab:
-        return demo_mode ? TV_TAB : TV_NONE;
-    case XK_BackSpace:
-        return demo_mode ? TV_BACK : TV_NONE;
     default:
         return TV_NONE;
     }
 }
 
-// Seeking and volume repeat while a key is held; everything else fires once per press.
+// The demo has text fields, so printable keys arrive as characters and Blood decides what they do.
+static int demo_key_code(XKeyEvent *event)
+{
+    KeySym key = XLookupKeysym(event, 0);
+    // Shift does not change a shortcut; XLookupString below applies it to characters.
+    unsigned modifiers = event->state & (ControlMask | Mod1Mask | Mod4Mask);
+    if (modifiers == ControlMask) {
+        switch (key) {
+        case XK_k:
+            return TV_PALETTE;
+        case XK_b:
+            return TV_SIDEBAR;
+        case XK_p:
+            return TV_SETTINGS;
+        case XK_a:
+            return TV_SELECT_ALL;
+        default:
+            return TV_NONE;
+        }
+    }
+    if (modifiers == Mod1Mask)
+        return key == XK_Left ? TV_PREV : key == XK_Right ? TV_FORWARD : TV_NONE;
+    if (modifiers)
+        return TV_NONE;
+
+    // Unlike the keysym above, this applies Shift, Caps Lock, Num Lock and the active layout.
+    char text[8];
+    if (XLookupString(event, text, sizeof text, NULL, NULL) == 1 && text[0] >= ' ' &&
+        text[0] <= '~')
+        return TV_TEXT + text[0];
+
+    switch (key) {
+    case XK_Left:
+        return TV_LEFT;
+    case XK_Right:
+        return TV_RIGHT;
+    case XK_Up:
+        return TV_UP;
+    case XK_Down:
+        return TV_DOWN;
+    case XK_Escape:
+        return TV_ESCAPE;
+    case XK_Return:
+    case XK_KP_Enter:
+        return TV_ENTER;
+    case XK_Tab:
+        return TV_TAB;
+    case XK_BackSpace:
+        return TV_BACK;
+    case XK_Delete:
+    case XK_KP_Delete:
+        return TV_DELETE;
+    case XK_Home:
+    case XK_KP_Home:
+        return TV_HOME;
+    case XK_End:
+    case XK_KP_End:
+        return TV_END_KEY;
+    default:
+        return TV_NONE;
+    }
+}
+
+// Seeking, volume and editing repeat while a key is held. Characters do too, except the ones that
+// toggle playback or open a panel outside a text field.
+static int repeats(int code)
+{
+    if (code > TV_TEXT)
+        return !strchr(" qQkKiImMfFN/+=", code - TV_TEXT);
+    return code == TV_LEFT || code == TV_RIGHT || code == TV_UP || code == TV_DOWN ||
+           code == TV_BACK || code == TV_DELETE;
+}
+
 static int key_press(XKeyEvent *event)
 {
-    int code = key_code(event);
-    if (code == TV_LEFT || code == TV_RIGHT || code == TV_UP || code == TV_DOWN)
-        return code;
+    int code = demo_mode ? demo_key_code(event) : key_code(event);
     uint8_t *held = &held_keys[event->keycode & 0xff];
-    if (*held)
-        return TV_NONE;
+    int again = *held;
     *held = 1;
-    return code;
+    return again && !repeats(code) ? TV_NONE : code;
 }
 
 static void move_pointer(int x, int y)
@@ -390,6 +454,7 @@ static int next_x_event(void)
                 window = 0;
                 frame = 0;
                 slot = 0;
+                popup = 0;
                 code = TV_CLOSE;
             }
             break;
@@ -490,7 +555,45 @@ int32_t tv_place(int32_t x, int32_t y, int32_t w, int32_t h, int32_t header)
     if (!frame_mapped) {
         XMapRaised(display, frame);
         frame_mapped = 1;
+        // Raising the video must not cover an open popup.
+        if (popup)
+            XRaiseWindow(display, popup);
     }
+    XFlush(display);
+    return 0;
+}
+
+int32_t tv_popup(int32_t x, int32_t y, int32_t w, int32_t h)
+{
+    if (!demo_mode || !display || !window) {
+        fprintf(stderr, "blood bridge: cannot show a popup; nothing changed; "
+                        "open the player with --demo first\n");
+        return -1;
+    }
+    if (w == 0 && h == 0) {
+        if (popup) {
+            XDestroyWindow(display, popup);
+            popup = 0;
+            XFlush(display);
+        }
+        return 0;
+    }
+    if (w <= 0 || h <= 0 || w > LARGEST_SIDE || h > LARGEST_SIDE || !backing[POPUP_LAYER]) {
+        fprintf(stderr,
+                "blood bridge: cannot show a %dx%d popup; nothing changed; "
+                "paint layer %d first and pass a positive size, or 0x0 to close it\n",
+                (int)w, (int)h, POPUP_LAYER);
+        return -1;
+    }
+    // It selects no events, so keys and the pointer keep reaching the player window.
+    if (!popup)
+        popup = XCreateSimpleWindow(display, window, x, y, (unsigned)w, (unsigned)h, 0, 0,
+                                    DEMO_BASE);
+    else
+        XMoveResizeWindow(display, popup, x, y, (unsigned)w, (unsigned)h);
+    XSetWindowBackgroundPixmap(display, popup, backing[POPUP_LAYER]);
+    XMapRaised(display, popup);
+    XClearWindow(display, popup);
     XFlush(display);
     return 0;
 }

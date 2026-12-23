@@ -27,6 +27,8 @@ pub extern service Native {
     fn load(item: i32) -> i32 = "tv_load"
     /// Publishes the demo state for harnesses; the bridge appends its load count.
     fn publish(message: std.ffi.CStr) -> i32 = "tv_publish"
+    /// Publishes the viewer's navigation state for harnesses.
+    fn nav(status: std.ffi.CStr) -> i32 = "tv_nav"
     /// Moves the video frame; a zero size hides it.
     fn place(x: i32, y: i32, w: i32, h: i32, header: i32) -> i32 = "tv_place"
     /// Window DPI in percent.
@@ -41,6 +43,8 @@ priv const MOTION_MS: u64 = 33
 priv const NEVER: u64 = std.u64.MAX
 priv const VALUE_CAP: u64 = 256
 priv const MAX_FD: u64 = 2147483647
+// A typed character arrives as this plus its ASCII value, so a text field can tell it from a command.
+priv const TEXT_BASE: i32 = 1000
 priv const USAGE: str = "usage: player [--loop] [--audio] [--no-overlay] | --measure FD [--no-overlay | --show-controls] | --demo [--loop] [--audio] | --demo --measure FD; nothing was started. Use ./run in experiments/blood."
 priv const WINDOWS_USAGE: str = "usage: BloodPlayer.exe [--loop] [--audio] [--no-overlay | --show-controls] | --probe | --demo [--loop] [--audio] | --demo --probe; nothing was started. See README.md beside it."
 
@@ -562,7 +566,7 @@ priv fn play(mode: OverlayMode) -> bool needs { Native, std.sys.Stdio } {
         if code == 4 {
             break true
         }
-        if code < 0 || code > 24 {
+        if code < 0 || code > 34 {
             break false
         }
         // 17 and up only drive the demo shell.
@@ -621,6 +625,74 @@ priv struct DemoScreen {
     paints: u64
     /// The pause state the mini header was last painted with.
     header_paused: bool
+    /// Whether mpv is currently set to repeat the file.
+    loops: bool
+    /// The held button was pressed while a popup was open.
+    popup_press: bool
+    /// The navigation state last published.
+    nav: str
+}
+
+/// The event the demo acts on: typed characters stay text in a text field and are shortcuts elsewhere.
+pub fn demo_code(code: i32, typing: bool) -> i32 {
+    if typing || code < TEXT_BASE + 32 || code > TEXT_BASE + 126 {
+        return code
+    }
+    match code - TEXT_BASE {
+        // q Q
+        81 | 113 => 4,
+        // Space k K
+        32 | 75 | 107 => 1,
+        // i I
+        73 | 105 => 17,
+        // m M
+        77 | 109 => 7,
+        // f F
+        70 | 102 => 6,
+        // Shift+N
+        78 => 30,
+        // /
+        47 => 35,
+        // + =
+        43 | 61 => 36,
+        _ => 0,
+    }
+}
+
+/// Whether a normalized code is one the demo loop understands.
+priv fn demo_known(code: i32) -> bool {
+    (code >= 0 && code <= 36) || (code >= TEXT_BASE + 32 && code <= TEXT_BASE + 126)
+}
+
+/// A queue takes precedence over repeating, or its end would never be reached.
+pub fn demo_loops(looping: bool, queued: u64) -> bool {
+    looping && queued == 0
+}
+
+/// Whether the controls must not see this event: input a popup had is spent, including the release
+/// of the click that closed it.
+priv fn demo_swallows(code: i32, popup: bool, mut held: bool) -> bool {
+    // Playback notices are not input, and a pending seek still has to settle.
+    if code == 14 || code == 16 {
+        return false
+    }
+    if code == 11 {
+        held = popup
+    }
+    let pointer = (code >= 10 && code <= 12) || code == 15 || code == 24
+    let spent = popup || (held && pointer)
+    if code == 12 || code == 24 {
+        held = false
+    }
+    spent
+}
+
+priv fn demo_popup(shell: Shell) -> bool {
+    shell.panel.kind != .Closed
+}
+
+priv fn demo_typing(shell: Shell) -> bool {
+    shell.panel.kind == .Search || shell.panel.kind == .Palette
 }
 
 priv fn demo_layout(shell: Shell) -> ShellLayout needs { Native } {
@@ -658,7 +730,35 @@ priv fn demo_status(demo: DemoScreen) -> str needs { Native } {
     let line = demo_fields(demo_scene_name(demo.shell.scene), demo_item(demo.shell), demo.paints, demo_video(demo.layout))
     // Carries the load count, which Windows harnesses cannot query over IPC.
     push_field(mut line, "user-data/blood-shell", unquoted(property(c"user-data/blood-shell")))
+    let nav = navigation_status(demo.shell)
+    line.push(" nav=$nav")
     line
+}
+
+/// Publishes the navigation state when it changed. It carries counts and names, never typed text.
+priv fn demo_nav(mut demo: DemoScreen) needs { Native, std.sys.Stdio } {
+    let status = navigation_status(demo.shell)
+    if status == demo.nav {
+        return
+    }
+    provide { std.mem.Arena } {
+        let published = try { Native.nav(std.ffi.CStr.from_str(status)?) } catch {
+            std.Malformed { .. } => -1,
+        }
+        if published != 0 {
+            std.sys.Stdio.eprintln("could not publish the navigation state; the demo continues")
+        }
+    }
+    demo.nav = status.clone()
+}
+
+/// Matches mpv's repeat setting to the viewer's choice and queue; runs before any following load.
+priv fn demo_loop(mut demo: DemoScreen) needs { Native, std.sys.Stdio } {
+    let wanted = demo_loops(demo.shell.looping, demo.shell.queue.len())
+    if wanted != demo.loops {
+        send(if wanted { "set loop-file inf" } else { "set loop-file no" })
+        demo.loops = wanted
+    }
 }
 
 priv fn demo_publish(demo: DemoScreen) needs { Native, std.sys.Stdio } {
@@ -701,15 +801,17 @@ priv fn demo_header(mut demo: DemoScreen) -> bool needs { Canvas } {
     paint_header(demo.shell, demo.layout, demo.header_paused)
 }
 
-/// Rebuilds the cached root and header and places the video; only structural changes come here.
+/// Rebuilds the cached root and header, places the video and then draws or hides the popup; only
+/// structural changes come here.
 priv fn demo_repaint(mut demo: DemoScreen) -> bool needs { Canvas, Native, std.sys.Stdio } {
     demo.paints += 1
-    let painted = paint_shell(demo.shell, demo.layout) && demo_place(demo.layout) && demo_header(mut demo)
+    let painted = paint_shell(demo.shell, demo.layout) && demo_place(demo.layout) && demo_header(mut demo) && paint_popup(demo.shell, demo.layout)
     if !painted {
         std.sys.Stdio.eprintln("the demo window could not be drawn; it is closing")
         return false
     }
     demo_publish(demo)
+    demo_nav(mut demo)
     true
 }
 
@@ -820,14 +922,19 @@ priv fn demo_reply(mut demo: DemoScreen, code: i32, x: i32, y: i32, pass: bool, 
 }
 
 /// The demo's event loop. Like `play` it sleeps until input, a notice or a timer.
-priv fn demo_play() -> bool needs { Canvas, Native, std.sys.Stdio } {
+priv fn demo_play(looping: bool) -> bool needs { Canvas, Native, std.sys.Stdio } {
     let start = Native.now_ms()
+    let shell = Shell { looping }
+    let layout = demo_layout(shell)
     let demo = DemoScreen {
-        shell: Shell {},
-        layout: demo_layout(Shell {}),
+        shell,
+        layout,
         screen: blank_screen(start),
         paints: 0,
         header_paused: false,
+        loops: looping,
+        popup_press: false,
+        nav: "",
     }
     if !demo_repaint(mut demo) {
         return false
@@ -873,12 +980,12 @@ priv fn demo_play() -> bool needs { Canvas, Native, std.sys.Stdio } {
             }
             continue
         }
-        let code = Native.event((due - now).to_i32())
+        let code = demo_code(Native.event((due - now).to_i32()), demo_typing(demo.shell))
         // mpv may already be tearing down, so nothing may read from or draw to it again.
         if code == 4 {
             break true
         }
-        if code < 0 || code > 24 {
+        if !demo_known(code) {
             break false
         }
         if code == 0 {
@@ -896,12 +1003,31 @@ priv fn demo_play() -> bool needs { Canvas, Native, std.sys.Stdio } {
         let x = Native.x()
         let y = Native.y()
         let layout = demo.layout
+        let was_open = demo_popup(demo.shell)
+        let was_dragging = demo.shell.dragging
         let action = shell_event(mut demo.shell, layout, code, x, y)
         if action == .Quit {
             break true
         }
+        let open = demo_popup(demo.shell)
         let replaced = action == .Load || action == .Stop
-        if replaced || action == .Paint {
+        let repaint = replaced || action == .Paint
+        if open && !was_open {
+            // The popup takes the pointer, so no press or drag may finish underneath it.
+            demo.screen.controls.press = .Idle
+            demo.shell.press = -1
+            demo.shell.dragging = false
+            demo.shell.inside = false
+            if was_dragging && !repaint {
+                demo.layout = demo_layout(demo.shell)
+                if !demo_place(demo.layout) {
+                    std.sys.Stdio.eprintln("the mini player could not be moved; the demo is closing")
+                    break false
+                }
+            }
+        }
+        demo_loop(mut demo)
+        if repaint {
             if !demo_apply(mut demo, action, code, scene, at) {
                 break false
             }
@@ -920,17 +1046,29 @@ priv fn demo_play() -> bool needs { Canvas, Native, std.sys.Stdio } {
             }
         } else if action == .Pause {
             send("cycle pause")
+        } else if action == .Mute {
+            send("cycle mute")
         }
+        // Popup-only changes leave the cached root alone; a command that closed the popup hides it.
+        if !repaint && (action == .Popup || (was_open && !open)) && !paint_popup(demo.shell, demo.layout) {
+            std.sys.Stdio.eprintln("the menu could not be drawn; the demo is closing")
+            break false
+        }
+        demo_nav(mut demo)
+        let popup = was_open || open
         // A volume drag draws from the pointer, so its motion and the notices it causes need no sample each.
         let coalesced = (code == 10 || code == 14) && volume_dragging(demo.screen.controls)
         // Pointer travel and the wheel change nothing mpv reports; only the video can reveal hidden controls.
         let reveals = action == .Pass && demo.shell.scene == .Watch && demo.screen.sent == ""
         let travel = code == 15 || code == 20 || code == 21 || (code == 10 && !reveals)
-        if !replaced && !coalesced && !travel && demo.shell.scene != .Browse {
+        // Typing and clicking in a popup change nothing mpv reports.
+        let quiet = popup && code != 14 && code != 16 && action != .Pause && action != .Mute
+        if !replaced && !coalesced && !travel && !quiet && demo.shell.scene != .Browse {
             demo_sample(mut demo, at)
         }
+        let swallowed = demo_swallows(code, popup, mut demo.popup_press)
         // An event that changed the view or the file is spent; the new controls start clean.
-        if !replaced && demo.shell.scene == scene {
+        if !swallowed && !replaced && demo.shell.scene == scene {
             let reply = demo_reply(mut demo, code, x, y, action == .Pass, at)
             if reply == "fullscreen" {
                 let active: i32 = if demo.screen.playback.fullscreen { 0 } else { 1 }
@@ -1007,7 +1145,7 @@ priv fn run(args: Vec<str>) -> u8 needs { Canvas, Native, std.sys.Stdio } {
         }
         return 1
     }
-    let finished = if options.demo { demo_play() } else { play(options.overlay) }
+    let finished = if options.demo { demo_play(options.looping) } else { play(options.overlay) }
     if finished {
         0
     } else {
@@ -1088,6 +1226,47 @@ test "the demo state is published and reported field by field" {
     assert demo_message("mini", 0, 2, video) == "mini:0:2:904:501:360:203"
     assert demo_message("browse", -1, 1, BoxPx {}) == "browse:-1:1:0:0:0:0"
     assert demo_fields("mini", 0, 2, video) == " shell=mini item=0 paints=2 video=904,501,360,203"
+}
+
+test "typed characters are shortcuts only outside a text field" {
+    let keys: Vec<i32> = [113, 81, 32, 107, 75, 105, 73, 109, 77, 102, 70, 78, 47, 43, 61]
+    let commands: Vec<i32> = [4, 4, 1, 1, 1, 17, 17, 7, 7, 6, 6, 30, 35, 36, 36]
+    for i in 0..keys.len() {
+        assert demo_code(1000 + keys[i], false) == commands[i]
+        assert demo_code(1000 + keys[i], true) == 1000 + keys[i]
+    }
+    // Lower case n, a digit and punctuation do nothing.
+    for key in [110i32, 55, 46] {
+        assert demo_code(1000 + key, false) == 0
+        assert demo_code(1000 + key, true) == 1000 + key
+    }
+    for code in [0i32, 4, 5, 18, 23, 25, 31, 34] {
+        assert demo_code(code, false) == code
+        assert demo_code(code, true) == code
+    }
+    assert demo_known(36) && demo_known(1032) && demo_known(1126)
+    assert !demo_known(-1) && !demo_known(37) && !demo_known(1031) && !demo_known(1127)
+}
+
+test "a queue takes precedence over repeating the current video" {
+    assert demo_loops(true, 0)
+    assert !demo_loops(true, 1)
+    assert !demo_loops(false, 0)
+    assert !demo_loops(false, 2)
+}
+
+test "the controls never see popup input or the release of the click that closed it" {
+    let held = false
+    assert demo_swallows(11, true, mut held)
+    assert demo_swallows(10, false, mut held)
+    assert demo_swallows(12, false, mut held)
+    assert !demo_swallows(12, false, mut held)
+    assert !demo_swallows(11, false, mut held)
+    assert !demo_swallows(12, false, mut held)
+    assert demo_swallows(5, true, mut held)
+    assert !demo_swallows(16, true, mut held)
+    assert !demo_swallows(14, true, mut held)
+    assert !demo_swallows(1, false, mut held)
 }
 
 test "only audible playback opens a system audio output" {

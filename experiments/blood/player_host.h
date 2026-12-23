@@ -36,6 +36,19 @@ enum {
     TV_BACK = 23,
     // The pointer grab was lost, so no release will follow.
     TV_CANCEL = 24,
+    // Ctrl+K, Ctrl+B, Ctrl+P, Alt+Left and Alt+Right.
+    TV_PALETTE = 25,
+    TV_SIDEBAR = 26,
+    TV_SETTINGS = 27,
+    TV_PREV = 28,
+    TV_FORWARD = 29,
+    // Text editing; TV_SELECT_ALL is Ctrl+A.
+    TV_DELETE = 31,
+    TV_HOME = 32,
+    TV_END_KEY = 33,
+    TV_SELECT_ALL = 34,
+    // A printable ASCII key press in the demo is TV_TEXT plus its character.
+    TV_TEXT = 1000,
 };
 
 // Shared libmpv client, in mpv_client.c.
@@ -55,6 +68,8 @@ int32_t tv_start(int32_t demo);
 int32_t tv_load(int32_t item);
 // Sets user-data/blood-shell to `message`, ":" and the number of files mpv has started.
 int32_t tv_publish(const char *message);
+// Sets user-data/blood-nav to `status`, which never carries typed text. Returns 0 or -1.
+int32_t tv_nav(const char *status);
 int32_t tv_command(const char *cmd);
 // Returns the number of bytes copied, without a terminator, or -1.
 int32_t tv_read(const char *property, uint8_t *out, size_t capacity);
@@ -90,7 +105,10 @@ int32_t tv_scale(void);
 // Moves the video frame to (x, y): a header of height `header` above a w by h picture.
 // A zero size hides it. Returns 0 or -1.
 int32_t tv_place(int32_t x, int32_t y, int32_t w, int32_t h, int32_t header);
-// Starts a cached drawing of layer 0 (window) or 1 (frame header); returns 0 or -1.
+// Shows the menu child at (x, y) above the video and header, or hides it for a zero box. It never
+// takes focus, and input on it reaches the window as before. Returns 0 or -1.
+int32_t tv_popup(int32_t x, int32_t y, int32_t w, int32_t h);
+// Starts a cached drawing of layer 0 (window), 1 (frame header) or 2 (menu); returns 0 or -1.
 int32_t tv_paint_begin(int32_t layer, int32_t w, int32_t h);
 // Colors are 0xRRGGBB.
 void tv_rect(int32_t x, int32_t y, int32_t w, int32_t h, int32_t radius, int32_t rgb);

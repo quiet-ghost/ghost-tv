@@ -174,6 +174,20 @@ int32_t tv_publish(const char *message)
     return publish_shell();
 }
 
+int32_t tv_nav(const char *status)
+{
+    if (!mpv) {
+        fprintf(stderr, "blood bridge: cannot publish the navigation status before the player is open\n");
+        return -1;
+    }
+    mpv_node node = string_node(status);
+    int result = mpv_set_property(mpv, "user-data/blood-nav", MPV_FORMAT_NODE, &node);
+    if (result < 0)
+        return fail_mpv("publishing the navigation status", "", result,
+                        "playback continues; check the libmpv version");
+    return 0;
+}
+
 static int64_t loaded_entry(const mpv_node *result)
 {
     if (result->format != MPV_FORMAT_NODE_MAP)

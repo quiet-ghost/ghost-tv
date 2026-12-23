@@ -1,19 +1,21 @@
 // The demo's static drawing: each layer is painted once into a pixmap that the X server keeps as
-// the window's background, so damage and moves need no redraw. Included by bridge.c only, which
+// a window's background, so damage and moves need no redraw. Included by bridge.c only, which
 // owns `display`, `window` and `frame`.
 #ifndef TV_CANVAS_X11_H
 #define TV_CANVAS_X11_H
 
 #include <cairo/cairo-xlib.h>
 
-#define LAYERS 2
+#define LAYERS 3
+#define POPUP_LAYER 2
 #define LARGEST_SIDE 16384
 #define POSTERS 12
 #define POSTER_WIDTH 448
 #define POSTER_HEIGHT 252
 #define QUARTER_TURN 1.57079632679489661923
 
-// Layer 0 is the player window, layer 1 the frame that carries the mini player's header.
+// Layer 0 is the player window, layer 1 the frame that carries the mini player's header, and layer
+// 2 the popup, whose window may not exist while it is painted.
 static Pixmap backing[LAYERS];
 static cairo_surface_t *posters[POSTERS];
 // The paint in progress.
@@ -111,7 +113,8 @@ static cairo_surface_t *poster(int32_t index)
 
 int32_t tv_paint_begin(int32_t layer, int32_t w, int32_t h)
 {
-    Window target = layer == 0 ? window : frame;
+    // The popup's pixmap is made against the player window, which shares its depth.
+    Window target = layer == 1 ? frame : window;
     if (!demo_mode || !display || !target || layer < 0 || layer >= LAYERS || w <= 0 || h <= 0 ||
         w > LARGEST_SIDE || h > LARGEST_SIDE) {
         fprintf(stderr,
@@ -250,7 +253,7 @@ int32_t tv_paint_end(void)
                 "blood bridge: drawing failed: %s; the previous picture stays; "
                 "check the installed fonts and free memory\n",
                 cairo_status_to_string(status));
-    Window target = draft_layer == 0 ? window : frame;
+    Window target = draft_layer == 1 ? frame : window;
     if (status != CAIRO_STATUS_SUCCESS || draft_incomplete || !target) {
         paint_discard();
         return -1;
@@ -258,9 +261,12 @@ int32_t tv_paint_end(void)
     cairo_destroy(pen);
     pen = NULL;
 
-    // Clearing repaints from the new background and leaves child windows, so the video, alone.
-    XSetWindowBackgroundPixmap(display, target, draft);
-    XClearWindow(display, target);
+    // The popup takes its picture in tv_popup, together with its size.
+    if (draft_layer != POPUP_LAYER) {
+        // Clearing repaints from the new background and leaves child windows, so the video, alone.
+        XSetWindowBackgroundPixmap(display, target, draft);
+        XClearWindow(display, target);
+    }
     if (backing[draft_layer])
         XFreePixmap(display, backing[draft_layer]);
     backing[draft_layer] = draft;
