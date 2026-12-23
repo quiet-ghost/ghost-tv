@@ -1,6 +1,6 @@
 namespace player
 
-/// The native bridge: one X11 window and one in-process libmpv, main thread only.
+/// The native bridge: one X11 or Win32 window and one in-process libmpv, driven from the main thread.
 pub extern service Native {
     fn open() -> i32 = "tv_open"
     fn set_option(key: std.ffi.CStr, value: std.ffi.CStr) -> i32 = "tv_option"
@@ -10,7 +10,7 @@ pub extern service Native {
     fn now_ms() -> u64 = "tv_now_ms"
     fn event(timeout_ms: i32) -> i32 = "tv_event"
     fn read(property: std.ffi.CStr, mut out: [u8]) -> i32 = "tv_read"
-    // Window and pointer state cached by the bridge, so reading it costs no X round trip.
+    // Window and pointer state cached by the bridge, so reading it costs no window-system round trip.
     fn x() -> i32 = "tv_x"
     fn y() -> i32 = "tv_y"
     fn width() -> i32 = "tv_width"
@@ -18,6 +18,10 @@ pub extern service Native {
     fn is_fullscreen() -> i32 = "tv_is_fullscreen"
     fn fullscreen(active: i32) -> i32 = "tv_fullscreen"
     fn overlay(ass: std.ffi.CStr, width: i32, height: i32) -> i32 = "tv_overlay"
+    /// 1 for the Win32 bridge, 0 for X11.
+    fn windows() -> i32 = "tv_windows"
+    /// Process CPU since the previous call, in tenths of a percent of one core; -1 if unknown.
+    fn cpu_tenths() -> i32 = "tv_cpu_tenths"
 }
 
 priv const REPORT_MS: u64 = 1000
@@ -29,6 +33,13 @@ priv const NEVER: u64 = std.u64.MAX
 priv const VALUE_CAP: u64 = 256
 priv const MAX_FD: u64 = 2147483647
 priv const USAGE: str = "usage: player [--loop] [--audio] [--no-overlay] | --measure FD [--no-overlay | --show-controls]; nothing was started. Use ./run in experiments/blood."
+priv const WINDOWS_USAGE: str = "usage: BloodPlayer.exe [--loop] [--audio] [--no-overlay | --show-controls] | --probe; nothing was started. See README.md beside it."
+
+@derive(Copy, Eq)
+pub enum Platform {
+    X11,
+    Win32,
+}
 
 @derive(Copy, Eq)
 pub enum Mode {
@@ -36,6 +47,8 @@ pub enum Mode {
     Audible,
     /// Muted, with decode statistics and a private control socket inherited from the harness.
     Measured { control_fd: i32 },
+    /// Windows CI only: silent software rendering on WARP, with decode statistics.
+    Probe,
 }
 
 @derive(Copy, Eq)
@@ -60,27 +73,49 @@ pub struct Setting {
     pub value: std.ffi.CStr
 }
 
-/// Accepts the interactive flags once each, or the harness form led by `--measure FD`; nothing else.
+/// The Linux command line: the interactive flags once each, or the harness form led by `--measure FD`.
 pub fn parse_options(args: Vec<str>) -> Option<PlayerOptions> {
     if args.len() > 0 && args[0] == "--measure" {
         return parse_measured(args)
     }
+    parse_interactive(args, false)
+}
+
+/// The Windows command line: the interactive flags once each, or `--probe` alone.
+pub fn parse_windows_options(args: Vec<str>) -> Option<PlayerOptions> {
+    if args.len() == 1 && args[0] == "--probe" {
+        return .Some(PlayerOptions { mode: .Probe, overlay: .Auto, looping: false })
+    }
+    // Windows has no harness form, so forcing the controls on is a manual flag there.
+    parse_interactive(args, true)
+}
+
+priv fn parse_interactive(args: Vec<str>, can_show: bool) -> Option<PlayerOptions> {
     let audio = false
     let looping = false
     let hidden = false
+    let shown = false
     for arg in args {
         if arg == "--audio" && !audio {
             audio = true
         } else if arg == "--loop" && !looping {
             looping = true
-        } else if arg == "--no-overlay" && !hidden {
+        } else if arg == "--no-overlay" && !hidden && !shown {
             hidden = true
+        } else if arg == "--show-controls" && can_show && !hidden && !shown {
+            shown = true
         } else {
             return .None
         }
     }
     let mode: Mode = if audio { .Audible } else { .Muted }
-    let overlay: OverlayMode = if hidden { .Off } else { .Auto }
+    let overlay: OverlayMode = if hidden {
+        .Off
+    } else if shown {
+        .Shown
+    } else {
+        .Auto
+    }
     .Some(PlayerOptions { mode, overlay, looping })
 }
 
@@ -108,7 +143,7 @@ priv fn parse_measured(args: Vec<str>) -> Option<PlayerOptions> {
 }
 
 /// Options mpv needs before it initializes, apart from the control socket, whose value is dynamic.
-pub fn settings(options: PlayerOptions) -> Vec<Setting> {
+pub fn settings(options: PlayerOptions, system: Platform) -> Vec<Setting> {
     let mode = options.mode
     // User config, scripts and input bindings stay off so every run behaves the same.
     let all: Vec<Setting> = [
@@ -126,21 +161,39 @@ pub fn settings(options: PlayerOptions) -> Vec<Setting> {
         // The only on-screen controls are the ones drawn here.
         Setting { key: c"osd-level", value: c"0" },
         Setting { key: c"osd-bar", value: c"no" },
-        Setting { key: c"hwdec", value: c"auto-safe" },
         Setting { key: c"vo", value: c"gpu" },
-        Setting { key: c"gpu-api", value: c"opengl" },
-        Setting { key: c"gpu-context", value: c"x11egl" },
         Setting { key: c"keepaspect", value: c"yes" },
     ]
+    match system {
+        .X11 => {
+            all.push(Setting { key: c"hwdec", value: c"auto-safe" })
+            all.push(Setting { key: c"gpu-api", value: c"opengl" })
+            all.push(Setting { key: c"gpu-context", value: c"x11egl" })
+        }
+        .Win32 => {
+            all.push(Setting { key: c"gpu-api", value: c"d3d11" })
+            all.push(Setting { key: c"gpu-context", value: c"d3d11" })
+            if mode == .Probe {
+                // CI machines have no GPU, so the probe asks for the software adapter outright.
+                all.push(Setting { key: c"hwdec", value: c"no" })
+                all.push(Setting { key: c"d3d11-warp", value: c"yes" })
+                all.push(Setting { key: c"gpu-sw", value: c"yes" })
+            } else {
+                // A silent drop to WARP would pass for GPU playback.
+                all.push(Setting { key: c"hwdec", value: c"d3d11va" })
+                all.push(Setting { key: c"d3d11-warp", value: c"no" })
+            }
+        }
+    }
     match mode {
         .Audible => all.push(Setting { key: c"mute", value: c"no" }),
-        .Muted | .Measured(_) => {
+        .Muted | .Measured(_) | .Probe => {
             // Audio is still decoded, but no system output is opened.
             all.push(Setting { key: c"mute", value: c"yes" })
             all.push(Setting { key: c"ao", value: c"null" })
         }
     }
-    if mode is .Measured(_) {
+    if (mode is .Measured(_)) || mode == .Probe {
         all.push(Setting { key: c"dump-stats", value: c"stats.txt" })
     }
     if options.looping {
@@ -236,6 +289,45 @@ pub fn reported() -> Vec<std.ffi.CStr> {
     ]
 }
 
+/// What Windows status lines ask mpv for in addition, since no harness can query it there.
+pub fn windows_reported() -> Vec<std.ffi.CStr> {
+    [c"display-fps", c"current-ao", c"mute", c"volume"]
+}
+
+/// mpv may print a `user-data` string as JSON; the status line carries the bare text.
+pub fn unquoted(value: Option<str>) -> Option<str> {
+    let .Some(text) = value else {
+        return .None
+    }
+    if text.len() >= 2 && text.starts_with("\"") && text.ends_with("\"") {
+        .Some(text[1..text.len() - 1].clone())
+    } else {
+        .Some(text.clone())
+    }
+}
+
+/// Appends the window and process fields that come from the Windows bridge, not from mpv.
+pub fn push_window_state(mut line: str, width: i32, height: i32, fullscreen: bool, cpu_tenths: i32) {
+    let full = if fullscreen { "yes" } else { "no" }
+    line.push(" client=${width}x${height} fullscreen=${full}")
+    if cpu_tenths >= 0 {
+        line.push(" cpu-tenths=$cpu_tenths")
+    } else {
+        line.push(" cpu-tenths=unavailable")
+    }
+}
+
+priv fn current_platform() -> Platform needs { Native } {
+    if Native.windows() != 0 { .Win32 } else { .X11 }
+}
+
+priv fn complain(system: Platform, x11: str, win32: str) needs { std.sys.Stdio } {
+    match system {
+        .X11 => std.sys.Stdio.eprintln(x11),
+        .Win32 => std.sys.Stdio.eprintln(win32),
+    }
+}
+
 priv fn property(name: std.ffi.CStr) -> Option<str> needs { Native } {
     let out = std.bytes.Bytes.zeroed(VALUE_CAP)
     let length = Native.read(name, mut out.slice_mut(0, VALUE_CAP))
@@ -249,6 +341,13 @@ priv fn report() needs { Native, std.sys.Stdio } {
     push_field(mut line, "time-pos", position)
     for name in reported() {
         push_field(mut line, name.to_str() ?? "?", property(name))
+    }
+    if current_platform() == .Win32 {
+        for name in windows_reported() {
+            push_field(mut line, name.to_str() ?? "?", property(name))
+        }
+        push_field(mut line, "user-data/blood-overlay", unquoted(property(c"user-data/blood-overlay")))
+        push_window_state(mut line, Native.width(), Native.height(), Native.is_fullscreen() != 0, Native.cpu_tenths())
     }
     line.push("\n")
     try { std.sys.Stdio.write_out(line)? } catch {
@@ -317,7 +416,7 @@ priv fn redraw_overlay(mut screen: OverlayScreen, mode: OverlayMode, now: u64) -
         return true
     }
     if !submit_overlay(ass, playback.width, playback.height) {
-        std.sys.Stdio.eprintln("mpv could not draw the controls; run ./run --no-overlay to play with keys only")
+        complain(current_platform(), "mpv could not draw the controls; run ./run --no-overlay to play with keys only", "mpv could not draw the controls; run Play.cmd off to play with keys only")
         return false
     }
     screen.sent = ass
@@ -464,26 +563,31 @@ priv fn connect_control(fd: i32) -> bool needs { Native } {
 }
 
 priv fn configure(options: PlayerOptions) -> bool needs { Native } {
-    for setting in settings(options) {
+    for setting in settings(options, current_platform()) {
         if Native.set_option(setting.key, setting.value) != 0 {
             return false
         }
     }
     match options.mode {
         .Measured(fd) => connect_control(fd),
-        .Muted | .Audible => true,
+        .Muted | .Audible | .Probe => true,
     }
 }
 
 priv fn run(args: Vec<str>) -> u8 needs { Native, std.sys.Stdio } {
-    let .Some(options) = parse_options(args) else {
-        std.sys.Stdio.eprintln(USAGE)
+    let system = current_platform()
+    let parsed = if system == .Win32 { parse_windows_options(args) } else { parse_options(args) }
+    let .Some(options) = parsed else {
+        complain(system, USAGE, WINDOWS_USAGE)
         return 2
+    }
+    if options.mode == .Probe {
+        std.sys.Stdio.eprintln("probe: forced WARP software rendering and software decode, silent; this is not a GPU measurement")
     }
     // Registered before opening because close also has to clean up a half-built window.
     defer Native.close()
     if Native.open() != 0 {
-        std.sys.Stdio.eprintln("could not create the player; nothing was started. Check that DISPLAY reaches X11 or Xwayland.")
+        complain(system, "could not create the player; nothing was started. Check that DISPLAY reaches X11 or Xwayland.", "could not create the player; nothing was started. Check the message above and run it from a signed-in desktop session.")
         return 1
     }
     if !configure(options) {
@@ -491,13 +595,13 @@ priv fn run(args: Vec<str>) -> u8 needs { Native, std.sys.Stdio } {
         return 1
     }
     if Native.start() != 0 {
-        std.sys.Stdio.eprintln("could not start fixture.mp4; the window is closing. Run ./run so the fixture is generated.")
+        complain(system, "could not start fixture.mp4; the window is closing. Run ./run so the fixture is generated.", "could not start fixture.mp4; the window is closing. Start it with Play.cmd from the folder that holds fixture.mp4.")
         return 1
     }
     if play(options.overlay) {
         0
     } else {
-        std.sys.Stdio.eprintln("playback failed; the window is closing. Check the message above, then run ./run again.")
+        complain(system, "playback failed; the window is closing. Check the message above, then run ./run again.", "playback failed; the window is closing. Check the message above, then run Play.cmd again.")
         1
     }
 }
@@ -513,8 +617,12 @@ priv fn options_for(mode: Mode, overlay: OverlayMode, looping: bool) -> Option<P
 }
 
 priv fn setting_lines(mode: Mode, looping: bool) -> Vec<str> {
+    platform_lines(.X11, mode, looping)
+}
+
+priv fn platform_lines(system: Platform, mode: Mode, looping: bool) -> Vec<str> {
     let lines: Vec<str> = []
-    for setting in settings(PlayerOptions { mode, overlay: .Auto, looping }) {
+    for setting in settings(PlayerOptions { mode, overlay: .Auto, looping }, system) {
         let key = setting.key.to_str() ?? "?"
         let value = setting.value.to_str() ?? "?"
         lines.push("$key=$value")
@@ -600,4 +708,72 @@ test "unavailable properties stay distinct from real values" {
     push_field(mut line, "time-pos", .None)
     push_field(mut line, "frame-drop-count", .Some("0"))
     assert line == "status hwdec-current=no time-pos=unavailable frame-drop-count=0"
+}
+
+test "Windows adds a manual overlay flag and a lone probe, and has no harness form" {
+    assert parse_windows_options([]) == options_for(.Muted, .Auto, false)
+    assert parse_windows_options(["--loop", "--audio"]) == options_for(.Audible, .Auto, true)
+    assert parse_windows_options(["--loop", "--no-overlay"]) == options_for(.Muted, .Off, true)
+    assert parse_windows_options(["--show-controls", "--loop"]) == options_for(.Muted, .Shown, true)
+    assert parse_windows_options(["--probe"]) == options_for(.Probe, .Auto, false)
+    assert parse_windows_options(["--show-controls", "--show-controls"]).is_none()
+    assert parse_windows_options(["--show-controls", "--no-overlay"]).is_none()
+    assert parse_windows_options(["--no-overlay", "--show-controls"]).is_none()
+    assert parse_windows_options(["--probe", "--audio"]).is_none()
+    assert parse_windows_options(["--loop", "--probe"]).is_none()
+    assert parse_windows_options(["--measure", "3"]).is_none()
+    assert parse_windows_options(["other.mp4"]).is_none()
+    assert parse_options(["--probe"]).is_none()
+}
+
+test "only audible playback opens a system audio output on either platform" {
+    let systems: Vec<Platform> = [.X11, .Win32]
+    for system in systems {
+        let muted = platform_lines(system, .Muted, false)
+        assert muted.contains("mute=yes")
+        assert muted.contains("ao=null")
+        assert !muted.contains("dump-stats=stats.txt")
+        let audible = platform_lines(system, .Audible, true)
+        assert audible.contains("mute=no")
+        assert !audible.contains("ao=null")
+        assert audible.contains("loop-file=inf")
+    }
+}
+
+test "each platform gets its own video path" {
+    let x11 = setting_lines(.Muted, false)
+    for wanted in ["vo=gpu", "hwdec=auto-safe", "gpu-api=opengl", "gpu-context=x11egl"] {
+        assert x11.contains(wanted)
+    }
+    assert !x11.contains("d3d11-warp=no")
+
+    let native = platform_lines(.Win32, .Muted, false)
+    for wanted in ["vo=gpu", "hwdec=d3d11va", "gpu-api=d3d11", "gpu-context=d3d11", "d3d11-warp=no", "input-cursor=no"] {
+        assert native.contains(wanted)
+    }
+    assert !native.contains("gpu-sw=yes")
+    assert !native.contains("gpu-context=x11egl")
+}
+
+test "the probe is silent software rendering with statistics and no socket" {
+    let probe = platform_lines(.Win32, .Probe, false)
+    for wanted in ["mute=yes", "ao=null", "hwdec=no", "d3d11-warp=yes", "gpu-sw=yes", "dump-stats=stats.txt"] {
+        assert probe.contains(wanted)
+    }
+    assert !probe.contains("hwdec=d3d11va")
+    assert !probe.contains("d3d11-warp=no")
+    assert !probe.contains("loop-file=inf")
+}
+
+test "Windows status fields stay single words" {
+    assert (unquoted(.Some("\"on:3\"")) ?? "missing") == "on:3"
+    assert (unquoted(.Some("off:0")) ?? "missing") == "off:0"
+    assert unquoted(.None).is_none()
+
+    let line = "status"
+    push_window_state(mut line, 2560, 1440, false, 125)
+    assert line == "status client=2560x1440 fullscreen=no cpu-tenths=125"
+    let unknown = "status"
+    push_window_state(mut unknown, 960, 540, true, -1)
+    assert unknown == "status client=960x540 fullscreen=yes cpu-tenths=unavailable"
 }
