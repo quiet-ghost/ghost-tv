@@ -1,5 +1,6 @@
 import contextlib
 import io
+import json
 import os
 import re
 import runpy
@@ -10,6 +11,8 @@ import types
 import unittest
 from pathlib import Path
 from unittest import mock
+
+import viewer_preferences
 
 LAB = Path(__file__).resolve().parent
 INHERITED = {"GTV_BLOOD_PROFILE": "inherited", "GTV_BLOOD_SCHEME": "inherited"}
@@ -107,6 +110,93 @@ class Launch(unittest.TestCase):
         self.assertFalse((extra.keys() | INHERITED_INPUT.keys()) & env.keys())
         self.session_call.assert_not_called()
 
+    def test_owner_scale_reaches_only_an_interactive_demo(self):
+        detect = mock.Mock(return_value=125)
+        with mock.patch.dict(self.run_globals, {"hyprland_scale": detect}):
+            _command, env, _scheme = self.play(["--demo", "--no-save"], extra={"GTV_BLOOD_UI_SCALE": "150"})
+            self.assertEqual(env["GTV_BLOOD_SCALE"], "150")
+            self.assertNotIn("GTV_BLOOD_UI_SCALE", env)
+            detect.assert_not_called()
+            _command, env, _scheme = self.play(["--demo", "--no-save"])
+            self.assertEqual(env["GTV_BLOOD_SCALE"], "125")
+            detect.reset_mock()
+            _command, env, _scheme = self.play([], extra={"GTV_BLOOD_UI_SCALE": "150"})
+            self.assertFalse({"GTV_BLOOD_SCALE", "GTV_BLOOD_UI_SCALE"} & env.keys())
+            detect.assert_not_called()
+
+    def test_a_malformed_owner_scale_is_refused_before_building(self):
+        build = mock.Mock()
+        for value in ("99", "201", "1.5", "150%", "+150", " 150", "0150", "auto"):
+            environment = {"DISPLAY": ":99", "GTV_BLOOD_UI_SCALE": value}
+            with self.subTest(value=value), mock.patch.dict(os.environ, environment, clear=True), \
+                    mock.patch.dict(self.run_globals, {"build_blood": build}), \
+                    self.assertRaisesRegex(self.run_globals["Fail"], "from 100 to 200"):
+                self.run_globals["parse"](["--demo"])(self.root)
+        build.assert_not_called()
+
+    def hyprland(self, option, monitors, environment=None):
+        """hyprland_scale's result and its calls, with hyprctl replaced by these replies."""
+        def reply(command, **_options):
+            answer = option if command[2] == "getoption" else monitors
+            if isinstance(answer, Exception):
+                raise answer
+            text = answer if isinstance(answer, bytes) else json.dumps(answer).encode()
+            return subprocess.CompletedProcess(command, 0, text, b"")
+
+        if environment is None:
+            environment = {
+                "HYPRLAND_INSTANCE_SIGNATURE": "test", "XDG_RUNTIME_DIR": str(self.root), "HOME": "inherited",
+            }
+        output = io.StringIO()
+        with mock.patch.dict(os.environ, environment, clear=True), \
+                mock.patch.object(subprocess, "run", side_effect=reply) as run, \
+                contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
+            scale = self.run_globals["hyprland_scale"]()
+        self.assertEqual(output.getvalue(), "")
+        return scale, run.call_args_list
+
+    def test_unscaled_xwayland_takes_the_focused_screen_scale(self):
+        screens = [{"focused": False, "scale": 2.0}, {"focused": True, "scale": 1.5}]
+        for option in ({"int": 1}, {"bool": True}):
+            with self.subTest(option=option):
+                scale, calls = self.hyprland(option, screens)
+                self.assertEqual(scale, 150)
+                self.assertEqual(
+                    [call.args[0] for call in calls],
+                    [
+                        ["/usr/bin/hyprctl", "-j", "getoption", "xwayland:force_zero_scaling"],
+                        ["/usr/bin/hyprctl", "-j", "monitors"],
+                    ],
+                )
+                for call in calls:
+                    self.assertEqual(call.kwargs["timeout"], 1)
+                    self.assertNotIn("shell", call.kwargs)
+                    self.assertEqual(
+                        call.kwargs["env"].keys(), {"HYPRLAND_INSTANCE_SIGNATURE", "XDG_RUNTIME_DIR"}
+                    )
+        for factor, expected in ((0.75, 100), (1, 100), (1.25, 125), (3.0, 200)):
+            with self.subTest(factor=factor):
+                self.assertEqual(self.hyprland({"int": 1}, [{"focused": True, "scale": factor}])[0], expected)
+
+    def test_scaled_xwayland_and_unusable_answers_are_left_to_the_player(self):
+        screens = [{"focused": True, "scale": 2.0}]
+        for option in ({"int": 0}, {"bool": False}, {}, [], b"not json"):
+            with self.subTest(option=option):
+                scale, calls = self.hyprland(option, screens)
+                self.assertIsNone(scale)
+                self.assertEqual(len(calls), 1)
+        for monitors in (
+            [], {}, b"\xff", [{"focused": False, "scale": 2.0}], [{"focused": True}],
+            [{"focused": True, "scale": "2"}], [{"focused": True, "scale": True}],
+            b'[{"focused": true, "scale": NaN}]', OSError(), subprocess.TimeoutExpired("hyprctl", 1),
+            subprocess.CalledProcessError(1, "hyprctl"),
+        ):
+            with self.subTest(monitors=monitors):
+                self.assertIsNone(self.hyprland({"int": 1}, monitors)[0])
+        for environment in ({}, {"XDG_RUNTIME_DIR": str(self.root)}):
+            with self.subTest(environment=environment):
+                self.assertEqual(self.hyprland({"int": 1}, screens, environment), (None, []))
+
     def test_automation_environment_inherits_nothing_from_the_desktop(self):
         outside = DESKTOP | INHERITED | INHERITED_INPUT | {
             "XMODIFIERS": "@im=test", "GTV_BLOOD_REDUCED_MOTION": "1", "GTK_ENABLE_ANIMATIONS": "0",
@@ -165,17 +255,22 @@ class Launch(unittest.TestCase):
             "input_bench": types.SimpleNamespace(input_bench=mock.Mock()),
         }
         isolated = mock.Mock(return_value={})
+        inspect = mock.Mock()
         fakes = {
             "build_blood": lambda _work: "player",
             "make_fixture": lambda _work: "fixture",
             "make_offline": lambda _work: "offline",
             "isolated": isolated,
+            "hyprland_scale": inspect,
+            "scale_override": inspect,
+            "session_call": inspect,
         }
         with mock.patch.dict(sys.modules, modules), mock.patch.dict(self.run_globals, fakes), \
                 mock.patch.object(self.run_globals["shutil"], "which", return_value="tool"), \
                 contextlib.redirect_stdout(io.StringIO()):
             self.run_globals["run_smoke"](self.root, self.root / "shots", demo=True, typing=True)
             self.run_globals["run_input_bench"](self.root)
+        inspect.assert_not_called()
         smoke, bench = isolated.call_args_list
         self.assertEqual(smoke.args[2], 55)
         self.assertEqual(smoke.kwargs, {"offline": "offline"})
@@ -201,6 +296,55 @@ class Launch(unittest.TestCase):
             self.assertIsNone(self.run_globals["parse"](["profile-smoke", "--loop"]))
             self.assertIsNone(self.run_globals["parse"](["--no-save"]))
         smoke.assert_called_once_with("work", "shots", demo=True, restart=True)
+
+    def test_private_smokes_take_no_argument_or_flag(self):
+        check = mock.Mock()
+        with mock.patch.dict(self.run_globals, {"run_private_smoke": check}):
+            for command in ("handoff-smoke", "motion-smoke"):
+                self.run_globals["parse"]([command])("work")
+                check.assert_called_with("work", command)
+                for arguments in (
+                    [command, "shots"], [command, ""], [command, command], [command, "--audio"],
+                    [command, "--loop"], [command, "--allow-network"], ["--demo", command],
+                    ["--audio", command], ["--providers", "--allow-network", command],
+                ):
+                    with self.subTest(arguments=arguments):
+                        self.assertIsNone(self.run_globals["parse"](arguments))
+        self.assertEqual(check.call_count, 2)
+
+    def test_private_smokes_run_isolated_and_print_their_result(self):
+        for command in ("handoff-smoke", "motion-smoke"):
+            name = command.replace("-", "_")
+            check = mock.Mock(return_value={"check": name})
+            modules = {
+                "PIL": types.SimpleNamespace(Image=None),
+                name: types.SimpleNamespace(**{name: check}),
+            }
+            isolated = mock.Mock(side_effect=lambda _work, _fixture, _cap, call, *_case, **_media: call())
+            outside = mock.Mock()
+            fakes = {
+                "build_blood": lambda _work: "player",
+                "make_fixture": lambda _work: "fixture",
+                "make_offline": lambda _work: "offline",
+                "isolated": isolated,
+                "build_worker": outside,
+                "twitch_access": outside,
+                "demo_input": outside,
+                "session_call": outside,
+            }
+            output = io.StringIO()
+            with self.subTest(command=command), mock.patch.dict(sys.modules, modules), \
+                    mock.patch.dict(self.run_globals, fakes), \
+                    mock.patch.object(sys, "version_info", (3, 11, 0)), \
+                    contextlib.redirect_stdout(output):
+                self.run_globals["parse"]([command])(self.root)
+                check.assert_called_once_with("player")
+                self.assertEqual(isolated.call_args.args[:3], (self.root, "fixture", 55))
+                self.assertEqual(isolated.call_args.args[4:], ("small",))
+                self.assertEqual(isolated.call_args.kwargs, {"offline": "offline"})
+                self.assertEqual(json.loads(output.getvalue()), {"check": name})
+                outside.assert_not_called()
+        self.assertEqual(list(self.root.iterdir()), [])
 
     def test_scheme_follows_the_portal_then_the_theme_hint(self):
         for reply, theme, expected in (
@@ -261,17 +405,19 @@ class Providers(unittest.TestCase):
             with self.subTest(arguments=arguments):
                 self.assertIsNone(self.run_globals["parse"](arguments))
 
-    def test_provider_player_and_session_start_from_a_private_environment(self):
-        helper = self.helper()
+    def launch(self, environment):
+        """Provider mode with every outside part faked: the session's arguments, Popen and the portal."""
         seen = {}
 
         @contextlib.contextmanager
-        def session(home, tools):
-            seen.update(home=home, tools=tools, env=dict(os.environ), cwd=Path.cwd())
+        def session(home, tools, **options):
+            seen.update(home=home, tools=tools, options=options, env=dict(os.environ), cwd=Path.cwd())
             yield 7
 
+        portal = mock.Mock()
         modules = {
             "PIL": types.SimpleNamespace(Image=None),
+            "activation": types.SimpleNamespace(PortalActivation=portal),
             "provider_session": types.SimpleNamespace(provider_session=session),
             "provider_tools": types.SimpleNamespace(Tools=types.SimpleNamespace),
         }
@@ -283,18 +429,31 @@ class Providers(unittest.TestCase):
             "system_scheme": lambda: "light",
             "session_call": mock.Mock(return_value=None),
         }
-        outside = self.HOSTILE | INHERITED | INHERITED_INPUT | {
-            "DISPLAY": ":99", "HOME": str(self.root / "home"),
-            "DBUS_SESSION_BUS_ADDRESS": self.BUS, "TWITCH_CLIENT_ID": "abc123",
-        }
-        before = Path.cwd()
+        # The saved theater choice must never resolve to the real account's folders.
+        outside = {
+            "DISPLAY": ":99", "HOME": str(self.root / "home"), "XDG_STATE_HOME": str(self.root / "state"),
+        } | environment
         with mock.patch.dict(sys.modules, modules), mock.patch.dict(os.environ, outside, clear=True), \
                 mock.patch.dict(self.run_globals, fakes), \
+                mock.patch.object(sys, "version_info", (3, 11, 0)), \
                 mock.patch.object(subprocess, "Popen") as popen, \
                 contextlib.redirect_stderr(io.StringIO()):
             popen.return_value.wait.return_value = 0
             self.run_globals["parse"](["--providers", "--allow-network"])(self.root)
+        return seen, popen, portal
 
+    def test_provider_player_and_session_start_from_a_private_environment(self):
+        helper = self.helper()
+        before = Path.cwd()
+        seen, popen, portal = self.launch(self.HOSTILE | INHERITED | INHERITED_INPUT | {
+            "DBUS_SESSION_BUS_ADDRESS": self.BUS, "TWITCH_CLIENT_ID": "abc123",
+        })
+
+        portal.assert_called_once_with(self.BUS)
+        self.assertEqual(seen["options"].keys(), {"activate", "theater"})
+        self.assertIs(seen["options"]["activate"], portal.return_value)
+        self.assertEqual(seen["options"]["theater"].folder, self.root / "state/ghost-tv-blood-viewer")
+        self.assertFalse((self.root / "state").exists())
         self.assertEqual(popen.call_args.args[0], ["player", "--providers", "7"])
         self.assertEqual(popen.call_args.kwargs["pass_fds"], (7,))
         self.assertEqual((seen["cwd"], popen.call_args.kwargs["cwd"]), (seen["home"], seen["home"]))
@@ -314,6 +473,32 @@ class Providers(unittest.TestCase):
             (tools.resolver, tools.fetcher, tools.streamlink),
             (("/usr/bin/yt-dlp",), ("/usr/bin/curl",), ("/usr/bin/streamlink",)),
         )
+
+    def test_without_a_local_bus_no_page_can_be_opened(self):
+        self.helper()
+        seen, _popen, portal = self.launch({"DBUS_SESSION_BUS_ADDRESS": "autolaunch:"})
+        portal.assert_not_called()
+        self.assertIsNone(seen["options"]["activate"])
+
+    def test_provider_player_takes_the_owner_scale(self):
+        _seen, popen, _portal = self.launch({"GTV_BLOOD_UI_SCALE": "150"})
+        env = popen.call_args.kwargs["env"]
+        self.assertEqual(env["GTV_BLOOD_SCALE"], "150")
+        self.assertNotIn("GTV_BLOOD_UI_SCALE", env)
+
+    def test_an_old_python_is_refused_with_what_to_do(self):
+        build = mock.Mock()
+        with mock.patch.object(sys, "version_info", (3, 10, 14)), \
+                mock.patch.dict(self.run_globals, {"build_blood": build}):
+            for arguments in (
+                ["--providers", "--allow-network"], ["provider-smoke", str(self.root / "shots")],
+                ["handoff-smoke"], ["motion-smoke"],
+            ):
+                with self.subTest(arguments=arguments), \
+                        self.assertRaisesRegex(self.run_globals["Fail"], "3.11 or newer"):
+                    self.run_globals["parse"](arguments)(self.root)
+        build.assert_not_called()
+        self.assertFalse((self.root / "shots").exists())
 
     def test_twitch_is_given_only_a_local_bus_and_a_well_formed_client_id(self):
         self.assertEqual(self.access({"DBUS_SESSION_BUS_ADDRESS": self.BUS}), ((), "", ""))
@@ -374,12 +559,86 @@ class Providers(unittest.TestCase):
             "isolated": isolated,
         }
         with mock.patch.dict(sys.modules, modules), mock.patch.dict(self.run_globals, fakes), \
+                mock.patch.object(sys, "version_info", (3, 11, 0)), \
                 mock.patch.object(self.run_globals["shutil"], "which", return_value="tool"), \
                 contextlib.redirect_stdout(io.StringIO()):
             self.run_globals["parse"](["provider-smoke", str(self.root / "shots")])(self.root)
         self.assertEqual(isolated.call_args.args[2], 55)
         self.assertEqual(isolated.call_args.kwargs, {"offline": "offline"})
         build_worker.assert_not_called()
+
+
+class Preference(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name).resolve()
+        self.folder = self.root / "state/ghost-tv-blood-viewer"
+        self.preference = viewer_preferences.TheaterPreference(self.folder)
+
+    def test_the_folder_comes_from_the_owner_state_home(self):
+        for environment, expected in (
+            ({"XDG_STATE_HOME": str(self.root / "state")}, self.folder),
+            ({"XDG_STATE_HOME": "relative"}, self.root / ".local/state/ghost-tv-blood-viewer"),
+            ({}, self.root / ".local/state/ghost-tv-blood-viewer"),
+        ):
+            with self.subTest(environment=environment), \
+                    mock.patch.dict(os.environ, {"HOME": str(self.root)} | environment, clear=True):
+                self.assertEqual(viewer_preferences.TheaterPreference.from_environment().folder, expected)
+
+    def test_only_one_private_bit_is_kept(self):
+        self.assertFalse(self.preference.load())
+        self.assertFalse((self.root / "state").exists())
+        for enabled, stored in ((True, b"1\n"), (False, b"0\n")):
+            with self.subTest(enabled=enabled):
+                self.assertTrue(self.preference.save(enabled))
+                self.assertIs(self.preference.load(), enabled)
+                self.assertEqual((self.folder / "theater").read_bytes(), stored)
+        self.assertEqual([path.name for path in self.folder.iterdir()], ["theater"])
+        self.assertEqual([path.name for path in (self.root / "state").iterdir()], [self.folder.name])
+        self.assertEqual(self.folder.stat().st_mode & 0o777, 0o700)
+        self.assertEqual((self.folder / "theater").stat().st_mode & 0o777, 0o600)
+
+    def test_unexpected_contents_read_as_off(self):
+        self.folder.mkdir(parents=True, mode=0o700)
+        for stored in (b"", b"1", b"1\n\n", b"true\n"):
+            with self.subTest(stored=stored):
+                (self.folder / "theater").write_bytes(stored)
+                self.assertFalse(self.preference.load())
+        (self.folder / "theater").unlink()
+        os.mkfifo(self.folder / "theater", 0o600)
+        self.assertFalse(self.preference.load())
+
+    def test_links_are_not_followed(self):
+        target = self.root / "elsewhere"
+        target.write_bytes(b"1\n")
+        self.folder.mkdir(parents=True, mode=0o700)
+        (self.folder / "theater").symlink_to(target)
+        self.assertFalse(self.preference.load())
+        self.assertTrue(self.preference.save(False))
+        self.assertEqual(target.read_bytes(), b"1\n")
+        self.assertFalse((self.folder / "theater").is_symlink())
+
+        linked = self.root / "linked"
+        linked.symlink_to(self.root / "state")
+        through = viewer_preferences.TheaterPreference(linked / self.folder.name)
+        self.assertFalse(through.save(True))
+        self.assertFalse(through.load())
+        self.assertEqual((self.folder / "theater").read_bytes(), b"0\n")
+
+    def test_an_unsafe_or_unusable_folder_fails_quietly(self):
+        self.folder.mkdir(parents=True)
+        self.folder.chmod(0o770)
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
+            self.assertFalse(self.preference.save(True))
+            self.assertFalse(self.preference.load())
+            blocked = self.root / "file"
+            blocked.touch()
+            for folder in (blocked / "inside", Path("relative")):
+                self.assertFalse(viewer_preferences.TheaterPreference(folder).save(True))
+        self.assertEqual(output.getvalue(), "")
+        self.assertFalse(list(self.folder.iterdir()))
 
 
 class Batch(unittest.TestCase):

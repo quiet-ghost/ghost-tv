@@ -37,6 +37,7 @@ CAP = 18.0
 FULLSCREEN_BEFORE = 11.5
 STEP_BEFORE = 13.0
 # The demo's extras are optional in the same way; watch, mini and restore always run.
+DEMO_THEATER_BEFORE = 7.0
 DEMO_DRAG_BEFORE = 11.0
 DEMO_PAUSE_BEFORE = 10.5
 DEMO_CLOSE_BEFORE = 13.0
@@ -420,24 +421,37 @@ def check_rendering(player, status):
     return width, height
 
 
-def drag_seek(player, size, current, wanted, origin=(0, 0)):
-    """Drags along the seek bar, placed as src/controls.blood lays it out in a video of `size`
-    at `origin`; returns the target."""
+def drag_seek(player, size, current, wanted):
+    """Drags along the seek bar, placed as src/controls.blood lays it out in a video of `size`;
+    returns the target."""
     width, height = size
     scale = max(100, min(width * 100 // 1280, height * 100 // 720, 300))
     left = 24 * scale // 100
     right = max(width - left, left + 1)
-    seek_y = origin[1] + height - 66 * scale // 100
+    seek_y = height - 66 * scale // 100
 
     def at(seconds):
-        return origin[0] + left + round((right - left) * seconds / FIXTURE_SECONDS)
+        return left + round((right - left) * seconds / FIXTURE_SECONDS)
 
     player.drain()
     player.mouse(WM_MOUSEMOVE, at(current), seek_y)
     player.mouse(WM_LBUTTONDOWN, at(current), seek_y, MK_LBUTTON)
     player.mouse(WM_MOUSEMOVE, at(wanted), seek_y, MK_LBUTTON)
     player.mouse(WM_LBUTTONUP, at(wanted), seek_y)
-    return (at(wanted) - origin[0] - left) * FIXTURE_SECONDS / (right - left)
+    return (at(wanted) - left) * FIXTURE_SECONDS / (right - left)
+
+
+def drag_strip(player, box, wanted):
+    """Drags the seek bar in the control strip under the demo's watch video at `box`."""
+    x, y, width, height = box
+    seek_y = y + height + 16 * layout_scale(player) // 100
+    target = x + round(width * wanted / FIXTURE_SECONDS)
+    player.drain()
+    # Pressed mid-bar, which is on the slider however far its ends are inset.
+    player.mouse(WM_MOUSEMOVE, x + width // 2, seek_y)
+    player.mouse(WM_LBUTTONDOWN, x + width // 2, seek_y, MK_LBUTTON)
+    player.mouse(WM_MOUSEMOVE, target, seek_y, MK_LBUTTON)
+    player.mouse(WM_LBUTTONUP, target, seek_y)
 
 
 def check_fullscreen(player, windowed):
@@ -618,6 +632,25 @@ def close_mini(player, playing_after):
                   and number(s, "time-pos") is None, 2.5)
 
 
+def check_theater(player, large):
+    """t then T: the same file widens and then returns to exactly where it was."""
+    def toggled(wide):
+        ready = placed(player, "watch", "playing")
+
+        def check(status):
+            if not ready(status) or status.get("item") != "0" or overlay(status)[0]:
+                return False
+            box = video_box(status)
+            return box[2] > large[2] and box[3] > large[3] if wide else box == large
+
+        return check
+
+    player.text("t")
+    player.status("t to open theater mode", toggled(True), 2.5)
+    player.text("T")
+    player.status("T to leave theater mode", toggled(False), 2.5)
+
+
 def drive_demo(player):
     """Browse, watch, mini and watch again on one playing item, checking the video follows."""
     player.wait_window(6)
@@ -637,8 +670,16 @@ def drive_demo(player):
     large = video_box(watch)
     if large[2] >= width or large[3] >= height:
         wrong.append(f"the video is {large[2]}x{large[3]}, not inside the {width}x{height} window")
+    if player.scale() == 100 and (width, height) == (960, 540) and large != (170, 76, 480, 270):
+        wrong.append(f"the video is at {watch['video']}, not 480x270 at 170,76")
     if wrong:
         player.fail("the demo probe setup is wrong: " + "; ".join(wrong))
+
+    skipped = []
+    if player.elapsed() < DEMO_THEATER_BEFORE:
+        check_theater(player, large)
+    else:
+        skipped.append("theater")
 
     player.tap(VK_I)
     mini = player.status("I to shrink the video into the mini player",
@@ -655,7 +696,6 @@ def drive_demo(player):
     latest = player.status("playback to advance in the mini player",
                            placed(player, "mini", "playing", after=number(mini, "time-pos") + 0.5), 4)
 
-    skipped = []
     if player.elapsed() < DEMO_DRAG_BEFORE:
         latest = drag_mini(player, small)
     else:
@@ -743,7 +783,7 @@ def drive_navigation(player):
 
     if player.elapsed() < NAV_SEARCH_PLAYING_BEFORE:
         # Every one of these is a player shortcut outside a text box.
-        shortcuts = "qkimf "
+        shortcuts = "qkimft "
         player.tap(VK_SLASH)
         player.type(shortcuts)
         typing = navigated("search", "search", len(shortcuts), queued)
@@ -810,19 +850,22 @@ def open_settings(player):
 
 
 def save_and_like(player, box):
-    """Clicks Save and Like under the watch video, where src/chrome.blood puts labelled buttons."""
+    """Clicks Save and Like under the watch page's control strip, where src/chrome.blood puts labelled
+    buttons."""
     x, y, width, height = box
     scale = layout_scale(player)
 
     def px(units):
         return units * scale // 100
 
-    below = y + height + px(102)
-    if width < px(322) or below + px(34) > player.client_size()[1] - px(6):
+    client_width, client_height = player.client_size()
+    # A wide window has them below the title and channel; a smaller one packs them higher.
+    middle = y + height + px(203 if client_width >= px(1100) else 144)
+    if width < px(322) or middle + px(17) > client_height - px(6):
         player.fail(f"the watch page has no room for Save and Like under a {width}x{height} video")
     across = x + px(120) + px(8)
-    click(player, (across + px(96) // 2, below + px(17)))
-    click(player, (across + px(96) + px(8) + px(90) // 2, below + px(17)))
+    click(player, (across + px(96) // 2, middle))
+    click(player, (across + px(96) + px(8) + px(90) // 2, middle))
 
 
 def drive_profile_change(player):
@@ -874,7 +917,7 @@ def drive_profile_change(player):
 
     box = video_box(watch)
     player.text(" ")
-    drag_seek(player, box[2:], number(watch, "time-pos"), RESUME_AT, box[:2])
+    drag_strip(player, box, RESUME_AT)
     save_and_like(player, box)
 
     def kept(status):
@@ -1137,7 +1180,7 @@ def demo_smoke(folder, executable):
             raise SmokeError(f"{folder / 'offline' / name} is missing; build the folder with the demo media")
     (large, small, skipped), seconds = run_demo(folder, executable, drive_demo)
     checks = ["browse", "enter", "d3d11", "mini", "advance", "restore", "single-load", "close"]
-    checks += [name for name in ("mini-drag", "mini-pause", "mini-close") if name not in skipped]
+    checks += [name for name in ("theater", "mini-drag", "mini-pause", "mini-close") if name not in skipped]
     print(f"demo smoke passed in {seconds:.1f} s: watch video {large[2]}x{large[3]}, "
           f"mini {small[2]}x{small[3]}, checks: {' '.join(checks)}")
     if skipped:

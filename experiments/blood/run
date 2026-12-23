@@ -28,6 +28,7 @@ DEMO_FLAGS = ("--loop", "--audio", "--no-save")
 PRIVATE_ENV = ("GTV_BLOOD_PROFILE", "GTV_BLOOD_SCHEME")
 # Only the launcher or a private harness may set these, so inherited ones are dropped too.
 INPUT_ENV = ("GTV_BLOOD_A11Y_BUS", "GTV_BLOOD_SCALE")
+HYPRCTL = "/usr/bin/hyprctl"
 # A single local socket; network, launcher and multiple addresses are refused.
 LOCAL_BUS = r"unix:(?:path|abstract)=/[A-Za-z0-9_./\\*%-]*(?:,guid=[0-9a-f]{32})?"
 A11Y_REPLY = re.compile(rf"\('({LOCAL_BUS})',\)\s*")
@@ -37,7 +38,8 @@ USAGE = (
     "       ./run --demo [--loop] [--audio] [--no-save] | ./run demo-smoke NEW_DIR | ./run demo-bench\n"
     "       ./run nav-smoke NEW_DIR | ./run profile-smoke NEW_DIR\n"
     "       ./run input-smoke NEW_DIR | ./run input-bench\n"
-    "       ./run --providers --allow-network [--audio] | ./run provider-smoke NEW_DIR"
+    "       ./run --providers --allow-network [--audio] | ./run provider-smoke NEW_DIR\n"
+    "       ./run handoff-smoke | ./run motion-smoke"
 )
 SAFE_PATH = "/usr/local/bin:/usr/bin:/bin"
 # Seconds; keeps a player on screen for under 20 s even if it hangs.
@@ -436,10 +438,59 @@ def accessibility_bus():
     return found[1] if found else None
 
 
+def scale_override():
+    """The owner's GTV_BLOOD_UI_SCALE in percent, or None when it is unset."""
+    value = os.environ.get("GTV_BLOOD_UI_SCALE", "")
+    if not value:
+        return None
+    if not re.fullmatch(r"[0-9]{3}", value) or not 100 <= int(value) <= 200:
+        raise Fail(
+            "GTV_BLOOD_UI_SCALE must be a whole percent from 100 to 200, such as 150; "
+            "unset or correct it"
+        )
+    return int(value)
+
+
+def hyprland_reply(env, *arguments):
+    """Hyprland's JSON answer, or None. It describes the owner's screens, so it is never printed."""
+    try:
+        reply = subprocess.run(
+            [HYPRCTL, "-j", *arguments], env=env, stdin=subprocess.DEVNULL,
+            capture_output=True, check=True, timeout=1,
+        )
+        return json.loads(reply.stdout)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+
+
+def hyprland_scale():
+    """The focused screen's scale in percent when Hyprland leaves X windows unscaled, else None."""
+    names = ("HYPRLAND_INSTANCE_SIGNATURE", "XDG_RUNTIME_DIR")
+    env = {key: os.environ[key] for key in names if key in os.environ}
+    if len(env) != len(names):
+        return None
+    option = hyprland_reply(env, "getoption", "xwayland:force_zero_scaling")
+    # Without it Hyprland enlarges the window itself, so scaling here would apply twice.
+    # Releases differ in whether the value is reported as a number or a boolean.
+    if not isinstance(option, dict) or not (option.get("int") == 1 or option.get("bool") is True):
+        return None
+    monitors = hyprland_reply(env, "monitors")
+    for monitor in monitors if isinstance(monitors, list) else ():
+        if isinstance(monitor, dict) and monitor.get("focused") is True:
+            scale = monitor.get("scale")
+            if type(scale) in (int, float) and 0 < scale < 10:
+                return min(max(round(scale * 100), 100), 200)
+    return None
+
+
 def demo_input():
-    """What only the player of an interactive demo is given for input and accessibility."""
+    """What only the player of an interactive window is given for scale, input and accessibility."""
     # XMODIFIERS names the X input method.
     env = {key: os.environ[key] for key in ("XMODIFIERS",) if key in os.environ}
+    # With neither, the player reads the X server's DPI itself.
+    scale = scale_override() or hyprland_scale()
+    if scale:
+        env["GTV_BLOOD_SCALE"] = str(scale)
     if reduced_motion():
         env["GTV_BLOOD_REDUCED_MOTION"] = "1"
     address = accessibility_bus()
@@ -481,6 +532,9 @@ def desktop_env(audio):
 def interactive(work, flags, demo=False):
     if not os.environ.get("DISPLAY"):
         raise Fail("DISPLAY is unset; run from an X11 or Xwayland session, or use ./run bench")
+    if demo:
+        # A bad value is refused before the slow build.
+        scale_override()
     executable = build_blood(work)
     fixture = None if demo else make_fixture(work)
     offline = make_offline(work) if demo else None
@@ -554,13 +608,27 @@ def twitch_access():
         return (), "", ""
     bus = os.environ.get("DBUS_SESSION_BUS_ADDRESS", "")
     if not re.fullmatch(LOCAL_BUS, bus):
-        print("run: no local desktop bus, so a Twitch sign-in cannot be saved or restored", file=sys.stderr)
+        print(
+            "run: no local desktop bus, so a Twitch sign-in cannot be saved or restored and its "
+            "activation page cannot be opened for you",
+            file=sys.stderr,
+        )
         bus = ""
     return (str(helper),), bus, client_id
 
 
+def require_python(command):
+    # The provider session needs asyncio's task groups.
+    if sys.version_info < (3, 11):
+        raise Fail(
+            f"{command} needs Python 3.11 or newer and {sys.executable} is older; "
+            "update the system Python, or use ./run --demo"
+        )
+
+
 def interactive_providers(work, flags):
     """The player with live services. Nothing contacts them until the owner asks in the window."""
+    require_python("--providers")
     if sys.platform != "linux":
         raise Fail("--providers needs Linux; use --demo here")
     if not os.environ.get("DISPLAY"):
@@ -569,13 +637,20 @@ def interactive_providers(work, flags):
         from PIL import Image  # noqa: F401
     except ImportError:
         raise Fail(f"--providers needs Pillow for {sys.executable}; install python-pillow") from None
+    # A bad value is refused before the slow builds.
+    scale_override()
+    from activation import PortalActivation
     from provider_session import provider_session
     from provider_tools import Tools
+    from viewer_preferences import TheaterPreference
 
     executable = build_blood(work)
     worker = build_worker(work)
-    # Read before the environment is replaced; only the Twitch helper is given the last two.
+    # All read before the environment is replaced. The client id is only for the Twitch helper;
+    # the bus is for it and for opening the activation page.
     twitch, vault_bus, client_id = twitch_access()
+    activate = PortalActivation(vault_bus) if vault_bus else None
+    theater = TheaterPreference.from_environment()
     tools = Tools(
         worker=worker,
         resolver=("/usr/bin/yt-dlp",),
@@ -592,7 +667,9 @@ def interactive_providers(work, flags):
             print(f"run: providers open until Q or window close; {LOCK} stays held", file=sys.stderr)
             try:
                 # The session and its helpers inherit neither the owner's environment nor folder.
-                with process_state(env, home), provider_session(home, tools) as channel:
+                with process_state(env, home), provider_session(
+                    home, tools, activate=activate, theater=theater
+                ) as channel:
                     player = subprocess.Popen(
                         [executable, "--providers", str(channel), *flags],
                         cwd=home, env=env, stdin=subprocess.DEVNULL, pass_fds=(channel,),
@@ -692,6 +769,8 @@ def run_bench(work, case_name):
 
 
 def run_smoke(work, output, demo=False, nav=False, restart=False, typing=False, providers=False):
+    if providers:
+        require_python("provider-smoke")
     try:
         from PIL import Image, ImageChops, ImageStat  # noqa: F401
     except ImportError as error:
@@ -729,6 +808,25 @@ def run_smoke(work, output, demo=False, nav=False, restart=False, typing=False, 
     result = isolated(
         work, fixture, cap, lambda: check(executable, output), offline=offline
     )
+    print(json.dumps(result))
+
+
+def run_private_smoke(work, command):
+    """The checks that keep no screenshot, so they take no output folder."""
+    require_python(command)
+    try:
+        from PIL import Image  # noqa: F401
+    except ImportError as error:
+        raise Fail(f"{command} needs Pillow for {sys.executable} ({error}); install python-pillow") from None
+    if command == "handoff-smoke":
+        from handoff_smoke import handoff_smoke as check
+    else:
+        from motion_smoke import motion_smoke as check
+
+    executable = build_blood(work)
+    fixture = make_fixture(work)
+    offline = make_offline(work)
+    result = isolated(work, fixture, INPUT_CAP, lambda: check(executable), "small", offline=offline)
     print(json.dumps(result))
 
 
@@ -784,6 +882,8 @@ def parse(arguments):
             return lambda work: run_smoke(work, output, demo=True, typing=True)
         case ["provider-smoke", output] if output and not output.startswith("-"):
             return lambda work: run_smoke(work, output, demo=True, providers=True)
+        case ["handoff-smoke" | "motion-smoke" as command]:
+            return lambda work: run_private_smoke(work, command)
         case ["--providers", "--allow-network", *flags] if flags in ([], ["--audio"]):
             return lambda work: interactive_providers(work, flags)
         case ["demo-bench"]:

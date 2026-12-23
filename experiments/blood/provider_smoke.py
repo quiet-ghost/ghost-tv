@@ -1,6 +1,7 @@
 """Drives the provider mode against local mock tools with X11 events on the private Sway.
 
-No case can reach a network, bus or keyring: every tool command is a mock run by the system Python.
+No case can reach a network, bus or keyring: every tool command is a mock run by the system Python,
+and the browser, clipboard and saved preference are stand-ins that keep only counts and bits.
 For one-off screenshots, use `provider_player` with `mocks(Path.cwd())` inside the private session,
 from a fresh `case_home`, and call `shot(path)` on what it yields.
 """
@@ -13,8 +14,9 @@ from collections import namedtuple
 from dataclasses import replace
 from pathlib import Path
 
-from bench import BenchError, Player, brightness, private_session, screenshot
-from demo_smoke import SIZE, Demo, box, near, picture, x_display
+from bench import BenchError, Player, brightness, overlay_status, private_session, screenshot
+from demo_smoke import (SIZE, THEATER, WATCH, WATCH_STRIP, Demo, box, near, picture, theater_button,
+                        x_display)
 from nav_smoke import parse_nav
 from provider_fake import fake_tools
 from provider_session import provider_session
@@ -28,7 +30,7 @@ TWITCH_TAB = (160, 86)
 # First grid row below a page heading (Search and Following): card centres and queue buttons.
 CARD_X, CARD_Y = (417, 755, 1093), 202
 QUEUE_X, QUEUE_Y = (558, 896, 1234), 132
-WATCH, MINI = (256, 80, 574, 323), (904, 501, 360, 203)
+MINI = (904, 501, 360, 203)
 
 Status = namedtuple("Status", "phase cards art pending search play dialog signed")
 STATUS = re.compile(r"([0-7]):(\d+):(\d+):(-1|\d+):(\d+):(\d+):([0-5]):([01])")
@@ -41,6 +43,10 @@ SPY = ("import os,sys;f=os.open(sys.argv[1],os.O_WRONLY|os.O_APPEND|os.O_CREAT,0
        "os.write(f,(sys.argv[2]+chr(10)).encode());os.close(f);os.execv(sys.argv[3],sys.argv[3:])")
 FAIL_ONCE = ("import os,sys;first=not os.path.exists(sys.argv[1]);open(sys.argv[1],'a').close();"
              "sys.exit(1) if first else os.execv(sys.argv[2],sys.argv[2:])")
+# The first sign-in waits for an approval that never comes; later calls reach the real stand-in.
+HOLD_ONCE = ("import json,os,sys,time;first=not os.path.exists(sys.argv[1]);open(sys.argv[1],'a').close();"
+             "first or os.execv(sys.argv[2],sys.argv[2:]);sys.stdin.readline();"
+             "print(json.dumps({'state':'device','code':'HELD-CODE'}),flush=True);time.sleep(10)")
 # No saved sign-in to restore, and a locked vault for a new one.
 NO_CREDENTIALS = ("import json,sys;op=json.loads(sys.stdin.readline())['op'];print(json.dumps("
                   "{'state':'signedout'} if op=='following' else {'state':'error','code':'vault'}))")
@@ -78,6 +84,29 @@ def helpers_alive():
                     if name in HELPERS:
                         found.append(name)
     return found
+
+
+class StandIns:
+    """The session's browser, clipboard and theater preference; codes are never kept."""
+
+    def __init__(self, theater=False):
+        self.theater, self.saved = theater, []
+        self.opened = self.copied = 0
+
+    async def activate(self, _code):
+        self.opened += 1
+        return True
+
+    async def mock_copy(self, _code):
+        self.copied += 1
+        return True
+
+    def load(self):
+        return self.theater
+
+    def save(self, enabled):
+        self.saved.append(enabled)
+        return True
 
 
 class ProviderPlayer(Demo):
@@ -194,6 +223,9 @@ class ProviderPlayer(Demo):
     def shot(self, path):
         # State is published at submission, a little before the screen shows it.
         self.player.sleep(0.25)
+        # The sign-in dialog can hold an activation code.
+        if (status := self.status()) and status.dialog == 3:
+            self.player.fail("refusing to capture the sign-in dialog")
         return screenshot(self.output_name, path, self.view)
 
     def quit(self):
@@ -205,11 +237,17 @@ class ProviderPlayer(Demo):
 
 
 @contextlib.contextmanager
-def provider_player(executable: str, tools, log: Path | None = None, limit: float | None = None):
-    """A provider player over a session in the working directory; `limit` is a monotonic deadline."""
+def provider_player(executable: str, tools, log: Path | None = None, limit: float | None = None, *,
+                    activate=None, mock_copy=None, theater=None):
+    """A provider player over a session in the working directory; `limit` is a monotonic deadline.
+
+    The keyword arguments go to the session as they are; left out, it has no browser, clipboard or
+    saved preference.
+    """
     _, output_name = private_session()
+    session = provider_session(Path.cwd(), tools, activate=activate, mock_copy=mock_copy, theater=theater)
     with (
-        provider_session(Path.cwd(), tools) as child,
+        session as child,
         x_display() as (x11, display),
         Player("demo", executable, provider_fd=child) as player,
     ):
@@ -245,7 +283,7 @@ def media_left():
     return [*Path("media").glob("*.bgra"), *Path("media").glob("play-*.mp4")]
 
 
-def twitch_case(view, shot):
+def twitch_case(view, shot, host):
     player = view.player
     view.expect_status("the signed-out start", timeout=6, cards=0, play=0, signed=0, dialog=0)
     view.idle(0)
@@ -264,13 +302,35 @@ def twitch_case(view, shot):
         player.fail("choosing a service ran a helper before a sign-in method was chosen")
     # No picture until the dialog closes: it shows the activation code meanwhile.
     view.key("Return")
+    view.expect_status("the activation code", timeout=6, phase=7, dialog=3, signed=0)
+    player.wait_for("the browser to be asked for", lambda: host.opened == 1)
+    # Cancel is selected first, then Copy code and Open again.
+    view.key("Down")
+    view.key("Return")
+    player.wait_for("the code to be copied", lambda: host.copied == 1)
+    view.key("Down")
+    view.key("Return")
+    player.wait_for("the browser to be asked for again", lambda: host.opened == 2)
+    view.key("Escape")
+    view.expect_status("Escape to cancel the sign-in", dialog=0, signed=0)
+    player.wait_for("the waiting helper to be reaped", lambda: "python3" not in helpers_alive())
+
+    view.key("a")
+    view.expect_status("the service picker again", dialog=1)
+    view.key("Down")
+    view.key("Return")
+    view.expect_status("the sign-in methods again", dialog=2)
+    view.key("Return")
     view.expect_status("the mock sign-in to load Following", lambda s: s.cards >= 6 and s.art >= s.cards,
                        6, phase=2, signed=1, dialog=0)
+    player.wait_for("the new code to open the browser", lambda: host.opened == 3)
     view.nav("the Twitch side", mode="tw")
     view.idle(0)
     if "streamlink" in view.calls():
         player.fail("signing in started a stream")
     shot("twitch-following.png")
+    if (host.opened, host.copied) != (3, 1):
+        player.fail(f"the browser was asked for {host.opened} times and the code copied {host.copied}")
 
     view.key("a")
     view.expect_status("the account menu", dialog=4)
@@ -300,6 +360,20 @@ def twitch_case(view, shot):
     if brightness(moving.crop(box(watch))) < 30 or not changed(first, moving, picture(watch)):
         player.fail("the live picture is black or not moving; see twitch-watch.png")
 
+    view.click(*theater_button(WATCH_STRIP, 40))
+    view.settled("watch", "the theater button to widen the stream",
+                 lambda s: near(s[3:7], THEATER, 2), item=watch.item, loads=1)
+    view.progress(0.5)
+    if view.entry() != entry or overlay_status(player)[0]:
+        player.fail("theater mode reopened the live stream or showed full screen controls")
+    shot("twitch-theater.png")
+    view.key("T")
+    view.settled("watch", "T to leave theater mode", lambda s: box(s) == box(watch),
+                 item=watch.item, loads=1)
+    if view.entry() != entry or overlay_status(player)[0]:
+        player.fail("leaving theater mode reopened the live stream or showed full screen controls")
+    player.wait_for("both theater changes to be saved", lambda: host.saved == [True, False])
+
     view.key("i")
     mini = view.settled("mini", item=watch.item, loads=1)
     if not near(mini[3:7], MINI, 2):
@@ -323,7 +397,7 @@ def twitch_case(view, shot):
     return {"live": steady}
 
 
-def youtube_case(view, shot):
+def youtube_case(view, shot, host):
     player = view.player
     view.expect_status("the signed-out start", timeout=6, cards=0, play=0, signed=0)
     view.draft("local")
@@ -352,12 +426,22 @@ def youtube_case(view, shot):
     view.idle(0)
     view.click(CARD_X[0], CARD_Y)
     first = view.playing(1)
-    watch = view.settled("watch", loads=1)
+    # The saved preference opens the first video wide.
+    watch = view.settled("watch", "the saved theater mode to apply",
+                         lambda s: near(s[3:7], THEATER, 2), loads=1)
     if Path(str(player.get("path"))).name != f"play-{first.play}.mp4":
         player.fail("the video is not the file of its own request")
     view.check_output()
     entry = view.entry()
+    if host.saved:
+        player.fail("applying the saved theater mode saved it again")
+    view.key("t")
+    view.settled("watch", "t to leave theater mode", lambda s: near(s[3:7], WATCH, 2),
+                 item=watch.item, loads=1)
+    player.wait_for("the theater change to be saved", lambda: host.saved == [False])
     steady = view.progress()
+    if view.entry() != entry:
+        player.fail("leaving theater mode reloaded the video")
     shot("youtube-watch.png")
 
     view.search("local")
@@ -394,10 +478,13 @@ def youtube_case(view, shot):
     player.sleep(0.4)
     if {"twitch", "streamlink"} & set(view.calls()):
         player.fail("switching services ran a Twitch helper by itself")
+    # A t typed into a search is text, not a change of view.
+    if host.saved != [False]:
+        player.fail("typing changed the saved theater mode")
     return {"file": steady}
 
 
-def fault_case(view, shot):
+def fault_case(view, shot, host):
     player = view.player
     view.expect_status("the signed-out start", timeout=6, cards=0, play=0, signed=0)
     view.search("local")
@@ -446,12 +533,21 @@ def fault_case(view, shot):
     close()
     choose(0)
     view.expect_status("the locked vault to be reported", lambda s: view.calls().count("twitch") == 2,
-                       6, phase=5, cards=0, signed=0)
-    # The stub never issues an activation code, so this picture holds none.
-    shot("twitch-vault-error.png")
+                       6, phase=5, cards=0, signed=0, dialog=3)
+    view.key("Return")
+    view.expect_status("the way back to the sign-in methods", dialog=2)
+    player.sleep(0.4)
+    if view.calls().count("twitch") != 2:
+        player.fail("a failed sign-in was retried by itself")
     close()
     view.idle(0)
+    if host.opened or host.copied or host.saved:
+        player.fail("a failed sign-in reached the browser, clipboard or saved preference")
     return {}
+
+
+def held(tools, home):
+    return replace(tools, twitch=(*PYTHON, HOLD_ONCE, str(home / "held-once"), *tools.twitch))
 
 
 def faulty(tools, home):
@@ -463,7 +559,9 @@ def faulty(tools, home):
     )
 
 
-CASES = (("twitch", twitch_case, None), ("youtube", youtube_case, None), ("faults", fault_case, faulty))
+# Name, checks, changes to the mock tools and the saved theater mode.
+CASES = (("twitch", twitch_case, held, False), ("youtube", youtube_case, None, True),
+         ("faults", fault_case, faulty, False))
 
 
 def provider_smoke(executable: str, output: Path) -> dict:
@@ -473,21 +571,23 @@ def provider_smoke(executable: str, output: Path) -> dict:
         raise BenchError("provider-smoke needs a new, empty directory so nothing gets overwritten")
     limit = time.monotonic() + TOTAL_CAP
     images, cases = [], {}
-    for name, run, adjust in CASES:
+    for name, run, adjust, theater in CASES:
         started = time.monotonic()
         with case_home(name) as home:
             tools = mocks(home)
             if adjust:
                 tools = adjust(tools, home)
             log = home / "helpers.log"
-            with provider_player(executable, spied(tools, log), log, limit) as view:
+            host = StandIns(theater)
+            with provider_player(executable, spied(tools, log), log, limit, activate=host.activate,
+                                 mock_copy=host.mock_copy, theater=host) as view:
 
                 def shot(image):
                     if image not in images:
                         images.append(image)
                     return view.shot(output / image)
 
-                measured = run(view, shot)
+                measured = run(view, shot, host)
                 view.quit()
         cleanup = time.monotonic() + 1
         while helpers_alive():

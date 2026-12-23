@@ -18,14 +18,18 @@ from smoke import (ACCENT, HELD, KEY_DOWN, KEY_UP, KEYS, MASKS, MOTION, PRESS, R
 
 SIZE, RESIZED = (1280, 720), (960, 540)
 MINI, HEADER = (360, 203), 48
-# The initial theme's accent fills both the mini rail and the seek bar, so only the height tells them
-# apart: the rail hugs the bottom edge, the seek bar is SEEK_UP above it. ACCENT is the unthemed fill.
+# The initial theme's accent fills both the mini rail and the seek bar, so only the place tells them
+# apart: the rail hugs the video's bottom edge, the seek bar is SEEK_DOWN below it. ACCENT is the
+# unthemed fill.
 RAIL = (235, 188, 186)
-SEEK_UP = 66
-# Where the video sits at 1280x720: the watch view, and the mini player in two corners.
-WATCH_AT, MINI_AT, SNAPPED_AT = (256, 80), (904, 501), (248, 120)
+SEEK_DOWN = 16
+# Where the video sits at 1280x720: the watch view, theater mode and the mini player in two corners.
+WATCH, THEATER = (256, 72, 566, 318), (232, 56, 1040, 544)
+MINI_AT, SNAPPED_AT = (904, 501), (248, 120)
+# Left, top and width of the control strip under each. It is 60 high with a seek bar, 40 live.
+WATCH_STRIP, THEATER_STRIP = (256, 398, 566), (256, 604, 566)
 FIRST_CARD = (400, 170)
-DEMO_KEYS = KEYS | {"i": 0x69, "Return": 0xFF0D, "Tab": 0xFF09}
+DEMO_KEYS = KEYS | {"i": 0x69, "t": 0x74, "Return": 0xFF0D, "Tab": 0xFF09}
 VIEWABLE = 2
 CASE = "window144"
 # Shorter than the baseline's, so both views and a pause fit one 15 s clip and one visible run.
@@ -240,6 +244,11 @@ def box(state):
     return state.x, state.y, state.x + state.w, state.y + state.h
 
 
+def theater_button(strip, height):
+    x, y, width = strip
+    return x + width - 43, y + height - 20
+
+
 def picture(state):
     """The upper middle of the video, clear of the controls and progress rail, which change by themselves."""
     return (state.x + state.w // 10, state.y + state.h // 10,
@@ -282,8 +291,8 @@ def demo_smoke(executable: str, output: Path) -> dict:
 
         demo.click(*FIRST_CARD)
         watch = demo.settled("watch", item=0, loads=1)
-        if not near((watch.x, watch.y), WATCH_AT) or not near((watch.w, watch.h), (574, 323), 30):
-            player.fail(f"the watch video is at {box(watch)}, not near 574x323 at {WATCH_AT}")
+        if not near(watch[3:7], WATCH, 2):
+            player.fail(f"the watch video is at {box(watch)}, not {WATCH[2]}x{WATCH[3]} at {WATCH[:2]}")
         player.wait_playing()
         props, entry, labels = demo.evidence(0), demo.entry(), demo.decoder_labels()
         position = [player.position()]
@@ -303,21 +312,38 @@ def demo_smoke(executable: str, output: Path) -> dict:
         if brightness(moving.crop(box(watch))) < 30 or not changed(first, moving, picture(watch)):
             player.fail("the watch picture is black or not moving; see watch.png")
 
-        # Full controls on screen when minimizing, so leftovers would show up in the mini player.
+        # The strip under the picture is always there; controls over the video are full screen's alone.
+        player.wait_for("enough progress for the seek bar", lambda: player.position() > 1.5)
         demo.send(MOTION, watch.x + watch.w // 2, watch.y + watch.h // 2)
-        player.wait_for("the watch controls", lambda: overlay_status(player)[0])
         image = shot("controls.png")
+        if overlay_status(player)[0]:
+            player.fail("the watch view shows full screen controls over the video; see controls.png")
         left, _, right, bottom = box(watch)
-        seek = bottom - SEEK_UP
-        if colour_run(image, (left, seek - 8, right, seek + 8), RAIL) < 16:
-            player.fail("the watch controls show no themed seek bar; see controls.png")
+        seek = bottom + SEEK_DOWN
+        if colour_run(image, (left, seek - 4, right, seek + 4), RAIL) < 16:
+            player.fail("the control strip shows no themed seek bar; see controls.png")
         if colour_run(image, (left, bottom - 5, right, bottom), RAIL) >= 8:
             player.fail("the mini rail shows along the bottom of the watch view; see controls.png")
+
+        demo.click(*theater_button(WATCH_STRIP, 60))
+        demo.settled("watch", "the theater button to widen the video",
+                     lambda s: near(s[3:7], THEATER, 2), item=0, loads=1)
+        still_playing()
+        image = shot("theater.png")
+        if overlay_status(player)[0]:
+            player.fail("theater mode shows full screen controls; see theater.png")
+        demo.key("t")
+        demo.settled("watch", "t to leave theater mode", lambda s: box(s) == box(watch), item=0, loads=1)
+        still_playing()
+        image = shot("unwidened.png")
+        # The row of theater mode's seek bar, which the narrower page must have painted over.
+        stale = THEATER[1] + THEATER[3] + 4 + 8
+        if colour_run(image, (left, stale - 4, right, stale + 4), RAIL) >= 16:
+            player.fail("theater mode's seek bar was left on the page; see unwidened.png")
         demo.key("i")
         mini = demo.settled("mini", item=0, loads=1)
         if (mini.w, mini.h) != MINI or not near((mini.x, mini.y), MINI_AT, 1):
             player.fail(f"the mini video is at {box(mini)}, not {MINI[0]}x{MINI[1]} at {MINI_AT}")
-        player.wait_for("enough progress for the mini rail", lambda: player.position() > 1.5)
         still_playing()
         first = shot("mini.png")
         still_playing()
@@ -394,8 +420,11 @@ def demo_smoke(executable: str, output: Path) -> dict:
 
         demo.key("f")
         demo.settled("watch", "the video to fill the fullscreen window", lambda s: box(s) == (0, 0, *SIZE))
+        demo.send(MOTION, SIZE[0] // 2, SIZE[1] // 2)
+        player.wait_for("the full screen controls", lambda: overlay_status(player)[0])
         demo.key("Escape")
         demo.settled("watch", "Escape to leave fullscreen", lambda s: box(s) == box(watch))
+        player.wait_for("the full screen controls to go", lambda: not overlay_status(player)[0])
         still_playing()
 
         bench.swaymsg(f"[con_id={demo.view['id']}] floating enable, "
@@ -444,13 +473,14 @@ def demo_smoke(executable: str, output: Path) -> dict:
         demo.key("q", quits=True)
         player.wait_exit()
     passed = ("browse select motion continuity same-entry same-decoder-labels one-video-window osd-size "
-              "mini mute pause resume "
+              "control-strip theater mini mute pause resume "
               "live-drag clamp snap no-drag-click expand restore no-stale-overlay fullscreen resize close "
               "reselect escape end-of-file paused-quit")
     return {"arm": "demo", "size": "{}x{}".format(*SIZE), "resized": "{}x{}".format(*RESIZED),
             "mini": "{}x{}".format(*MINI), "hwdec": props["hwdec-current"], "ao": props["current-ao"],
             "passed": passed.split(),
-            "images": ["browse.png", "watch.png", "controls.png", "mini.png", "dragged.png", "restored.png"]}
+            "images": ["browse.png", "watch.png", "controls.png", "theater.png", "unwidened.png", "mini.png",
+                       "dragged.png", "restored.png"]}
 
 
 @contextlib.contextmanager
