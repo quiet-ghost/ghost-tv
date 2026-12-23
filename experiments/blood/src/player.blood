@@ -10,12 +10,25 @@ pub extern service Native {
     fn now_ms() -> u64 = "tv_now_ms"
     fn event(timeout_ms: i32) -> i32 = "tv_event"
     fn read(property: std.ffi.CStr, mut out: [u8]) -> i32 = "tv_read"
+    // Window and pointer state cached by the bridge, so reading it costs no X round trip.
+    fn x() -> i32 = "tv_x"
+    fn y() -> i32 = "tv_y"
+    fn width() -> i32 = "tv_width"
+    fn height() -> i32 = "tv_height"
+    fn is_fullscreen() -> i32 = "tv_is_fullscreen"
+    fn fullscreen(active: i32) -> i32 = "tv_fullscreen"
+    fn overlay(ass: std.ffi.CStr, width: i32, height: i32) -> i32 = "tv_overlay"
 }
 
 priv const REPORT_MS: u64 = 1000
+/// Progress refresh while the controls are on screen and the video is moving.
+priv const PROGRESS_MS: u64 = 250
+/// Shortest gap between redraws caused by pointer motion.
+priv const MOTION_MS: u64 = 33
+priv const NEVER: u64 = std.u64.MAX
 priv const VALUE_CAP: u64 = 256
 priv const MAX_FD: u64 = 2147483647
-priv const USAGE: str = "usage: player [--audio | --measure FD]; nothing was started. Use ./run in experiments/blood."
+priv const USAGE: str = "usage: player [--loop] [--audio] [--no-overlay] | --measure FD [--no-overlay | --show-controls]; nothing was started. Use ./run in experiments/blood."
 
 @derive(Copy, Eq)
 pub enum Mode {
@@ -26,7 +39,20 @@ pub enum Mode {
 }
 
 @derive(Copy, Eq)
-pub enum Action { Wait, TogglePause, SeekBack, SeekForward, Quit, Fail }
+pub enum OverlayMode {
+    /// Shown after input, and while paused or dragging.
+    Auto,
+    /// Nothing is drawn or clickable; keys still work.
+    Off,
+    Shown,
+}
+
+@derive(Copy, Eq)
+pub struct PlayerOptions {
+    pub mode: Mode
+    pub overlay: OverlayMode
+    pub looping: bool
+}
 
 @derive(Copy)
 pub struct Setting {
@@ -34,14 +60,32 @@ pub struct Setting {
     pub value: std.ffi.CStr
 }
 
-pub fn parse_mode(args: Vec<str>) -> Option<Mode> {
-    if args.len() == 0 {
-        return .Some(.Muted)
+/// Accepts the interactive flags once each, or the harness form led by `--measure FD`; nothing else.
+pub fn parse_options(args: Vec<str>) -> Option<PlayerOptions> {
+    if args.len() > 0 && args[0] == "--measure" {
+        return parse_measured(args)
     }
-    if args.len() == 1 && args[0] == "--audio" {
-        return .Some(.Audible)
+    let audio = false
+    let looping = false
+    let hidden = false
+    for arg in args {
+        if arg == "--audio" && !audio {
+            audio = true
+        } else if arg == "--loop" && !looping {
+            looping = true
+        } else if arg == "--no-overlay" && !hidden {
+            hidden = true
+        } else {
+            return .None
+        }
     }
-    if args.len() != 2 || args[0] != "--measure" {
+    let mode: Mode = if audio { .Audible } else { .Muted }
+    let overlay: OverlayMode = if hidden { .Off } else { .Auto }
+    .Some(PlayerOptions { mode, overlay, looping })
+}
+
+priv fn parse_measured(args: Vec<str>) -> Option<PlayerOptions> {
+    if args.len() < 2 || args.len() > 3 {
         return .None
     }
     let fd = try { std.num.parse_u64(args[1])? } catch {
@@ -51,11 +95,21 @@ pub fn parse_mode(args: Vec<str>) -> Option<Mode> {
     if fd < 3 || fd > MAX_FD {
         return .None
     }
-    .Some(.Measured(fd.to_i32()))
+    let overlay: OverlayMode = if args.len() == 2 {
+        .Auto
+    } else if args[2] == "--no-overlay" {
+        .Off
+    } else if args[2] == "--show-controls" {
+        .Shown
+    } else {
+        return .None
+    }
+    .Some(PlayerOptions { mode: .Measured(fd.to_i32()), overlay, looping: false })
 }
 
 /// Options mpv needs before it initializes, apart from the control socket, whose value is dynamic.
-pub fn settings(mode: Mode) -> Vec<Setting> {
+pub fn settings(options: PlayerOptions) -> Vec<Setting> {
+    let mode = options.mode
     // User config, scripts and input bindings stay off so every run behaves the same.
     let all: Vec<Setting> = [
         Setting { key: c"config", value: c"no" },
@@ -66,6 +120,12 @@ pub fn settings(mode: Mode) -> Vec<Setting> {
         Setting { key: c"input-default-bindings", value: c"no" },
         Setting { key: c"input-vo-keyboard", value: c"no" },
         Setting { key: c"input-builtin-drag-and-drop", value: c"no" },
+        // Pointer events have to reach our window, not mpv's child.
+        Setting { key: c"input-cursor", value: c"no" },
+        Setting { key: c"cursor-autohide", value: c"no" },
+        // The only on-screen controls are the ones drawn here.
+        Setting { key: c"osd-level", value: c"0" },
+        Setting { key: c"osd-bar", value: c"no" },
         Setting { key: c"hwdec", value: c"auto-safe" },
         Setting { key: c"vo", value: c"gpu" },
         Setting { key: c"gpu-api", value: c"opengl" },
@@ -83,28 +143,11 @@ pub fn settings(mode: Mode) -> Vec<Setting> {
     if mode is .Measured(_) {
         all.push(Setting { key: c"dump-stats", value: c"stats.txt" })
     }
+    if options.looping {
+        // Looping one file seeks back without ending it, so no end-of-file quit follows.
+        all.push(Setting { key: c"loop-file", value: c"inf" })
+    }
     all
-}
-
-/// Maps the bridge's event codes; anything unknown counts as a failure.
-pub fn action_for(code: i32) -> Action {
-    match code {
-        0 => .Wait,
-        1 => .TogglePause,
-        2 => .SeekBack,
-        3 => .SeekForward,
-        4 => .Quit,
-        _ => .Fail,
-    }
-}
-
-pub fn command_for(action: Action) -> Option<std.ffi.CStr> {
-    match action {
-        .TogglePause => .Some(c"cycle pause"),
-        .SeekBack => .Some(c"seek -2 relative+exact"),
-        .SeekForward => .Some(c"seek 2 relative+exact"),
-        .Wait | .Quit | .Fail => .None,
-    }
 }
 
 /// A property as text, or `.None` when the bridge could not supply a readable value.
@@ -114,6 +157,43 @@ pub fn decode_value(buffer: [u8], length: i32) -> Option<str> {
     }
     try { .Some(std.text.from_utf8_slice(buffer[..length.to_u64()])?) } catch {
         std.Malformed { .. } => .None,
+    }
+}
+
+/// A non-negative mpv number; anything else is `.None`.
+pub fn parse_property_number(value: Option<str>) -> Option<f64> {
+    let .Some(text) = value else {
+        return .None
+    }
+    let number = try { std.num.parse_f64(text)? } catch {
+        std.Malformed { .. } => return .None,
+    }
+    // The bounds also keep NaN and huge values away from the integer casts.
+    if number >= 0.0 && number < 1000000000.0 {
+        .Some(number)
+    } else {
+        .None
+    }
+}
+
+/// mpv reports times in decimal seconds.
+pub fn parse_property_ms(value: Option<str>) -> Option<i64> {
+    let .Some(seconds) = parse_property_number(value) else {
+        return .None
+    }
+    .Some((seconds * 1000.0 + 0.5).to_i64())
+}
+
+pub fn parse_property_flag(value: Option<str>) -> Option<bool> {
+    let .Some(text) = value else {
+        return .None
+    }
+    if text == "yes" {
+        .Some(true)
+    } else if text == "no" {
+        .Some(false)
+    } else {
+        .None
     }
 }
 
@@ -176,30 +256,201 @@ priv fn report() needs { Native, std.sys.Stdio } {
     }
 }
 
-priv fn send(action: Action) needs { Native, std.sys.Stdio } {
-    if command_for(action) is .Some(command) {
-        if Native.command(command) != 0 {
-            std.sys.Stdio.eprintln("pause or seek was refused; playback continues, try again once the picture shows")
+/// What the overlay was last built from and what mpv currently holds.
+priv struct OverlayScreen {
+    playback: Playback
+    controls: Controls
+    /// False until a position exists, so nothing is drawn over an empty window.
+    loaded: bool
+    sent: str
+    sent_width: i32
+    sent_height: i32
+    sampled_ms: u64
+    drawn_ms: u64
+    /// A new sample is owed before the next draw.
+    stale: bool
+}
+
+/// Samples mpv and the window; a value mpv cannot supply keeps its previous reading.
+priv fn refresh_playback(mut screen: OverlayScreen, now: u64) needs { Native } {
+    let last = screen.playback
+    let position = parse_property_ms(property(c"time-pos"))
+    if position.is_some() {
+        screen.loaded = true
+    }
+    let volume = parse_property_number(property(c"volume"))
+    screen.playback = Playback {
+        width: Native.width(),
+        height: Native.height(),
+        position_ms: position ?? last.position_ms,
+        duration_ms: parse_property_ms(property(c"duration")) ?? last.duration_ms,
+        paused: parse_property_flag(property(c"pause")) ?? last.paused,
+        muted: parse_property_flag(property(c"mute")) ?? last.muted,
+        volume: if volume is .Some(level) { (level + 0.5).to_i32() } else { last.volume },
+        fullscreen: Native.is_fullscreen() != 0,
+    }
+    screen.sampled_ms = now
+    screen.stale = false
+}
+
+priv fn submit_overlay(ass: str, width: i32, height: i32) -> bool needs { Native } {
+    provide { std.mem.Arena } {
+        try { Native.overlay(std.ffi.CStr.from_str(ass)?, width, height) == 0 } catch {
+            std.Malformed { .. } => false,
         }
     }
 }
 
-priv fn play() -> bool needs { Native, std.sys.Stdio } {
-    loop (due: u64 = Native.now_ms() + REPORT_MS) {
-        let now = Native.now_ms()
-        if now >= due {
-            report()
-            continue(now + REPORT_MS)
+/// Submits the overlay only when it differs from what mpv already holds; false if mpv refused it.
+priv fn redraw_overlay(mut screen: OverlayScreen, mode: OverlayMode, now: u64) -> bool needs { Native, std.sys.Stdio } {
+    let playback = screen.playback
+    let wanted = match mode {
+        .Auto => controls_visible(screen.controls, playback, now),
+        .Shown => true,
+        .Off => false,
+    }
+    let ass = if wanted && screen.loaded { draw_controls(screen.controls, playback) } else { "" }
+    screen.drawn_ms = now
+    let resized = playback.width != screen.sent_width || playback.height != screen.sent_height
+    // An empty overlay is the same at every size.
+    if ass == screen.sent && (ass == "" || !resized) {
+        return true
+    }
+    if !submit_overlay(ass, playback.width, playback.height) {
+        std.sys.Stdio.eprintln("mpv could not draw the controls; run ./run --no-overlay to play with keys only")
+        return false
+    }
+    screen.sent = ass
+    screen.sent_width = playback.width
+    screen.sent_height = playback.height
+    true
+}
+
+priv fn send(command: str) needs { Native, std.sys.Stdio } {
+    provide { std.mem.Arena } {
+        let status = try { Native.command(std.ffi.CStr.from_str(command)?) } catch {
+            std.Malformed { .. } => -1,
         }
-        // Waiting only until the next report keeps status flowing while the window is quiet.
-        let action = action_for(Native.event((due - now).to_i32()))
-        match action {
-            .Quit => break true,
-            .Fail => break false,
-            .Wait | .TogglePause | .SeekBack | .SeekForward => {
-                send(action)
-                continue(due)
+        if status != 0 {
+            std.sys.Stdio.eprintln("mpv refused \"$command\"; playback continues, try again once the picture shows")
+        }
+    }
+}
+
+priv fn play(mode: OverlayMode) -> bool needs { Native, std.sys.Stdio } {
+    let start = Native.now_ms()
+    let screen = OverlayScreen {
+        playback: Playback {
+            width: Native.width(),
+            height: Native.height(),
+            position_ms: 0,
+            duration_ms: 0,
+            paused: false,
+            muted: false,
+            volume: 100,
+            fullscreen: false,
+        },
+        controls: Controls {},
+        loaded: false,
+        sent: "",
+        sent_width: 0,
+        sent_height: 0,
+        sampled_ms: start,
+        drawn_ms: start,
+        stale: false,
+    }
+    // Counts as pointer motion, so the controls introduce themselves at launch.
+    let initial = screen.playback
+    control_event(mut screen.controls, initial, 10, -1, -1, start)
+    let report_due = start + REPORT_MS
+    let motion_due = NEVER
+    loop {
+        let now = Native.now_ms()
+        let visible = screen.sent != ""
+        // A paused or hidden overlay has no progress to animate.
+        let progress_due = if visible && !screen.playback.paused {
+            screen.sampled_ms + PROGRESS_MS
+        } else {
+            NEVER
+        }
+        // Hiding on time keeps a click from landing on controls that look live but no longer are.
+        let hide_due = if visible && mode == .Auto {
+            hide_deadline(screen.controls, screen.playback)
+        } else {
+            NEVER
+        }
+        let due = std.num.min(std.num.min(report_due, progress_due), std.num.min(hide_due, motion_due))
+        if now >= due {
+            if now >= report_due {
+                report()
+                report_due = now + REPORT_MS
+                // Until a position exists, no playback notice is guaranteed to bring one.
+                if mode != .Off && !screen.loaded {
+                    screen.stale = true
+                }
             }
+            if now >= progress_due {
+                screen.stale = true
+            }
+            if !screen.stale && now < hide_due && now < motion_due {
+                continue
+            }
+            if screen.stale {
+                refresh_playback(mut screen, now)
+            }
+            motion_due = NEVER
+            if !redraw_overlay(mut screen, mode, now) {
+                break false
+            }
+            continue
+        }
+        let code = Native.event((due - now).to_i32())
+        // mpv may already be tearing down, so nothing may read from or draw to it again.
+        if code == 4 {
+            break true
+        }
+        if code < 0 || code > 16 {
+            break false
+        }
+        // 10 to 12 and 15 are the pointer; without an overlay there is nothing for it to press.
+        let pointer = (code >= 10 && code <= 12) || code == 15
+        if code == 0 || (pointer && mode == .Off) {
+            continue
+        }
+        let at = Native.now_ms()
+        // A volume drag draws from the pointer, so its motion and the notices it causes need no sample each.
+        let coalesced = (code == 10 || code == 14) && volume_dragging(screen.controls)
+        // Pointer travel over visible controls reuses the last sample; revealing them needs a new one.
+        if !coalesced && ((code != 10 && code != 15) || screen.sent == "") {
+            refresh_playback(mut screen, at)
+        }
+        let playback = screen.playback
+        let reply = control_event(mut screen.controls, playback, code, Native.x(), Native.y(), at)
+        if reply == "quit" {
+            break true
+        }
+        if reply == "fullscreen" {
+            let active: i32 = if playback.fullscreen { 0 } else { 1 }
+            if Native.fullscreen(active) != 0 {
+                std.sys.Stdio.eprintln("fullscreen could not be changed; playback continues in this window")
+            }
+        } else if reply != "" {
+            send(reply)
+            // Draws the result now instead of the value from before the command.
+            if !coalesced {
+                refresh_playback(mut screen, at)
+            }
+        }
+        if coalesced && code == 14 {
+            screen.stale = true
+        }
+        if screen.stale || (code == 10 && at < screen.drawn_ms + MOTION_MS) {
+            motion_due = screen.drawn_ms + MOTION_MS
+            continue
+        }
+        motion_due = NEVER
+        if !redraw_overlay(mut screen, mode, at) {
+            break false
         }
     }
 }
@@ -212,20 +463,20 @@ priv fn connect_control(fd: i32) -> bool needs { Native } {
     }
 }
 
-priv fn configure(mode: Mode) -> bool needs { Native } {
-    for setting in settings(mode) {
+priv fn configure(options: PlayerOptions) -> bool needs { Native } {
+    for setting in settings(options) {
         if Native.set_option(setting.key, setting.value) != 0 {
             return false
         }
     }
-    match mode {
+    match options.mode {
         .Measured(fd) => connect_control(fd),
         .Muted | .Audible => true,
     }
 }
 
 priv fn run(args: Vec<str>) -> u8 needs { Native, std.sys.Stdio } {
-    let .Some(mode) = parse_mode(args) else {
+    let .Some(options) = parse_options(args) else {
         std.sys.Stdio.eprintln(USAGE)
         return 2
     }
@@ -235,7 +486,7 @@ priv fn run(args: Vec<str>) -> u8 needs { Native, std.sys.Stdio } {
         std.sys.Stdio.eprintln("could not create the player; nothing was started. Check that DISPLAY reaches X11 or Xwayland.")
         return 1
     }
-    if !configure(mode) {
+    if !configure(options) {
         std.sys.Stdio.eprintln("mpv refused a setting; playback was not started. Check the message above and the libmpv version.")
         return 1
     }
@@ -243,7 +494,7 @@ priv fn run(args: Vec<str>) -> u8 needs { Native, std.sys.Stdio } {
         std.sys.Stdio.eprintln("could not start fixture.mp4; the window is closing. Run ./run so the fixture is generated.")
         return 1
     }
-    if play() {
+    if play(options.overlay) {
         0
     } else {
         std.sys.Stdio.eprintln("playback failed; the window is closing. Check the message above, then run ./run again.")
@@ -257,66 +508,78 @@ pub fn main() -> u8 {
     }
 }
 
-test "playback is muted unless audio or measurement is asked for by exact arguments" {
-    assert parse_mode([]) == .Some(.Muted)
-    assert parse_mode(["--audio"]) == .Some(.Audible)
-    assert parse_mode(["--measure", "3"]) == .Some(.Measured(3))
-    assert parse_mode(["--measure", "2"]).is_none()
-    assert parse_mode(["--measure", "2147483648"]).is_none()
-    assert parse_mode(["--measure", "x"]).is_none()
-    assert parse_mode(["--measure"]).is_none()
-    assert parse_mode(["other.mp4"]).is_none()
-    assert parse_mode(["--audio", "other.mp4"]).is_none()
+priv fn options_for(mode: Mode, overlay: OverlayMode, looping: bool) -> Option<PlayerOptions> {
+    .Some(PlayerOptions { mode, overlay, looping })
+}
+
+priv fn setting_lines(mode: Mode, looping: bool) -> Vec<str> {
+    let lines: Vec<str> = []
+    for setting in settings(PlayerOptions { mode, overlay: .Auto, looping }) {
+        let key = setting.key.to_str() ?? "?"
+        let value = setting.value.to_str() ?? "?"
+        lines.push("$key=$value")
+    }
+    lines
+}
+
+test "interactive flags combine in any order and muted is the default" {
+    assert parse_options([]) == options_for(.Muted, .Auto, false)
+    assert parse_options(["--audio"]) == options_for(.Audible, .Auto, false)
+    assert parse_options(["--loop"]) == options_for(.Muted, .Auto, true)
+    assert parse_options(["--no-overlay", "--audio", "--loop"]) == options_for(.Audible, .Off, true)
+    assert parse_options(["--audio", "--audio"]).is_none()
+    assert parse_options(["--show-controls"]).is_none()
+    assert parse_options(["other.mp4"]).is_none()
+    assert parse_options(["--audio", "other.mp4"]).is_none()
+}
+
+test "measurement takes one private socket and at most one overlay flag" {
+    assert parse_options(["--measure", "3"]) == options_for(.Measured(3), .Auto, false)
+    assert parse_options(["--measure", "3", "--no-overlay"]) == options_for(.Measured(3), .Off, false)
+    assert parse_options(["--measure", "3", "--show-controls"]) == options_for(.Measured(3), .Shown, false)
+    assert parse_options(["--measure", "2"]).is_none()
+    assert parse_options(["--measure", "2147483648"]).is_none()
+    assert parse_options(["--measure", "x"]).is_none()
+    assert parse_options(["--measure"]).is_none()
+    assert parse_options(["--measure", "3", "--audio"]).is_none()
+    assert parse_options(["--measure", "3", "--no-overlay", "--show-controls"]).is_none()
+    assert parse_options(["--audio", "--measure", "3"]).is_none()
 }
 
 test "only audible playback opens a system audio output" {
-    let muted: Vec<str> = []
-    for setting in settings(.Muted) {
-        let key = setting.key.to_str()?
-        let value = setting.value.to_str()?
-        muted.push("$key=$value")
-    }
+    let muted = setting_lines(.Muted, false)
     assert muted.contains("mute=yes")
     assert muted.contains("ao=null")
     assert !muted.contains("dump-stats=stats.txt")
 
-    for setting in settings(.Audible) {
-        assert setting.key.to_str()? != "ao"
-        if setting.key.to_str()? == "mute" {
-            assert setting.value.to_str()? == "no"
-        }
-    }
+    let audible = setting_lines(.Audible, false)
+    assert audible.contains("mute=no")
+    assert !audible.contains("ao=null")
 
-    let measured: Vec<str> = []
-    for setting in settings(.Measured(3)) {
-        let key = setting.key.to_str()?
-        let value = setting.value.to_str()?
-        measured.push("$key=$value")
-    }
+    let measured = setting_lines(.Measured(3), false)
     assert measured.contains("ao=null")
     assert measured.contains("dump-stats=stats.txt")
 }
 
-test "keys pause and seek, close quits and unknown codes fail" {
-    assert action_for(0) == .Wait
-    assert action_for(1) == .TogglePause
-    assert action_for(2) == .SeekBack
-    assert action_for(3) == .SeekForward
-    assert action_for(4) == .Quit
-    assert action_for(-1) == .Fail
-    assert action_for(5) == .Fail
-
-    let sent: Vec<str> = []
-    let actions: Vec<Action> = [.Wait, .TogglePause, .SeekBack, .SeekForward, .Quit, .Fail]
-    for action in actions {
-        if command_for(action) is .Some(command) {
-            sent.push(command.to_str()?)
-        }
+test "mpv draws no controls of its own and loops only when asked" {
+    let once = setting_lines(.Muted, false)
+    for wanted in ["osc=no", "input-cursor=no", "osd-level=0", "osd-bar=no"] {
+        assert once.contains(wanted)
     }
-    assert sent.len() == 3
-    assert sent[0] == "cycle pause"
-    assert sent[1] == "seek -2 relative+exact"
-    assert sent[2] == "seek 2 relative+exact"
+    assert !once.contains("loop-file=inf")
+    assert setting_lines(.Muted, true).contains("loop-file=inf")
+}
+
+test "sampled properties reject what mpv did not really report" {
+    assert parse_property_ms(.Some("4.234000")) == .Some(4234)
+    assert parse_property_ms(.Some("-0.033000")).is_none()
+    assert parse_property_ms(.Some("nan")).is_none()
+    assert parse_property_ms(.Some("")).is_none()
+    assert parse_property_ms(.None).is_none()
+    assert parse_property_flag(.Some("yes")) == .Some(true)
+    assert parse_property_flag(.Some("no")) == .Some(false)
+    assert parse_property_flag(.Some("maybe")).is_none()
+    assert parse_property_flag(.None).is_none()
 }
 
 test "unavailable properties stay distinct from real values" {

@@ -1,6 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include <errno.h>
+#include <inttypes.h>
 #include <locale.h>
 #include <poll.h>
 #include <stddef.h>
@@ -11,21 +12,55 @@
 #include <time.h>
 #include <unistd.h>
 
+#include <X11/XKBlib.h>
 #include <X11/Xatom.h>
 #include <X11/Xlib.h>
 #include <X11/Xutil.h>
 #include <X11/keysym.h>
 #include <mpv/client.h>
 
-enum { TV_NONE, TV_SPACE, TV_LEFT, TV_RIGHT, TV_CLOSE };
+// The numbers are shared with the Blood side.
+enum {
+    TV_NONE,
+    TV_SPACE,
+    TV_LEFT,
+    TV_RIGHT,
+    TV_CLOSE,
+    TV_ESCAPE,
+    TV_FULLSCREEN,
+    TV_MUTE,
+    TV_UP,
+    TV_DOWN,
+    TV_MOTION,
+    TV_PRESS,
+    TV_RELEASE,
+    TV_RESIZE,
+    TV_STATE,
+    TV_LEAVE,
+    TV_RESTART,
+};
 
 // One player per process, driven from the main thread only.
 static Display *display;
 static Window window;
 static Atom wm_protocols;
 static Atom wm_delete;
+static Atom net_wm_state;
+static Atom net_wm_state_fullscreen;
 static mpv_handle *mpv;
 static int wake_fd = -1;
+
+// Last known pointer and window state, so reading it never costs an X round trip.
+static int32_t pointer_x;
+static int32_t pointer_y;
+static int32_t window_width;
+static int32_t window_height;
+static int32_t window_fullscreen;
+static int state_changed;
+static int playback_restarted;
+// Toggle keys already down, by keycode.
+static uint8_t held_keys[256];
+static uint64_t overlay_writes;
 
 // Runs on mpv's threads, where calling back into mpv is not allowed.
 static void wake(void *unused)
@@ -93,6 +128,9 @@ static void name_window(void)
     wm_protocols = XInternAtom(display, "WM_PROTOCOLS", False);
     wm_delete = XInternAtom(display, "WM_DELETE_WINDOW", False);
     XSetWMProtocols(display, window, &wm_delete, 1);
+
+    net_wm_state = XInternAtom(display, "_NET_WM_STATE", False);
+    net_wm_state_fullscreen = XInternAtom(display, "_NET_WM_STATE_FULLSCREEN", False);
 }
 
 int32_t tv_open(void)
@@ -117,12 +155,31 @@ int32_t tv_open(void)
         return -1;
     }
 
+    pointer_x = -1;
+    pointer_y = -1;
+    window_width = 1280;
+    window_height = 720;
+    window_fullscreen = 0;
+    state_changed = 0;
+    playback_restarted = 0;
+    memset(held_keys, 0, sizeof held_keys);
+    overlay_writes = 0;
+
     int screen = DefaultScreen(display);
     unsigned long black = BlackPixel(display, screen);
-    window = XCreateSimpleWindow(display, RootWindow(display, screen), 0, 0, 1280, 720, 0, black,
-                                 black);
-    // Keys reach this window because mpv's child does not select them.
-    XSelectInput(display, window, KeyPressMask | StructureNotifyMask);
+    window = XCreateSimpleWindow(display, RootWindow(display, screen), 0, 0,
+                                 (unsigned)window_width, (unsigned)window_height, 0, black, black);
+    // Keys and pointer events reach this window because mpv's child does not select them.
+    XSelectInput(display, window,
+                 KeyPressMask | KeyReleaseMask | FocusChangeMask | PointerMotionMask |
+                     ButtonPressMask | ButtonReleaseMask | LeaveWindowMask | StructureNotifyMask |
+                     PropertyChangeMask);
+    // Otherwise a held key arrives as release and press pairs, indistinguishable from tapping.
+    Bool detectable = False;
+    XkbSetDetectableAutoRepeat(display, True, &detectable);
+    if (!detectable)
+        fprintf(stderr, "blood bridge: the X server cannot report held keys; "
+                        "holding a toggle key will repeat it\n");
     name_window();
     // mpv uses a separate connection, so the window must already exist server-side.
     XSync(display, False);
@@ -180,6 +237,56 @@ int32_t tv_command(const char *cmd)
     return 0;
 }
 
+static mpv_node string_node(const char *text)
+{
+    // mpv only reads strings passed into it.
+    return (mpv_node){.u.string = (char *)text, .format = MPV_FORMAT_STRING};
+}
+
+static mpv_node int_node(int64_t value)
+{
+    return (mpv_node){.u.int64 = value, .format = MPV_FORMAT_INT64};
+}
+
+// Lets a harness on the IPC socket count submissions and see whether the controls are up.
+static int publish_overlay(int shown)
+{
+    char text[32];
+    snprintf(text, sizeof text, "%s:%" PRIu64, shown ? "on" : "off", overlay_writes);
+    mpv_node node = string_node(text);
+    int status = mpv_set_property(mpv, "user-data/blood-overlay", MPV_FORMAT_NODE, &node);
+    if (status < 0)
+        return fail_mpv("publishing the overlay status", "", status, "rerun with --no-overlay");
+    return 0;
+}
+
+int32_t tv_overlay(const char *ass, int32_t w, int32_t h)
+{
+    if (!mpv) {
+        fprintf(stderr, "blood bridge: cannot draw controls before the player is open\n");
+        return -1;
+    }
+    int shown = ass[0] != '\0';
+    // Named arguments keep the ASS text from being parsed as part of a command line.
+    char *keys[] = {"name", "id", "format", "data", "res_x", "res_y"};
+    mpv_node values[] = {
+        string_node("osd-overlay"),
+        int_node(1),
+        string_node(shown ? "ass-events" : "none"),
+        string_node(ass),
+        int_node(w),
+        int_node(h),
+    };
+    mpv_node_list list = {.num = 6, .values = values, .keys = keys};
+    mpv_node args = {.u.list = &list, .format = MPV_FORMAT_NODE_MAP};
+    int status = mpv_command_node(mpv, &args, NULL);
+    if (status < 0)
+        return fail_mpv("drawing controls", "with osd-overlay", status,
+                        "this libmpv may not support it, so rerun with --no-overlay");
+    overlay_writes++;
+    return publish_overlay(shown);
+}
+
 int32_t tv_start(void)
 {
     if (!mpv) {
@@ -189,6 +296,24 @@ int32_t tv_start(void)
     int status = mpv_initialize(mpv);
     if (status < 0)
         return fail_mpv("mpv_initialize", "", status, "check the options and GPU driver");
+
+    // time-pos is left out on purpose: it changes every frame.
+    static const struct {
+        const char *name;
+        mpv_format format;
+    } observed[] = {
+        {"pause", MPV_FORMAT_FLAG},
+        {"mute", MPV_FORMAT_FLAG},
+        {"volume", MPV_FORMAT_DOUBLE},
+        {"duration", MPV_FORMAT_DOUBLE},
+    };
+    for (size_t i = 0; i < sizeof observed / sizeof observed[0]; i++) {
+        status = mpv_observe_property(mpv, 0, observed[i].name, observed[i].format);
+        if (status < 0)
+            return fail_mpv("observing", observed[i].name, status, "check the libmpv version");
+    }
+    if (publish_overlay(0) < 0)
+        return -1;
     XMapWindow(display, window);
     XSync(display, False);
     return tv_command("loadfile fixture.mp4");
@@ -198,17 +323,94 @@ static int key_code(XKeyEvent *event)
 {
     switch (XLookupKeysym(event, 0)) {
     case XK_space:
+    case XK_k:
         return TV_SPACE;
     case XK_Left:
         return TV_LEFT;
     case XK_Right:
         return TV_RIGHT;
     case XK_q:
-    case XK_Escape:
         return TV_CLOSE;
+    case XK_Escape:
+        return TV_ESCAPE;
+    case XK_f:
+        return TV_FULLSCREEN;
+    case XK_m:
+        return TV_MUTE;
+    case XK_Up:
+        return TV_UP;
+    case XK_Down:
+        return TV_DOWN;
     default:
         return TV_NONE;
     }
+}
+
+// Seeking and volume repeat while a key is held; everything else fires once per press.
+static int key_press(XKeyEvent *event)
+{
+    int code = key_code(event);
+    if (code == TV_LEFT || code == TV_RIGHT || code == TV_UP || code == TV_DOWN)
+        return code;
+    uint8_t *held = &held_keys[event->keycode & 0xff];
+    if (*held)
+        return TV_NONE;
+    *held = 1;
+    return code;
+}
+
+static void move_pointer(int x, int y)
+{
+    pointer_x = x;
+    pointer_y = y;
+}
+
+// Skips to the newest of a run of like events; stopping at any other type keeps releases in order.
+static void latest(XEvent *event)
+{
+    while (XEventsQueued(display, QueuedAlready) > 0) {
+        XEvent next;
+        XPeekEvent(display, &next);
+        if (next.type != event->type || next.xany.window != event->xany.window)
+            return;
+        XNextEvent(display, event);
+    }
+}
+
+static int resize_code(const XConfigureEvent *event)
+{
+    if (event->window != window ||
+        (event->width == window_width && event->height == window_height))
+        return TV_NONE;
+    window_width = event->width;
+    window_height = event->height;
+    return TV_RESIZE;
+}
+
+// The window manager owns this property, so it reports what happened rather than what we asked.
+static int fullscreen_code(void)
+{
+    Atom type = None;
+    int format = 0;
+    unsigned long count = 0;
+    unsigned long left = 0;
+    unsigned char *data = NULL;
+    int32_t active = 0;
+    if (XGetWindowProperty(display, window, net_wm_state, 0, 64, False, XA_ATOM, &type, &format,
+                           &count, &left, &data) == Success &&
+        type == XA_ATOM && format == 32) {
+        const Atom *states = (const Atom *)data;
+        for (unsigned long i = 0; i < count; i++) {
+            if (states[i] == net_wm_state_fullscreen)
+                active = 1;
+        }
+    }
+    if (data)
+        XFree(data);
+    if (active == window_fullscreen)
+        return TV_NONE;
+    window_fullscreen = active;
+    return TV_RESIZE;
 }
 
 static int next_x_event(void)
@@ -220,7 +422,41 @@ static int next_x_event(void)
         int code = TV_NONE;
         switch (event.type) {
         case KeyPress:
-            code = key_code(&event.xkey);
+            code = key_press(&event.xkey);
+            break;
+        case KeyRelease:
+            held_keys[event.xkey.keycode & 0xff] = 0;
+            break;
+        case FocusOut:
+            // The release may go to another window.
+            memset(held_keys, 0, sizeof held_keys);
+            break;
+        case MotionNotify:
+            latest(&event);
+            move_pointer(event.xmotion.x, event.xmotion.y);
+            code = TV_MOTION;
+            break;
+        case ButtonPress:
+        case ButtonRelease:
+            if (event.xbutton.button == Button1) {
+                move_pointer(event.xbutton.x, event.xbutton.y);
+                code = event.type == ButtonPress ? TV_PRESS : TV_RELEASE;
+            }
+            break;
+        case LeaveNotify:
+            // Crossing into mpv's child is still inside the player.
+            if (event.xcrossing.mode == NotifyNormal && event.xcrossing.detail != NotifyInferior) {
+                move_pointer(event.xcrossing.x, event.xcrossing.y);
+                code = TV_LEAVE;
+            }
+            break;
+        case ConfigureNotify:
+            latest(&event);
+            code = resize_code(&event.xconfigure);
+            break;
+        case PropertyNotify:
+            if (event.xproperty.window == window && event.xproperty.atom == net_wm_state)
+                code = fullscreen_code();
             break;
         case MappingNotify:
             XRefreshKeyboardMapping(&event.xmapping);
@@ -241,6 +477,55 @@ static int next_x_event(void)
             return code;
     }
     return TV_NONE;
+}
+
+int32_t tv_x(void)
+{
+    return pointer_x;
+}
+
+int32_t tv_y(void)
+{
+    return pointer_y;
+}
+
+int32_t tv_width(void)
+{
+    return window_width;
+}
+
+int32_t tv_height(void)
+{
+    return window_height;
+}
+
+int32_t tv_is_fullscreen(void)
+{
+    return window_fullscreen;
+}
+
+int32_t tv_fullscreen(int32_t active)
+{
+    if (!display || !window) {
+        fprintf(stderr, "blood bridge: cannot change fullscreen without an open window\n");
+        return -1;
+    }
+    XEvent event = {0};
+    event.xclient.type = ClientMessage;
+    event.xclient.window = window;
+    event.xclient.message_type = net_wm_state;
+    event.xclient.format = 32;
+    event.xclient.data.l[0] = active ? 1 : 0; // add or remove
+    event.xclient.data.l[1] = (long)net_wm_state_fullscreen;
+    event.xclient.data.l[3] = 1; // sent by a normal application
+    if (!XSendEvent(display, DefaultRootWindow(display), False,
+                    SubstructureRedirectMask | SubstructureNotifyMask, &event)) {
+        fprintf(stderr, "blood bridge: fullscreen request failed; "
+                        "use the window manager's fullscreen key\n");
+        return -1;
+    }
+    XFlush(display);
+    return 0;
 }
 
 static int message_code(const mpv_event_client_message *message)
@@ -267,7 +552,23 @@ static int next_mpv_event(void)
         int code = TV_NONE;
         switch (event->event_id) {
         case MPV_EVENT_NONE:
+            // A burst of changes is reported once, after the queue is drained.
+            // A restart is kept apart because it settles a pending seek.
+            if (playback_restarted) {
+                playback_restarted = 0;
+                return TV_RESTART;
+            }
+            if (state_changed) {
+                state_changed = 0;
+                return TV_STATE;
+            }
             return TV_NONE;
+        case MPV_EVENT_PROPERTY_CHANGE:
+            state_changed = 1;
+            break;
+        case MPV_EVENT_PLAYBACK_RESTART:
+            playback_restarted = 1;
+            break;
         case MPV_EVENT_SHUTDOWN:
             return TV_CLOSE;
         case MPV_EVENT_LOG_MESSAGE: {

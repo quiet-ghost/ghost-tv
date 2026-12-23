@@ -1,0 +1,656 @@
+namespace player
+
+/// The latest playback sample. Sizes are the window's physical pixels.
+@derive(Copy)
+pub struct Playback {
+    pub width: i32
+    pub height: i32
+    pub position_ms: i64
+    pub duration_ms: i64
+    pub paused: bool
+    pub muted: bool
+    pub volume: i32
+    pub fullscreen: bool
+}
+
+/// What lies under the pointer, or what a held button started on.
+@derive(Copy, Eq)
+pub enum ControlTarget { Idle, Video, Play, Mute, Volume, Seek, Fullscreen, Center }
+
+/// Input state kept between events; drawing and visibility read it without changing it.
+@derive(Copy)
+pub struct Controls {
+    until: u64 = 0
+    pointer_x: i32 = -1
+    pointer_y: i32 = -1
+    press: ControlTarget = .Idle
+    // The seek preview in milliseconds, or the last volume sent, while one of them is dragged.
+    drag: i64 = 0
+    // A requested seek position, so repeats build on it and the bar does not snap back.
+    pending: i64 = -1
+}
+
+priv const HIDE_AFTER_MS: u64 = 1800
+// Seeking onto the very end would finish playback under the pointer.
+priv const END_GUARD_MS: i64 = 500
+priv const FADE_STEPS: i32 = 40
+priv const WHITE: str = "&HFFFFFF&"
+// ASS colours are blue, green, red.
+priv const ACCENT: str = "&HE7A7C4&"
+priv const SURFACE: str = "&H241719&"
+priv const SHADE: str = "&H120C0B&"
+
+/// Geometry shared by hit testing and drawing, so targets stay where they are painted.
+@derive(Copy)
+priv struct ControlLayout {
+    scale: i32
+    left: i32
+    right: i32
+    seek_y: i32
+    row_y: i32
+    play_x: i32
+    mute_x: i32
+    volume_left: i32
+    volume_right: i32
+    clock_x: i32
+    full_x: i32
+    has_volume: bool
+    has_clock: bool
+}
+
+priv fn control_px(l: ControlLayout, units: i32) -> i32 { units * l.scale / 100 }
+
+priv fn control_layout(p: Playback) -> ControlLayout {
+    // Designed at 1280x720; larger windows scale up, smaller ones keep usable targets.
+    let scale = std.num.clamp(std.num.min(p.width * 100 / 1280, p.height * 100 / 720), 100, 300)
+    let left = 24 * scale / 100
+    // Hour-long clocks need more room before the full screen button.
+    let clock_room: i32 = if p.duration_ms < 3600000 { 420 } else { 470 }
+    ControlLayout {
+        scale,
+        left,
+        right: std.num.max(p.width - left, left + 1),
+        seek_y: p.height - 66 * scale / 100,
+        row_y: p.height - 32 * scale / 100,
+        play_x: 44 * scale / 100,
+        mute_x: 94 * scale / 100,
+        volume_left: 124 * scale / 100,
+        volume_right: 220 * scale / 100,
+        clock_x: 246 * scale / 100,
+        full_x: p.width - 44 * scale / 100,
+        has_volume: p.width >= 290 * scale / 100,
+        has_clock: p.width >= clock_room * scale / 100,
+    }
+}
+
+priv fn control_near(x: i32, y: i32, cx: i32, cy: i32, half_width: i32, half_height: i32) -> bool {
+    x >= cx - half_width && x <= cx + half_width && y >= cy - half_height && y <= cy + half_height
+}
+
+priv fn control_hit(p: Playback, x: i32, y: i32) -> ControlTarget {
+    if x < 0 || y < 0 || x >= p.width || y >= p.height {
+        return .Video
+    }
+    let l = control_layout(p)
+    let half = control_px(l, 20)
+    let middle = (l.left + l.right) / 2
+    if control_near(x, y, l.play_x, l.row_y, half, half) {
+        .Play
+    } else if control_near(x, y, l.mute_x, l.row_y, half, half) {
+        .Mute
+    } else if l.has_volume && control_near(x, y, (l.volume_left + l.volume_right) / 2, l.row_y, (l.volume_right - l.volume_left) / 2 + control_px(l, 6), control_px(l, 14)) {
+        .Volume
+    } else if control_near(x, y, l.full_x, l.row_y, half, half) {
+        .Fullscreen
+    } else if p.duration_ms > 0 && control_near(x, y, middle, l.seek_y, (l.right - l.left) / 2 + control_px(l, 8), control_px(l, 10)) {
+        .Seek
+    } else if p.paused && control_near(x, y, p.width / 2, p.height / 2, control_px(l, 36), control_px(l, 36)) {
+        .Center
+    } else {
+        .Video
+    }
+}
+
+priv fn seek_target(p: Playback, x: i32) -> i64 {
+    let l = control_layout(p)
+    let along = std.num.clamp(x, l.left, l.right) - l.left
+    let target = along.to_i64() * p.duration_ms / (l.right - l.left).to_i64()
+    std.num.clamp(target, 0, std.num.max(p.duration_ms - END_GUARD_MS, 0))
+}
+
+priv fn volume_target(p: Playback, x: i32) -> i64 {
+    let l = control_layout(p)
+    let span = l.volume_right - l.volume_left
+    let along = std.num.clamp(x, l.volume_left, l.volume_right) - l.volume_left
+    ((along * 100 + span / 2) / span).to_i64()
+}
+
+priv fn absolute_seek(ms: i64) -> str {
+    "seek ${ms / 1000}.${ms % 1000 / 100}${ms % 100 / 10}${ms % 10} absolute+exact"
+}
+
+priv fn volume_command(current: i32, wanted: i32) -> str {
+    let volume = std.num.clamp(wanted, 0, 100)
+    if volume == current { "" } else { "set volume $volume" }
+}
+
+/// Steps from the pending target when there is one, since samples lag behind rapid presses.
+priv fn step_command(mut c: Controls, p: Playback, delta: i64) -> str {
+    if p.duration_ms <= 0 {
+        return "seek ${delta / 1000} relative+exact"
+    }
+    let current = if c.pending >= 0 { c.pending } else { p.position_ms }
+    let target = std.num.clamp(current + delta, 0, std.num.max(p.duration_ms - END_GUARD_MS, 0))
+    // Already at that end; clamping must not turn the step around.
+    if (delta > 0 && target <= current) || (delta < 0 && target >= current) {
+        return ""
+    }
+    c.pending = target
+    absolute_seek(target)
+}
+
+/// Applies one bridge event and returns "", "quit", "fullscreen" or an mpv command line.
+pub fn control_event(mut c: Controls, p: Playback, code: i32, x: i32, y: i32, now: u64) -> str {
+    if code == 4 {
+        return "quit"
+    }
+    // Resizes and playback changes are not input, so they must not keep the controls up.
+    if code == 13 || code == 14 {
+        return ""
+    }
+    // mpv restarted playback, so samples are trustworthy again.
+    if code == 16 {
+        c.pending = -1
+        return ""
+    }
+    if code == 15 {
+        if c.press == .Idle {
+            c.pointer_x = -1
+            c.pointer_y = -1
+        }
+        return ""
+    }
+    if code < 1 || code > 12 {
+        return ""
+    }
+    let shown = controls_visible(c, p, now)
+    c.until = now + HIDE_AFTER_MS
+    if code >= 10 {
+        c.pointer_x = x
+        c.pointer_y = y
+    }
+    match code {
+        1 => "cycle pause",
+        2 => step_command(mut c, p, -2000),
+        3 => step_command(mut c, p, 2000),
+        5 => if p.fullscreen { "fullscreen" } else { "quit" },
+        6 => "fullscreen",
+        7 => "cycle mute",
+        8 => volume_command(p.volume, p.volume + 5),
+        9 => volume_command(p.volume, p.volume - 5),
+        10 => control_motion(mut c, p, x),
+        11 => {
+            // A click on hidden controls only reveals them.
+            c.press = if shown { control_hit(p, x, y) } else { .Video }
+            if c.press == .Seek {
+                c.drag = seek_target(p, x)
+                ""
+            } else if c.press == .Volume {
+                c.drag = volume_target(p, x)
+                volume_command(p.volume, c.drag.to_i32())
+            } else {
+                ""
+            }
+        }
+        12 => control_release(mut c, p, x, y),
+        _ => "",
+    }
+}
+
+priv fn control_motion(mut c: Controls, p: Playback, x: i32) -> str {
+    if c.press == .Seek {
+        c.drag = seek_target(p, x)
+        return ""
+    }
+    if c.press != .Volume || c.drag == volume_target(p, x) {
+        return ""
+    }
+    c.drag = volume_target(p, x)
+    "set volume ${c.drag}"
+}
+
+priv fn control_release(mut c: Controls, p: Playback, x: i32, y: i32) -> str {
+    let press = c.press
+    c.press = .Idle
+    match press {
+        .Seek => if p.duration_ms > 0 {
+            c.pending = seek_target(p, x)
+            absolute_seek(c.pending)
+        } else {
+            ""
+        },
+        .Volume => {
+            let volume = volume_target(p, x)
+            if volume == c.drag { "" } else { "set volume $volume" }
+        }
+        // Buttons act only when the press and the release land on the same one.
+        .Play | .Center => if control_hit(p, x, y) == press { "cycle pause" } else { "" },
+        .Mute => if control_hit(p, x, y) == press { "cycle mute" } else { "" },
+        .Fullscreen => if control_hit(p, x, y) == press { "fullscreen" } else { "" },
+        .Idle | .Video => "",
+    }
+}
+
+/// Whether the controls show in auto-hide mode.
+pub fn controls_visible(c: Controls, p: Playback, now: u64) -> bool {
+    p.paused || c.press != .Idle || now < c.until
+}
+
+/// When auto-hide will take the controls away; never while paused or held.
+pub fn hide_deadline(c: Controls, p: Playback) -> u64 {
+    if p.paused || c.press != .Idle { std.u64.MAX } else { c.until }
+}
+
+pub fn volume_dragging(c: Controls) -> bool {
+    c.press == .Volume
+}
+
+/// The position to display: the drag preview, then an unfinished seek, then the sample.
+priv fn shown_position(c: Controls, p: Playback) -> i64 {
+    if c.press == .Seek {
+        c.drag
+    } else if c.pending >= 0 {
+        c.pending
+    } else {
+        p.position_ms
+    }
+}
+
+/// Starts one ASS drawing event; its coordinates are in eighths of a pixel.
+priv fn ass_shape(mut out: str, color: str, alpha: u64) {
+    if !out.is_empty() {
+        out.push("\n")
+    }
+    out.push(r"{\an7\pos(0,0)\bord0\shad0\1c")
+    out.push(color)
+    out.push(r"\1a&H")
+    std.text.push_hex_u64_upper(mut out, alpha, 2)
+    out.push(r"&\p4}")
+}
+
+/// Where a path is drawn: an origin in eighths of a pixel and the size of one path unit.
+@derive(Copy)
+priv struct Pen {
+    x: i32
+    y: i32
+    unit_x: i32
+    unit_y: i32
+}
+
+priv fn ass_trace(mut out: str, pen: Pen, verb: str, points: [i32]) {
+    out.push(verb)
+    for i in 0..points.len() / 2 {
+        let x = pen.x + points[i * 2] * pen.unit_x / 100
+        let y = pen.y + points[i * 2 + 1] * pen.unit_y / 100
+        out.push(" $x $y")
+    }
+    out.push(" ")
+}
+
+/// Appends a rounded rectangle in pixels to the current shape; a large radius makes a circle.
+priv fn ass_round(mut out: str, left: i32, top: i32, right: i32, bottom: i32, radius: i32) {
+    let pen = Pen { x: 0, y: 0, unit_x: 100, unit_y: 100 }
+    let x0 = left * 8
+    let y0 = top * 8
+    let x1 = right * 8
+    let y1 = bottom * 8
+    let r = std.num.min(radius * 8, std.num.min(x1 - x0, y1 - y0) / 2)
+    if r <= 0 {
+        ass_trace(mut out, pen, "m", [x0, y0])
+        ass_trace(mut out, pen, "l", [x1, y0, x1, y1, x0, y1])
+        return
+    }
+    let k = r * 45 / 100
+    ass_trace(mut out, pen, "m", [x0 + r, y0])
+    ass_trace(mut out, pen, "l", [x1 - r, y0])
+    ass_trace(mut out, pen, "b", [x1 - k, y0, x1, y0 + k, x1, y0 + r])
+    ass_trace(mut out, pen, "l", [x1, y1 - r])
+    ass_trace(mut out, pen, "b", [x1, y1 - k, x1 - k, y1, x1 - r, y1])
+    ass_trace(mut out, pen, "l", [x0 + r, y1])
+    ass_trace(mut out, pen, "b", [x0 + k, y1, x0, y1 - k, x0, y1 - r])
+    ass_trace(mut out, pen, "l", [x0, y0 + r])
+    ass_trace(mut out, pen, "b", [x0, y0 + k, x0 + k, y0, x0 + r, y0])
+}
+
+priv fn ass_disc(mut out: str, x: i32, y: i32, radius: i32) {
+    ass_round(mut out, x - radius, y - radius, x + radius, y + radius, radius)
+}
+
+// Icon paths are in quarter pixels around their centre.
+priv fn icon_pen(x: i32, y: i32, scale: i32) -> Pen {
+    Pen { x: x * 8, y: y * 8, unit_x: scale * 2, unit_y: scale * 2 }
+}
+
+priv fn icon_play(mut out: str, pen: Pen) {
+    ass_trace(mut out, pen, "m", [-20, -28])
+    ass_trace(mut out, pen, "b", [-20, -34, -14, -36, -9, -33])
+    ass_trace(mut out, pen, "l", [30, -6])
+    ass_trace(mut out, pen, "b", [35, -3, 35, 3, 30, 6])
+    ass_trace(mut out, pen, "l", [-9, 33])
+    ass_trace(mut out, pen, "b", [-14, 36, -20, 34, -20, 28])
+}
+
+priv fn icon_speaker(mut out: str, pen: Pen, muted: bool) {
+    ass_trace(mut out, pen, "m", [-36, -12])
+    ass_trace(mut out, pen, "l", [-22, -12, -4, -30, -4, 30, -22, 12, -36, 12])
+    if muted {
+        ass_trace(mut out, pen, "m", [8, -16])
+        ass_trace(mut out, pen, "l", [20, -4, 32, -16, 36, -12, 24, 0, 36, 12, 32, 16, 20, 4, 8, 16, 4, 12, 16, 0, 4, -12])
+    } else {
+        ass_trace(mut out, pen, "m", [6, -15])
+        ass_trace(mut out, pen, "b", [18, -7, 18, 7, 6, 15])
+        ass_trace(mut out, pen, "l", [2, 9])
+        ass_trace(mut out, pen, "b", [10, 4, 10, -4, 2, -9])
+        ass_trace(mut out, pen, "m", [15, -29])
+        ass_trace(mut out, pen, "b", [39, -14, 39, 14, 15, 29])
+        ass_trace(mut out, pen, "l", [11, 23])
+        ass_trace(mut out, pen, "b", [30, 11, 30, -11, 11, -23])
+    }
+}
+
+/// Four corners, pointing out to enter full screen and in to leave it.
+priv fn icon_fullscreen(mut out: str, pen: Pen, active: bool) {
+    for corner in 0i32..4 {
+        let flip_x: i32 = if corner % 2 == 0 { 1 } else { -1 }
+        let flip_y: i32 = if corner < 2 { 1 } else { -1 }
+        let turned = Pen { unit_x: pen.unit_x * flip_x, unit_y: pen.unit_y * flip_y, ..pen }
+        if active {
+            ass_trace(mut out, turned, "m", [-18, -32])
+            ass_trace(mut out, turned, "l", [-10, -32, -10, -10, -32, -10, -32, -18, -18, -18])
+        } else {
+            ass_trace(mut out, turned, "m", [-32, -32])
+            ass_trace(mut out, turned, "l", [-10, -32, -10, -24, -24, -24, -24, -10, -32, -10])
+        }
+    }
+}
+
+priv fn ass_text(mut out: str, x: i32, y: i32, align: i32, size: i32, color: str, text: str) {
+    if !out.is_empty() {
+        out.push("\n")
+    }
+    out.push(r"{\an")
+    out.push("$align")
+    out.push(r"\pos(")
+    out.push("$x,$y")
+    out.push(r")\bord0\shad0\q2\fnNoto Sans\fs")
+    out.push("$size")
+    out.push(r"\1c")
+    out.push(color)
+    out.push("}")
+    out.push(text)
+}
+
+priv fn clock_text(ms: i64) -> str {
+    let total = std.num.max(ms, 0) / 1000
+    let hours = total / 3600
+    let minutes = total / 60 % 60
+    let seconds = total % 60
+    if hours > 0 {
+        "$hours:${minutes / 10}${minutes % 10}:${seconds / 10}${seconds % 10}"
+    } else {
+        "$minutes:${seconds / 10}${seconds % 10}"
+    }
+}
+
+/// A soft dark rise behind the controls, built from strips because ASS has no gradients.
+priv fn draw_shade(mut out: str, p: Playback, l: ControlLayout) {
+    let height = std.num.min(control_px(l, 154), p.height)
+    for step in 0..FADE_STEPS {
+        let top = p.height - height + height * step / FADE_STEPS
+        let bottom = p.height - height + height * (step + 1) / FADE_STEPS
+        let opacity = 200 * (step + 1) * (FADE_STEPS + step + 1) / (2 * FADE_STEPS * FADE_STEPS)
+        ass_shape(mut out, SHADE, (255 - opacity).to_u64())
+        ass_round(mut out, 0, top, p.width, bottom, 0)
+    }
+}
+
+priv fn draw_seek(mut out: str, c: Controls, p: Playback, l: ControlLayout) {
+    if p.duration_ms <= 0 {
+        return
+    }
+    let hovering = c.press == .Idle && control_hit(p, c.pointer_x, c.pointer_y) == .Seek
+    let active = hovering || c.press == .Seek
+    let shown = std.num.clamp(shown_position(c, p), 0, p.duration_ms)
+    let width = (l.right - l.left).to_i64()
+    let at = l.left + (width * shown / p.duration_ms).to_i32()
+    let half = std.num.max(control_px(l, 2), 1)
+    let top = l.seek_y - half
+    let bottom = l.seek_y + half
+    ass_shape(mut out, WHITE, 188)
+    ass_round(mut out, l.left, top, l.right, bottom, half)
+    if hovering {
+        ass_shape(mut out, WHITE, 144)
+        ass_round(mut out, l.left, top, std.num.clamp(c.pointer_x, l.left, l.right), bottom, half)
+    }
+    if at > l.left {
+        ass_shape(mut out, ACCENT, 0)
+        ass_round(mut out, l.left, top, at, bottom, half)
+    }
+    ass_shape(mut out, ACCENT, 0)
+    ass_disc(mut out, at, l.seek_y, control_px(l, if active { 8 } else { 6 }))
+    if active {
+        let target = if c.press == .Seek { c.drag } else { seek_target(p, c.pointer_x) }
+        let label = clock_text(target)
+        let half_tip = control_px(l, label.len().to_i32() * 4 + 14)
+        let tip = l.left + (width * target / p.duration_ms).to_i32()
+        let x = std.num.clamp(tip, half_tip + control_px(l, 4), std.num.max(p.width - half_tip - control_px(l, 4), half_tip + control_px(l, 4)))
+        let low = l.seek_y - control_px(l, 14)
+        let high = low - control_px(l, 30)
+        ass_shape(mut out, ACCENT, 0)
+        ass_round(mut out, x - half_tip, high, x + half_tip, low, control_px(l, 7))
+        ass_text(mut out, x, (high + low) / 2, 5, control_px(l, 21), SURFACE, label)
+    }
+}
+
+priv fn draw_row(mut out: str, c: Controls, p: Playback, l: ControlLayout) {
+    let under = if c.press == .Idle { control_hit(p, c.pointer_x, c.pointer_y) } else { c.press }
+    let backing: i32 = match under {
+        .Play => l.play_x,
+        .Mute => l.mute_x,
+        .Fullscreen => l.full_x,
+        _ => -1,
+    }
+    if backing >= 0 {
+        let half = control_px(l, 18)
+        ass_shape(mut out, WHITE, if c.press == .Idle { 218 } else { 194 })
+        ass_round(mut out, backing - half, l.row_y - half, backing + half, l.row_y + half, control_px(l, 8))
+    }
+    ass_shape(mut out, WHITE, 0)
+    if p.paused {
+        icon_play(mut out, icon_pen(l.play_x, l.row_y, l.scale))
+    } else {
+        let bar = control_px(l, 4)
+        let gap = control_px(l, 2)
+        let tall = control_px(l, 8)
+        ass_round(mut out, l.play_x - gap - bar, l.row_y - tall, l.play_x - gap, l.row_y + tall, control_px(l, 1))
+        ass_round(mut out, l.play_x + gap, l.row_y - tall, l.play_x + gap + bar, l.row_y + tall, control_px(l, 1))
+    }
+    ass_shape(mut out, WHITE, 0)
+    icon_speaker(mut out, icon_pen(l.mute_x, l.row_y, l.scale), p.muted || p.volume == 0)
+    ass_shape(mut out, WHITE, 0)
+    icon_fullscreen(mut out, icon_pen(l.full_x, l.row_y, l.scale), p.fullscreen)
+    if l.has_volume {
+        let volume = if c.press == .Volume { c.drag.to_i32() } else { std.num.clamp(p.volume, 0, 100) }
+        let at = l.volume_left + (l.volume_right - l.volume_left) * volume / 100
+        let half = std.num.max(control_px(l, 2), 1)
+        // Muted keeps the level readable, dimmed, since the slider still sets it.
+        let dim: u64 = if p.muted { 144 } else { 0 }
+        ass_shape(mut out, WHITE, 188)
+        ass_round(mut out, l.volume_left, l.row_y - half, l.volume_right, l.row_y + half, half)
+        if at > l.volume_left {
+            ass_shape(mut out, WHITE, dim)
+            ass_round(mut out, l.volume_left, l.row_y - half, at, l.row_y + half, half)
+        }
+        ass_shape(mut out, WHITE, dim)
+        ass_disc(mut out, at, l.row_y, control_px(l, if under == .Volume { 7 } else { 5 }))
+    }
+    if l.has_clock {
+        let label = clock_text(shown_position(c, p))
+        label.push(r"{\1a&H58&}  /  ")
+        label.push(clock_text(p.duration_ms))
+        ass_text(mut out, l.clock_x, l.row_y, 4, control_px(l, 22), WHITE, label)
+    }
+}
+
+/// The controls as ASS events in window pixels; the caller decides whether they show.
+pub fn draw_controls(c: Controls, p: Playback) -> str {
+    let out = ""
+    if p.width <= 0 || p.height <= 0 {
+        return out
+    }
+    let l = control_layout(p)
+    draw_shade(mut out, p, l)
+    if p.paused {
+        let over = control_hit(p, c.pointer_x, c.pointer_y) == .Center
+        ass_shape(mut out, SURFACE, if over { 32 } else { 72 })
+        ass_disc(mut out, p.width / 2, p.height / 2, control_px(l, 36))
+        ass_shape(mut out, WHITE, 0)
+        icon_play(mut out, icon_pen(p.width / 2 + control_px(l, 2), p.height / 2, l.scale * 3 / 2))
+    }
+    draw_seek(mut out, c, p, l)
+    draw_row(mut out, c, p, l)
+    out
+}
+
+priv fn sample_playback() -> Playback {
+    Playback {
+        width: 1280,
+        height: 720,
+        position_ms: 3000,
+        duration_ms: 15000,
+        paused: false,
+        muted: false,
+        volume: 50,
+        fullscreen: false,
+    }
+}
+
+test "control centres are hit where they are drawn" {
+    let p = sample_playback()
+    assert control_hit(p, 44, 688) == .Play
+    assert control_hit(p, 94, 688) == .Mute
+    assert control_hit(p, 124, 688) == .Volume
+    assert control_hit(p, 220, 688) == .Volume
+    assert control_hit(p, 24, 654) == .Seek
+    assert control_hit(p, 1256, 654) == .Seek
+    assert control_hit(p, 1236, 688) == .Fullscreen
+    assert control_hit(p, 640, 360) == .Video
+    assert control_hit(Playback { paused: true, ..p }, 640, 360) == .Center
+    assert control_hit(Playback { width: 2560, height: 1440, ..p }, 88, 1376) == .Play
+}
+
+test "a button needs press and release on it" {
+    let p = sample_playback()
+    let c = Controls {}
+    let shown = control_event(mut c, p, 10, 44, 688, 100)
+    let down = control_event(mut c, p, 11, 44, 688, 110)
+    let up = control_event(mut c, p, 12, 44, 688, 120)
+    assert shown == "" && down == ""
+    assert up == "cycle pause"
+    let again = control_event(mut c, p, 11, 44, 688, 130)
+    let away = control_event(mut c, p, 12, 600, 300, 140)
+    assert again == "" && away == ""
+}
+
+test "a seek drag previews, then sends one clamped seek and never toggles" {
+    let p = sample_playback()
+    let c = Controls {}
+    let shown = control_event(mut c, p, 10, 640, 654, 100)
+    let down = control_event(mut c, p, 11, 640, 654, 110)
+    assert shown == "" && down == ""
+    assert c.drag == 7500
+    let moved = control_event(mut c, p, 10, 44, 688, 120)
+    assert moved == ""
+    assert controls_visible(c, p, 90000)
+    let up = control_event(mut c, p, 12, 5000, -40, 130)
+    assert up == "seek 14.500 absolute+exact"
+    assert c.press == .Idle
+}
+
+test "a volume drag sends each new level once" {
+    let p = sample_playback()
+    let c = Controls {}
+    let shown = control_event(mut c, p, 10, 220, 688, 100)
+    let down = control_event(mut c, p, 11, 220, 688, 110)
+    let still = control_event(mut c, p, 10, 225, 688, 120)
+    let out = control_event(mut c, p, 10, -30, 100, 130)
+    let up = control_event(mut c, p, 12, -30, 100, 140)
+    assert shown == ""
+    assert down == "set volume 100"
+    assert still == ""
+    assert out == "set volume 0"
+    assert up == ""
+}
+
+test "controls hide after input stops and stay while paused" {
+    let p = sample_playback()
+    let c = Controls {}
+    let first = control_event(mut c, p, 10, -1, -1, 1000)
+    let resized = control_event(mut c, p, 13, 0, 0, 2000)
+    let changed = control_event(mut c, p, 14, 0, 0, 2500)
+    assert first == "" && resized == "" && changed == ""
+    assert controls_visible(c, p, 2799)
+    assert !controls_visible(c, p, 2800)
+    assert controls_visible(c, Playback { paused: true, ..p }, 9000)
+    let blind = control_event(mut c, p, 11, 44, 688, 9000)
+    let lifted = control_event(mut c, p, 12, 44, 688, 9010)
+    assert blind == "" && lifted == ""
+}
+
+test "keys clamp volume and leave full screen before quitting" {
+    let p = sample_playback()
+    let c = Controls {}
+    let loud = control_event(mut c, Playback { volume: 98, ..p }, 8, 0, 0, 1)
+    let top = control_event(mut c, Playback { volume: 100, ..p }, 8, 0, 0, 2)
+    let quiet = control_event(mut c, Playback { volume: 3, ..p }, 9, 0, 0, 3)
+    let leave = control_event(mut c, Playback { fullscreen: true, ..p }, 5, 0, 0, 4)
+    let escape = control_event(mut c, p, 5, 0, 0, 5)
+    let late = control_event(mut c, Playback { position_ms: 13000, ..p }, 3, 0, 0, 6)
+    assert loud == "set volume 100"
+    assert top == ""
+    assert quiet == "set volume 0"
+    assert leave == "fullscreen"
+    assert escape == "quit"
+    assert late == "seek 14.500 absolute+exact"
+}
+
+test "repeated steps build on the pending seek until playback restarts" {
+    let p = Playback { position_ms: 11000, ..sample_playback() }
+    let c = Controls {}
+    let first = control_event(mut c, p, 3, 0, 0, 100)
+    let second = control_event(mut c, p, 3, 0, 0, 110)
+    let third = control_event(mut c, p, 3, 0, 0, 120)
+    assert first == "seek 13.000 absolute+exact"
+    assert second == "seek 14.500 absolute+exact"
+    assert third == ""
+    assert draw_controls(c, p).contains("0:14")
+    let back = control_event(mut c, p, 2, 0, 0, 130)
+    assert back == "seek 12.500 absolute+exact"
+    assert hide_deadline(c, p) == 1930
+    let restarted = control_event(mut c, p, 16, 0, 0, 500)
+    assert restarted == "" && c.pending == -1
+    assert hide_deadline(c, p) == 1930
+    assert hide_deadline(c, Playback { paused: true, ..p }) == std.u64.MAX
+    assert !volume_dragging(c)
+}
+
+test "drawing marks the accent and drops the clock in narrow windows" {
+    let p = sample_playback()
+    let wide = draw_controls(Controls {}, p)
+    assert wide.contains(ACCENT)
+    assert wide.contains("0:03")
+    assert wide.contains("0:15")
+    let narrow = draw_controls(Controls {}, Playback { width: 320, height: 180, ..p })
+    assert !narrow.contains("0:15")
+    assert draw_controls(Controls {}, Playback { width: 0, ..p }) == ""
+}
