@@ -1,16 +1,19 @@
 /**
  * Writes the stable update feed, `stable.json`, in the shape the updater reads: the version, its
- * notes and one target per platform. The release workflow signs and attaches it.
+ * notes and one target per platform. The release workflow signs and attaches it. A platform whose
+ * people download something else than the updater does (on Windows the setup) names that file with
+ * --download, which the site's download links are built from (scripts/release/site.ts).
  *
  * Usage:
  *   node scripts/release/feed.ts --repo <owner/name> --tag <vX.Y.Z> --version <X.Y.Z> \
- *     --target linux-x86_64=<file> [--target windows-x86_64=<file>] --out <stable.json>
+ *     --target linux-x86_64=<file> [--target windows-x86_64=<file> --download windows-x86_64=<setup.exe>] \
+ *     --out <stable.json>
  */
 import { createHash } from "node:crypto";
 import { readFileSync, statSync, writeFileSync } from "node:fs";
 import { basename } from "node:path";
 import { parseArgs } from "node:util";
-import { FEED, TARGETS, type Target } from "./protocol.ts";
+import { FEED, NEEDS_DOWNLOAD, TARGETS, type File, type Target } from "./protocol.ts";
 
 function fail(message: string): never {
   console.error(`feed: ${message}`);
@@ -23,6 +26,7 @@ const { values } = parseArgs({
     tag: { type: "string" },
     version: { type: "string" },
     target: { type: "string", multiple: true },
+    download: { type: "string", multiple: true },
     out: { type: "string" },
   },
 });
@@ -32,26 +36,49 @@ const version = values.version ?? fail("--version <X.Y.Z> is required");
 const out = values.out ?? fail("--out <stable.json> is required");
 if (!/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.]+)?$/.test(version)) fail(`--version ${version} isn't a semantic version`);
 
-const targets: Record<string, Target> = {};
-for (const spec of values.target ?? []) {
-  const [name = "", file = ""] = spec.split("=", 2);
-  if (!TARGETS.includes(name)) fail(`unknown target ${name} (expected one of ${TARGETS.join(", ")})`);
+/** `<target>=<file>` options, by target. */
+function specs(option: string, given: readonly string[] | undefined): Map<string, string> {
+  const map = new Map<string, string>();
+  for (const spec of given ?? []) {
+    const [name = "", file = ""] = spec.split("=", 2);
+    if (!TARGETS.includes(name)) fail(`--${option} ${spec}: unknown target ${name} (expected one of ${TARGETS.join(", ")})`);
+    if (file === "") fail(`--${option} ${spec}: expected <target>=<file>`);
+    map.set(name, file);
+  }
+  return map;
+}
+
+/** A file attached to this release. */
+function attached(target: string, file: string): File {
   const size = (() => {
     try {
       return statSync(file).size;
     } catch (error) {
-      return fail(`the ${name} file ${file} can't be read (${String(error)})`);
+      return fail(`the ${target} file ${file} can't be read (${String(error)})`);
     }
   })();
-  targets[name] = {
+  return {
     url: `https://github.com/${repo}/releases/download/${tag}/${encodeURIComponent(basename(file))}`,
     size,
     sha256: createHash("sha256").update(readFileSync(file)).digest("hex"),
-    rollout_percent: 100,
-    required: false,
   };
 }
+
+const files = specs("target", values.target);
+const downloads = specs("download", values.download);
+const targets: Record<string, Target> = {};
+for (const [name, file] of files) {
+  const target: Target = { ...attached(name, file), rollout_percent: 100, required: false };
+  const download = downloads.get(name);
+  targets[name] = download === undefined ? target : { ...target, download: attached(name, download) };
+}
 if (Object.keys(targets).length === 0) fail("no --target given: the feed would offer nothing");
+for (const name of downloads.keys()) {
+  if (!files.has(name)) fail(`--download names ${name}, which no --target offers`);
+}
+for (const name of NEEDS_DOWNLOAD) {
+  if (files.has(name) && !downloads.has(name)) fail(`--target ${name} needs --download ${name}=<file>: the site would have nothing to offer for it`);
+}
 
 const feed = {
   ...FEED,
