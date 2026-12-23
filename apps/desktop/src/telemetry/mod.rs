@@ -6,6 +6,7 @@
 //! decision.
 
 mod file_url;
+mod images;
 mod scrub;
 
 use ghost_module_youtube::worker::WorkerProgram;
@@ -91,7 +92,11 @@ pub fn active() -> bool {
 
 /// Reports go when this is a development build or the person opted in.
 pub fn set_consent(opted_in: bool) {
-    CONSENT.store(consent(crate::channel(), opted_in), Ordering::Relaxed);
+    let on = consent(crate::channel(), opted_in);
+    CONSENT.store(on, Ordering::Relaxed);
+    if on && active() {
+        images::find_in_background();
+    }
 }
 
 fn consented() -> bool {
@@ -120,7 +125,7 @@ pub fn start() -> Option<sentry::ClientInitGuard> {
         .send_default_pii(false)
         .in_app_include(["ghost_tv", "mpv_surface"])
         .traces_sampler(move |_| if consented() { rate } else { 0.0 })
-        .before_send(|event| scrubbed(trimmed(event)))
+        .before_send(|event| scrubbed(images::attach(trimmed(event), images::found())))
         .before_breadcrumb(scrubbed)
         .before_send_log(scrubbed);
     options.dsn = Some(dsn);

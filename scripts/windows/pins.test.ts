@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { SHIPPED, parsePins, pin, pinPath, readPins, toolVersions } from "./pins.ts";
+import { SHIPPED, parsePins, pin, pinPath, readPins, toolVersions, retryable } from "./pins.ts";
 
 const SHA = "a".repeat(64);
 
@@ -27,4 +27,9 @@ test("versions.txt lists each shipped tool's pinned version, one LF line each", 
   const pins = parsePins(`yt-dlp 2026.11.23 ${SHA} https://e.test/y\nstreamlink 8.6.3-1 ${SHA} https://e.test/s\nqjs 0.18.0 ${SHA} https://e.test/q\nqjs-license 0.18.0 ${SHA} https://e.test/l\n`);
   assert.equal(toolVersions(pins), "yt-dlp 2026.11.23\nstreamlink 8.6.3-1\nqjs 0.18.0\n");
   assert.throws(() => toolVersions(pins.filter((p) => p.name !== "qjs")), /qjs/);
+});
+
+test("retries only downloads that may succeed next time", () => {
+  for (const status of [500, 502, 503, 504, 408, 429]) assert.ok(retryable(status), String(status));
+  for (const status of [400, 401, 403, 404, 410]) assert.ok(!retryable(status), String(status));
 });

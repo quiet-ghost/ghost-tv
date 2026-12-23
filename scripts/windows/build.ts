@@ -16,11 +16,13 @@
  *   ghost-tv-<version>-windows-x86_64.zip         the install folder, the updater's windows-x86_64 target
  *   THIRD_PARTY_NOTICES-windows.md                the notices the install carries (with the Visual C++ runtime's version)
  *   debug/ghost_tv.pdb                            the app's debug info, for Sentry; never shipped
+ *   debug/ghost_tv.src.zip                        the sources that PDB names, for Sentry; never shipped
  *   ci/ghost-tv-pack.exe                          the packing tool, for the smoke test
  */
 import { execFileSync, type ExecFileSyncOptions } from "node:child_process";
 import { createHash } from "node:crypto";
 import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { importsOf, VC_RUNTIME } from "./pe.ts";
@@ -77,6 +79,9 @@ const downloads = join(work, "downloads");
 const fetched = new Map<string, string>();
 for (const p of pins.filter((each) => SHIPPED.some((name) => name === each.name))) fetched.set(p.name, await fetchPin(downloads, p));
 const download = (name: string): string => fetched.get(name) ?? fail(`${name} wasn't downloaded`);
+// Not shipped: bundles the PDB's sources for Sentry, near the end. Fetched now, so a download that
+// fails stops the build before the long part.
+const sentryCli = await fetchPin(downloads, pin(pins, "sentry-cli"));
 
 step("runtime package");
 const sums = join(dirname(runtimeZip), "SHA256SUMS");
@@ -167,9 +172,9 @@ renameSync(join(unpacked, streamlinkDir), join(stage, "tools", "streamlink"));
 step("each program's and library's DLLs: beside it, loaded with it, or part of every Windows 10");
 /** The Visual C++ runtime that ships, from Visual Studio's redistributable folder; at least `MIN_VC`. */
 const MIN_VC = [14, 40];
+const programFilesX86 = process.env["ProgramFiles(x86)"] ?? "C:\\Program Files (x86)";
+const vs = output(join(programFilesX86, "Microsoft Visual Studio", "Installer", "vswhere.exe"), ["-latest", "-products", "*", "-property", "installationPath"]);
 const vc = (() => {
-  const vswhere = join(process.env["ProgramFiles(x86)"] ?? "C:\\Program Files (x86)", "Microsoft Visual Studio", "Installer", "vswhere.exe");
-  const vs = output(vswhere, ["-latest", "-products", "*", "-property", "installationPath"]);
   const redist = join(vs, "VC", "Redist", "MSVC");
   const versions = existsSync(redist) ? readdirSync(redist).filter((v) => /^\d+\.\d+\.\d+$/.test(v)).toSorted((x, y) => y.localeCompare(x, "en", { numeric: true })) : [];
   for (const redistVersion of versions) {
@@ -216,9 +221,42 @@ run(pack, ["zip", stage, zip]);
 run(pack, ["setup", stub, zip, setup]);
 // Cargo names a binary's PDB after the crate (ghost_tv.pdb), as the exe's debug record does.
 const pdb = ["ghost_tv.pdb", "ghost-tv.pdb"].map((f) => join(appTarget, "release", f)).find((f) => existsSync(f)) ?? fail("the app's build left no PDB");
-cpSync(pdb, join(out, "debug", basename(pdb)));
+const pdbOut = join(out, "debug", basename(pdb));
+cpSync(pdb, pdbOut);
 cpSync(pack, join(out, "ci", "ghost-tv-pack.exe"));
 cpSync(join(stage, "THIRD_PARTY_NOTICES.md"), join(out, "THIRD_PARTY_NOTICES-windows.md"));
+
+step("the sources the PDB names, for Sentry (sentry-cli debug-files bundle-sources)");
+// Here, where the paths the PDB names exist. Only from where this build's sources are: anything
+// else bundled would leave this machine with the debug files.
+// Imported here: it parses with Effect, which the worker's `npm ci` above installed.
+const { bundledPaths, sortByRoot } = await import("./source-bundle.ts");
+// It runs after the setup and the zip are written: every file already in --out must be as it was.
+const bundle = join(out, "debug", `${basename(pdb, ".pdb")}.src.zip`);
+const outFiles = (dir: string): string[] => readdirSync(dir, { withFileTypes: true }).flatMap((e) => (e.isDirectory() ? outFiles(join(dir, e.name)) : [join(dir, e.name)]));
+const digests = (): Map<string, string> => new Map(outFiles(out).filter((f) => f !== bundle).map((f) => [f, createHash("sha256").update(readFileSync(f)).digest("hex")]));
+const before = digests();
+run(sentryCli, ["debug-files", "bundle-sources", pdbOut]);
+const after = digests();
+const changed = [...new Set([...before.keys(), ...after.keys()])].filter((f) => before.get(f) !== after.get(f));
+if (changed.length > 0) fail(`sentry-cli changed, added or removed files beside the build while bundling sources: ${changed.join(", ")}. Nothing was uploaded; don't use this build, and check the sentry-cli pin.`);
+if (!existsSync(bundle)) fail(`sentry-cli wrote no ${basename(bundle)} beside ${basename(pdb)}`);
+console.log(`sentry-cli left the ${before.size} files already in ${out} as they were`);
+const cargoHome = process.env["CARGO_HOME"] ?? join(homedir(), ".cargo");
+const rustupHome = process.env["RUSTUP_HOME"] ?? join(homedir(), ".rustup");
+const sourceRoots = [
+  { label: "this repository (and its build folder)", folder: root },
+  { label: "Cargo's crates (registry)", folder: join(cargoHome, "registry", "src") },
+  { label: "Cargo's crates (git)", folder: join(cargoHome, "git", "checkouts") },
+  { label: "the Rust toolchain (its debugger visualizers)", folder: join(rustupHome, "toolchains") },
+  { label: "Visual C++ headers", folder: join(vs, "VC", "Tools", "MSVC") },
+  { label: "Windows SDK headers", folder: join(programFilesX86, "Windows Kits", "10", "Include") },
+];
+const sorted = sortByRoot(bundledPaths(execFileSync(tar, ["-xOf", bundle, "manifest.json"], { encoding: "utf8", maxBuffer: 256 * 1024 * 1024 })), sourceRoots);
+for (const { label, files } of sorted.counts) console.log(`${String(files).padStart(6)}  ${label}`);
+if (sorted.outside.length > 0) {
+  fail(`${basename(bundle)} holds ${sorted.outside.length} files from outside this build's sources, which must not go to Sentry; nothing was uploaded. Add the folder to sourceRoots in build.ts only if it belongs there:\n  ${sorted.outside.slice(0, 20).join("\n  ")}`);
+}
 
 step("--version");
 const channel = process.env["GHOST_TV_CHANNEL"] ?? "";
@@ -228,4 +266,4 @@ if (reported !== expected) fail(`ghost-tv.exe --version printed '${reported}', e
 console.log(reported);
 
 const size = (file: string): string => `${(statSync(file).size / 1_048_576).toFixed(1)} MiB`;
-console.log(`\nwindows build: ${basename(setup)} ${size(setup)}, ${basename(zip)} ${size(zip)}, ${basename(pdb)} ${size(join(out, "debug", basename(pdb)))}`);
+console.log(`\nwindows build: ${basename(setup)} ${size(setup)}, ${basename(zip)} ${size(zip)}, ${basename(pdb)} ${size(pdbOut)}, ${basename(bundle)} ${size(bundle)}`);

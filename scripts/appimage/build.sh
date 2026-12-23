@@ -68,8 +68,21 @@ cp -a "$app/fallback" "$appdir/usr/lib/fallback"
 npm ci --no-audit --no-fund
 npm run build --workspace @ghost-tv/youtube-worker
 # Debug IDs tie the shipped files to the source maps the release uploads to Sentry, whatever
-# path the AppImage is mounted at.
+# path the AppImage is mounted at. It runs after the app, its libraries and the AppDir so far are
+# in place: only the worker's dist may change, so everything else built and every tracked file is
+# compared before and after.
+built() {
+  { find "$app" "$appdir" "$work/runtime" "$work/downloads" -type f -print0; git ls-files -z; } | sort -z | xargs -0 sha256sum
+  find "$app" "$appdir" "$work/runtime" -type l -printf '%p -> %l\n' | sort
+}
+before=$(built)
 "$sentry_cli" sourcemaps inject sidecars/youtube-worker/dist
+if [ "$(built)" != "$before" ]; then
+  echo "build.sh: sentry-cli changed files other than the worker's dist while injecting debug IDs; nothing was packed. Don't use this build; check the sentry-cli pin. What changed:" >&2
+  diff <(printf '%s\n' "$before") <(built) >&2 || true
+  exit 1
+fi
+echo "build.sh: sentry-cli left the $(grep -c . <<< "$before") files and links already built, and the tracked files, as they were"
 node "$here/worker-files.ts" "$appdir/usr/lib/ghost-tv/youtube-worker"
 mkdir -p "$appdir/usr/lib/ghost-tv/node/bin" "$licences/node"
 rm -rf "$work/node" && mkdir -p "$work/node"

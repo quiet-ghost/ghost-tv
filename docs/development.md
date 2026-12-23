@@ -382,6 +382,12 @@ a quota is dropped until the next month):
 - Context: the OS (the worker sends only its name and version), the runtime (Node or Rust), and
   the release and environment. Device (CPU, memory, architecture, boot time), locale, timezone,
   process memory and the list of installed packages are not sent.
+- Loaded programs: the app's reports name one, ghost-tv's own program, by its file name alone
+  (`ghost-tv.exe`, `ghost-tv`), with its build identifiers (debug ID, code ID, its debug file's
+  name), load address and size: what Sentry matches the debug files a release uploads by. Never
+  the folder it runs from, and nothing about other libraries or software in the process
+  (`apps/desktop/src/telemetry/images.rs`). The list is read once reports are on, on a thread of
+  its own; a report sent before it's read, or if reading it fails, goes without it.
 
 ## Signing in
 
