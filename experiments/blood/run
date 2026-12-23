@@ -26,7 +26,8 @@ DEMO_FLAGS = ("--loop", "--audio")
 USAGE = (
     "usage: ./run [--loop] [--audio] [--no-overlay] | "
     "./run bench [small|window60|window144|uhd144] | ./run smoke NEW_DIR\n"
-    "       ./run --demo [--loop] [--audio] | ./run demo-smoke NEW_DIR | ./run demo-bench"
+    "       ./run --demo [--loop] [--audio] | ./run demo-smoke NEW_DIR | ./run demo-bench\n"
+    "       ./run nav-smoke NEW_DIR"
 )
 SAFE_PATH = "/usr/local/bin:/usr/bin:/bin"
 # Seconds; keeps a player on screen for under 20 s even if it hangs.
@@ -466,7 +467,7 @@ def run_bench(work, case_name):
         raise Fail("results are not comparable; see the reasons above")
 
 
-def run_smoke(work, output, demo=False):
+def run_smoke(work, output, demo=False, nav=False):
     try:
         from PIL import Image, ImageChops, ImageStat  # noqa: F401
     except ImportError as error:
@@ -474,7 +475,9 @@ def run_smoke(work, output, demo=False):
     if not shutil.which("grim", path=SAFE_PATH):
         raise Fail(f"smoke needs grim in {SAFE_PATH} for screenshots; install it and rerun")
 
-    if demo:
+    if nav:
+        from nav_smoke import nav_smoke as check
+    elif demo:
         from demo_smoke import demo_smoke as check
     else:
         from smoke import smoke as check
@@ -525,6 +528,8 @@ def parse(arguments):
             return lambda work: run_smoke(work, output)
         case ["demo-smoke", output] if output and not output.startswith("-"):
             return lambda work: run_smoke(work, output, demo=True)
+        case ["nav-smoke", output] if output and not output.startswith("-"):
+            return lambda work: run_smoke(work, output, demo=True, nav=True)
         case ["demo-bench"]:
             return run_demo_bench
         case ["--demo", *flags] if set(flags) <= set(DEMO_FLAGS) and len(set(flags)) == len(flags):

@@ -1,7 +1,8 @@
 """Windows CI smoke for the Blood player: software (WARP) rendering, silent, one private window.
 
 Usage: python smoke.py FOLDER, where FOLDER holds BloodPlayer.exe, fixture.mp4, libmpv-2.dll and the
-demo media in offline/. The player probe runs first, then the demo probe as a second process.
+demo media in offline/. The player probe runs first, then two demo probes as separate processes:
+views and the mini player, then search and the queue.
 
 Input is posted only to the window of the process started here, so focus, the pointer and the
 keyboard are never touched. Passing says nothing about GPU hardware, frame rate or scanout.
@@ -32,6 +33,9 @@ STEP_BEFORE = 13.0
 DEMO_DRAG_BEFORE = 11.0
 DEMO_PAUSE_BEFORE = 10.5
 DEMO_CLOSE_BEFORE = 13.0
+# Searching over the video and reaching its end come last, and only with time left to close.
+NAV_SEARCH_PLAYING_BEFORE = 11.0
+NAV_END_BEFORE = 14.0
 FIXTURE_SECONDS = 15.0
 MIN_FRAMES = 30
 
@@ -40,6 +44,8 @@ WM_MOUSEMOVE, WM_LBUTTONDOWN, WM_LBUTTONUP = 0x0200, 0x0201, 0x0202
 MK_LBUTTON = 0x0001
 VK_ESCAPE, VK_SPACE, VK_RIGHT, VK_DOWN, VK_F = 0x1B, 0x20, 0x27, 0x28, ord("F")
 VK_RETURN, VK_I = 0x0D, ord("I")
+# The "=" and "/" keys of the US layout.
+VK_EQUALS, VK_SLASH = 0xBB, 0xBF
 DEMO_ITEMS = 12
 
 FIELDS = ("state", "time-pos", "current-vo", "current-gpu-context", "hwdec-current", "osd-width",
@@ -126,7 +132,7 @@ class Player:
 
     def read_output(self):
         for line in iter(self.proc.stdout.readline, ""):
-            if line.startswith("status ") or "shell=" in line:
+            if line.startswith("status ") or "shell=" in line or "nav=" in line:
                 self.history.append(line.strip()[:600])
                 self.lines.put(line)
         self.lines.put(None)
@@ -150,6 +156,7 @@ class Player:
         stderr = Path(self.errors.name).read_text(encoding="utf-8", errors="replace")[-3000:]
         recent = "\n".join(list(self.history))
         raise SmokeError(f"{what} (after {self.elapsed():.1f} s, exit status {self.proc.poll()})\n"
+                         f"latest view fields: {self.shell or '(none)'}\n"
                          f"last status lines:\n{recent or '(none)'}\n"
                          f"end of stderr:\n{stderr or '(empty)'}")
 
@@ -211,7 +218,7 @@ class Player:
             if line is None:
                 self.fail(f"the player's output closed while waiting for {what}")
             fields = dict(word.partition("=")[::2] for word in line.split() if "=" in word)
-            self.shell.update((name, fields[name]) for name in ("shell", "item", "paints", "video")
+            self.shell.update((name, fields[name]) for name in ("shell", "item", "paints", "video", "nav")
                               if name in fields)
             if not line.startswith("status "):
                 continue
@@ -236,6 +243,11 @@ class Player:
         detail = 1 | (self.user32.MapVirtualKeyW(key, 0) << 16) | (int(key in (VK_RIGHT, VK_DOWN)) << 24)
         self.post(WM_KEYDOWN, key, detail)
         self.post(WM_KEYUP, key, detail | 0xC0000000)
+
+    def type(self, text):
+        """Plain unshifted letters and spaces; VK codes of letters are their capitals."""
+        for letter in text.upper():
+            self.tap(ord(letter))
 
     def mouse(self, message, x, y, buttons=0):
         self.post(message, buttons, (x & 0xFFFF) | ((y & 0xFFFF) << 16))
@@ -396,20 +408,20 @@ def video_box(status):
     return tuple(map(int, found.groups())) if found else None
 
 
-def single_load(player, status):
-    """True once mpv reports the one file start a single choice allows; more means a reload."""
+def single_load(player, status, loads=1):
+    """True once mpv reports `loads` file starts, one per item due; more means a reload."""
     parts = status.get("user-data/blood-shell", "").strip('"').split(":")
-    count = parts[7] if len(parts) == 8 else None
-    if count not in (None, "0", "1"):
-        player.fail(f"one item was chosen but mpv started {count} files")
-    return count == "1"
+    count = int(parts[7]) if len(parts) == 8 and parts[7].isdigit() else 0
+    if count > loads:
+        player.fail(f"{loads} item(s) should have played but mpv started {count} files")
+    return count == loads
 
 
-def placed(player, view, state, after=None):
+def placed(player, view, state, after=None, loads=1):
     """Ready once the demo reports `view` and mpv draws at that video's size, inside the window."""
     def ready(status):
         box, at = video_box(status), number(status, "time-pos")
-        if not single_load(player, status):
+        if not single_load(player, status, loads):
             return False
         if status.get("shell") != view or status["state"] != state or box is None or at is None:
             return False
@@ -520,6 +532,11 @@ def drive_demo(player):
     else:
         skipped.append("mini-close")
 
+    close_demo(player)
+    return large, small, skipped
+
+
+def close_demo(player):
     player.post(WM_CLOSE)
     try:
         player.proc.wait(max(0.1, player.limit(4) - time.monotonic()))
@@ -527,7 +544,101 @@ def drive_demo(player):
         player.fail("WM_CLOSE did not end the demo")
     if player.proc.returncode != 0:
         player.fail("the demo exited with an error after WM_CLOSE")
-    return large, small, skipped
+
+
+def nav_fields(status):
+    """The demo's navigation status: mode, page, panel, draft length, queue length, first queued
+    item, sidebar, compact and loop."""
+    return status.get("nav", "").strip('"').split(":")
+
+
+def navigated(page, panel="closed", draft=0, queued=None):
+    """Ready once the demo reports this page, panel and typed length, with at most one queued item."""
+    queue_fields = ["0", "-1"] if queued is None else ["1", str(queued)]
+    wanted = ["yt", page, panel, str(draft), *queue_fields, "0", "0", "0"]
+    return lambda status: nav_fields(status) == wanted
+
+
+def drive_navigation(player):
+    """Searches, queues a result, plays another and lets the queue take over when it ends."""
+    player.wait_window(6)
+    home = navigated("home")
+    player.status("the demo to report its Home page",
+                  lambda s: s.get("shell") == "browse" and home(s), 6)
+    # "=" queues a hovered card before the focused one, so the demo's pointer is parked on nothing.
+    width, height = player.client_size()
+    player.mouse(WM_MOUSEMOVE, width - 2, height - 2)
+
+    player.tap(VK_SLASH)
+    player.type("space")
+    # Typed characters can arrive after later plain keys, so Enter waits for all of them.
+    player.status("/ and typing to fill the search box", navigated("home", "search", 5), 3)
+    player.tap(VK_RETURN)
+    results = navigated("search")
+    player.status("Enter to show the search results",
+                  lambda s: s.get("shell") == "browse" and results(s), 2.5)
+
+    player.tap(VK_EQUALS)
+    one = player.status("= to queue the focused result",
+                        lambda s: nav_fields(s)[1:5] == ["search", "closed", "0", "1"], 2.5)
+    queued = nav_fields(one)[5]
+    waiting = navigated("search", queued=queued)
+
+    player.tap(VK_RIGHT)
+    player.tap(VK_RETURN)
+    watching = placed(player, "watch", "playing", after=0)
+    watch = player.status(
+        "Right and Enter to play another result and keep the queue",
+        lambda s: watching(s) and waiting(s) and s.get("item") not in ("-1", queued), 5)
+    playing, view = watch["item"], "watch"
+    checks, skipped = ["search", "results", "queue", "play"], []
+
+    if player.elapsed() < NAV_SEARCH_PLAYING_BEFORE:
+        # Every one of these is a player shortcut outside a text box.
+        shortcuts = "qkimf "
+        player.tap(VK_SLASH)
+        player.type(shortcuts)
+        typing = navigated("search", "search", len(shortcuts), queued)
+        going = placed(player, "watch", "playing")
+        player.status("shortcut letters to stay in the search box while the video plays",
+                      lambda s: going(s) and typing(s) and s["fullscreen"] == "no", 3)
+        player.tap(VK_RETURN)
+        view = "mini"
+        shrunk = placed(player, view, "playing")
+        player.status("search results to move the same video into the mini player",
+                      lambda s: shrunk(s) and waiting(s) and s.get("item") == playing, 2.5)
+        checks += ["typing", "mini-on-navigate"]
+    else:
+        skipped.append("search-while-playing")
+
+    if player.elapsed() < NAV_END_BEFORE:
+        # Seeking stops just short of the end, so the file then ends by itself.
+        for _ in range(10):
+            player.tap(VK_RIGHT)
+        following = placed(player, view, "playing", loads=2)
+        emptied = navigated("search")
+        player.status(f"the end of the clip to play the queued item in the {view} view",
+                      lambda s: following(s) and emptied(s) and s.get("item") == queued, 3)
+        checks.append("queue-advance")
+    else:
+        skipped.append("queue-advance")
+
+    close_demo(player)
+    return checks, skipped
+
+
+def run_demo(folder, executable, drive_probe):
+    """Runs one demo probe on a fresh copy of the media; returns its result and duration."""
+    with tempfile.TemporaryDirectory(prefix="blood-demo-", ignore_cleanup_errors=True) as temporary:
+        work = Path(temporary)
+        shutil.copytree(folder / "offline", work / "offline")
+        with open(work / "stderr.txt", "w", encoding="utf-8") as errors:
+            player = Player(executable, work, errors, ("--demo", "--probe"))
+            try:
+                result = drive_probe(player)
+                return result, player.elapsed()
+            finally:
+                player.stop()
 
 
 def demo_smoke(folder, executable):
@@ -536,23 +647,19 @@ def demo_smoke(folder, executable):
     for name in media:
         if not (folder / "offline" / name).is_file():
             raise SmokeError(f"{folder / 'offline' / name} is missing; build the folder with the demo media")
-    with tempfile.TemporaryDirectory(prefix="blood-demo-", ignore_cleanup_errors=True) as temporary:
-        work = Path(temporary)
-        shutil.copytree(folder / "offline", work / "offline")
-        with open(work / "stderr.txt", "w", encoding="utf-8") as errors:
-            player = Player(executable, work, errors, ("--demo", "--probe"))
-            try:
-                large, small, skipped = drive_demo(player)
-                seconds = player.elapsed()
-            finally:
-                player.stop()
+    (large, small, skipped), seconds = run_demo(folder, executable, drive_demo)
     checks = ["browse", "enter", "d3d11", "mini", "advance", "restore", "single-load", "close"]
     checks += [name for name in ("mini-drag", "mini-pause", "mini-close") if name not in skipped]
     print(f"demo smoke passed in {seconds:.1f} s: watch video {large[2]}x{large[3]}, "
           f"mini {small[2]}x{small[3]}, checks: {' '.join(checks)}")
     if skipped:
         print(f"SKIPPED, not tested (slow run, no time left): {' '.join(skipped)}")
-    print("Not covered in the demo: browse and watch clicks, expand, EOF, a second item, audio.")
+    (checks, skipped), seconds = run_demo(folder, executable, drive_navigation)
+    print(f"navigation smoke passed in {seconds:.1f} s, checks: {' '.join(checks)}")
+    if skipped:
+        print(f"SKIPPED, not tested (slow run, no time left): {' '.join(skipped)}")
+    print("Not covered in the demo: clicks on cards, the top bar or panels, the palette, shortcuts "
+          "with modifiers, expand, audio.")
 
 
 def smoke(folder):

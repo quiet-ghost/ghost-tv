@@ -8,6 +8,7 @@ from unittest import mock
 
 import bench
 import demo_smoke
+import nav_smoke
 
 GPU_LINE = "mpv-surface: frames stay on the GPU (self-test passed in 3ms)\n"
 CPU_LINE = "mpv-surface: the GPU-only frame path failed, copying frames through the CPU from now on: x\n"
@@ -228,6 +229,7 @@ class Launcher(unittest.TestCase):
             (["--demo", "--loop", "--audio"], ("interactive", (["--loop", "--audio"],), {"demo": True})),
             (["demo-smoke", "shots"], ("run_smoke", ("shots",), {"demo": True})),
             (["demo-bench"], ("run_demo_bench", (), {})),
+            (["nav-smoke", "shots"], ("run_smoke", ("shots",), {"demo": True, "nav": True})),
             (["--loop", "--no-overlay"], ("interactive", (["--loop", "--no-overlay"],), {})),
             (["smoke", "shots"], ("run_smoke", ("shots",), {})),
         ):
@@ -236,7 +238,8 @@ class Launcher(unittest.TestCase):
 
     def test_bad_demo_commands_are_refused(self):
         for arguments in (["--loop", "--demo"], ["--demo", "--no-overlay"], ["--demo", "--loop", "--loop"],
-                          ["demo-smoke"], ["demo-smoke", "--loop"], ["demo-bench", "uhd144"]):
+                          ["demo-smoke"], ["demo-smoke", "--loop"], ["demo-bench", "uhd144"],
+                          ["nav-smoke"], ["nav-smoke", "--loop"]):
             with self.subTest(arguments=arguments):
                 self.assertIsNone(self.routed(arguments))
 
@@ -270,6 +273,15 @@ class DemoChecks(unittest.TestCase):
                     self.evidence(path)
                 self.assertNotIn(directory, str(refused.exception))
                 self.assertNotIn("elsewhere", str(refused.exception))
+
+
+class NavChecks(unittest.TestCase):
+    def test_navigation_status_is_parsed_strictly(self):
+        self.assertEqual(nav_smoke.parse_nav("yt:home:closed:0:0:-1:0:0:0"),
+                         ("yt", "home", "closed", 0, 0, -1, 0, 0, 0))
+        for value in (None, "yt:home:closed:0:0:0:0:0", "yt:home:open:0:0:-1:0:0:0",
+                      "tw:two words:search:5:0:-1:0:0:0"):
+            self.assertIsNone(nav_smoke.parse_nav(value))
 
 
 class FakePlayer:
