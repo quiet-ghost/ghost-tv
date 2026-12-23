@@ -64,16 +64,32 @@ int32_t tv_mpv_event(void);
 int32_t tv_option(const char *key, const char *value);
 // Initializes mpv and shows the window. 0 plays fixture.mp4; 1 idles until tv_load.
 int32_t tv_start(int32_t demo);
-// Demo only: plays offline/scene-<item>.mp4 (0 to 11) unpaused, or stops for -1.
-int32_t tv_load(int32_t item);
+// Demo only: plays offline/scene-<item>.mp4 (0 to 11) unpaused from `resume_ms` (0 to 13999), or
+// stops for -1. tv_read reports no time-pos until that file has started playing.
+int32_t tv_load(int32_t item, int32_t resume_ms);
 // Sets user-data/blood-shell to `message`, ":" and the number of files mpv has started.
 int32_t tv_publish(const char *message);
 // Sets user-data/blood-nav to `status`, which never carries typed text. Returns 0 or -1.
 int32_t tv_nav(const char *status);
+// Sets user-data/blood-look to `status`, which holds theme names and counts only. Returns 0 or -1.
+int32_t tv_look(const char *status);
 int32_t tv_command(const char *cmd);
 // Returns the number of bytes copied, without a terminator, or -1.
 int32_t tv_read(const char *property, uint8_t *out, size_t capacity);
 int32_t tv_overlay(const char *ass, int32_t w, int32_t h);
+
+// The demo's saved preferences, in profile.c. Only GTV_BLOOD_PROFILE enables any file access.
+
+// Reads at most 32768 bytes and holds the profile lock until tv_profile_close. Returns the byte
+// count, 0 for a new profile, -1 when disabled, or -2 when unavailable, locked or unsafe.
+// Removes GTV_BLOOD_PROFILE and GTV_BLOOD_SCHEME from the environment, so call tv_system_dark first.
+int32_t tv_profile_read(uint8_t *out, size_t capacity);
+// Returns 0 or -1.
+int32_t tv_profile_write(const uint8_t *bytes, size_t length);
+// Releases the lock; safe without a successful read.
+void tv_profile_close(void);
+// 1 for a dark desktop, also when unknown, else 0.
+int32_t tv_system_dark(void);
 
 // Implemented once by each platform host.
 

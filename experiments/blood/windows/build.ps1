@@ -64,13 +64,14 @@ $ir = Join-Path $Seed 'ir'
 $manifestPath = Join-Path $ir 'MANIFEST.txt'
 $fixture = Join-Path $Seed 'fixture.mp4'
 $noticeDir = Join-Path $Seed 'notices/blood'
-$sources = (Join-Path $lab 'mpv_client.c'), (Join-Path $PSScriptRoot 'host.c')
+$sources = (Join-Path $lab 'mpv_client.c'), (Join-Path $lab 'profile.c'), (Join-Path $PSScriptRoot 'host.c')
 $playCmd = Join-Path $PSScriptRoot 'Play.cmd'
 $copies = @(
     $fixture
     Join-Path $PSScriptRoot 'README.md'
     Join-Path $repo 'LICENSE'
     Join-Path $lab 'DEMO-CREDITS.md'
+    Join-Path $lab 'LICENSE.opencode-rune'
 )
 # Named one by one, so nothing else in the seed reaches the package.
 $demoMedia = @(foreach ($i in 0..11) {

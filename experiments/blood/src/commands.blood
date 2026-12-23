@@ -1,9 +1,9 @@
 namespace player
 
-/// The rows of the search, palette, queue and settings popups, and text editing for their fields.
+/// The rows of the search, palette, theme, queue and settings popups, and text editing for their fields.
 /// Drawing and hit testing are elsewhere; a row only names the `Pick` it stands for.
 @derive(Copy, Eq)
-pub enum PanelKind { Closed, Search, Palette, Queue, Settings }
+pub enum PanelKind { Closed, Search, Palette, Queue, Settings, Themes }
 
 pub struct Panel {
     pub kind: PanelKind = .Closed
@@ -16,6 +16,17 @@ pub struct Panel {
     pub offset: i32 = 0
     pub press: i32 = -1
     pub hover: i32 = -1
+    /// Settings tab: 0 General, 1 Appearance, 2 Playback.
+    pub tab: i32 = 0
+    /// Pending confirmation: 0 none, 1 recent searches, 2 history and progress, 3 reset.
+    pub confirm: i32 = 0
+    /// The theme shown but not yet chosen, or -1. It goes away with the panel.
+    pub preview: i32 = -1
+    /// The theme list goes back to settings when it closes.
+    pub return_settings: bool = false
+    /// Where the pointer was last seen over the theme list, or -1.
+    pub point_x: i32 = -1
+    pub point_y: i32 = -1
 }
 
 pub struct MenuRow {
@@ -25,6 +36,8 @@ pub struct MenuRow {
     pub key: str = ""
     /// Clip whose art the row shows, or -1.
     pub clip: i32 = -1
+    /// Theme whose swatch the row shows, or -1.
+    pub theme: i32 = -1
     pub pick: Pick
 }
 
@@ -41,14 +54,21 @@ pub fn menu_rows(s: Shell) -> Vec<MenuRow> {
         .Palette => menu_palette(mut rows, s, query),
         .Queue => menu_queue(mut rows, s),
         .Settings => menu_preferences(mut rows, s, "", true),
+        .Themes => menu_themes(mut rows, s, query),
     }
     rows
 }
 
-/// Applies an editing key to the search or palette field. False means nothing changed, so the
+/// Highlights a theme of the unfiltered list, with a few rows above it for context.
+pub fn panel_select_theme(mut p: Panel, theme: i32) {
+    p.selected = theme
+    p.offset = std.num.max(theme - 3, 0)
+}
+
+/// Applies an editing key to the search, palette or theme field. False means nothing changed, so the
 /// key is still the caller's to handle.
 pub fn panel_edit(mut p: Panel, code: i32) -> bool {
-    if !(p.kind is .Search | .Palette) {
+    if !(p.kind is .Search | .Palette | .Themes) {
         return false
     }
     let len = p.text.len()
@@ -193,6 +213,8 @@ priv fn menu_palette(mut rows: Vec<MenuRow>, s: Shell, query: str) {
     if !query.is_empty() {
         menu_preferences(mut rows, s, query, false)
         menu_places(mut rows, s, query)
+        // After the places, so "history" opens the page rather than offering to erase it.
+        menu_data(mut rows, query)
         menu_found(mut rows, query)
         menu_recents(mut rows, s, query, 3)
         menu_results(mut rows, query)
@@ -246,6 +268,63 @@ priv fn menu_commands(mut rows: Vec<MenuRow>, s: Shell, query: str) {
         label: "Settings",
         key: "Ctrl P",
         pick: .Settings,
+    })
+    menu_appearance(mut rows, s, query)
+}
+
+priv fn menu_appearance(mut rows: Vec<MenuRow>, s: Shell, query: str) {
+    menu_add(mut rows, query, true, "appearance colour color palette scheme themes", MenuRow {
+        group: "Commands",
+        label: "Change theme",
+        pick: .ThemeMenu,
+    })
+    let names: Vec<str> = ["System", "Light", "Dark"]
+    for scheme in 0i32..3 {
+        menu_add(mut rows, query, false, "appearance", MenuRow {
+            group: "Appearance",
+            label: "${names[scheme.to_u64()]} color scheme",
+            detail: if s.prefs.scheme == scheme { "Current" } else { "" },
+            pick: .SetScheme(scheme),
+        })
+    }
+    let hues = accent_options(s.prefs.theme, is_dark(s.prefs))
+    let chosen = accent_for(s.prefs, s.prefs.theme)
+    for hue in hues {
+        menu_add(mut rows, query, false, "colour color ${hue_key(hue)}", MenuRow {
+            group: "Appearance",
+            label: "Accent ${hue_name(hue)}",
+            detail: if chosen == hue { "Current" } else { "" },
+            pick: .SetAccent(hue),
+        })
+    }
+}
+
+/// Every theme whose name or id the query matches, in catalog order.
+priv fn menu_themes(mut rows: Vec<MenuRow>, s: Shell, query: str) {
+    for index in 0i32..THEME_COUNT {
+        if catalog_matches("${theme_name(index)} ${theme_key(index)}", query) {
+            rows.push(MenuRow {
+                group: "Themes",
+                label: theme_name(index),
+                detail: if s.prefs.theme == index { "Current" } else { "" },
+                theme: index,
+                pick: .ApplyTheme(index),
+            })
+        }
+    }
+}
+
+/// Destructive commands, found only by typing; each asks before it acts.
+priv fn menu_data(mut rows: Vec<MenuRow>, query: str) {
+    menu_add(mut rows, query, false, "erase watched progress", MenuRow {
+        group: "Data",
+        label: "Clear watch history",
+        pick: .EraseHistory,
+    })
+    menu_add(mut rows, query, false, "profile erase defaults", MenuRow {
+        group: "Data",
+        label: "Reset demo",
+        pick: .ResetProfile,
     })
 }
 
@@ -317,6 +396,12 @@ priv fn menu_preferences(mut rows: Vec<MenuRow>, s: Shell, query: str, panel: bo
         label: "Collapse sidebar",
         detail: if s.collapsed { "On" } else { "Off" },
         pick: .Fold,
+    })
+    menu_add(mut rows, query, panel, "position continue", MenuRow {
+        group: "Settings",
+        label: "Resume where you left off",
+        detail: if s.prefs.resume { "On" } else { "Off" },
+        pick: .Resume,
     })
     let saved = s.catalog.recent.len()
     if panel || saved > 0 {
@@ -414,6 +499,37 @@ test "palette words lead to their commands" {
     menu_leads(mut s, "queue", .Queue)
     s.catalog.twitch = true
     menu_leads(mut s, "youtube", .Switch)
+}
+
+test "palette words lead to appearance and data commands" {
+    let s = Shell {}
+    menu_leads(mut s, "theme", .ThemeMenu)
+    menu_leads(mut s, "change theme", .ThemeMenu)
+    menu_leads(mut s, "system", .SetScheme(0))
+    menu_leads(mut s, "light", .SetScheme(1))
+    menu_leads(mut s, "dark", .SetScheme(2))
+    let hues = accent_options(s.prefs.theme, is_dark(s.prefs))
+    for hue in hues {
+        menu_leads(mut s, "accent ${hue_key(hue)}", .SetAccent(hue))
+    }
+    menu_leads(mut s, "history", .Route(.History))
+    menu_leads(mut s, "clear history", .EraseHistory)
+    menu_leads(mut s, "reset", .ResetProfile)
+    let blank = menu_sample(mut s, .Palette, "")
+    assert menu_has(blank, .ThemeMenu)
+    assert !menu_has(blank, .EraseHistory) && !menu_has(blank, .ResetProfile)
+}
+
+test "theme list filters by name or id" {
+    let s = Shell {}
+    let all = menu_sample(mut s, .Themes, "")
+    assert all.len().to_i32() == THEME_COUNT
+    assert all[0].pick == .ApplyTheme(0) && all[0].theme == 0
+    assert menu_has(menu_sample(mut s, .Themes, "NORD"), .ApplyTheme(28))
+    assert menu_sample(mut s, .Themes, "no such theme").is_empty()
+    let p = Panel { kind: .Themes }
+    menu_type(mut p, "rose")
+    assert p.text == "rose"
 }
 
 test "palette offers the queued clip while browsing" {

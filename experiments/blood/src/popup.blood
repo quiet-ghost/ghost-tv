@@ -1,7 +1,8 @@
 namespace player
 
-/// The one popup over the shell (search suggestions, command palette, queue and settings): its
+/// The one popup over the shell (search suggestions, command palette, theme list and queue): its
 /// input while open and its drawing on layer 2. Boxes are client pixels; painting is popup-local.
+/// The settings panel shares the layer and draws and handles itself.
 priv struct PopupFrame {
     box: BoxPx
     /// The title or input line at the top of the box.
@@ -27,28 +28,18 @@ priv const POPUP_NEXT: i32 = 30000
 priv const POPUP_CLEAR: i32 = 30001
 priv const POPUP_CLOSE: i32 = 30002
 
-priv const POPUP_PANEL: i32 = 0x191823
-priv const POPUP_HOVER: i32 = 0x232230
-priv const POPUP_RAISED: i32 = 0x2A283B
-priv const POPUP_PRESSABLE: i32 = 0x3B3851
-priv const POPUP_TEXT: i32 = 0xF2F0FA
-priv const POPUP_SUBTLE: i32 = 0x908CAA
-priv const POPUP_ACCENT: i32 = 0xEBBCBA
-// The accent at a quarter strength over the panel, so the modal edge reads without glaring.
-priv const POPUP_EDGE: i32 = 0x54464D
-
 priv fn popup_px(l: ShellLayout, units: i32) -> i32 { units * l.scale / 100 }
 
 priv fn popup_inside(b: BoxPx, x: i32, y: i32) -> bool {
     x >= b.x && x < b.x + b.w && y >= b.y && y < b.y + b.h
 }
 
-priv fn popup_typed(kind: PanelKind) -> bool { kind == .Search || kind == .Palette }
+priv fn popup_typed(kind: PanelKind) -> bool { kind == .Search || kind == .Palette || kind == .Themes }
 
 priv fn popup_title(kind: PanelKind) -> str {
     match kind {
         .Queue => "Queue",
-        .Settings => "Settings",
+        .Themes => "Themes",
         _ => "",
     }
 }
@@ -91,13 +82,10 @@ priv fn popup_frame(s: Shell, l: ShellLayout, rows: Vec<MenuRow>) -> PopupFrame 
     let count = rows.len().to_i32()
     let edge = popup_px(l, 8)
     let anchor = if kind == .Search { search_field(l) } else { BoxPx {} }
-    let centred = kind == .Palette || kind == .Settings || (kind == .Search && anchor.w <= 0)
+    let palette = kind == .Palette || kind == .Themes
+    let centred = palette || (kind == .Search && anchor.w <= 0)
 
-    let wanted: i32 = match kind {
-        .Palette => 680,
-        .Settings => 520,
-        _ => 440,
-    }
+    let wanted: i32 = if palette { 680 } else { 440 }
     let width = std.num.max(std.num.min(popup_px(l, wanted), l.w - 2 * edge), 1)
     // Never narrower than the static field it has to cover.
     if kind == .Search {
@@ -114,7 +102,7 @@ priv fn popup_frame(s: Shell, l: ShellLayout, rows: Vec<MenuRow>) -> PopupFrame 
 
     let y: i32 = 0
     let tallest: i32 = 0
-    if kind == .Palette || kind == .Settings {
+    if palette {
         // A short window gives up the margins before it gives up rows.
         let least = std.num.min(l.h - 2 * edge, popup_px(l, 360))
         tallest = std.num.min(popup_px(l, 600), std.num.max(l.h - popup_px(l, 96), least))
@@ -129,7 +117,7 @@ priv fn popup_frame(s: Shell, l: ShellLayout, rows: Vec<MenuRow>) -> PopupFrame 
 
     let field: i32 = match kind {
         .Search => if anchor.h > 0 { anchor.h } else { popup_px(l, 36) },
-        .Palette => popup_px(l, 54),
+        .Palette | .Themes => popup_px(l, 54),
         _ => popup_px(l, 48),
     }
     let head = field + popup_px(l, 5)
@@ -310,15 +298,32 @@ priv fn popup_wheel(mut s: Shell, f: PopupFrame, rows: Vec<MenuRow>, step: i32) 
 }
 
 priv fn popup_motion(mut s: Shell, l: ShellLayout, f: PopupFrame, rows: Vec<MenuRow>, x: i32, y: i32) -> Pick {
+    let themes = s.panel.kind == .Themes
+    // The theme list follows the pointer, but only one seen to move: a still one is sampled again
+    // when rows change under it, and the first sample may be just where it was resting.
+    let first = s.panel.point_x < 0
+    if themes {
+        if x == s.panel.point_x && y == s.panel.point_y {
+            return .Ignore
+        }
+        s.panel.point_x = x
+        s.panel.point_y = y
+    }
     let target = popup_target(l, f, s.panel.kind, rows, x, y)
     let hover = if target >= 0 { target } else { -1 }
-    if hover == s.panel.hover {
+    let index = popup_index(hover, rows.len().to_i32())
+    // Other typed lists leave Enter on the keyboard's row: a resized popup can slide under a still
+    // pointer.
+    let follows = if themes {
+        !first && index >= 0 && index != f.selected
+    } else {
+        !popup_typed(s.panel.kind) && index >= 0 && hover != s.panel.hover
+    }
+    if hover == s.panel.hover && !follows {
         return .Ignore
     }
     s.panel.hover = hover
-    let index = popup_index(hover, rows.len().to_i32())
-    // Typed lists leave Enter on the keyboard's row: a resized popup can slide under a still pointer.
-    if index >= 0 && !popup_typed(s.panel.kind) {
+    if follows {
         s.panel.offset = f.offset
         s.panel.selected = index
     }
@@ -342,8 +347,16 @@ priv fn popup_release(mut s: Shell, l: ShellLayout, f: PopupFrame, rows: Vec<Men
 }
 
 priv fn popup_edit(mut s: Shell, code: i32) -> Pick {
+    // Backspace in an empty theme field leaves the list.
+    if code == 23 && s.panel.kind == .Themes && s.panel.text.is_empty() {
+        return if s.panel.return_settings { .Dismiss } else { .Palette }
+    }
     if !panel_edit(mut s.panel, code) {
         return .Ignore
+    }
+    if s.panel.kind == .Themes && s.panel.text.trim().is_empty() {
+        let current = s.prefs.theme
+        panel_select_theme(mut s.panel, current)
     }
     // The rows under a held button may no longer be the ones it went down on.
     s.panel.press = -1
@@ -356,6 +369,9 @@ pub fn popup_event(mut s: Shell, l: ShellLayout, code: i32, x: i32, y: i32) -> P
     let kind = s.panel.kind
     if kind == .Closed {
         return .Ignore
+    }
+    if kind == .Settings {
+        return settings_event(mut s, l, code, x, y)
     }
     if code == 5 {
         return .Dismiss
@@ -480,6 +496,11 @@ priv fn popup_icon(l: ShellLayout, pick: Pick, x: i32, y: i32, color: i32, back:
                 Canvas.rect(x + popup_px(l, 2 + cell % 2 * 7), y + popup_px(l, 2 + cell / 2 * 7), popup_px(l, 5), popup_px(l, 5), 1, color)
             }
         }
+        .ThemeMenu | .ApplyTheme(_) | .SetScheme(_) | .SetAccent(_) => {
+            Canvas.rect(x + popup_px(l, 1), y + popup_px(l, 1), popup_px(l, 14), popup_px(l, 14), popup_px(l, 7), color)
+            Canvas.rect(x + popup_px(l, 3), y + popup_px(l, 3), popup_px(l, 10), popup_px(l, 10), popup_px(l, 5), back)
+            Canvas.rect(x + popup_px(l, 6), y + popup_px(l, 6), popup_px(l, 4), popup_px(l, 4), popup_px(l, 2), color)
+        }
         .Settings => {
             Canvas.rect(x + popup_px(l, 3), y + popup_px(l, 3), popup_px(l, 10), popup_px(l, 10), popup_px(l, 5), color)
             Canvas.rect(x + popup_px(l, 6), y + popup_px(l, 6), popup_px(l, 4), popup_px(l, 4), popup_px(l, 2), back)
@@ -493,7 +514,7 @@ priv fn popup_icon(l: ShellLayout, pick: Pick, x: i32, y: i32, color: i32, back:
             popup_stroke(l, x, y, 7, 1, 9, 3, color)
             popup_stroke(l, x, y, 7, 5, 9, 3, color)
         }
-        .Play(_) | .Next => {
+        .Play(_) | .Next | .Resume => {
             popup_stroke(l, x, y, 4, 3, 12, 8, color)
             popup_stroke(l, x, y, 12, 8, 4, 13, color)
             popup_stroke(l, x, y, 4, 13, 4, 3, color)
@@ -519,7 +540,7 @@ priv fn popup_icon(l: ShellLayout, pick: Pick, x: i32, y: i32, color: i32, back:
             popup_stroke(l, x, y, 5, 3, 5, 13, color)
             popup_stroke(l, x, y, 11, 3, 11, 13, color)
         }
-        .Stop | .Clear | .Forget | .Remove(_) | .Dismiss => {
+        .Stop | .Clear | .Forget | .EraseHistory | .ResetProfile | .Remove(_) | .Dismiss => {
             popup_stroke(l, x, y, 4, 4, 12, 12, color)
             popup_stroke(l, x, y, 12, 4, 4, 12, color)
         }
@@ -548,17 +569,18 @@ priv fn popup_icon(l: ShellLayout, pick: Pick, x: i32, y: i32, color: i32, back:
 priv fn popup_cap(l: ShellLayout, right: i32, y: i32, key: str) -> i32 needs { Canvas } {
     let size = popup_px(l, 11)
     let width = popup_measure(key, 0, key.len(), size) + popup_px(l, 12)
-    Canvas.rect(right - width, y, width, popup_px(l, 20), popup_px(l, 5), POPUP_PRESSABLE)
-    ui_text(right - width + popup_px(l, 6), y + popup_px(l, 3), width - popup_px(l, 8), size, 1, POPUP_SUBTLE, key)
+    Canvas.rect(right - width, y, width, popup_px(l, 20), popup_px(l, 5), l.ink.pressable)
+    ui_text(right - width + popup_px(l, 6), y + popup_px(l, 3), width - popup_px(l, 8), size, 1, l.ink.subtle, key)
     width
 }
 
 priv fn popup_paint_input(s: Shell, l: ShellLayout, f: PopupFrame) needs { Canvas } {
-    let palette = s.panel.kind == .Palette
+    let themes = s.panel.kind == .Themes
+    let palette = themes || s.panel.kind == .Palette
     let size = popup_px(l, if palette { 16 } else { 14 })
     let icon = popup_px(l, 16)
     let icon_x = popup_px(l, if palette { 18 } else { 12 })
-    popup_search_icon(l, icon_x, (f.field.h - icon) / 2, POPUP_ACCENT, POPUP_PANEL)
+    popup_search_icon(l, icon_x, (f.field.h - icon) / 2, l.ink.accent, l.ink.panel)
     let x = icon_x + icon + popup_px(l, 12)
     let top = (f.field.h - size) / 2 - popup_px(l, 1)
     let close = popup_close_box(l, f)
@@ -567,9 +589,15 @@ priv fn popup_paint_input(s: Shell, l: ShellLayout, f: PopupFrame) needs { Canva
         return
     }
     if s.panel.text.is_empty() {
-        Canvas.rect(x, top, std.num.max(popup_px(l, 2), 1), size + popup_px(l, 3), 0, POPUP_ACCENT)
-        let hint = if palette { "Search commands, settings and recent" } else { "Search titles and creators" }
-        ui_text(x + popup_px(l, 7), top, room - popup_px(l, 7), size, 0, POPUP_SUBTLE, hint)
+        Canvas.rect(x, top, std.num.max(popup_px(l, 2), 1), size + popup_px(l, 3), 0, l.ink.accent)
+        let hint = if themes {
+            "Search themes"
+        } else if palette {
+            "Search commands, settings and recent"
+        } else {
+            "Search titles and creators"
+        }
+        ui_text(x + popup_px(l, 7), top, room - popup_px(l, 7), size, 0, l.ink.subtle, hint)
         return
     }
     let length = s.panel.text.len()
@@ -577,14 +605,14 @@ priv fn popup_paint_input(s: Shell, l: ShellLayout, f: PopupFrame) needs { Canva
     let start = popup_scrolled(s.panel.text, caret, room, size)
     if s.panel.all {
         let width = std.num.min(popup_measure(s.panel.text, start, length, size), room)
-        Canvas.rect(x, top - popup_px(l, 2), width, size + popup_px(l, 7), popup_px(l, 3), POPUP_PRESSABLE)
+        Canvas.rect(x, top - popup_px(l, 2), width, size + popup_px(l, 7), popup_px(l, 3), l.ink.pressable)
     }
     let before: view str = s.panel.text[start..caret]
     let after: view str = s.panel.text[caret..length]
     // Painting the same prefix over itself places the caret without knowing any glyph widths.
-    ui_text(x, top, room, size, 0, POPUP_TEXT, "${before}|${after}")
-    ui_text(x, top, room, size, 0, POPUP_ACCENT, "${before}|")
-    ui_text(x, top, room, size, 0, POPUP_TEXT, "${before}")
+    ui_text(x, top, room, size, 0, l.ink.text, "${before}|${after}")
+    ui_text(x, top, room, size, 0, l.ink.accent, "${before}|")
+    ui_text(x, top, room, size, 0, l.ink.text, "${before}")
 }
 
 priv fn popup_paint_head(s: Shell, l: ShellLayout, f: PopupFrame) needs { Canvas } {
@@ -595,20 +623,31 @@ priv fn popup_paint_head(s: Shell, l: ShellLayout, f: PopupFrame) needs { Canvas
         let size = popup_px(l, 16)
         let top = (f.field.h - size) / 2 - popup_px(l, 1)
         let x = popup_px(l, 18)
-        ui_text(x, top, popup_px(l, 90), size, 1, POPUP_TEXT, popup_title(kind))
+        ui_text(x, top, popup_px(l, 90), size, 1, l.ink.text, popup_title(kind))
         let queued = s.queue.len()
         if kind == .Queue && queued > 0 {
             let count = if queued == 1 { "1 clip" } else { "$queued clips" }
-            ui_text(x + popup_px(l, 70), top + popup_px(l, 3), popup_px(l, 100), popup_px(l, 12), 0, POPUP_SUBTLE, count)
+            ui_text(x + popup_px(l, 70), top + popup_px(l, 3), popup_px(l, 100), popup_px(l, 12), 0, l.ink.subtle, count)
         }
     }
     let close = popup_close_box(l, f)
     let x = close.x - f.box.x
     let y = close.y - f.box.y
-    let back = if s.panel.hover == POPUP_CLOSE { POPUP_PRESSABLE } else { POPUP_HOVER }
+    let back = if s.panel.hover == POPUP_CLOSE { l.ink.pressable } else { l.ink.hover }
     Canvas.rect(x, y, close.w, close.h, popup_px(l, 6), back)
-    ui_text(x + popup_px(l, 9), y + popup_px(l, 5), close.w - popup_px(l, 10), popup_px(l, 11), 1, POPUP_SUBTLE, "Esc")
-    Canvas.rect(1, f.field.h, f.box.w - 2, 1, 0, POPUP_RAISED)
+    ui_text(x + popup_px(l, 9), y + popup_px(l, 5), close.w - popup_px(l, 10), popup_px(l, 11), 1, l.ink.subtle, "Esc")
+    Canvas.rect(1, f.field.h, f.box.w - 2, 1, 0, l.ink.raised)
+}
+
+/// A theme in miniature: its chrome and panel with a dot of the accent picked for it.
+priv fn popup_swatch(s: Shell, l: ShellLayout, theme: i32, x: i32, y: i32, size: i32) needs { Canvas } {
+    let ink = theme_ink(theme, is_dark(s.prefs), accent_for(s.prefs, theme))
+    let inner = size - 2
+    Canvas.rect(x, y, size, size, popup_px(l, 8), ink.edge)
+    Canvas.rect(x + 1, y + 1, inner, inner, popup_px(l, 7), ink.chrome)
+    Canvas.rect(x + size / 2, y + popup_px(l, 5), size / 2 - popup_px(l, 3), size - popup_px(l, 10), popup_px(l, 3), ink.panel)
+    let dot = popup_px(l, 8)
+    Canvas.rect(x + popup_px(l, 5), y + (size - dot) / 2, dot, dot, dot / 2, ink.accent)
 }
 
 /// Move up and remove, at the end of a queued row.
@@ -618,20 +657,20 @@ priv fn popup_paint_actions(s: Shell, l: ShellLayout, f: PopupFrame, row: BoxPx,
     let x = remove.x - f.box.x
     let y = remove.y - f.box.y
     if s.panel.hover == POPUP_REMOVE + index {
-        Canvas.rect(x, y, remove.w, remove.h, popup_px(l, 7), POPUP_PRESSABLE)
+        Canvas.rect(x, y, remove.w, remove.h, popup_px(l, 7), l.ink.pressable)
     }
-    popup_icon(l, .Remove(queued), x + inset, y + inset, POPUP_SUBTLE, POPUP_PANEL)
+    popup_icon(l, .Remove(queued), x + inset, y + inset, l.ink.subtle, l.ink.panel)
     if queued <= 0 {
         return
     }
     let raise = popup_raise_box(l, row)
     let left = raise.x - f.box.x
     if s.panel.hover == POPUP_RAISE + index {
-        Canvas.rect(left, y, raise.w, raise.h, popup_px(l, 7), POPUP_PRESSABLE)
+        Canvas.rect(left, y, raise.w, raise.h, popup_px(l, 7), l.ink.pressable)
     }
-    popup_stroke(l, left + inset, y + inset, 8, 14, 8, 2, POPUP_SUBTLE)
-    popup_stroke(l, left + inset, y + inset, 8, 2, 3, 7, POPUP_SUBTLE)
-    popup_stroke(l, left + inset, y + inset, 8, 2, 13, 7, POPUP_SUBTLE)
+    popup_stroke(l, left + inset, y + inset, 8, 14, 8, 2, l.ink.subtle)
+    popup_stroke(l, left + inset, y + inset, 8, 2, 3, 7, l.ink.subtle)
+    popup_stroke(l, left + inset, y + inset, 8, 2, 13, 7, l.ink.subtle)
 }
 
 priv fn popup_paint_row(s: Shell, l: ShellLayout, f: PopupFrame, rows: Vec<MenuRow>, index: i32) needs { Canvas } {
@@ -643,17 +682,18 @@ priv fn popup_paint_row(s: Shell, l: ShellLayout, f: PopupFrame, rows: Vec<MenuR
     let lead = popup_lead(kind, rows, index, f.offset, f.group)
     if lead > 0 {
         let top = y - lead
-        Canvas.rect(x + popup_px(l, 6), top + popup_px(l, 8), popup_px(l, 3), popup_px(l, 11), popup_px(l, 1), POPUP_ACCENT)
-        ui_text(x + popup_px(l, 16), top + popup_px(l, 7), row.w - popup_px(l, 20), popup_px(l, 11), 1, POPUP_SUBTLE, rows[at].group)
+        Canvas.rect(x + popup_px(l, 6), top + popup_px(l, 8), popup_px(l, 3), popup_px(l, 11), popup_px(l, 1), l.ink.accent)
+        ui_text(x + popup_px(l, 16), top + popup_px(l, 7), row.w - popup_px(l, 20), popup_px(l, 11), 1, l.ink.subtle, rows[at].group)
     }
     let lit = index == f.selected
-    let hovered = !lit && popup_typed(kind) && s.panel.hover == index
+    // The theme list has one highlight, which the pointer moves.
+    let hovered = !lit && popup_typed(kind) && kind != .Themes && s.panel.hover == index
     if hovered {
-        Canvas.rect(x, y, row.w, row.h, popup_px(l, 10), POPUP_HOVER)
+        Canvas.rect(x, y, row.w, row.h, popup_px(l, 10), l.ink.hover)
     }
     if lit {
-        Canvas.rect(x, y, row.w, row.h, popup_px(l, 10), POPUP_RAISED)
-        Canvas.rect(x, y + popup_px(l, 11), popup_px(l, 3), row.h - popup_px(l, 22), popup_px(l, 1), POPUP_ACCENT)
+        Canvas.rect(x, y, row.w, row.h, popup_px(l, 10), l.ink.raised)
+        Canvas.rect(x, y + popup_px(l, 11), popup_px(l, 3), row.h - popup_px(l, 22), popup_px(l, 1), l.ink.accent)
     }
 
     let lead_x = x + popup_px(l, 10)
@@ -661,11 +701,14 @@ priv fn popup_paint_row(s: Shell, l: ShellLayout, f: PopupFrame, rows: Vec<MenuR
     let middle = y + (row.h - size) / 2
     let pick = rows[at].pick
     let clip = rows[at].clip
-    if clip < 0 {
-        let well = if lit { POPUP_PRESSABLE } else if hovered { POPUP_RAISED } else { POPUP_HOVER }
+    let theme = rows[at].theme
+    if theme >= 0 {
+        popup_swatch(s, l, theme, lead_x + popup_px(l, 6), middle, size)
+    } else if clip < 0 {
+        let well = if lit { l.ink.pressable } else if hovered { l.ink.raised } else { l.ink.hover }
         let inset = popup_px(l, 6)
         Canvas.rect(lead_x + inset, middle, size, size, popup_px(l, 8), well)
-        popup_icon(l, pick, lead_x + 2 * inset, middle + inset, if lit { POPUP_ACCENT } else { POPUP_SUBTLE }, well)
+        popup_icon(l, pick, lead_x + 2 * inset, middle + inset, if lit { l.ink.accent } else { l.ink.subtle }, well)
     } else if pick is .Channel(_) {
         Canvas.art(clip, lead_x + popup_px(l, 6), middle, size, size, size / 2)
     } else {
@@ -687,12 +730,12 @@ priv fn popup_paint_row(s: Shell, l: ShellLayout, f: PopupFrame, rows: Vec<MenuR
         if lit {
             let width = popup_px(l, 24)
             let cap_x = right - width
-            Canvas.rect(cap_x, cap_y, width, popup_px(l, 20), popup_px(l, 5), POPUP_PRESSABLE)
+            Canvas.rect(cap_x, cap_y, width, popup_px(l, 20), popup_px(l, 5), l.ink.pressable)
             // The return arrow.
-            popup_stroke(l, cap_x + popup_px(l, 4), cap_y + popup_px(l, 2), 13, 4, 13, 9, POPUP_TEXT)
-            popup_stroke(l, cap_x + popup_px(l, 4), cap_y + popup_px(l, 2), 13, 9, 3, 9, POPUP_TEXT)
-            popup_stroke(l, cap_x + popup_px(l, 4), cap_y + popup_px(l, 2), 3, 9, 6, 6, POPUP_TEXT)
-            popup_stroke(l, cap_x + popup_px(l, 4), cap_y + popup_px(l, 2), 3, 9, 6, 12, POPUP_TEXT)
+            popup_stroke(l, cap_x + popup_px(l, 4), cap_y + popup_px(l, 2), 13, 4, 13, 9, l.ink.text)
+            popup_stroke(l, cap_x + popup_px(l, 4), cap_y + popup_px(l, 2), 13, 9, 3, 9, l.ink.text)
+            popup_stroke(l, cap_x + popup_px(l, 4), cap_y + popup_px(l, 2), 3, 9, 6, 6, l.ink.text)
+            popup_stroke(l, cap_x + popup_px(l, 4), cap_y + popup_px(l, 2), 3, 9, 6, 12, l.ink.text)
             right = cap_x - popup_px(l, 6)
         }
         // A narrow row keeps its words rather than the shortcut, and the arrow already says Enter.
@@ -709,10 +752,10 @@ priv fn popup_paint_row(s: Shell, l: ShellLayout, f: PopupFrame, rows: Vec<MenuR
         return
     }
     if rows[at].detail.is_empty() {
-        ui_text(text_x, y + popup_px(l, 11), room, popup_px(l, 14), 0, POPUP_TEXT, rows[at].label)
+        ui_text(text_x, y + popup_px(l, 11), room, popup_px(l, 14), 0, l.ink.text, rows[at].label)
     } else {
-        ui_text(text_x, y + popup_px(l, 4), room, popup_px(l, 13), 1, POPUP_TEXT, rows[at].label)
-        ui_text(text_x, y + popup_px(l, 22), room, popup_px(l, 11), 0, POPUP_SUBTLE, rows[at].detail)
+        ui_text(text_x, y + popup_px(l, 4), room, popup_px(l, 13), 1, l.ink.text, rows[at].label)
+        ui_text(text_x, y + popup_px(l, 22), room, popup_px(l, 11), 0, l.ink.subtle, rows[at].detail)
     }
 }
 
@@ -728,24 +771,25 @@ priv fn popup_paint_empty(s: Shell, l: ShellLayout, f: PopupFrame) needs { Canva
     let hint = match s.panel.kind {
         .Queue => "Add clips with + on any card.",
         .Search if s.panel.text.is_empty() => "Type a title or a creator.",
+        .Themes => "Try another theme name.",
         _ => "Try a title, a creator or a command.",
     }
-    ui_text(x, y, width, popup_px(l, 14), 1, POPUP_TEXT, title)
-    ui_text(x, y + popup_px(l, 24), width, popup_px(l, 12), 0, POPUP_SUBTLE, hint)
+    ui_text(x, y, width, popup_px(l, 14), 1, l.ink.text, title)
+    ui_text(x, y + popup_px(l, 24), width, popup_px(l, 12), 0, l.ink.subtle, hint)
 }
 
 priv fn popup_paint_foot(s: Shell, l: ShellLayout, f: PopupFrame) needs { Canvas } {
-    Canvas.rect(1, f.box.h - popup_px(l, 52), f.box.w - 2, 1, 0, POPUP_RAISED)
+    Canvas.rect(1, f.box.h - popup_px(l, 52), f.box.w - 2, 1, 0, l.ink.raised)
     for next in [false, true] {
         let box = popup_foot_box(l, f, next)
         let x = box.x - f.box.x
         let y = box.y - f.box.y
         let hovered = s.panel.hover == if next { POPUP_NEXT } else { POPUP_CLEAR }
-        Canvas.rect(x, y, box.w, box.h, popup_px(l, 9), if hovered { POPUP_PRESSABLE } else { POPUP_RAISED })
+        Canvas.rect(x, y, box.w, box.h, popup_px(l, 9), if hovered { l.ink.pressable } else { l.ink.raised })
         let pick: Pick = if next { .Next } else { .Clear }
-        popup_icon(l, pick, x + popup_px(l, 18), y + popup_px(l, 8), POPUP_ACCENT, POPUP_RAISED)
+        popup_icon(l, pick, x + popup_px(l, 18), y + popup_px(l, 8), l.ink.accent, l.ink.raised)
         let label = if next { "Next" } else { "Clear" }
-        ui_text(x + popup_px(l, 44), y + popup_px(l, 8), box.w - popup_px(l, 48), popup_px(l, 13), 1, POPUP_TEXT, label)
+        ui_text(x + popup_px(l, 44), y + popup_px(l, 8), box.w - popup_px(l, 48), popup_px(l, 13), 1, l.ink.text, label)
     }
 }
 
@@ -754,14 +798,19 @@ pub fn paint_popup(s: Shell, l: ShellLayout) -> bool needs { Canvas } {
     if s.panel.kind == .Closed {
         return Canvas.popup(0, 0, 0, 0) == 0
     }
+    if s.panel.kind == .Settings {
+        return paint_settings(s, l)
+    }
     let rows = menu_rows(s)
     let f = popup_frame(s, l, rows)
     let box = f.box
     if Canvas.paint_begin(2, box.w, box.h) != 0 {
         return false
     }
-    Canvas.rect(0, 0, box.w, box.h, popup_px(l, 12), POPUP_EDGE)
-    Canvas.rect(1, 1, box.w - 2, box.h - 2, popup_px(l, 11), POPUP_PANEL)
+    // The layer's own backdrop is a fixed colour, which would show outside the rounded corners.
+    Canvas.rect(0, 0, box.w, box.h, 0, l.ink.chrome)
+    Canvas.rect(0, 0, box.w, box.h, popup_px(l, 12), l.ink.edge)
+    Canvas.rect(1, 1, box.w - 2, box.h - 2, popup_px(l, 11), l.ink.panel)
     popup_paint_head(s, l, f)
     if rows.len() == 0 {
         popup_paint_empty(s, l, f)
@@ -807,7 +856,7 @@ priv fn popup_fits(kind: PanelKind, w: i32, h: i32, dpi: i32) {
 }
 
 test "popup stays inside small, large and dense windows" {
-    for kind in [PanelKind.Search, PanelKind.Palette, PanelKind.Queue, PanelKind.Settings] {
+    for kind in [PanelKind.Search, PanelKind.Palette, PanelKind.Queue, PanelKind.Themes] {
         popup_fits(kind, 1280, 720, 100)
         popup_fits(kind, 960, 540, 150)
         popup_fits(kind, 720, 450, 100)
@@ -907,6 +956,49 @@ test "popup hover leaves Enter on the typed search" {
     let clicked = popup_click(mut s, l, row)
     assert clicked is .Channel(_)
     assert clicked == rows[channel.to_u64()].pick
+}
+
+test "popup theme list follows a moving pointer, never a resting one" {
+    let s = Shell { panel: Panel { kind: .Themes } }
+    let l = shell_layout(s, 1280, 720, 100, false)
+    let rows = menu_rows(s)
+    let row = popup_row(l, popup_frame(s, l, rows), .Themes, rows, 2)
+    let x = row.x + row.w / 2
+    let y = row.y + row.h / 2
+
+    popup_event(mut s, l, 10, x, y)
+    assert s.panel.selected == 0
+    let moved = popup_event(mut s, l, 10, x + 1, y)
+    assert moved is .Redraw
+    assert s.panel.selected == 2
+
+    popup_event(mut s, l, 9, -1, -1)
+    let resting = popup_event(mut s, l, 10, x + 1, y)
+    assert resting is .Ignore
+    assert s.panel.selected == 3
+    let again = popup_event(mut s, l, 10, x + 2, y)
+    assert again is .Redraw
+    assert s.panel.selected == 2
+    let clicked = popup_click(mut s, l, row)
+    assert clicked == .ApplyTheme(2)
+}
+
+test "popup theme typing highlights a match, then the current theme again" {
+    let s = Shell { panel: Panel { kind: .Themes } }
+    let l = shell_layout(s, 1280, 720, 100, false)
+    // "q"
+    popup_event(mut s, l, 1113, -1, -1)
+    assert s.panel.text == "q" && s.panel.selected == 0
+    popup_event(mut s, l, 23, -1, -1)
+    assert s.panel.text == "" && s.panel.selected == s.prefs.theme
+    let shown = popup_frame(s, l, menu_rows(s))
+    assert shown.offset <= s.prefs.theme && s.prefs.theme < shown.end
+
+    let left = popup_event(mut s, l, 23, -1, -1)
+    assert left is .Palette
+    s.panel.return_settings = true
+    let back = popup_event(mut s, l, 23, -1, -1)
+    assert back is .Dismiss
 }
 
 test "popup keeps the caret of a long input visible" {

@@ -23,18 +23,29 @@ pub extern service Native {
     fn windows() -> i32 = "tv_windows"
     /// Process CPU since the previous call, in tenths of a percent of one core; -1 if unknown.
     fn cpu_tenths() -> i32 = "tv_cpu_tenths"
-    /// Replaces the file with a demo item, or stops it for -1.
-    fn load(item: i32) -> i32 = "tv_load"
+    /// Replaces the file with a demo item from `resume_ms`, or stops it for -1.
+    fn load(item: i32, resume_ms: i32) -> i32 = "tv_load"
     /// Publishes the demo state for harnesses; the bridge appends its load count.
     fn publish(message: std.ffi.CStr) -> i32 = "tv_publish"
     /// Publishes the viewer's navigation state for harnesses.
     fn nav(status: std.ffi.CStr) -> i32 = "tv_nav"
+    /// Publishes the demo's appearance and library counts for harnesses.
+    fn look(status: std.ffi.CStr) -> i32 = "tv_look"
     /// Moves the video frame; a zero size hides it.
     fn place(x: i32, y: i32, w: i32, h: i32, header: i32) -> i32 = "tv_place"
     /// Window DPI in percent.
     fn scale() -> i32 = "tv_scale"
 }
 
+/// The demo's saved preferences. Without GTV_BLOOD_PROFILE no file is touched.
+pub extern service ProfileStore {
+    fn profile_read(mut out: [u8]) -> i32 = "tv_profile_read"
+    fn profile_write(bytes: [u8]) -> i32 = "tv_profile_write"
+    fn profile_close() -> () = "tv_profile_close"
+    fn system_dark() -> i32 = "tv_system_dark"
+}
+
+priv const PROFILE_CAP: u64 = 32768
 priv const REPORT_MS: u64 = 1000
 /// Progress refresh while the controls are on screen and the video is moving.
 priv const PROGRESS_MS: u64 = 250
@@ -631,6 +642,10 @@ priv struct DemoScreen {
     popup_press: bool
     /// The navigation state last published.
     nav: str
+    /// The look status last published.
+    look: str
+    /// The colors the root was last painted with.
+    ink: Ink
 }
 
 /// The event the demo acts on: typed characters stay text in a text field and are shortcuts elsewhere.
@@ -692,7 +707,7 @@ priv fn demo_popup(shell: Shell) -> bool {
 }
 
 priv fn demo_typing(shell: Shell) -> bool {
-    shell.panel.kind == .Search || shell.panel.kind == .Palette
+    shell.panel.kind == .Search || shell.panel.kind == .Palette || shell.panel.kind == .Themes
 }
 
 priv fn demo_layout(shell: Shell) -> ShellLayout needs { Native } {
@@ -732,6 +747,8 @@ priv fn demo_status(demo: DemoScreen) -> str needs { Native } {
     push_field(mut line, "user-data/blood-shell", unquoted(property(c"user-data/blood-shell")))
     let nav = navigation_status(demo.shell)
     line.push(" nav=$nav")
+    let look = look_status(demo.shell)
+    line.push(" look=$look")
     line
 }
 
@@ -752,9 +769,31 @@ priv fn demo_nav(mut demo: DemoScreen) needs { Native, std.sys.Stdio } {
     demo.nav = status.clone()
 }
 
+/// Publishes the look status when it changed. It holds theme names and counts, never typed text.
+priv fn demo_look(mut demo: DemoScreen) needs { Native, std.sys.Stdio } {
+    let status = look_status(demo.shell)
+    if status == demo.look {
+        return
+    }
+    provide { std.mem.Arena } {
+        let published = try { Native.look(std.ffi.CStr.from_str(status)?) } catch {
+            std.Malformed { .. } => -1,
+        }
+        if published != 0 {
+            std.sys.Stdio.eprintln("could not publish the look status; the demo continues")
+        }
+    }
+    demo.look = status.clone()
+}
+
+/// The --loop flag repeats for this run on top of the saved preference.
+priv fn demo_repeats(shell: Shell) -> bool {
+    demo_loops(shell.looping || shell.prefs.forced_loop, shell.queue.len())
+}
+
 /// Matches mpv's repeat setting to the viewer's choice and queue; runs before any following load.
 priv fn demo_loop(mut demo: DemoScreen) needs { Native, std.sys.Stdio } {
-    let wanted = demo_loops(demo.shell.looping, demo.shell.queue.len())
+    let wanted = demo_repeats(demo.shell)
     if wanted != demo.loops {
         send(if wanted { "set loop-file inf" } else { "set loop-file no" })
         demo.loops = wanted
@@ -782,9 +821,38 @@ priv fn demo_size(mut demo: DemoScreen) {
     }
 }
 
+/// Keeps an item's progress in memory; it reaches the disk only when the demo closes.
+priv fn demo_remember(mut demo: DemoScreen, item: i32, position_ms: i64) {
+    if item >= 0 {
+        remember_position(mut demo.shell, item, std.num.min(position_ms, 2147483647).to_i32(), false)
+    }
+}
+
+/// Remembers where mpv is in `item`, which must still be the file it has open.
+priv fn demo_snapshot(mut demo: DemoScreen, item: i32) needs { Native } {
+    if parse_property_ms(property(c"time-pos")) is .Some(position) {
+        demo_remember(mut demo, item, position)
+    }
+}
+
 priv fn demo_sample(mut demo: DemoScreen, now: u64) needs { Native } {
     refresh_playback(mut demo.screen, now)
     demo_size(mut demo)
+    // The volume keys and slider change mpv directly, so the preference follows it.
+    demo.shell.prefs.volume = std.num.clamp(demo.screen.playback.volume, 0, 100)
+    if demo.screen.loaded {
+        let item = demo.shell.item
+        let position = demo.screen.playback.position_ms
+        demo_remember(mut demo, item, position)
+    }
+}
+
+/// Sends a volume chosen in Settings, or restored by a reset, to mpv. Mute is left alone.
+priv fn demo_volume(mut demo: DemoScreen) needs { Native, std.sys.Stdio } {
+    let volume = std.num.clamp(demo.shell.prefs.volume, 0, 100)
+    demo.shell.prefs.volume = volume
+    demo.screen.playback.volume = volume
+    send("set volume $volume")
 }
 
 priv fn demo_place(l: ShellLayout) -> bool needs { Native } {
@@ -805,6 +873,7 @@ priv fn demo_header(mut demo: DemoScreen) -> bool needs { Canvas } {
 /// structural changes come here.
 priv fn demo_repaint(mut demo: DemoScreen) -> bool needs { Canvas, Native, std.sys.Stdio } {
     demo.paints += 1
+    demo.ink = demo.layout.ink
     let painted = paint_shell(demo.shell, demo.layout) && demo_place(demo.layout) && demo_header(mut demo) && paint_popup(demo.shell, demo.layout)
     if !painted {
         std.sys.Stdio.eprintln("the demo window could not be drawn; it is closing")
@@ -812,11 +881,14 @@ priv fn demo_repaint(mut demo: DemoScreen) -> bool needs { Canvas, Native, std.s
     }
     demo_publish(demo)
     demo_nav(mut demo)
+    demo_look(mut demo)
     true
 }
 
 /// Brings what follows playback up to date: the mini header's pause button and the ASS overlay.
 priv fn demo_draw(mut demo: DemoScreen, now: u64) -> bool needs { Canvas, Native, std.sys.Stdio } {
+    // A sample may have changed the volume since the last publish.
+    demo_look(mut demo)
     let playback = demo.screen.playback
     if demo.shell.scene == .Mini && playback.paused != demo.header_paused && !demo_header(mut demo) {
         std.sys.Stdio.eprintln("the mini player header could not be drawn; the demo is closing")
@@ -824,11 +896,11 @@ priv fn demo_draw(mut demo: DemoScreen, now: u64) -> bool needs { Canvas, Native
     }
     let ass = match demo.shell.scene {
         .Watch => if demo.screen.loaded && controls_visible(demo.screen.controls, playback, now) {
-            draw_controls(demo.screen.controls, playback)
+            styled_controls(demo.screen.controls, playback, demo.layout.ink)
         } else {
             ""
         },
-        .Mini => if demo.screen.loaded { mini_progress(playback) } else { "" },
+        .Mini => if demo.screen.loaded { styled_progress(playback, demo.layout.ink) } else { "" },
         .Browse => "",
     }
     if submit_screen(mut demo.screen, move ass, now) {
@@ -841,14 +913,20 @@ priv fn demo_draw(mut demo: DemoScreen, now: u64) -> bool needs { Canvas, Native
 /// Carries out a load, stop or repaint the shell asked for; false if the demo has to close.
 priv fn demo_apply(mut demo: DemoScreen, action: ShellAction, code: i32, was: Scene, now: u64) -> bool needs { Canvas, Native, std.sys.Stdio } {
     // At the end of a file (22) mpv is already idle.
-    if action == .Stop && code != 22 && Native.load(-1) != 0 {
+    if action == .Stop && code != 22 && Native.load(-1, 0) != 0 {
         // Browse hides the video, so it must not keep playing there.
         std.sys.Stdio.eprintln("could not stop the video; the demo is closing so nothing plays unseen. Run the demo again.")
         return false
     }
-    if action == .Load && Native.load(demo.shell.item) != 0 {
+    let resume: i32 = 0
+    if action == .Load {
+        // A new choice may record progress again after a clear or reset.
+        demo.shell.prefs.blocked = false
+        resume = resume_position(demo.shell, demo.shell.item)
+    }
+    if action == .Load && Native.load(demo.shell.item, resume) != 0 {
         // The previous or a partly started file may still be decoding.
-        if Native.load(-1) != 0 {
+        if Native.load(-1, 0) != 0 {
             std.sys.Stdio.eprintln("could not load that video or stop playback; the demo is closing so nothing plays unseen. Run the demo again.")
             return false
         }
@@ -921,27 +999,34 @@ priv fn demo_reply(mut demo: DemoScreen, code: i32, x: i32, y: i32, pass: bool, 
     if reply == "quit" { "" } else { reply }
 }
 
-/// The demo's event loop. Like `play` it sleeps until input, a notice or a timer.
-priv fn demo_play(looping: bool) -> bool needs { Canvas, Native, std.sys.Stdio } {
+/// The demo's event loop. Like `play` it sleeps until input, a notice or a timer. A clean close
+/// returns the profile to save; a failure returns `.None`, so nothing is written after it.
+priv fn demo_play(move shell: Shell) -> Option<str> needs { Canvas, Native, std.sys.Stdio } {
     let start = Native.now_ms()
-    let shell = Shell { looping }
     let layout = demo_layout(shell)
+    let ink = layout.ink
+    let screen = blank_screen(start)
+    screen.playback.volume = shell.prefs.volume
+    // mpv was configured from the flag alone; the saved preference is applied before any load.
+    let loops = shell.prefs.forced_loop
     let demo = DemoScreen {
         shell,
         layout,
-        screen: blank_screen(start),
+        screen,
         paints: 0,
         header_paused: false,
-        loops: looping,
+        loops,
         popup_press: false,
         nav: "",
+        look: "",
+        ink,
     }
     if !demo_repaint(mut demo) {
-        return false
+        return .None
     }
     let report_due = start + REPORT_MS
     let motion_due = NEVER
-    loop {
+    let clean = loop {
         let now = Native.now_ms()
         let scene = demo.shell.scene
         let visible = demo.screen.sent != ""
@@ -959,6 +1044,9 @@ priv fn demo_play(looping: bool) -> bool needs { Canvas, Native, std.sys.Stdio }
         let due = std.num.min(std.num.min(report_due, progress_due), std.num.min(hide_due, motion_due))
         if now >= due {
             if now >= report_due {
+                // Hidden controls take no samples, so progress is read here too.
+                let item = demo.shell.item
+                demo_snapshot(mut demo, item)
                 report(demo_status(demo))
                 report_due = now + REPORT_MS
                 if scene != .Browse && !demo.screen.loaded {
@@ -1005,12 +1093,25 @@ priv fn demo_play(looping: bool) -> bool needs { Canvas, Native, std.sys.Stdio }
         let layout = demo.layout
         let was_open = demo_popup(demo.shell)
         let was_dragging = demo.shell.dragging
+        let playing = demo.shell.item
+        let volume = demo.shell.prefs.volume
+        // A finished file starts over next time, whatever the queue does now.
+        if code == 22 && playing >= 0 {
+            remember_position(mut demo.shell, playing, 0, true)
+        }
         let action = shell_event(mut demo.shell, layout, code, x, y)
         if action == .Quit {
             break true
         }
         let open = demo_popup(demo.shell)
         let replaced = action == .Load || action == .Stop
+        // mpv keeps the old file until demo_apply, so its last position can still be read.
+        if replaced && code != 22 {
+            demo_snapshot(mut demo, playing)
+        }
+        if demo.shell.prefs.volume != volume {
+            demo_volume(mut demo)
+        }
         let repaint = replaced || action == .Paint
         if open && !was_open {
             // The popup takes the pointer, so no press or drag may finish underneath it.
@@ -1049,12 +1150,22 @@ priv fn demo_play(looping: bool) -> bool needs { Canvas, Native, std.sys.Stdio }
         } else if action == .Mute {
             send("cycle mute")
         }
+        // A theme preview, its cancel or a scheme change recolors the root without loading anything.
+        let restyled = !repaint && shell_ink(demo.shell) != demo.ink
+        if restyled {
+            demo.layout = demo_layout(demo.shell)
+            demo_size(mut demo)
+            if !demo_repaint(mut demo) {
+                break false
+            }
+        }
         // Popup-only changes leave the cached root alone; a command that closed the popup hides it.
-        if !repaint && (action == .Popup || (was_open && !open)) && !paint_popup(demo.shell, demo.layout) {
+        if !repaint && !restyled && (action == .Popup || (was_open && !open)) && !paint_popup(demo.shell, demo.layout) {
             std.sys.Stdio.eprintln("the menu could not be drawn; the demo is closing")
             break false
         }
         demo_nav(mut demo)
+        demo_look(mut demo)
         let popup = was_open || open
         // A volume drag draws from the pointer, so its motion and the notices it causes need no sample each.
         let coalesced = (code == 10 || code == 14) && volume_dragging(demo.screen.controls)
@@ -1094,6 +1205,70 @@ priv fn demo_play(looping: bool) -> bool needs { Canvas, Native, std.sys.Stdio }
             break false
         }
     }
+    if clean { .Some(encode_profile(demo.shell)) } else { .None }
+}
+
+/// Takes in what the profile read returned and gives the storage state: 0 private, 1 writable, or
+/// 2 read-only, so a file that was locked or not understood is never overwritten.
+priv fn demo_restore(mut shell: Shell, data: [u8], length: i32) -> i32 {
+    if length == -1 {
+        return 0
+    }
+    if length == 0 {
+        return 1
+    }
+    let .Some(text) = decode_value(data, length) else {
+        return 2
+    }
+    if restore_profile(mut shell, text) { 1 } else { 2 }
+}
+
+priv fn demo_open_profile(mut shell: Shell, forced_loop: bool) needs { ProfileStore, std.sys.Stdio } {
+    // Asked first: reading the profile removes the variables from the environment.
+    let dark = ProfileStore.system_dark() != 0
+    let out = std.bytes.Bytes.zeroed(PROFILE_CAP)
+    let length = ProfileStore.profile_read(mut out.slice_mut(0, PROFILE_CAP))
+    let storage = demo_restore(mut shell, out.view_of(), length)
+    if storage == 2 {
+        if length == -2 {
+            std.sys.Stdio.eprintln("warning: the saved demo profile is in use or cannot be opened safely; this run uses defaults and saves nothing. Close any other demo, or check the profile folder.")
+        } else {
+            std.sys.Stdio.eprintln("warning: the saved demo profile is damaged or from another version; this run uses defaults and leaves the file unchanged. Move it aside to start a new one.")
+        }
+    }
+    // These describe this run, are never saved, and so are set after restoring.
+    shell.prefs.system_dark = dark
+    shell.prefs.forced_loop = forced_loop
+    shell.prefs.storage = storage
+    shell.prefs.volume = std.num.clamp(shell.prefs.volume, 0, 100)
+}
+
+priv fn demo_close_profile(demo: bool) needs { ProfileStore } {
+    if demo {
+        ProfileStore.profile_close()
+    }
+}
+
+/// Writes the profile once, only if this run changed it; returns the exit status.
+priv fn demo_save(writable: bool, before: str, after: str) -> u8 needs { ProfileStore, std.sys.Stdio } {
+    if !writable || after == before {
+        return 0
+    }
+    let bytes = std.bytes.of_str(after)
+    if ProfileStore.profile_write(bytes) == 0 {
+        return 0
+    }
+    std.sys.Stdio.eprintln("could not save the demo profile; this run's changes were not kept. Check free space and folder permissions, then make the changes again.")
+    1
+}
+
+/// mpv starts from the saved volume, before the first file opens.
+priv fn configure_volume(volume: i32) -> bool needs { Native } {
+    provide { std.mem.Arena } {
+        try { Native.set_option(c"volume", std.ffi.CStr.from_str("$volume")?) == 0 } catch {
+            std.Malformed { .. } => false,
+        }
+    }
 }
 
 priv fn connect_control(fd: i32) -> bool needs { Native } {
@@ -1116,7 +1291,7 @@ priv fn configure(options: PlayerOptions) -> bool needs { Native } {
     }
 }
 
-priv fn run(args: Vec<str>) -> u8 needs { Canvas, Native, std.sys.Stdio } {
+priv fn run(args: Vec<str>) -> u8 needs { Canvas, Native, ProfileStore, std.sys.Stdio } {
     let system = current_platform()
     let parsed = if system == .Win32 { parse_windows_options(args) } else { parse_options(args) }
     let .Some(options) = parsed else {
@@ -1126,6 +1301,14 @@ priv fn run(args: Vec<str>) -> u8 needs { Canvas, Native, std.sys.Stdio } {
     if options.mode == .Probe {
         std.sys.Stdio.eprintln("probe: forced WARP software rendering and software decode, silent; this is not a GPU measurement")
     }
+    let shell = Shell {}
+    // Saved preferences are read before mpv exists, so it never sees where they are.
+    if options.demo {
+        demo_open_profile(mut shell, options.looping)
+    }
+    let saved: str = if options.demo { encode_profile(shell) } else { "" }
+    // Deferred first so the lock is released after the player has closed.
+    defer demo_close_profile(options.demo)
     // Registered before opening because close also has to clean up a half-built window.
     defer Native.close()
     let demo: i32 = if options.demo { 1 } else { 0 }
@@ -1133,7 +1316,7 @@ priv fn run(args: Vec<str>) -> u8 needs { Canvas, Native, std.sys.Stdio } {
         complain(system, "could not create the player; nothing was started. Check that DISPLAY reaches X11 or Xwayland.", "could not create the player; nothing was started. Check the message above and run it from a signed-in desktop session.")
         return 1
     }
-    if !configure(options) {
+    if !configure(options) || (options.demo && !configure_volume(shell.prefs.volume)) {
         std.sys.Stdio.eprintln("mpv refused a setting; playback was not started. Check the message above and the libmpv version.")
         return 1
     }
@@ -1145,7 +1328,15 @@ priv fn run(args: Vec<str>) -> u8 needs { Canvas, Native, std.sys.Stdio } {
         }
         return 1
     }
-    let finished = if options.demo { demo_play(options.looping) } else { play(options.overlay) }
+    let finished = if options.demo {
+        let writable = shell.prefs.storage == 1
+        if demo_play(move shell) is .Some(closing) {
+            return demo_save(writable, saved, closing)
+        }
+        false
+    } else {
+        play(options.overlay)
+    }
     if finished {
         0
     } else {
@@ -1155,7 +1346,7 @@ priv fn run(args: Vec<str>) -> u8 needs { Canvas, Native, std.sys.Stdio } {
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, Native, Canvas } {
+    provide { std.sys.Host, Native, Canvas, ProfileStore } {
         run(std.os.args())
     }
 }
@@ -1253,6 +1444,32 @@ test "a queue takes precedence over repeating the current video" {
     assert !demo_loops(true, 1)
     assert !demo_loops(false, 0)
     assert !demo_loops(false, 2)
+}
+
+test "--loop repeats this run without becoming the saved preference" {
+    let forced = Shell { prefs: Prefs { forced_loop: true } }
+    assert demo_repeats(forced)
+    assert !forced.looping
+    assert encode_profile(forced) == encode_profile(Shell {})
+    assert !demo_repeats(Shell {})
+    assert demo_repeats(Shell { looping: true })
+    assert !demo_repeats(Shell { queue: [1], prefs: Prefs { forced_loop: true } })
+}
+
+test "only a clean profile read leaves the run able to save" {
+    let empty = std.bytes.of_str("")
+    let shell = Shell {}
+    assert demo_restore(mut shell, empty, -1) == 0
+    assert demo_restore(mut shell, empty, 0) == 1
+    assert demo_restore(mut shell, empty, -2) == 2
+
+    let junk = std.bytes.of_str("not a profile")
+    assert demo_restore(mut shell, junk, junk.len().to_i32()) == 2
+    assert !shell.compact
+
+    let stored = std.bytes.of_str(encode_profile(Shell { compact: true }))
+    assert demo_restore(mut shell, stored, stored.len().to_i32()) == 1
+    assert shell.compact && shell.scene == .Browse && shell.item == -1
 }
 
 test "the controls never see popup input or the release of the click that closed it" {

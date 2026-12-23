@@ -11,10 +11,16 @@ set "CURL=%SystemRoot%\System32\curl.exe"
 set "TAR=%SystemRoot%\System32\tar.exe"
 set "CERTUTIL=%SystemRoot%\System32\certutil.exe"
 set "FINDSTR=%SystemRoot%\System32\findstr.exe"
+set "REG=%SystemRoot%\System32\reg.exe"
+rem Only the saved demo sets these, so ones inherited from the caller are dropped.
+set "GTV_BLOOD_PROFILE="
+set "GTV_BLOOD_SCHEME="
 
 rem Only these words are accepted, and none of the caller's text reaches the player.
 rem Brackets rather than %~2, so that an empty "" still counts as an argument.
 set "DEMO="
+set "SAVE="
+set "SAVE_IN="
 if not [%2]==[] goto usage
 if [%1]==[] goto mode_default
 if /i "%~1"=="default" goto mode_default
@@ -25,6 +31,7 @@ if /i "%~1"=="once" goto mode_once
 if /i "%~1"=="once-off" goto mode_once_off
 if /i "%~1"=="once-shown" goto mode_once_shown
 if /i "%~1"=="demo" goto mode_demo
+if /i "%~1"=="demo-temp" goto mode_demo_temp
 if /i "%~1"=="prepare" goto mode_prepare
 goto usage
 
@@ -65,7 +72,14 @@ goto start
 
 :mode_demo
 set "ACTION=play"
-set "ARGS=--demo --loop"
+set "ARGS=--demo"
+set "DEMO=1"
+set "SAVE=1"
+goto start
+
+:mode_demo_temp
+set "ACTION=play"
+set "ARGS=--demo"
 set "DEMO=1"
 goto start
 
@@ -74,7 +88,7 @@ set "ACTION=prepare"
 goto start
 
 :usage
-echo Usage: Play.cmd [prepare ^| default ^| off ^| shown ^| audio ^| once ^| once-off ^| once-shown ^| demo]
+echo Usage: Play.cmd [prepare ^| default ^| off ^| shown ^| audio ^| once ^| once-off ^| once-shown ^| demo ^| demo-temp]
 echo   prepare     download and check libmpv-2.dll; needed once
 echo   default     loop, muted; the same as no argument
 echo   off         loop, muted, no on-screen controls
@@ -83,7 +97,8 @@ echo   audio       loop with sound
 echo   once        play the clip once, muted
 echo   once-off    once, muted, no on-screen controls
 echo   once-shown  once, muted, controls always shown
-echo   demo        offline browse, watch and mini player, loop, muted
+echo   demo        offline browse, watch and mini player, muted; saves its settings and library
+echo   demo-temp   the same demo, saving nothing
 exit /b 2
 
 :start
@@ -135,7 +150,9 @@ if defined DEMO for /l %%I in (0,1,11) do (
 )
 if not exist "%DLL%" goto need_prepare
 call :verify_dll || goto bad_dll
-rem The player gets its own folders, so it reads and writes none of your settings.
+rem Read now, while LOCALAPPDATA and the registry tools still see your own account.
+if defined SAVE call :saved_demo
+rem The player gets its own folders, so apart from the saved demo it reads and writes none of your settings.
 mkdir "%WORK%\run" "%WORK%\home" "%WORK%\roaming" "%WORK%\local" "%WORK%\temp" "%WORK%\mpv" || goto no_temp
 copy /b "%APP%fixture.mp4" "%WORK%\run\fixture.mp4" >nul || goto no_temp
 if defined DEMO mkdir "%WORK%\run\offline" || goto no_temp
@@ -155,11 +172,27 @@ set "XDG_DATA_HOME=%WORK%\roaming"
 set "XDG_CACHE_HOME=%WORK%\local"
 set "XDG_STATE_HOME=%WORK%\local"
 pushd "%WORK%\run" || goto no_temp
+rem Set last, so that only the player is given the saved demo's folder.
+if defined SAVE_IN set "GTV_BLOOD_PROFILE=%SAVE_IN%"
+set "SAVE_IN="
 "%APP%BloodPlayer.exe" %ARGS%
 set "RC=%errorlevel%"
 popd
 if not "%RC%"=="0" echo BloodPlayer.exe failed with exit code %RC%. Any message above says why.
 exit /b %RC%
+
+rem The demo's own folder and the app colour mode. The player is dark unless told otherwise.
+:saved_demo
+if not defined LOCALAPPDATA goto no_state
+"%REG%" query "HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize" /v AppsUseLightTheme >"%WORK%\theme.txt" 2>nul
+"%FINDSTR%" /e /c:"0x1" "%WORK%\theme.txt" >nul && set "GTV_BLOOD_SCHEME=light"
+rem Set after those tools ran. The player creates the folder, after refusing links on the way to it.
+set "SAVE_IN=%LOCALAPPDATA%\ghost-tv-blood-demo"
+exit /b 0
+
+:no_state
+echo LOCALAPPDATA is not set, so this demo will save nothing.
+exit /b 0
 
 :verify_dll
 set "CHECK=%DLL%"

@@ -1,6 +1,6 @@
 namespace player
 
-// The offline library: what each page lists and where the viewer has been. It lives only in memory.
+// The offline library: what each page lists and where the viewer has been.
 
 @derive(Copy, Eq)
 pub enum Page { Home, Shorts, Subscriptions, History, Later, Liked, Following, Browse, Streams, Channels, Studio, Space, Channel, Search }

@@ -414,7 +414,8 @@ priv fn draw_shade(mut out: str, p: Playback, l: ControlLayout) {
     }
 }
 
-priv fn draw_seek(mut out: str, c: Controls, p: Playback, l: ControlLayout) {
+/// `accent` fills the played part and the time tip; `on_accent` writes on the tip.
+priv fn draw_seek(mut out: str, c: Controls, p: Playback, l: ControlLayout, accent: str, on_accent: str) {
     if p.duration_ms <= 0 {
         return
     }
@@ -433,10 +434,10 @@ priv fn draw_seek(mut out: str, c: Controls, p: Playback, l: ControlLayout) {
         ass_round(mut out, l.left, top, std.num.clamp(c.pointer_x, l.left, l.right), bottom, half)
     }
     if at > l.left {
-        ass_shape(mut out, ACCENT, 0)
+        ass_shape(mut out, accent, 0)
         ass_round(mut out, l.left, top, at, bottom, half)
     }
-    ass_shape(mut out, ACCENT, 0)
+    ass_shape(mut out, accent, 0)
     ass_disc(mut out, at, l.seek_y, control_px(l, if active { 8 } else { 6 }))
     if active {
         let target = if c.press == .Seek { c.drag } else { seek_target(p, c.pointer_x) }
@@ -446,9 +447,9 @@ priv fn draw_seek(mut out: str, c: Controls, p: Playback, l: ControlLayout) {
         let x = std.num.clamp(tip, half_tip + control_px(l, 4), std.num.max(p.width - half_tip - control_px(l, 4), half_tip + control_px(l, 4)))
         let low = l.seek_y - control_px(l, 14)
         let high = low - control_px(l, 30)
-        ass_shape(mut out, ACCENT, 0)
+        ass_shape(mut out, accent, 0)
         ass_round(mut out, x - half_tip, high, x + half_tip, low, control_px(l, 7))
-        ass_text(mut out, x, (high + low) / 2, 5, control_px(l, 21), SURFACE, label)
+        ass_text(mut out, x, (high + low) / 2, 5, control_px(l, 21), on_accent, label)
     }
 }
 
@@ -504,6 +505,17 @@ priv fn draw_row(mut out: str, c: Controls, p: Playback, l: ControlLayout) {
 
 /// The controls as ASS events in window pixels; the caller decides whether they show.
 pub fn draw_controls(c: Controls, p: Playback) -> str {
+    draw_overlay(c, p, ACCENT, SURFACE)
+}
+
+/// The controls with the theme's accent. Icons stay white over the dark shade in light themes too.
+pub fn styled_controls(c: Controls, p: Playback, ink: Ink) -> str {
+    let accent = ass_color(ink.accent)
+    let on_accent = ass_color(ink.on_accent)
+    draw_overlay(c, p, accent, on_accent)
+}
+
+priv fn draw_overlay(c: Controls, p: Playback, accent: str, on_accent: str) -> str {
     let out = ""
     if p.width <= 0 || p.height <= 0 {
         return out
@@ -517,7 +529,7 @@ pub fn draw_controls(c: Controls, p: Playback) -> str {
         ass_shape(mut out, WHITE, 0)
         icon_play(mut out, icon_pen(p.width / 2 + control_px(l, 2), p.height / 2, l.scale * 3 / 2))
     }
-    draw_seek(mut out, c, p, l)
+    draw_seek(mut out, c, p, l, accent, on_accent)
     draw_row(mut out, c, p, l)
     out
 }
@@ -642,6 +654,23 @@ test "repeated steps build on the pending seek until playback restarts" {
     assert hide_deadline(c, p) == 1930
     assert hide_deadline(c, Playback { paused: true, ..p }) == std.u64.MAX
     assert !volume_dragging(c)
+}
+
+test "styled controls take the theme accent and keep white icons over the dark shade" {
+    let p = sample_playback()
+    let ink = theme_ink(0, false, 0)
+    let styled = styled_controls(Controls {}, p, ink)
+    assert styled.contains(ass_color(ink.accent))
+    assert styled.contains(WHITE) && styled.contains(SHADE)
+    assert styled == draw_controls(Controls {}, p).replace(ACCENT, ass_color(ink.accent))
+
+    let c = Controls {}
+    control_event(mut c, p, 10, 640, 654, 100)
+    let tip = ""
+    tip.push(r"\1c")
+    tip.push(ass_color(ink.on_accent))
+    tip.push("}0:07")
+    assert styled_controls(c, p, ink).contains(tip)
 }
 
 test "drawing marks the accent and drops the clock in narrow windows" {

@@ -12,15 +12,9 @@ pub extern service Canvas {
     fn popup(x: i32, y: i32, w: i32, h: i32) -> i32 = "tv_popup"
 }
 
-// Rosé Pine, as 0xRRGGBB.
-priv const VIEW_CHROME: i32 = 0x0D0C14
-priv const VIEW_PANEL: i32 = 0x191823
-priv const VIEW_HOVER: i32 = 0x232230
-priv const VIEW_RAISED: i32 = 0x2A283B
-priv const VIEW_PRESSABLE: i32 = 0x3B3851
-priv const VIEW_TEXT: i32 = 0xF2F0FA
-priv const VIEW_SUBTLE: i32 = 0x908CAA
-priv const VIEW_ACCENT: i32 = 0xEBBCBA
+// Badges sit on pictures, so they stay dark under light themes too.
+priv const VIEW_BADGE: i32 = 0x0D0C14
+priv const VIEW_BADGE_TEXT: i32 = 0xF2F0FA
 
 /// Design pixels at 100% to physical pixels.
 priv fn view_px(l: ShellLayout, units: i32) -> i32 {
@@ -45,8 +39,8 @@ priv fn view_thumb(l: ShellLayout, item: i32, box: BoxPx) needs { Canvas } {
     let height = view_px(l, 18)
     let x = box.x + box.w - width - view_px(l, 6)
     let y = box.y + box.h - height - view_px(l, 6)
-    Canvas.rect(x, y, width, height, view_px(l, 5), VIEW_CHROME)
-    Canvas.text(x + view_px(l, 6), y + view_px(l, 2), width - view_px(l, 8), view_px(l, 11), 1, VIEW_TEXT, c"0:15")
+    Canvas.rect(x, y, width, height, view_px(l, 5), VIEW_BADGE)
+    Canvas.text(x + view_px(l, 6), y + view_px(l, 2), width - view_px(l, 8), view_px(l, 11), 1, VIEW_BADGE_TEXT, c"0:15")
 }
 
 /// A plus that becomes a tick once queued. The playing clip cannot be queued, so it has none.
@@ -57,11 +51,11 @@ priv fn view_queue_button(s: Shell, l: ShellLayout, item: i32, card: BoxPx) need
     }
     let queued = s.queue.contains(item)
     let back = if queued {
-        VIEW_ACCENT
+        l.ink.accent
     } else if s.hover == 60 + item {
-        VIEW_PRESSABLE
+        l.ink.pressable
     } else {
-        VIEW_CHROME
+        l.ink.chrome
     }
     Canvas.rect(button.x, button.y, button.w, button.h, view_px(l, 8), back)
     let cx = button.x + button.w / 2
@@ -71,11 +65,11 @@ priv fn view_queue_button(s: Shell, l: ShellLayout, item: i32, card: BoxPx) need
     if queued {
         let step = view_px(l, 2)
         let drop = view_px(l, 4)
-        Canvas.line(cx - arm, cy, cx - step, cy + drop, stroke, VIEW_CHROME)
-        Canvas.line(cx - step, cy + drop, cx + arm, cy - drop, stroke, VIEW_CHROME)
+        Canvas.line(cx - arm, cy, cx - step, cy + drop, stroke, l.ink.on_accent)
+        Canvas.line(cx - step, cy + drop, cx + arm, cy - drop, stroke, l.ink.on_accent)
     } else {
-        Canvas.line(cx - arm, cy, cx + arm, cy, stroke, VIEW_TEXT)
-        Canvas.line(cx, cy - arm, cx, cy + arm, stroke, VIEW_TEXT)
+        Canvas.line(cx - arm, cy, cx + arm, cy, stroke, l.ink.text)
+        Canvas.line(cx, cy - arm, cx, cy + arm, stroke, l.ink.text)
     }
 }
 
@@ -100,25 +94,25 @@ priv fn view_grid(s: Shell, l: ShellLayout) needs { Canvas } {
         }
         if s.hover == item || s.hover == 60 + item {
             let pad = view_px(l, 6)
-            Canvas.rect(box.x - pad, box.y - pad, box.w + pad * 2, box.h + view_px(l, 46) + pad * 2, view_px(l, 14), VIEW_HOVER)
+            Canvas.rect(box.x - pad, box.y - pad, box.w + pad * 2, box.h + view_px(l, 46) + pad * 2, view_px(l, 14), l.ink.hover)
         }
         if s.focus == item {
             let ring = view_px(l, 2)
-            Canvas.rect(box.x - ring, box.y - ring, box.w + ring * 2, box.h + ring * 2, view_px(l, 12), VIEW_ACCENT)
+            Canvas.rect(box.x - ring, box.y - ring, box.w + ring * 2, box.h + ring * 2, view_px(l, 12), l.ink.accent)
         }
         let top = box.y + box.h + view_px(l, 8)
         let under = top + view_px(l, 19)
         if categories {
             // Each category is represented by one of its own clips.
             Canvas.art(item, box.x, box.y, box.w, box.h, view_px(l, 10))
-            ui_text(box.x, top, box.w, view_px(l, 14), 1, VIEW_TEXT, page_name(if item == 0 { .Studio } else { .Space }))
-            Canvas.text(box.x, under, box.w, view_px(l, 12), 0, VIEW_SUBTLE, if item == 0 { c"7 local clips" } else { c"5 local clips" })
+            ui_text(box.x, top, box.w, view_px(l, 14), 1, l.ink.text, page_name(if item == 0 { .Studio } else { .Space }))
+            Canvas.text(box.x, under, box.w, view_px(l, 12), 0, l.ink.subtle, if item == 0 { c"7 local clips" } else { c"5 local clips" })
         } else if channels {
-            Canvas.rect(box.x, box.y, box.w, box.h, view_px(l, 10), VIEW_RAISED)
+            Canvas.rect(box.x, box.y, box.w, box.h, view_px(l, 10), l.ink.raised)
             let size = std.num.min(box.h * 2 / 3, box.w)
             Canvas.art(clip_avatar(item), box.x + (box.w - size) / 2, box.y + (box.h - size) / 2, size, size, size / 2)
-            ui_text(box.x, top, box.w, view_px(l, 14), 1, VIEW_TEXT, clip_author(item))
-            ui_text(box.x, under, box.w, view_px(l, 12), 0, VIEW_SUBTLE, view_clip_count(item))
+            ui_text(box.x, top, box.w, view_px(l, 14), 1, l.ink.text, clip_author(item))
+            ui_text(box.x, under, box.w, view_px(l, 12), 0, l.ink.subtle, view_clip_count(item))
         } else {
             view_thumb(l, item, box)
             view_queue_button(s, l, item, box)
@@ -128,8 +122,8 @@ priv fn view_grid(s: Shell, l: ShellLayout) needs { Canvas } {
                 let size = view_px(l, 28)
                 Canvas.art(clip_avatar(item), box.x, top + view_px(l, 2), size, size, size / 2)
             }
-            ui_text(box.x + indent, top, box.w - indent, view_px(l, 14), 1, VIEW_TEXT, clip_title(item))
-            ui_text(box.x + indent, under, box.w - indent, view_px(l, 12), 0, VIEW_SUBTLE, clip_author(item))
+            ui_text(box.x + indent, top, box.w - indent, view_px(l, 14), 1, l.ink.text, clip_title(item))
+            ui_text(box.x + indent, under, box.w - indent, view_px(l, 12), 0, l.ink.subtle, clip_author(item))
         }
     }
 }
@@ -165,10 +159,10 @@ priv fn view_empty(page: Page, l: ShellLayout, x: i32, y: i32, width: i32) needs
         .Search => c"Try a title or creator name.",
         _ => c"Home has every clip.",
     }
-    Canvas.rect(x, y, width, view_px(l, 72), view_px(l, 12), VIEW_HOVER)
+    Canvas.rect(x, y, width, view_px(l, 72), view_px(l, 12), l.ink.hover)
     let inner = width - view_px(l, 32)
-    Canvas.text(x + view_px(l, 16), y + view_px(l, 14), inner, view_px(l, 15), 1, VIEW_TEXT, title)
-    Canvas.text(x + view_px(l, 16), y + view_px(l, 40), inner, view_px(l, 13), 0, VIEW_SUBTLE, hint)
+    Canvas.text(x + view_px(l, 16), y + view_px(l, 14), inner, view_px(l, 15), 1, l.ink.text, title)
+    Canvas.text(x + view_px(l, 16), y + view_px(l, 40), inner, view_px(l, 13), 0, l.ink.subtle, hint)
 }
 
 /// The route's title above the grid, and its empty state.
@@ -179,7 +173,7 @@ priv fn view_page(s: Shell, l: ShellLayout) needs { Canvas } {
     let width = l.w - x - pad
     let inset = page_inset(s, l)
     if inset > 0 {
-        ui_text(x, l.top + pad, width, view_px(l, 18), 1, VIEW_TEXT, view_heading(s))
+        ui_text(x, l.top + pad, width, view_px(l, 18), 1, l.ink.text, view_heading(s))
     }
     if s.catalog.cards.is_empty() {
         view_empty(s.catalog.page, l, x, l.top + pad + inset, std.num.min(width, view_px(l, 420)))
@@ -224,7 +218,7 @@ priv fn view_details(s: Shell, l: ShellLayout) needs { Canvas } {
     let title_top = video.y + video.h + view_px(l, 14)
     let title_width = view_row_width(l, video.x, title_top, title_top + view_px(l, 28))
     if title_width > 0 {
-        ui_text(video.x, title_top, title_width, view_px(l, 20), 1, VIEW_TEXT, clip_title(s.item))
+        ui_text(video.x, title_top, title_width, view_px(l, 20), 1, l.ink.text, clip_title(s.item))
     }
 
     let channel_top = title_top + view_px(l, 36)
@@ -233,20 +227,20 @@ priv fn view_details(s: Shell, l: ShellLayout) needs { Canvas } {
     let name_width = view_name_width(s, l, name_x, channel_top, channel_top + size)
     Canvas.art(clip_avatar(s.item), video.x, channel_top, size, size, size / 2)
     if name_width > 0 {
-        ui_text(name_x, channel_top + view_px(l, 1), name_width, view_px(l, 14), 1, VIEW_TEXT, clip_author(s.item))
-        Canvas.text(name_x, channel_top + view_px(l, 20), name_width, view_px(l, 12), 0, VIEW_SUBTLE, c"Offline collection")
+        ui_text(name_x, channel_top + view_px(l, 1), name_width, view_px(l, 14), 1, l.ink.text, clip_author(s.item))
+        Canvas.text(name_x, channel_top + view_px(l, 20), name_width, view_px(l, 12), 0, l.ink.subtle, c"Offline collection")
     }
 
     let button = l.minimize
     if button.w > 0 {
-        Canvas.rect(button.x, button.y, button.w, button.h, view_px(l, 9), if s.hover == 30 { VIEW_PRESSABLE } else { VIEW_RAISED })
+        Canvas.rect(button.x, button.y, button.w, button.h, view_px(l, 9), if s.hover == 30 { l.ink.pressable } else { l.ink.raised })
         let labelled = button.w >= view_px(l, 90)
         let icon_x = button.x + if labelled { view_px(l, 14) } else { (button.w - view_px(l, 17)) / 2 }
-        view_icon_mini(l, icon_x, button.y + (button.h - view_px(l, 13)) / 2, VIEW_ACCENT)
+        view_icon_mini(l, icon_x, button.y + (button.h - view_px(l, 13)) / 2, l.ink.accent)
         if labelled {
             let label_x = icon_x + view_px(l, 27)
             let label = if button.w >= view_px(l, 124) { c"Mini player" } else { c"Mini" }
-            Canvas.text(label_x, button.y + (button.h - view_px(l, 17)) / 2, button.x + button.w - label_x - view_px(l, 6), view_px(l, 13), 1, VIEW_TEXT, label)
+            Canvas.text(label_x, button.y + (button.h - view_px(l, 17)) / 2, button.x + button.w - label_x - view_px(l, 6), view_px(l, 13), 1, l.ink.text, label)
         }
     }
 }
@@ -292,7 +286,7 @@ priv fn view_up_next(s: Shell, l: ShellLayout) needs { Canvas } {
         let room = l.w - view_px(l, 14) - text_x
         if s.hover == item || s.hover == 60 + item {
             let pad = view_px(l, 4)
-            Canvas.rect(box.x - pad, box.y - pad, l.w - view_px(l, 10) - box.x + pad, box.h + pad * 2, view_px(l, 12), VIEW_HOVER)
+            Canvas.rect(box.x - pad, box.y - pad, l.w - view_px(l, 10) - box.x + pad, box.h + pad * 2, view_px(l, 12), l.ink.hover)
         }
         view_thumb(l, item, box)
         view_queue_button(s, l, item, box)
@@ -301,13 +295,13 @@ priv fn view_up_next(s: Shell, l: ShellLayout) needs { Canvas } {
             let size = view_px(l, 20)
             let x = box.x + view_px(l, 6)
             let y = box.y + view_px(l, 6)
-            Canvas.rect(x, y, size, size, view_px(l, 6), VIEW_ACCENT)
+            Canvas.rect(x, y, size, size, view_px(l, 6), l.ink.accent)
             let inset = view_px(l, if rank < 10 { 6 } else { 3 })
-            ui_text(x + inset, y + view_px(l, 2), size - inset, view_px(l, 12), 1, VIEW_CHROME, "$rank")
+            ui_text(x + inset, y + view_px(l, 2), size - inset, view_px(l, 12), 1, l.ink.on_accent, "$rank")
         }
         if room > 0 {
-            ui_text(text_x, box.y + view_px(l, 4), room, view_px(l, 13), 1, VIEW_TEXT, clip_title(item))
-            ui_text(text_x, box.y + view_px(l, 23), room, view_px(l, 12), 0, VIEW_SUBTLE, clip_author(item))
+            ui_text(text_x, box.y + view_px(l, 4), room, view_px(l, 13), 1, l.ink.text, clip_title(item))
+            ui_text(text_x, box.y + view_px(l, 23), room, view_px(l, 12), 0, l.ink.subtle, clip_author(item))
         }
     }
     let top = heading.y - view_px(l, 24)
@@ -320,7 +314,7 @@ priv fn view_up_next(s: Shell, l: ShellLayout) needs { Canvas } {
         } else {
             "Up next"
         }
-        ui_text(heading.x, top, l.w - heading.x - view_px(l, 14), view_px(l, 14), 1, VIEW_TEXT, label)
+        ui_text(heading.x, top, l.w - heading.x - view_px(l, 14), view_px(l, 14), 1, l.ink.text, label)
     }
 }
 /// Repaints the cached root picture; false if the host could not.
@@ -333,10 +327,10 @@ pub fn paint_shell(s: Shell, l: ShellLayout) -> bool needs { Canvas } {
         return Canvas.paint_end() == 0
     }
     let edge = view_px(l, 6)
-    Canvas.rect(0, 0, l.w, l.h, 0, VIEW_CHROME)
+    Canvas.rect(0, 0, l.w, l.h, 0, l.ink.chrome)
     // A hidden sidebar still leaves the panel an edge.
     let left = std.num.max(l.rail, edge)
-    Canvas.rect(left, l.top, l.w - left - edge, l.h - l.top - edge, view_px(l, 14), VIEW_PANEL)
+    Canvas.rect(left, l.top, l.w - left - edge, l.h - l.top - edge, view_px(l, 14), l.ink.panel)
     if s.scene == .Watch {
         Canvas.rect(l.video.x, l.video.y, l.video.w, l.video.h, 0, 0x000000)
         view_details(s, l)
@@ -346,8 +340,8 @@ pub fn paint_shell(s: Shell, l: ShellLayout) -> bool needs { Canvas } {
         view_page(s, l)
     }
     // Drawn after the content so scrolled cards pass underneath.
-    Canvas.rect(0, 0, l.w, l.top, 0, VIEW_CHROME)
-    Canvas.rect(0, l.h - edge, l.w, edge, 0, VIEW_CHROME)
+    Canvas.rect(0, 0, l.w, l.top, 0, l.ink.chrome)
+    Canvas.rect(0, l.h - edge, l.w, edge, 0, l.ink.chrome)
     paint_chrome(s, l)
     Canvas.paint_end() == 0
 }
@@ -365,26 +359,26 @@ priv fn view_play(l: ShellLayout, cx: i32, cy: i32, color: i32) needs { Canvas }
 priv fn view_header_button(l: ShellLayout, id: i32, hover: i32, paused: bool, cx: i32, cy: i32) needs { Canvas } {
     if hover == id {
         let size = view_px(l, 32)
-        Canvas.rect(cx - size / 2, cy - size / 2, size, size, view_px(l, 8), VIEW_PRESSABLE)
+        Canvas.rect(cx - size / 2, cy - size / 2, size, size, view_px(l, 8), l.ink.pressable)
     }
     let stroke = std.num.max(view_px(l, 2), 1)
     if id == 31 {
         if paused {
-            view_play(l, cx, cy, VIEW_TEXT)
+            view_play(l, cx, cy, l.ink.text)
         } else {
-            Canvas.rect(cx - view_px(l, 5), cy - view_px(l, 6), view_px(l, 3), view_px(l, 12), view_px(l, 1), VIEW_TEXT)
-            Canvas.rect(cx + view_px(l, 2), cy - view_px(l, 6), view_px(l, 3), view_px(l, 12), view_px(l, 1), VIEW_TEXT)
+            Canvas.rect(cx - view_px(l, 5), cy - view_px(l, 6), view_px(l, 3), view_px(l, 12), view_px(l, 1), l.ink.text)
+            Canvas.rect(cx + view_px(l, 2), cy - view_px(l, 6), view_px(l, 3), view_px(l, 12), view_px(l, 1), l.ink.text)
         }
     } else if id == 32 {
-        Canvas.line(cx + view_px(l, 1), cy - view_px(l, 1), cx + view_px(l, 6), cy - view_px(l, 6), stroke, VIEW_TEXT)
-        Canvas.line(cx + view_px(l, 1), cy - view_px(l, 6), cx + view_px(l, 6), cy - view_px(l, 6), stroke, VIEW_TEXT)
-        Canvas.line(cx + view_px(l, 6), cy - view_px(l, 6), cx + view_px(l, 6), cy - view_px(l, 1), stroke, VIEW_TEXT)
-        Canvas.line(cx - view_px(l, 1), cy + view_px(l, 1), cx - view_px(l, 6), cy + view_px(l, 6), stroke, VIEW_TEXT)
-        Canvas.line(cx - view_px(l, 6), cy + view_px(l, 1), cx - view_px(l, 6), cy + view_px(l, 6), stroke, VIEW_TEXT)
-        Canvas.line(cx - view_px(l, 6), cy + view_px(l, 6), cx - view_px(l, 1), cy + view_px(l, 6), stroke, VIEW_TEXT)
+        Canvas.line(cx + view_px(l, 1), cy - view_px(l, 1), cx + view_px(l, 6), cy - view_px(l, 6), stroke, l.ink.text)
+        Canvas.line(cx + view_px(l, 1), cy - view_px(l, 6), cx + view_px(l, 6), cy - view_px(l, 6), stroke, l.ink.text)
+        Canvas.line(cx + view_px(l, 6), cy - view_px(l, 6), cx + view_px(l, 6), cy - view_px(l, 1), stroke, l.ink.text)
+        Canvas.line(cx - view_px(l, 1), cy + view_px(l, 1), cx - view_px(l, 6), cy + view_px(l, 6), stroke, l.ink.text)
+        Canvas.line(cx - view_px(l, 6), cy + view_px(l, 1), cx - view_px(l, 6), cy + view_px(l, 6), stroke, l.ink.text)
+        Canvas.line(cx - view_px(l, 6), cy + view_px(l, 6), cx - view_px(l, 1), cy + view_px(l, 6), stroke, l.ink.text)
     } else {
-        Canvas.line(cx - view_px(l, 5), cy - view_px(l, 5), cx + view_px(l, 5), cy + view_px(l, 5), stroke, VIEW_TEXT)
-        Canvas.line(cx + view_px(l, 5), cy - view_px(l, 5), cx - view_px(l, 5), cy + view_px(l, 5), stroke, VIEW_TEXT)
+        Canvas.line(cx - view_px(l, 5), cy - view_px(l, 5), cx + view_px(l, 5), cy + view_px(l, 5), stroke, l.ink.text)
+        Canvas.line(cx + view_px(l, 5), cy - view_px(l, 5), cx - view_px(l, 5), cy + view_px(l, 5), stroke, l.ink.text)
     }
 }
 
@@ -396,7 +390,7 @@ pub fn paint_header(s: Shell, l: ShellLayout, paused: bool) -> bool needs { Canv
     if Canvas.paint_begin(1, l.video.w, l.header) != 0 {
         return false
     }
-    Canvas.rect(0, 0, l.video.w, l.header, 0, VIEW_RAISED)
+    Canvas.rect(0, 0, l.video.w, l.header, 0, l.ink.raised)
     let frame_top = l.video.y - l.header
     let text_end = l.video.w
     for id in 31i32..34 {
@@ -417,8 +411,8 @@ pub fn paint_header(s: Shell, l: ShellLayout, paused: bool) -> bool needs { Canv
         let room = text_end - x - view_px(l, 6)
         if room >= view_px(l, 40) {
             let top = (l.header - view_px(l, 34)) / 2
-            ui_text(x, top, room, view_px(l, 13), 1, VIEW_TEXT, clip_title(s.item))
-            ui_text(x, top + view_px(l, 18), room, view_px(l, 12), 0, VIEW_SUBTLE, clip_author(s.item))
+            ui_text(x, top, room, view_px(l, 13), 1, l.ink.text, clip_title(s.item))
+            ui_text(x, top + view_px(l, 18), room, view_px(l, 12), 0, l.ink.subtle, clip_author(s.item))
         }
     }
     Canvas.paint_end() == 0
@@ -437,6 +431,20 @@ priv fn view_bar(mut out: str, style: str, width: i32, top: i32, bottom: i32) {
 
 /// The mini player's only overlay: a thin progress rail along the bottom of the picture.
 pub fn mini_progress(p: Playback) -> str {
+    // ASS colours are blue, green, red.
+    view_rail(p, r"\1c&HBABCEB&\1a&H00&")
+}
+
+/// The mini rail with the theme's accent; the track stays white over the picture.
+pub fn styled_progress(p: Playback, ink: Ink) -> str {
+    let fill = ""
+    fill.push(r"\1c")
+    fill.push(ass_color(ink.accent))
+    fill.push(r"\1a&H00&")
+    view_rail(p, fill)
+}
+
+priv fn view_rail(p: Playback, fill: str) -> str {
     let out = ""
     if p.width <= 0 || p.height <= 0 || p.duration_ms <= 0 {
         return out
@@ -447,8 +455,7 @@ pub fn mini_progress(p: Playback) -> str {
     let filled = (p.width.to_i64() * shown / p.duration_ms).to_i32()
     if filled > 0 {
         out.push("\n")
-        // ASS colours are blue, green, red.
-        view_bar(mut out, r"\1c&HBABCEB&\1a&H00&", filled, top, p.height)
+        view_bar(mut out, fill, filled, top, p.height)
     }
     out
 }
@@ -471,6 +478,23 @@ test "the mini rail follows playback along the bottom edge" {
     assert mini_progress(Playback { position_ms: 20000, ..p }).contains(r"&HBABCEB&\1a&H00&\p4}m 0 1600 l 2880")
     assert mini_progress(Playback { duration_ms: 0, ..p }) == ""
     assert mini_progress(Playback { width: 0, ..p }) == ""
+}
+
+test "the styled mini rail changes only the fill colour" {
+    let p = Playback {
+        width: 360,
+        height: 203,
+        position_ms: 7500,
+        duration_ms: 15000,
+        paused: false,
+        muted: true,
+        volume: 100,
+        fullscreen: false,
+    }
+    let ink = theme_ink(28, false, 0)
+    let styled = styled_progress(p, ink)
+    assert styled.contains(ass_color(ink.accent))
+    assert styled == mini_progress(p).replace("&HBABCEB&", ass_color(ink.accent))
 }
 
 test "the author line stops short of the follow button in a tiny window" {

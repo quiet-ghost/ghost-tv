@@ -3,15 +3,6 @@ namespace player
 // The frame around the content: top bar, side guide and the watch page's library actions.
 // Painting and hit testing share the same boxes, so nothing drawn is dead and nothing hidden clicks.
 
-priv const CHROME_BACK_RGB: i32 = 0x0D0C14
-priv const CHROME_PANEL_RGB: i32 = 0x191823
-priv const CHROME_HOVER_RGB: i32 = 0x232230
-priv const CHROME_RAISED_RGB: i32 = 0x2A283B
-priv const CHROME_TEXT_RGB: i32 = 0xF2F0FA
-priv const CHROME_SUBTLE_RGB: i32 = 0x908CAA
-priv const CHROME_FAINT_RGB: i32 = 0x55516B
-priv const CHROME_ACCENT_RGB: i32 = 0xEBBCBA
-
 // Hit ids. Guide rows are CHROME_ROW plus their position in the current mode's list.
 priv const CHROME_MENU: i32 = 100
 priv const CHROME_BACK: i32 = 101
@@ -628,9 +619,9 @@ priv fn chrome_button(s: Shell, l: ShellLayout, id: i32, icon: ChromeIcon) needs
     }
     let enabled = chrome_enabled(s, id)
     if enabled && s.hover == id {
-        chrome_back_plate(l, box, CHROME_HOVER_RGB)
+        chrome_back_plate(l, box, l.ink.hover)
     }
-    let color = if enabled { CHROME_TEXT_RGB } else { CHROME_FAINT_RGB }
+    let color = if enabled { l.ink.text } else { l.ink.faint }
     chrome_centred(l, box, icon, color)
 }
 
@@ -640,49 +631,49 @@ priv fn chrome_paint_search(s: Shell, l: ShellLayout) needs { Canvas } {
         return
     }
     let radius = chrome_px(l, 10)
-    Canvas.rect(box.x, box.y, box.w, box.h, radius, if s.hover == CHROME_SEARCH { CHROME_HOVER_RGB } else { CHROME_PANEL_RGB })
+    Canvas.rect(box.x, box.y, box.w, box.h, radius, if s.hover == CHROME_SEARCH { l.ink.hover } else { l.ink.panel })
     let size = chrome_px(l, 18)
     if box.w < chrome_px(l, 90) {
-        chrome_centred(l, box, .Search, CHROME_SUBTLE_RGB)
+        chrome_centred(l, box, .Search, l.ink.subtle)
         return
     }
-    chrome_icon(l, .Search, box.x + chrome_px(l, 10), box.y + (box.h - size) / 2, CHROME_SUBTLE_RGB)
+    chrome_icon(l, .Search, box.x + chrome_px(l, 10), box.y + (box.h - size) / 2, l.ink.subtle)
     let x = box.x + chrome_px(l, 36)
     let y = box.y + (box.h - chrome_px(l, 17)) / 2
     let room = box.x + box.w - x - chrome_px(l, 8)
     if s.catalog.page == .Search && !s.catalog.term.is_empty() {
-        ui_text(x, y, room, chrome_px(l, 13), 0, CHROME_TEXT_RGB, s.catalog.term)
+        ui_text(x, y, room, chrome_px(l, 13), 0, l.ink.text, s.catalog.term)
     } else {
         let hint = if box.w >= chrome_px(l, 210) { c"Search offline videos" } else { c"Offline" }
-        Canvas.text(x, y, room, chrome_px(l, 13), 0, CHROME_SUBTLE_RGB, hint)
+        Canvas.text(x, y, room, chrome_px(l, 13), 0, l.ink.subtle, hint)
     }
 }
 
 priv fn chrome_paint_queue(s: Shell, l: ShellLayout) needs { Canvas } {
     let box = chrome_box(s, l, CHROME_QUEUE)
-    let back = if s.hover == CHROME_QUEUE { CHROME_HOVER_RGB } else { CHROME_PANEL_RGB }
+    let back = if s.hover == CHROME_QUEUE { l.ink.hover } else { l.ink.panel }
     chrome_back_plate(l, box, back)
     let size = chrome_px(l, 18)
     let top = box.y + (box.h - size) / 2
     let count = s.queue.len()
     let labelled = chrome_wide(l)
     let inset = chrome_px(l, if labelled { 10 } else if count > 0 { 6 } else { 15 })
-    chrome_icon(l, .Queue, box.x + inset, top, if count > 0 { CHROME_ACCENT_RGB } else { CHROME_TEXT_RGB })
+    chrome_icon(l, .Queue, box.x + inset, top, if count > 0 { l.ink.accent } else { l.ink.text })
     let text_top = box.y + (box.h - chrome_px(l, 17)) / 2
     if labelled {
-        Canvas.text(box.x + chrome_px(l, 34), text_top, chrome_px(l, 42), chrome_px(l, 13), 1, CHROME_TEXT_RGB, c"Queue")
+        Canvas.text(box.x + chrome_px(l, 34), text_top, chrome_px(l, 42), chrome_px(l, 13), 1, l.ink.text, c"Queue")
     }
     if count > 0 {
         let width = chrome_px(l, 20)
         let left = box.x + box.w - width - chrome_px(l, if labelled { 4 } else { 2 })
-        Canvas.rect(left, box.y + (box.h - size) / 2, width, size, size / 2, CHROME_RAISED_RGB)
+        Canvas.rect(left, box.y + (box.h - size) / 2, width, size, size / 2, l.ink.raised)
         let indent = chrome_px(l, if count < 10 { 7 } else { 3 })
-        ui_text(left + indent, top + chrome_px(l, 1), width - indent, chrome_px(l, 11), 1, CHROME_ACCENT_RGB, "${count}")
+        ui_text(left + indent, top + chrome_px(l, 1), width - indent, chrome_px(l, 11), 1, l.ink.accent, "${count}")
     }
 }
 
 priv fn chrome_paint_top(s: Shell, l: ShellLayout) needs { Canvas } {
-    Canvas.rect(0, 0, l.w, l.top, 0, CHROME_BACK_RGB)
+    Canvas.rect(0, 0, l.w, l.top, 0, l.ink.chrome)
     chrome_button(s, l, CHROME_MENU, .Menu)
     chrome_button(s, l, CHROME_BACK, .Back)
     chrome_button(s, l, CHROME_FORWARD, .Forward)
@@ -692,17 +683,17 @@ priv fn chrome_paint_top(s: Shell, l: ShellLayout) needs { Canvas } {
         let y = (l.top - chrome_px(l, 27)) / 2
         let width = chrome_px(l, 100)
         // Drawing "ghost" again over the whole word leaves only "tv" tinted, whatever the font's widths.
-        Canvas.text(x, y, width, chrome_px(l, 20), 1, CHROME_ACCENT_RGB, c"ghosttv")
-        Canvas.text(x, y, width, chrome_px(l, 20), 1, CHROME_TEXT_RGB, c"ghost")
+        Canvas.text(x, y, width, chrome_px(l, 20), 1, l.ink.accent, c"ghosttv")
+        Canvas.text(x, y, width, chrome_px(l, 20), 1, l.ink.text, c"ghost")
     }
     chrome_paint_search(s, l)
 
     let palette = chrome_box(s, l, CHROME_PALETTE)
-    let back = if s.hover == CHROME_PALETTE { CHROME_HOVER_RGB } else { CHROME_PANEL_RGB }
+    let back = if s.hover == CHROME_PALETTE { l.ink.hover } else { l.ink.panel }
     chrome_back_plate(l, palette, back)
     let wide = chrome_wide(l)
     let inset = chrome_px(l, if wide { 12 } else { 7 })
-    Canvas.text(palette.x + inset, palette.y + (palette.h - chrome_px(l, 16)) / 2, palette.w - inset, chrome_px(l, 12), 1, CHROME_SUBTLE_RGB, if wide { c"Ctrl K" } else { c"^K" })
+    Canvas.text(palette.x + inset, palette.y + (palette.h - chrome_px(l, 16)) / 2, palette.w - inset, chrome_px(l, 12), 1, l.ink.subtle, if wide { c"Ctrl K" } else { c"^K" })
 
     chrome_paint_queue(s, l)
     chrome_button(s, l, CHROME_SETTINGS, .Settings)
@@ -712,27 +703,27 @@ priv fn chrome_paint_mode(s: Shell, l: ShellLayout) needs { Canvas } {
     let twitch = s.catalog.twitch
     if !chrome_labelled(l) {
         let box = chrome_box(s, l, CHROME_MODE)
-        chrome_back_plate(l, box, if s.hover == CHROME_MODE { CHROME_HOVER_RGB } else { CHROME_PANEL_RGB })
-        chrome_centred(l, box, if twitch { .Twitch } else { .YouTube }, CHROME_ACCENT_RGB)
+        chrome_back_plate(l, box, if s.hover == CHROME_MODE { l.ink.hover } else { l.ink.panel })
+        chrome_centred(l, box, if twitch { .Twitch } else { .YouTube }, l.ink.accent)
         return
     }
     let first = chrome_box(s, l, CHROME_YOUTUBE)
     let second = chrome_box(s, l, CHROME_TWITCH)
     let pad = chrome_px(l, 2)
-    Canvas.rect(first.x - pad, first.y - pad, second.x + second.w - first.x + 2 * pad, first.h + 2 * pad, chrome_px(l, 10), CHROME_PANEL_RGB)
+    Canvas.rect(first.x - pad, first.y - pad, second.x + second.w - first.x + 2 * pad, first.h + 2 * pad, chrome_px(l, 10), l.ink.panel)
     for id in CHROME_YOUTUBE..CHROME_MODE {
         let box = chrome_box(s, l, id)
         let selected = (id == CHROME_TWITCH) == twitch
         if selected {
-            chrome_back_plate(l, box, CHROME_RAISED_RGB)
+            chrome_back_plate(l, box, l.ink.raised)
         } else if s.hover == id {
-            chrome_back_plate(l, box, CHROME_HOVER_RGB)
+            chrome_back_plate(l, box, l.ink.hover)
         }
         // The host only draws from the left, so centre on each word's approximate width.
         let word = chrome_px(l, if id == CHROME_TWITCH { 40 } else { 49 })
         let inset = std.num.max((box.w - word) / 2, chrome_px(l, 3))
         let label = if id == CHROME_TWITCH { c"Twitch" } else { c"YouTube" }
-        Canvas.text(box.x + inset, box.y + (box.h - chrome_px(l, 16)) / 2, box.w - inset, chrome_px(l, 12), if selected { 1 } else { 0 }, if selected { CHROME_ACCENT_RGB } else { CHROME_TEXT_RGB }, label)
+        Canvas.text(box.x + inset, box.y + (box.h - chrome_px(l, 16)) / 2, box.w - inset, chrome_px(l, 12), if selected { 1 } else { 0 }, if selected { l.ink.accent } else { l.ink.text }, label)
     }
 }
 
@@ -740,7 +731,7 @@ priv fn chrome_paint_guide(s: Shell, l: ShellLayout) needs { Canvas } {
     if l.rail <= 0 {
         return
     }
-    Canvas.rect(0, l.top, l.rail, l.h - l.top, 0, CHROME_BACK_RGB)
+    Canvas.rect(0, l.top, l.rail, l.h - l.top, 0, l.ink.chrome)
     chrome_paint_mode(s, l)
     let twitch = s.catalog.twitch
     let labelled = chrome_labelled(l)
@@ -756,33 +747,33 @@ priv fn chrome_paint_guide(s: Shell, l: ShellLayout) needs { Canvas } {
         let above = box.y - chrome_px(l, if labelled { 44 } else { 12 })
         if chrome_opens(twitch, row) && above >= list_top {
             let rule = box.y - chrome_px(l, if labelled { 34 } else { 8 })
-            Canvas.rect(box.x, rule, box.w, 1, 0, CHROME_RAISED_RGB)
+            Canvas.rect(box.x, rule, box.w, 1, 0, l.ink.raised)
             if labelled {
                 let heading = if !twitch && row == 3 { c"You" } else { c"Collections" }
-                Canvas.text(box.x + chrome_px(l, 8), box.y - chrome_px(l, 22), box.w - chrome_px(l, 8), chrome_px(l, 11), 1, CHROME_SUBTLE_RGB, heading)
+                Canvas.text(box.x + chrome_px(l, 8), box.y - chrome_px(l, 22), box.w - chrome_px(l, 8), chrome_px(l, 11), 1, l.ink.subtle, heading)
             }
         }
         let page = chrome_page(twitch, row)
         let selected = s.catalog.page == page
         if selected {
-            chrome_back_plate(l, box, CHROME_RAISED_RGB)
-            Canvas.rect(box.x, box.y + chrome_px(l, 9), chrome_px(l, 3), box.h - chrome_px(l, 18), chrome_px(l, 1), CHROME_ACCENT_RGB)
+            chrome_back_plate(l, box, l.ink.raised)
+            Canvas.rect(box.x, box.y + chrome_px(l, 9), chrome_px(l, 3), box.h - chrome_px(l, 18), chrome_px(l, 1), l.ink.accent)
         } else if s.hover == id {
-            chrome_back_plate(l, box, CHROME_HOVER_RGB)
+            chrome_back_plate(l, box, l.ink.hover)
         }
         let size = chrome_px(l, 18)
         let icon_x = if labelled { box.x + chrome_px(l, 12) } else { box.x + (box.w - size) / 2 }
-        chrome_icon(l, chrome_page_icon(page), icon_x, box.y + (box.h - size) / 2, if selected { CHROME_ACCENT_RGB } else { CHROME_SUBTLE_RGB })
+        chrome_icon(l, chrome_page_icon(page), icon_x, box.y + (box.h - size) / 2, if selected { l.ink.accent } else { l.ink.subtle })
         if labelled {
             let x = box.x + chrome_px(l, 44)
-            ui_text(x, box.y + (box.h - chrome_px(l, 19)) / 2, box.x + box.w - x, chrome_px(l, 14), if selected { 1 } else { 0 }, CHROME_TEXT_RGB, page_name(page))
+            ui_text(x, box.y + (box.h - chrome_px(l, 19)) / 2, box.x + box.w - x, chrome_px(l, 14), if selected { 1 } else { 0 }, l.ink.text, page_name(page))
         }
     }
     let note = l.h - chrome_px(l, 32)
     if labelled && bottom + chrome_px(l, 12) <= note {
         let dot = chrome_px(l, 8)
-        Canvas.rect(chrome_px(l, 22), note + chrome_px(l, 4), dot, dot, dot / 2, CHROME_ACCENT_RGB)
-        Canvas.text(chrome_px(l, 38), note, l.rail - chrome_px(l, 44), chrome_px(l, 12), 0, CHROME_SUBTLE_RGB, c"Offline collection")
+        Canvas.rect(chrome_px(l, 22), note + chrome_px(l, 4), dot, dot, dot / 2, l.ink.accent)
+        Canvas.text(chrome_px(l, 38), note, l.rail - chrome_px(l, 44), chrome_px(l, 12), 0, l.ink.subtle, c"Offline collection")
     }
 }
 
@@ -794,15 +785,15 @@ priv fn chrome_paint_action(s: Shell, l: ShellLayout, id: i32, icon: ChromeIcon,
     // Following is the one call to action, so it is filled until taken.
     let prominent = id == CHROME_FOLLOW && !on
     let back = if prominent {
-        CHROME_ACCENT_RGB
+        l.ink.accent
     } else if s.hover == id {
-        CHROME_RAISED_RGB
+        l.ink.raised
     } else {
-        CHROME_HOVER_RGB
+        l.ink.hover
     }
     Canvas.rect(box.x, box.y, box.w, box.h, box.h / 2, back)
-    let ink = if prominent { CHROME_BACK_RGB } else { CHROME_TEXT_RGB }
-    let color = if on { CHROME_ACCENT_RGB } else { ink }
+    let label_color = if prominent { l.ink.on_accent } else { l.ink.text }
+    let color = if on { l.ink.accent } else { label_color }
     if box.w < chrome_px(l, 80) {
         chrome_centred(l, box, icon, color)
         return
@@ -810,7 +801,7 @@ priv fn chrome_paint_action(s: Shell, l: ShellLayout, id: i32, icon: ChromeIcon,
     let size = chrome_px(l, 18)
     chrome_icon(l, icon, box.x + chrome_px(l, 12), box.y + (box.h - size) / 2, color)
     let x = box.x + chrome_px(l, 38)
-    Canvas.text(x, box.y + (box.h - chrome_px(l, 17)) / 2, box.x + box.w - x - chrome_px(l, 6), chrome_px(l, 13), 1, ink, label)
+    Canvas.text(x, box.y + (box.h - chrome_px(l, 17)) / 2, box.x + box.w - x - chrome_px(l, 6), chrome_px(l, 13), 1, label_color, label)
 }
 
 priv fn chrome_paint_actions(s: Shell, l: ShellLayout) needs { Canvas } {

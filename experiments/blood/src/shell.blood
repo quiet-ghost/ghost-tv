@@ -46,6 +46,7 @@ pub struct Shell {
     pub looping: bool = false
     pub rail_scroll: i32 = 0
     pub return_watch: bool = false
+    pub prefs: Prefs = Prefs {}
 }
 
 /// `Pass` hands the event to the video controls; `Header` repaints only the mini header; `Move`
@@ -66,6 +67,8 @@ pub struct ShellLayout {
     pub header: i32
     pub minimize: BoxPx
     pub full: bool
+    /// The colours to paint with, including a theme that is only being previewed.
+    pub ink: Ink
 }
 
 priv const SHELL_ITEMS: i32 = 12
@@ -84,6 +87,9 @@ priv fn shell_tall(width: i32) -> i32 { (width * 9 + 8) / 16 }
 priv fn shell_inside(b: BoxPx, x: i32, y: i32) -> bool {
     x >= b.x && x < b.x + b.w && y >= b.y && y < b.y + b.h
 }
+
+/// Popups whose input line takes typed text.
+priv fn shell_typed(kind: PanelKind) -> bool { kind == .Search || kind == .Palette || kind == .Themes }
 
 /// Too narrow for a labelled rail or the "Up next" column.
 priv fn shell_narrow(w: i32, scale: i32) -> bool { w < shell_px(scale, 900) }
@@ -110,7 +116,7 @@ pub fn shell_layout(s: Shell, w: i32, h: i32, dpi: i32, full: bool) -> ShellLayo
     let least: i32 = if s.compact { 170 } else { 220 }
     let most: i32 = if s.compact { 8 } else { 6 }
     let cols = std.num.clamp((content + gap) / (shell_px(scale, least) + gap), 2, most)
-    let l = ShellLayout { w, h, scale, rail, top, cols, video: BoxPx {}, header: 0, minimize: BoxPx {}, full: false }
+    let l = ShellLayout { w, h, scale, rail, top, cols, video: BoxPx {}, header: 0, minimize: BoxPx {}, full: false, ink: shell_ink(s) }
     match s.scene {
         .Browse => {}
         .Watch => if full {
@@ -606,13 +612,13 @@ pub fn shell_event(mut s: Shell, l: ShellLayout, code: i32, x: i32, y: i32) -> S
     if code == 27 {
         return shell_summon(mut s, l, .Settings, .Settings)
     }
-    if code == 35 && s.panel.kind != .Search && s.panel.kind != .Palette {
+    if code == 35 && !shell_typed(s.panel.kind) {
         return shell_summon(mut s, l, .Search, .Search)
     }
     let full = l.full && s.scene == .Watch
     if code == 26 {
         // Hiding the rail would drop what is being typed, and full screen has none to hide.
-        if full || s.panel.kind == .Search || s.panel.kind == .Palette {
+        if full || shell_typed(s.panel.kind) {
             return .None
         }
         return navigate(mut s, .Hide)
@@ -921,6 +927,25 @@ test "shell keeps a text popup open through the sidebar shortcut" {
         assert ignored is .None
         assert s.panel.kind != .Closed && s.panel.text == "q" && !s.hidden
     }
+}
+
+test "shell keeps the theme search open through the text shortcuts" {
+    let s = Shell { panel: Panel { kind: .Themes } }
+    shell_send(mut s, 35, 0, 0)
+    let ignored = shell_send(mut s, 26, 0, 0)
+    assert ignored is .None
+    assert s.panel.kind == .Themes && !s.hidden
+}
+
+test "shell layout takes a previewed theme without committing it" {
+    let s = Shell {}
+    assert shell_sample(s).ink == theme_ink(INITIAL_THEME, true, 0)
+    s.panel = Panel { kind: .Themes, preview: 28 }
+    assert shell_sample(s).ink == theme_ink(28, true, 0)
+    assert s.prefs.theme == INITIAL_THEME
+    s.panel = Panel {}
+    s.prefs.scheme = 1
+    assert shell_sample(s).ink == theme_ink(INITIAL_THEME, false, 0)
 }
 
 test "shell opens no popup during a drag" {

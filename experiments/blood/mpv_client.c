@@ -13,11 +13,15 @@ static int state_changed;
 static int playback_restarted;
 static uint64_t overlay_writes;
 
-enum { DEMO_ITEMS = 12 };
+// Resume points stop short of the end of the 15 second clips.
+enum { DEMO_ITEMS = 12, DEMO_RESUME_LIMIT_MS = 14000 };
 static int demo_mode;
 // The playlist entry the demo is playing, or 0 when it asked for none.
 static int64_t demo_entry;
 static char demo_path[32];
+// Until the chosen file restarts playback, time-pos may still describe the one before it.
+static enum { ENTRY_NONE, ENTRY_ASKED, ENTRY_STARTED, ENTRY_PLAYING } demo_stage;
+static int demo_resumed;
 static char shell_state[128];
 static uint64_t file_starts;
 
@@ -50,6 +54,8 @@ int32_t tv_mpv_open(int64_t wid, void (*wake)(void *))
     overlay_writes = 0;
     demo_mode = 0;
     demo_entry = 0;
+    demo_stage = ENTRY_NONE;
+    demo_resumed = 0;
     shell_state[0] = '\0';
     file_starts = 0;
 
@@ -188,6 +194,20 @@ int32_t tv_nav(const char *status)
     return 0;
 }
 
+int32_t tv_look(const char *status)
+{
+    if (!mpv) {
+        fprintf(stderr, "blood bridge: cannot publish the look status before the player is open\n");
+        return -1;
+    }
+    mpv_node node = string_node(status);
+    int result = mpv_set_property(mpv, "user-data/blood-look", MPV_FORMAT_NODE, &node);
+    if (result < 0)
+        return fail_mpv("publishing the look status", "", result,
+                        "playback continues; check the libmpv version");
+    return 0;
+}
+
 static int64_t loaded_entry(const mpv_node *result)
 {
     if (result->format != MPV_FORMAT_NODE_MAP)
@@ -201,7 +221,7 @@ static int64_t loaded_entry(const mpv_node *result)
     return 0;
 }
 
-int32_t tv_load(int32_t item)
+int32_t tv_load(int32_t item, int32_t resume_ms)
 {
     if (!mpv || !demo_mode) {
         fprintf(stderr, "blood bridge: files can only be chosen in a started demo\n");
@@ -216,18 +236,40 @@ int32_t tv_load(int32_t item)
         if (tv_command("stop") < 0)
             return -1;
         demo_entry = 0;
+        demo_stage = ENTRY_NONE;
         return 0;
+    }
+    if (resume_ms < 0 || resume_ms >= DEMO_RESUME_LIMIT_MS) {
+        fprintf(stderr, "blood bridge: cannot resume at %d ms; choose 0 to %d\n", (int)resume_ms,
+                DEMO_RESUME_LIMIT_MS - 1);
+        return -1;
     }
 
     char path[sizeof demo_path];
     snprintf(path, sizeof path, "offline/scene-%d.mp4", (int)item);
-    const char *args[] = {"loadfile", path, "replace", NULL};
+    char start[16];
+    snprintf(start, sizeof start, "%d.%03d", (int)(resume_ms / 1000), (int)(resume_ms % 1000));
+    char *option_keys[] = {"start"};
+    mpv_node option_values[] = {string_node(start)};
+    mpv_node_list options = {.num = 1, .values = option_values, .keys = option_keys};
+    // Named arguments work whether or not loadfile takes an index before its per-file options.
+    char *keys[] = {"name", "url", "flags", "options"};
+    mpv_node values[] = {
+        string_node("loadfile"),
+        string_node(path),
+        string_node("replace"),
+        {.u.list = &options, .format = MPV_FORMAT_NODE_MAP},
+    };
+    mpv_node_list list = {.num = resume_ms > 0 ? 4 : 3, .values = values, .keys = keys};
+    mpv_node args = {.u.list = &list, .format = MPV_FORMAT_NODE_MAP};
     mpv_node result;
-    int status = mpv_command_ret(mpv, args, &result);
+    int status = mpv_command_node(mpv, &args, &result);
     if (status < 0)
         return fail_mpv("loading", path, status, "playback state is unchanged");
     demo_entry = loaded_entry(&result);
     mpv_free_node_contents(&result);
+    demo_stage = ENTRY_ASKED;
+    demo_resumed = resume_ms > 0;
     memcpy(demo_path, path, sizeof demo_path);
     if (demo_entry == 0) {
         fprintf(stderr, "blood bridge: mpv did not identify %s, so its end would be missed; "
@@ -321,6 +363,17 @@ int32_t tv_mpv_event(void)
             break;
         case MPV_EVENT_PLAYBACK_RESTART:
             playback_restarted = 1;
+            if (demo_stage == ENTRY_STARTED) {
+                demo_stage = ENTRY_PLAYING;
+                if (demo_resumed) {
+                    demo_resumed = 0;
+                    // Repeating the file would otherwise return to the resume point, not the start.
+                    int status = mpv_set_property_string(mpv, "file-local-options/start", "none");
+                    if (status < 0)
+                        fail_mpv("clearing the resume point", "", status,
+                                 "repeat may restart partway; choose the video again");
+                }
+            }
             break;
         case MPV_EVENT_SHUTDOWN:
             return TV_CLOSE;
@@ -329,11 +382,15 @@ int32_t tv_mpv_event(void)
             fprintf(stderr, "mpv %s: %s", log->prefix, log->text);
             break;
         }
-        case MPV_EVENT_START_FILE:
+        case MPV_EVENT_START_FILE: {
+            const mpv_event_start_file *start = event->data;
+            if (demo_stage == ENTRY_ASKED && start->playlist_entry_id == demo_entry)
+                demo_stage = ENTRY_STARTED;
             file_starts++;
             if (shell_state[0] != '\0')
                 publish_shell();
             break;
+        }
         case MPV_EVENT_END_FILE: {
             const mpv_event_end_file *end = event->data;
             // A replaced or stopped file reports late and must not end the current choice.
@@ -347,6 +404,7 @@ int32_t tv_mpv_event(void)
                     return TV_CLOSE;
             } else if (end->reason == MPV_END_FILE_REASON_EOF) {
                 demo_entry = 0;
+                demo_stage = ENTRY_NONE;
                 code = TV_END;
             } else if (end->reason == MPV_END_FILE_REASON_QUIT) {
                 return TV_CLOSE;
@@ -367,6 +425,9 @@ int32_t tv_mpv_event(void)
 int32_t tv_read(const char *property, uint8_t *out, size_t capacity)
 {
     if (!mpv)
+        return -1;
+    // A position from the previous file would be saved against the new one.
+    if (demo_mode && demo_stage != ENTRY_PLAYING && strcmp(property, "time-pos") == 0)
         return -1;
     char *value = mpv_get_property_string(mpv, property);
     if (!value)

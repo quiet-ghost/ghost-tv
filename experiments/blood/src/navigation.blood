@@ -2,7 +2,8 @@ namespace player
 
 /// What a key or click in the demo meant. `navigate` applies it to the shell; nothing here draws
 /// or loads. `Play`, `Enqueue` and `Channel` carry clip ids, `Take`, `Remove` and `Raise` carry
-/// queue positions.
+/// queue positions. `ApplyTheme` carries a theme index, `SetScheme` a scheme, `SetAccent` a hue
+/// and `Volume` a percentage.
 @derive(Copy, Eq)
 pub enum Pick {
     Ignore,
@@ -38,6 +39,16 @@ pub enum Pick {
     Back,
     Forward,
     Forget,
+    ThemeMenu,
+    ApplyTheme { index: i32 },
+    SetScheme { value: i32 },
+    SetAccent { value: i32 },
+    Resume,
+    Volume { value: i32 },
+    EraseHistory,
+    ResetProfile,
+    Confirm,
+    CancelConfirm,
 }
 
 priv const NAV_ITEMS: i32 = 12
@@ -346,12 +357,125 @@ priv fn nav_changed(mut s: Shell) -> ShellAction {
     .Paint
 }
 
+priv fn nav_theme_menu(mut s: Shell) -> ShellAction {
+    let from_settings = s.panel.kind == .Settings
+    let action = nav_panel(mut s, .Themes)
+    if action == .Popup {
+        let current = s.prefs.theme
+        s.panel.return_settings = from_settings
+        s.panel.preview = current
+        panel_select_theme(mut s.panel, current)
+    }
+    action
+}
+
+/// Back to the Appearance row that opens the theme list.
+priv fn nav_appearance(mut s: Shell) {
+    s.panel = Panel { kind: .Settings, tab: 1, selected: 2 }
+}
+
+/// Shows the highlighted theme. Only the panel holds it, so closing the panel any way cancels.
+priv fn nav_preview(mut s: Shell) {
+    let rows = menu_rows(s)
+    let at = s.panel.selected
+    s.panel.preview = if at >= 0 && at < rows.len().to_i32() { rows[at.to_u64()].theme } else { -1 }
+}
+
+priv fn nav_theme(mut s: Shell, index: i32) -> ShellAction {
+    if index < 0 || index >= THEME_COUNT {
+        return .None
+    }
+    s.prefs.theme = index
+    if s.panel.kind == .Themes && s.panel.return_settings {
+        nav_appearance(mut s)
+        .Paint
+    } else {
+        nav_changed(mut s)
+    }
+}
+
+/// Destructive picks only ask, from wherever they were chosen; `.Confirm` does the work.
+priv fn nav_ask(mut s: Shell, confirm: i32) -> ShellAction {
+    if s.panel.kind != .Settings {
+        let opened = nav_panel(mut s, .Settings)
+        if opened != .Popup {
+            return opened
+        }
+    }
+    s.panel.tab = 0
+    s.panel.confirm = confirm
+    // 0 is Cancel, so a bare Enter destroys nothing.
+    s.panel.selected = 0
+    s.panel.offset = 0
+    nav_release_rows(mut s)
+    .Popup
+}
+
+/// Ends a confirmation on the General row that asked.
+priv fn nav_answered(mut s: Shell) {
+    s.panel.selected = s.panel.confirm + 2
+    s.panel.confirm = 0
+    nav_release_rows(mut s)
+}
+
+priv fn nav_erase_history(mut s: Shell) {
+    s.catalog.history.clear()
+    if s.catalog.page == .History {
+        s.catalog.cards.clear()
+    }
+    s.prefs.positions = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    // Otherwise the open clip would record its position again.
+    s.prefs.blocked = true
+    nav_refocus(mut s)
+}
+
+/// Restores the defaults in memory. The open video and what this run was started with stay.
+priv fn nav_reset(mut s: Shell) {
+    let system_dark = s.prefs.system_dark
+    let forced_loop = s.prefs.forced_loop
+    let storage = s.prefs.storage
+    s.prefs = Prefs { system_dark, forced_loop, storage, blocked: true }
+    s.catalog = Catalog {}
+    s.queue.clear()
+    s.looping = false
+    s.compact = false
+    s.collapsed = false
+    s.hidden = false
+    s.corner = 3
+    s.rail_scroll = 0
+    s.return_watch = false
+    nav_top(mut s)
+}
+
+priv fn nav_confirm(mut s: Shell) -> ShellAction {
+    let confirm = s.panel.confirm
+    if s.panel.kind != .Settings || confirm < 1 || confirm > 3 {
+        return .None
+    }
+    nav_answered(mut s)
+    match confirm {
+        1 => catalog_forget(mut s.catalog),
+        2 => nav_erase_history(mut s),
+        _ => nav_reset(mut s),
+    }
+    .Paint
+}
+
 priv fn nav_apply(mut s: Shell, pick: Pick) -> ShellAction {
     match pick {
         .Ignore => .None,
-        .Redraw => .Popup,
+        .Redraw => {
+            if s.panel.kind == .Themes {
+                nav_preview(mut s)
+            }
+            .Popup
+        },
         .Dismiss => {
-            s.panel = Panel {}
+            if s.panel.kind == .Themes && s.panel.return_settings {
+                nav_appearance(mut s)
+            } else {
+                s.panel = Panel {}
+            }
             .Popup
         },
         .Search => nav_panel(mut s, .Search),
@@ -423,9 +547,40 @@ priv fn nav_apply(mut s: Shell, pick: Pick) -> ShellAction {
         .Follow => nav_mark(mut s, .Following),
         .Back => nav_back(mut s),
         .Forward => nav_forward(mut s),
-        .Forget => {
-            catalog_forget(mut s.catalog)
+        .Forget => nav_ask(mut s, 1),
+        .ThemeMenu => nav_theme_menu(mut s),
+        .ApplyTheme(index) => nav_theme(mut s, index),
+        .SetScheme(value) => {
+            if value < 0 || value > 2 {
+                return .None
+            }
+            s.prefs.scheme = value
             nav_changed(mut s)
+        },
+        .SetAccent(value) => {
+            if !accent_options(s.prefs.theme, is_dark(s.prefs)).contains(value) {
+                return .None
+            }
+            set_accent(mut s.prefs, value)
+            nav_changed(mut s)
+        },
+        .Resume => {
+            s.prefs.resume = !s.prefs.resume
+            nav_changed(mut s)
+        },
+        .Volume(value) => {
+            s.prefs.volume = std.num.clamp(value, 0, 100)
+            nav_changed(mut s)
+        },
+        .EraseHistory => nav_ask(mut s, 2),
+        .ResetProfile => nav_ask(mut s, 3),
+        .Confirm => nav_confirm(mut s),
+        .CancelConfirm => {
+            if s.panel.kind != .Settings || s.panel.confirm == 0 {
+                return .None
+            }
+            nav_answered(mut s)
+            .Popup
         },
     }
 }
@@ -528,6 +683,7 @@ pub fn navigation_status(s: Shell) -> str {
         .Palette => "palette",
         .Queue => "queue",
         .Settings => "settings",
+        .Themes => "themes",
     }
     let typed = s.panel.text.len()
     let queued = s.queue.len()
@@ -832,6 +988,127 @@ test "local library marks toggle on the clip that is playing" {
     let idle = Shell {}
     let nothing = navigate(mut idle, .Save)
     assert nothing is .None
+}
+
+priv fn nav_key(mut s: Shell, code: i32) -> ShellAction {
+    let l = shell_layout(s, 1280, 720, 100, false)
+    let pick = popup_event(mut s, l, code, -1, -1)
+    navigate(mut s, pick)
+}
+
+test "theme list previews without choosing, and Enter chooses" {
+    let s = Shell { panel: Panel { kind: .Palette } }
+    let opened = navigate(mut s, .ThemeMenu)
+    assert opened is .Popup
+    assert s.panel.kind == .Themes && !s.panel.return_settings
+    assert s.panel.selected == INITIAL_THEME && s.panel.preview == INITIAL_THEME
+
+    nav_key(mut s, 9)
+    assert s.panel.preview == INITIAL_THEME + 1 && s.prefs.theme == INITIAL_THEME
+    assert effective_theme(s) == INITIAL_THEME + 1
+    nav_key(mut s, 5)
+    assert s.panel.kind == .Closed && s.prefs.theme == INITIAL_THEME
+    assert effective_theme(s) == INITIAL_THEME
+
+    navigate(mut s, .ThemeMenu)
+    nav_key(mut s, 8)
+    let chosen = nav_key(mut s, 18)
+    assert chosen is .Paint
+    assert s.panel.kind == .Closed && s.prefs.theme == INITIAL_THEME - 1
+    let beyond = navigate(mut s, .ApplyTheme(THEME_COUNT))
+    assert beyond is .None
+}
+
+test "leaving a theme preview any way keeps the chosen theme" {
+    for pick in [Pick.Palette, Pick.Search, Pick.Settings, Pick.Switch, Pick.Back, Pick.ToggleMini] {
+        let s = Shell { scene: .Watch, item: 1 }
+        navigate(mut s, .ThemeMenu)
+        nav_key(mut s, 9)
+        navigate(mut s, pick)
+        assert s.panel.kind != .Themes && s.panel.preview == -1
+        assert s.prefs.theme == INITIAL_THEME && effective_theme(s) == INITIAL_THEME
+    }
+}
+
+test "theme list opened from settings returns to Appearance" {
+    let s = Shell { panel: Panel { kind: .Settings, tab: 1 } }
+    navigate(mut s, .ThemeMenu)
+    assert s.panel.return_settings
+    nav_key(mut s, 9)
+    nav_key(mut s, 5)
+    assert s.panel.kind == .Settings && s.panel.tab == 1 && s.panel.selected == 2
+    assert effective_theme(s) == INITIAL_THEME
+
+    navigate(mut s, .ThemeMenu)
+    nav_key(mut s, 9)
+    nav_key(mut s, 18)
+    assert s.panel.kind == .Settings && s.panel.tab == 1
+    assert s.prefs.theme == INITIAL_THEME + 1
+
+    let scheme = navigate(mut s, .SetScheme(1))
+    let unknown = navigate(mut s, .SetScheme(3))
+    let louder = navigate(mut s, .Volume(140))
+    let resume = navigate(mut s, .Resume)
+    assert scheme is .Paint
+    assert unknown is .None
+    assert louder is .Paint
+    assert resume is .Paint
+    assert s.prefs.scheme == 1 && s.prefs.volume == 100 && !s.prefs.resume
+    assert s.panel.kind == .Settings
+}
+
+test "clearing recent searches asks first and Cancel keeps them" {
+    let s = Shell { panel: Panel { kind: .Search } }
+    s.catalog.recent.push("sintel")
+    let unasked = navigate(mut s, .Confirm)
+    assert unasked is .None
+
+    let asked = navigate(mut s, .Forget)
+    assert asked is .Popup
+    assert s.panel.kind == .Settings && s.panel.confirm == 1 && s.panel.selected == 0
+    assert s.catalog.recent.len() == 1
+    let kept = navigate(mut s, .CancelConfirm)
+    assert kept is .Popup
+    assert s.panel.confirm == 0 && s.panel.selected == 3 && s.catalog.recent.len() == 1
+
+    navigate(mut s, .Forget)
+    let cleared = navigate(mut s, .Confirm)
+    assert cleared is .Paint
+    assert s.panel.kind == .Settings && s.panel.confirm == 0
+    assert s.catalog.recent.is_empty()
+}
+
+test "clearing history forgets progress and holds it back" {
+    let s = Shell { scene: .Watch, item: 1 }
+    catalog_visit(mut s.catalog, 1)
+    s.prefs.positions[1] = 5000
+    navigate(mut s, .EraseHistory)
+    assert s.panel.confirm == 2 && s.catalog.history.len() == 1 && s.prefs.positions[1] == 5000
+    navigate(mut s, .Confirm)
+    assert s.catalog.history.is_empty() && s.prefs.positions[1] == 0 && s.prefs.blocked
+    assert s.scene == .Watch && s.item == 1
+}
+
+test "reset restores defaults but keeps the video and the launch options" {
+    let s = Shell {
+        scene: .Watch,
+        item: 2,
+        queue: [4],
+        looping: true,
+        compact: true,
+        hidden: true,
+        prefs: Prefs { theme: 12, resume: false, volume: 30, system_dark: false, forced_loop: true, storage: 1 },
+    }
+    catalog_mark(mut s.catalog, 6, .Later)
+    navigate(mut s, .ResetProfile)
+    assert s.panel.confirm == 3 && s.queue.len() == 1
+    let reset = navigate(mut s, .Confirm)
+    assert reset is .Paint
+    assert s.queue.is_empty() && !s.looping && !s.compact && !s.hidden
+    assert s.catalog.saved.is_empty()
+    assert s.prefs.theme == INITIAL_THEME && s.prefs.resume && s.prefs.volume == 100 && s.prefs.blocked
+    assert !s.prefs.system_dark && s.prefs.forced_loop && s.prefs.storage == 1
+    assert s.scene == .Watch && s.item == 2
 }
 
 test "navigation status reports state without the typed text" {

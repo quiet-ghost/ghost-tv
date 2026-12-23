@@ -4,7 +4,7 @@ Package {
     entry: "player.main"
     ffi: .Some { value: Ffi {
         symbols: ["tv_*"]
-        linux: Link { c_sources: ["bridge.c", "mpv_client.c"], libs: ["X11", "mpv", "cairo"] }
-        windows: Link { c_sources: ["windows/host.c", "mpv_client.c"], libs: ["user32", "gdi32", "mpv"] }
+        linux: Link { c_sources: ["bridge.c", "mpv_client.c", "profile.c"], libs: ["X11", "mpv", "cairo"] }
+        windows: Link { c_sources: ["windows/host.c", "mpv_client.c", "profile.c"], libs: ["user32", "gdi32", "mpv"] }
     } }
 }

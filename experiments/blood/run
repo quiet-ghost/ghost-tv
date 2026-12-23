@@ -22,17 +22,22 @@ ROOT = LAB.parents[1]
 LOCK = Path("/tmp/opencode/ghost-tv-gpu.lock")
 ARMS = ("blood", "hidden", "visible", "rust", "mpv")
 FLAGS = ("--loop", "--audio", "--no-overlay")
-DEMO_FLAGS = ("--loop", "--audio")
+# --no-save is for the launcher alone and never reaches the player.
+DEMO_FLAGS = ("--loop", "--audio", "--no-save")
+# They name the saved demo profile and the system colour scheme. Ones inherited from outside are dropped.
+PRIVATE_ENV = ("GTV_BLOOD_PROFILE", "GTV_BLOOD_SCHEME")
 USAGE = (
     "usage: ./run [--loop] [--audio] [--no-overlay] | "
     "./run bench [small|window60|window144|uhd144] | ./run smoke NEW_DIR\n"
-    "       ./run --demo [--loop] [--audio] | ./run demo-smoke NEW_DIR | ./run demo-bench\n"
-    "       ./run nav-smoke NEW_DIR"
+    "       ./run --demo [--loop] [--audio] [--no-save] | ./run demo-smoke NEW_DIR | ./run demo-bench\n"
+    "       ./run nav-smoke NEW_DIR | ./run profile-smoke NEW_DIR"
 )
 SAFE_PATH = "/usr/local/bin:/usr/bin:/bin"
 # Seconds; keeps a player on screen for under 20 s even if it hangs.
 PLAY_CAP = 18
 SMOKE_CAP = 19.5
+# The restart check launches several players in turn; bench.Player holds each one under 20 s.
+RESTART_CAP = 3 * SMOKE_CAP
 # Includes the 4 s idle sample taken before the player starts.
 MEASURE_CAP = 23.5
 SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
@@ -350,6 +355,55 @@ def isolated(work, fixture, cap, call, case_name="small", offline=None, first_sc
             signal.setitimer(signal.ITIMER_REAL, 0)
 
 
+def demo_profile():
+    """The folder the interactive demo saves in, from the real environment."""
+    state = os.environ.get("XDG_STATE_HOME", "")
+    # The XDG base directory rules ignore relative values.
+    if not os.path.isabs(state):
+        state = os.path.join(os.path.expanduser("~"), ".local", "state")
+    return Path(state) / "ghost-tv-blood-demo"
+
+
+def system_scheme():
+    """The desktop's light or dark hint; dark when it states no preference."""
+    gdbus = shutil.which("gdbus", path=SAFE_PATH)
+    bus = {key: os.environ[key] for key in ("DBUS_SESSION_BUS_ADDRESS", "XDG_RUNTIME_DIR") if key in os.environ}
+    # Older portals lack ReadOne.
+    for method in ("ReadOne", "Read") if gdbus and bus else ():
+        command = [
+            gdbus, "call", "--session", "--timeout", "1",
+            "--dest", "org.freedesktop.portal.Desktop",
+            "--object-path", "/org/freedesktop/portal/desktop",
+            "--method", f"org.freedesktop.portal.Settings.{method}",
+            "org.freedesktop.appearance", "color-scheme",
+        ]
+        try:
+            reply = subprocess.run(
+                command, env=bus, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=2
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            break
+        found = re.search(r"uint32 (\d+)", reply.stdout)
+        if reply.returncode == 0 and found:
+            # 1 prefers dark, 2 prefers light, anything else is no preference.
+            if found[1] in ("1", "2"):
+                return "dark" if found[1] == "1" else "light"
+            break
+    theme = os.environ.get("GTK_THEME", "").lower()
+    return "light" if theme.endswith((":light", "-light")) else "dark"
+
+
+def saved_demo():
+    """What only the player of a saving demo is given: its profile folder and the system scheme."""
+    # The player creates the folder, after refusing links anywhere on the way to it.
+    print(
+        "run: saving demo preferences and library unless the player warns otherwise; "
+        "--no-save keeps nothing",
+        file=sys.stderr,
+    )
+    return dict(zip(PRIVATE_ENV, (str(demo_profile()), system_scheme())))
+
+
 def interactive(work, flags, demo=False):
     if not os.environ.get("DISPLAY"):
         raise Fail("DISPLAY is unset; run from an X11 or Xwayland session, or use ./run bench")
@@ -366,12 +420,16 @@ def interactive(work, flags, demo=False):
         if "XAUTHORITY" not in env and authority.is_file():
             env["XAUTHORITY"] = str(authority)
         with gpu_lock():
+            # Added last, so that no build or media tool is ever given them.
+            if demo and "--no-save" not in flags:
+                env |= saved_demo()
             # Only the demo or --loop may stay on screen, and hold the lock, without a limit.
             cap = None if demo or "--loop" in flags else PLAY_CAP
             if cap is None:
                 state = "demo open" if demo else "looping"
                 print(f"run: {state} until Q or window close; {LOCK} stays held", file=sys.stderr)
-            command = [executable, *(["--demo"] if demo else []), *flags]
+            passed = [flag for flag in flags if flag != "--no-save"]
+            command = [executable, *(["--demo"] if demo else []), *passed]
             player = subprocess.Popen(command, cwd=home, env=env)
             try:
                 code = player.wait(timeout=cap)
@@ -467,7 +525,7 @@ def run_bench(work, case_name):
         raise Fail("results are not comparable; see the reasons above")
 
 
-def run_smoke(work, output, demo=False, nav=False):
+def run_smoke(work, output, demo=False, nav=False, restart=False):
     try:
         from PIL import Image, ImageChops, ImageStat  # noqa: F401
     except ImportError as error:
@@ -475,7 +533,9 @@ def run_smoke(work, output, demo=False, nav=False):
     if not shutil.which("grim", path=SAFE_PATH):
         raise Fail(f"smoke needs grim in {SAFE_PATH} for screenshots; install it and rerun")
 
-    if nav:
+    if restart:
+        from profile_smoke import profile_smoke as check
+    elif nav:
         from nav_smoke import nav_smoke as check
     elif demo:
         from demo_smoke import demo_smoke as check
@@ -493,8 +553,9 @@ def run_smoke(work, output, demo=False, nav=False):
         output.mkdir(mode=0o700)
     except FileExistsError:
         raise Fail(refusal) from None
+    cap = RESTART_CAP if restart else SMOKE_CAP
     result = isolated(
-        work, fixture, SMOKE_CAP, lambda: check(executable, output), offline=offline
+        work, fixture, cap, lambda: check(executable, output), offline=offline
     )
     print(json.dumps(result))
 
@@ -530,6 +591,8 @@ def parse(arguments):
             return lambda work: run_smoke(work, output, demo=True)
         case ["nav-smoke", output] if output and not output.startswith("-"):
             return lambda work: run_smoke(work, output, demo=True, nav=True)
+        case ["profile-smoke", output] if output and not output.startswith("-"):
+            return lambda work: run_smoke(work, output, demo=True, restart=True)
         case ["demo-bench"]:
             return run_demo_bench
         case ["--demo", *flags] if set(flags) <= set(DEMO_FLAGS) and len(set(flags)) == len(flags):
@@ -544,6 +607,8 @@ def main(arguments):
     if action is None:
         print(USAGE, file=sys.stderr)
         return 2
+    for name in PRIVATE_ENV:
+        os.environ.pop(name, None)
     for number in SIGNALS:
         signal.signal(number, interrupted)
     signal.signal(signal.SIGALRM, expired)
