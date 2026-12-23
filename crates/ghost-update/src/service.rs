@@ -38,7 +38,10 @@ pub enum Command {
     Install,
     Policy(Policy),
     Confirm,
+    /// Rolled back: never fetched by itself again (an Install still fetches it).
     Refuse(Version),
+    /// Rolled back because it didn't answer in time: fetched by itself once more, then refused.
+    NoAnswer(Version),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -122,6 +125,14 @@ impl Worker {
                 }
                 Ok(Command::Install) => {
                     if let Some(offer) = self.offered.clone() {
+                        // Asked for: a version refused earlier is fetched all the same.
+                        if self.refused.as_ref() == Some(&offer.version) {
+                            self.refused = None;
+                            self.config.store.update(|s| {
+                                s.refused = None;
+                                s.slow = None;
+                            });
+                        }
                         self.fetch(offer);
                     }
                 }
@@ -136,13 +147,17 @@ impl Worker {
                 }
                 Ok(Command::Confirm) => {
                     if let Err(e) = self.config.install.confirm() {
-                        eprintln!("ghost-tv: couldn't remove the previous version after the update ({e}); it stays beside the app.");
+                        eprintln!("ghost-tv: couldn't record that this version started cleanly ({e}); the next start tries again.");
                     }
                 }
-                Ok(Command::Refuse(version)) => {
+                Ok(Command::Refuse(version)) => self.refuse(version),
+                Ok(Command::NoAnswer(version)) => {
                     let text = version.to_string();
-                    self.config.store.update(|s| s.refused = Some(text));
-                    self.refused = Some(version);
+                    if self.config.store.load().slow.as_deref() == Some(text.as_str()) {
+                        self.refuse(version);
+                    } else {
+                        self.config.store.update(|s| s.slow = Some(text));
+                    }
                 }
                 Err(RecvTimeoutError::Timeout) => {
                     if self.config.policy.check && Instant::now() >= due {
@@ -153,6 +168,12 @@ impl Worker {
                 Err(RecvTimeoutError::Disconnected) => break,
             }
         }
+    }
+
+    fn refuse(&mut self, version: Version) {
+        let text = version.to_string();
+        self.config.store.update(|s| s.refused = Some(text));
+        self.refused = Some(version);
     }
 
     fn check(&mut self, manual: bool) {
@@ -198,7 +219,7 @@ impl Worker {
                 }
             }
         };
-        let result = self.config.install.put_in_place(&self.config.running, &version, |dest| client.download(&offer.target, dest, &mut progress));
+        let result = self.config.install.put_in_place(&self.config.running, &version, &offer.target, |dest| client.download(&offer.target, dest, &mut progress));
         match result {
             Ok(restart) => {
                 self.placed = Some(version.clone());

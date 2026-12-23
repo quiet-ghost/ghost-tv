@@ -1579,6 +1579,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "ureq",
+ "windows-registry",
  "zip",
 ]
 

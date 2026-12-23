@@ -17,6 +17,10 @@ ureq = "3"
 # Deflate only, through flate2.
 zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
 
+[target.'cfg(windows)'.dependencies]
+# Already in the build (the setup, Rune); safe registry calls, for the uninstall entry's version.
+windows-registry = "0.6"
+
 [dev-dependencies]
 minisign = "0.10"
 proptest = "1"

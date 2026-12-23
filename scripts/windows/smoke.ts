@@ -16,7 +16,7 @@ import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFile
 import { tmpdir } from "node:os";
 import { basename, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
-import { THROWAWAY, fail, powershell, requireThrowawayMachine, run, runCheck, step, summary } from "./run.ts";
+import { THROWAWAY, adminWrites, fail, powershell, requireThrowawayMachine, run, runCheck, step, summary } from "./run.ts";
 
 const env = (name: string): string => process.env[name] ?? fail("smoke", `%${name}% isn't set`);
 
@@ -223,20 +223,7 @@ try {
   console.log(`integrity: ${label}\nAdministrators: ${admins}`);
   const privileges = run(join(env("SystemRoot"), "System32", "whoami.exe"), ["/priv", "/fo", "csv", "/nh"]).stdout.split(/\r?\n/).filter((l) => l !== "").map((l) => l.split(",")[0]?.replaceAll('"', "") ?? "");
   console.log(`privileges: ${privileges.join(" ")}`);
-  // The proof: what only an administrator may write is refused. Both are removed again if it wasn't.
-  const probeKey = String.raw`HKLM\Software\GhostTvSmokeProbe`;
-  const keyWritten = run("reg.exe", ["add", probeKey, "/f"]).status === 0;
-  if (keyWritten) run("reg.exe", ["delete", probeKey, "/f"]);
-  // Program Files, not ProgramData: a standard user may create folders in ProgramData.
-  const probeDir = join(env("ProgramFiles"), "ghost-tv-smoke-probe");
-  let dirWritten = false;
-  try {
-    mkdirSync(probeDir);
-    dirWritten = true;
-    rmSync(probeDir, { recursive: true, force: true });
-  } catch {
-    dirWritten = false;
-  }
+  const { probeKey, keyWritten, probeDir, dirWritten } = adminWrites();
   console.log(`writing ${probeKey}: ${keyWritten ? "allowed" : "refused"}; creating ${probeDir}: ${dirWritten ? "allowed" : "refused"}`);
   if (args["standard-user"] && (keyWritten || dirWritten)) fail("rights", "this should run with a standard user's rights (as-standard-user.ts), but it could write to HKLM or Program Files");
   if (args["standard-user"]) summary(`- Ran with a standard user's rights: writing ${probeKey} and creating ${probeDir} were refused`);

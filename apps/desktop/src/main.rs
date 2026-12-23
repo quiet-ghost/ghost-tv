@@ -71,9 +71,10 @@ fn main() {
         ghost_sys::print_to_terminal(&format!("ghost-tv {}{}", env!("CARGO_PKG_VERSION"), channel().map(|c| format!(" ({c})")).unwrap_or_default()));
         return;
     }
-    // The Windows update helper does its job and exits here.
+    // The Windows update's applier does its job and exits here, before the single-instance claim:
+    // it isn't the app.
     #[cfg(windows)]
-    ghost_update::folder::run_helper_if_asked();
+    ghost_update::folder::run_helper_if_asked(&ghost_update::folder::Host { version: env!("CARGO_PKG_VERSION") });
     // Windows starts a process per launch: a second one brings the running window forward and
     // ends here, before it could judge the first one's update or open a window.
     #[cfg(windows)]
@@ -102,6 +103,18 @@ fn main() {
         scenes: scenes(),
         ..AppSpec::new(APP_ID, (1440.0, 900.0), shell::init, ui::view)
     });
+    // One hook for every frame: an update's trial counts from the first frame drawn, and the
+    // streamer tools' animated emotes rest while the window draws none (hidden or covered).
+    let app = app.on_frame_encoded(|frame| {
+        let outcome = frame.outcome();
+        if matches!(outcome, rune::FrameOutcome::Drawn) {
+            shell::update::drawn();
+        }
+        #[cfg(feature = "streamer-tools")]
+        if matches!(outcome, rune::FrameOutcome::Drawn | rune::FrameOutcome::Unchanged) {
+            ghost_module_stream_legacy::DRAWN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    });
     #[cfg(feature = "streamer-tools")]
     let app = streamer_tools(app);
     app.on_close(shell::on_close)
@@ -119,16 +132,7 @@ fn main() {
 /// The streamer tools' window hooks.
 #[cfg(feature = "streamer-tools")]
 fn streamer_tools(app: App<ghost_kernel::Shell>) -> App<ghost_kernel::Shell> {
-    use std::sync::atomic::Ordering;
-    // Frames the window drew (or found unchanged): the streamer tools' animated emotes rest while
-    // it draws none (hidden or covered).
-    let app = app
-        .on_frame_encoded(|frame| {
-            if matches!(frame.outcome(), rune::FrameOutcome::Drawn | rune::FrameOutcome::Unchanged) {
-                ghost_module_stream_legacy::DRAWN.fetch_add(1, Ordering::Relaxed);
-            }
-        })
-        .on_focus(shell::on_focus);
+    let app = app.on_focus(shell::on_focus);
     let handle = app.handle();
     // Windowed runs only: headless snapshots never start the streamer service or the tray.
     app.on_ready(move |_| {

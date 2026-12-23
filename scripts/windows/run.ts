@@ -1,6 +1,6 @@
 /** Running programs from the Windows checks, with what they printed. */
 import { spawnSync } from "node:child_process";
-import { appendFileSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -72,4 +72,30 @@ export function requireThrowawayMachine(check: string): void {
 export function summary(line: string): void {
   const file = process.env["GHOST_TV_SUMMARY"] ?? process.env["GITHUB_STEP_SUMMARY"];
   if (file !== undefined && file !== "") appendFileSync(file, `${line}\n`);
+}
+
+/** What `adminWrites` tried, and whether each worked. */
+export interface AdminWrites {
+  readonly probeKey: string;
+  readonly keyWritten: boolean;
+  readonly probeDir: string;
+  readonly dirWritten: boolean;
+}
+
+/** Tries what only an administrator may write (a key under HKLM\Software, a folder in Program
+ * Files, not ProgramData, which a standard user may write too), undoing either if it worked. */
+export function adminWrites(): AdminWrites {
+  const probeKey = String.raw`HKLM\Software\GhostTvSmokeProbe`;
+  const keyWritten = run("reg.exe", ["add", probeKey, "/f"]).status === 0;
+  if (keyWritten) run("reg.exe", ["delete", probeKey, "/f"]);
+  const probeDir = join(process.env["ProgramFiles"] ?? String.raw`C:\Program Files`, "ghost-tv-smoke-probe");
+  let dirWritten = false;
+  try {
+    mkdirSync(probeDir);
+    dirWritten = true;
+    rmSync(probeDir, { recursive: true, force: true });
+  } catch {
+    dirWritten = false;
+  }
+  return { probeKey, keyWritten, probeDir, dirWritten };
 }

@@ -13,7 +13,13 @@ use std::path::Path;
 use std::process::{Child, Command};
 use std::sync::{Mutex, MutexGuard};
 
-use windows_sys::Win32::Foundation::{ERROR_INVALID_PARAMETER, HWND, LPARAM, WAIT_OBJECT_0};
+use windows_sys::Win32::Foundation::{
+    ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, ERROR_INVALID_PARAMETER, ERROR_PATH_NOT_FOUND, ERROR_SHARING_VIOLATION,
+    ERROR_TRANSACTIONAL_CONFLICT, HWND, INVALID_HANDLE_VALUE, LPARAM, WAIT_OBJECT_0,
+};
+use windows_sys::Win32::System::Com::CoTaskMemFree;
+use windows_sys::Win32::UI::Shell::{FOLDERID_Profile, SHGetKnownFolderPath};
+use windows_sys::Win32::Storage::FileSystem::{CommitTransaction, CreateTransaction, GetDiskFreeSpaceExW, MoveFileTransactedW};
 use windows_sys::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole, FreeConsole};
 use windows_sys::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
@@ -148,6 +154,114 @@ pub fn running(pid: u32) -> bool {
     }
 }
 
+pub fn wait_for_exit(pid: u32, timeout: std::time::Duration) -> bool {
+    // SAFETY: OpenProcess takes plain values; a non-null result is a new handle owned only by the
+    // `OwnedHandle`, which closes it.
+    let process = unsafe {
+        let raw = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid);
+        if raw.is_null() { None } else { Some(OwnedHandle::from_raw_handle(raw)) }
+    };
+    let Some(process) = process else {
+        // No such process; any other failure (access denied) means one runs that can't be waited on.
+        return !running(pid);
+    };
+    let ms = u32::try_from(timeout.as_millis()).unwrap_or(u32::MAX - 1);
+    // SAFETY: an open process handle with SYNCHRONIZE access; the wait only reads it.
+    unsafe { WaitForSingleObject(process.as_raw_handle(), ms) == WAIT_OBJECT_0 }
+}
+
+fn wide(path: &Path) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt as _;
+    path.as_os_str().encode_wide().chain([0]).collect()
+}
+
+pub fn available_space(dir: &Path) -> io::Result<u64> {
+    // A UNC name must end in a backslash.
+    let mut text = dir.as_os_str().to_owned();
+    if !text.to_string_lossy().ends_with('\\') {
+        text.push("\\");
+    }
+    let name = wide(Path::new(&text));
+    let mut free = 0u64;
+    // SAFETY: `name` is NUL-terminated and outlives the call; `free` is a writable u64; the other two
+    // outputs may be null.
+    let ok = unsafe { GetDiskFreeSpaceExW(name.as_ptr(), &raw mut free, std::ptr::null_mut(), std::ptr::null_mut()) };
+    if ok == 0 { Err(io::Error::last_os_error()) } else { Ok(free) }
+}
+
+/// A file in use, access refused or a name taken: worth trying again, and two renames would fail
+/// the same way. Any other failure of the transacted moves (a volume without transactions: FAT,
+/// exFAT, ReFS, a network share; or one Windows reports otherwise) goes to the two renames.
+fn busy(e: &io::Error) -> bool {
+    let codes = [ERROR_SHARING_VIOLATION, ERROR_ACCESS_DENIED, ERROR_TRANSACTIONAL_CONFLICT, ERROR_ALREADY_EXISTS];
+    e.raw_os_error().and_then(|c| u32::try_from(c).ok()).is_some_and(|c| codes.contains(&c))
+}
+
+/// The user's profile folder, where Windows says it is (`FOLDERID_Profile`), not where the
+/// environment says.
+pub fn profile_dir() -> Option<std::path::PathBuf> {
+    use std::os::windows::ffi::OsStringExt as _;
+    let mut path: *mut u16 = std::ptr::null_mut();
+    // SAFETY: the folder id is a static GUID; no flags and no token (this user). On success the
+    // shell allocates a NUL-terminated string, read up to its NUL and then freed once; on failure
+    // `path` may still be set and is freed the same way (freeing null does nothing).
+    unsafe {
+        let found = SHGetKnownFolderPath(&FOLDERID_Profile, 0, std::ptr::null_mut(), &raw mut path) >= 0;
+        let text = (found && !path.is_null()).then(|| {
+            let len = (0..).take_while(|&i| *path.add(i) != 0).count();
+            std::ffi::OsString::from_wide(std::slice::from_raw_parts(path, len))
+        });
+        CoTaskMemFree(path.cast());
+        text.map(std::path::PathBuf::from)
+    }
+}
+
+pub fn swap_dirs_atomically(root: &Path, incoming: &Path, aside: &Path) -> Result<(), crate::SwapError> {
+    swap_in_transaction(root, incoming, aside, true)
+}
+
+/// `commit` false stops before the commit, as a crash would: the tests' interrupted swap.
+pub(crate) fn swap_in_transaction(root: &Path, incoming: &Path, aside: &Path, commit: bool) -> Result<(), crate::SwapError> {
+    use crate::SwapError::{Failed, Unsupported};
+    let (root, incoming, aside) = (wide(root), wide(incoming), wide(aside));
+    // SAFETY: every pointer may be null (default security, no unit of work, no description), and
+    // the other arguments are plain values; a timeout of 0 means none.
+    let raw = unsafe { CreateTransaction(std::ptr::null_mut(), std::ptr::null_mut(), 0, 0, 0, 0, std::ptr::null()) };
+    if raw == INVALID_HANDLE_VALUE {
+        return Err(Unsupported(io::Error::last_os_error()));
+    }
+    // SAFETY: a handle CreateTransaction just returned, owned by nothing else. Closing it before the
+    // commit rolls the transaction back, so every return below that skips the commit (and a crash)
+    // undoes the moves.
+    let transaction = unsafe { OwnedHandle::from_raw_handle(raw) };
+    let moved = |from: &[u16], to: &[u16]| {
+        // SAFETY: both names are NUL-terminated and outlive the call; no progress routine, so its data
+        // is null; the transaction handle is open.
+        let ok = unsafe { MoveFileTransactedW(from.as_ptr(), to.as_ptr(), None, std::ptr::null(), 0, transaction.as_raw_handle()) };
+        if ok == 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
+    };
+    let sort = |e: io::Error| {
+        let code = e.raw_os_error().and_then(|c| u32::try_from(c).ok());
+        if matches!(code, Some(ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND)) {
+            crate::SwapError::Missing(e)
+        } else if busy(&e) {
+            Failed(e)
+        } else {
+            Unsupported(e)
+        }
+    };
+    moved(&root, &aside).map_err(sort)?;
+    moved(&incoming, &root).map_err(sort)?;
+    if !commit {
+        return Ok(());
+    }
+    // SAFETY: the transaction handle is open; committing only reads it.
+    if unsafe { CommitTransaction(transaction.as_raw_handle()) } == 0 {
+        return Err(sort(io::Error::last_os_error()));
+    }
+    Ok(())
+}
+
 fn exited(process: &OwnedHandle) -> bool {
     // SAFETY: an open process handle with SYNCHRONIZE access (a duplicate of a `Child`'s, or one
     // `running` opened with it); a zero timeout only asks.
@@ -248,6 +362,7 @@ pub fn active_processes(job: &OwnedHandle) -> io::Result<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::windows::fs::OpenOptionsExt as _;
     use std::process::Stdio;
     use std::time::{Duration, Instant};
 
@@ -269,6 +384,49 @@ mod tests {
             assert!(Instant::now() < deadline, "the child still runs 10 s after its job closed");
             std::thread::sleep(Duration::from_millis(20));
         }
+    }
+
+    fn folders(dir: &Path) -> (std::path::PathBuf, std::path::PathBuf, std::path::PathBuf) {
+        let (root, incoming, aside) = (dir.join("app"), dir.join(".app.staged"), dir.join(".app.old-1"));
+        for (folder, text) in [(&root, "old"), (&incoming, "new")] {
+            std::fs::create_dir_all(folder.join("lib")).expect("create a folder");
+            std::fs::write(folder.join("lib").join("x.dll"), text).expect("write a file");
+        }
+        (root, incoming, aside)
+    }
+
+    fn read(path: &Path) -> String {
+        std::fs::read_to_string(path.join("lib").join("x.dll")).expect("read")
+    }
+
+    #[test]
+    fn the_profile_is_the_known_folder() {
+        let profile = profile_dir().expect("Windows names the profile folder");
+        assert!(profile.is_absolute() && profile.is_dir(), "{}", profile.display());
+        assert!(available_space(&profile).expect("free space") > 0);
+    }
+
+    #[test]
+    fn a_transaction_swaps_both_folders_or_neither() {
+        let dir = tempfile::tempdir().expect("a temp folder");
+        let (root, incoming, aside) = folders(dir.path());
+        swap_dirs_atomically(&root, &incoming, &aside).expect("the runner's NTFS volume takes transactions");
+        assert_eq!((read(&root), read(&aside)), ("new".to_owned(), "old".to_owned()));
+        assert!(!incoming.exists());
+
+        // Stopped before the commit, as a crash would: closing the transaction undoes both moves.
+        let dir = tempfile::tempdir().expect("a temp folder");
+        let (root, incoming, aside) = folders(dir.path());
+        swap_in_transaction(&root, &incoming, &aside, false).expect("both moves inside the transaction");
+        assert_eq!((read(&root), read(&incoming)), ("old".to_owned(), "new".to_owned()), "rolled back");
+        assert!(!aside.exists());
+
+        // A file held open without delete sharing stops the swap; nothing moved.
+        let held = std::fs::OpenOptions::new().read(true).share_mode(1).open(root.join("lib").join("x.dll")).expect("hold a file");
+        let err = swap_dirs_atomically(&root, &incoming, &aside).expect_err("a file in use");
+        assert!(matches!(err, crate::SwapError::Failed(_)), "{err:?}");
+        drop(held);
+        assert_eq!((read(&root), read(&incoming)), ("old".to_owned(), "new".to_owned()));
     }
 
     #[test]

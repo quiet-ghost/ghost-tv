@@ -53,6 +53,11 @@ impl Status {
             Start::ApplyFailed { version, message } => {
                 self.show(Notice::Failed { message: format!("Couldn't put ghost-tv {version} in place: {message}. ghost-tv {running} still works.") });
             }
+            Start::NoAnswer { version } => {
+                self.show(Notice::Failed {
+                    message: format!("ghost-tv {version} didn't start in time after the update (a virus scan of its new files can do that), so ghost-tv {running} came back. The next check offers {version} again."),
+                });
+            }
             Start::Normal | Start::Trial { .. } | Start::RollingBack { .. } => {}
         }
     }

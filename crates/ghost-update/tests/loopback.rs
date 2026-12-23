@@ -235,6 +235,12 @@ fn service(w: &World, dir: &Path, auto: bool) -> (Service, mpsc::Receiver<()>, A
     (service, woken, image)
 }
 
+/// [`service`] with automatic updates on, after `saved` changed what the store holds.
+fn service_with_store(w: &World, dir: &Path, saved: impl FnOnce(&mut ghost_update::state::Saved)) -> (Service, mpsc::Receiver<()>, AppImage) {
+    Store::new(dir.join("state").join("update.json")).update(saved);
+    service(w, dir, true)
+}
+
 fn until(service: &Service, woken: &mpsc::Receiver<()>, done: impl Fn(&Event) -> bool) -> Vec<Event> {
     let mut all = Vec::new();
     while woken.recv_timeout(Duration::from_secs(20)).is_ok() {
@@ -322,4 +328,32 @@ fn a_rolled_back_version_is_not_fetched_by_itself_again() {
     assert!(events.iter().any(|e| matches!(e, Event::Checked { next: Next::Notify(_), .. })), "{events:?}");
     std::thread::sleep(Duration::from_millis(200));
     assert_eq!(std::fs::read(image.path()).unwrap(), b"old");
+    // Asked for, it's fetched all the same, and the refusal goes.
+    service.send(Command::Install);
+    let events = until(&service, &woken, |e| matches!(e, Event::Ready { .. } | Event::Failed { .. }));
+    assert!(events.iter().any(|e| matches!(e, Event::Ready { .. })), "{events:?}");
+    assert_eq!(std::fs::read(image.path()).unwrap(), b"new");
+    assert_eq!(Store::new(dir.path().join("state").join("update.json")).load().refused, None);
+}
+
+#[test]
+fn a_version_that_answered_too_slowly_is_fetched_by_itself_once_more() {
+    let w = world();
+    publish(&w.server, &w.current, "0.2.0", b"new", |_| {});
+    let dir = tempfile::tempdir().unwrap();
+    let (service, woken, _image) = service(&w, dir.path(), true);
+    let store = Store::new(dir.path().join("state").join("update.json"));
+    service.send(Command::NoAnswer(v("0.2.0")));
+    service.send(Command::Check { manual: false });
+    let events = until(&service, &woken, |e| matches!(e, Event::Checked { .. }));
+    assert!(events.iter().any(|e| matches!(e, Event::Checked { next: Next::Fetch(_), .. })), "once more by itself: {events:?}");
+    assert_eq!((store.load().slow.as_deref(), store.load().refused.as_deref()), (Some("0.2.0"), None));
+    // Too slow a second time: offered, not fetched.
+    let dir = tempfile::tempdir().unwrap();
+    let (service, woken, _image) = service_with_store(&w, dir.path(), |s| s.slow = Some("0.2.0".into()));
+    service.send(Command::NoAnswer(v("0.2.0")));
+    service.send(Command::Check { manual: false });
+    let events = until(&service, &woken, |e| matches!(e, Event::Checked { .. }));
+    assert!(events.iter().any(|e| matches!(e, Event::Checked { next: Next::Notify(_), .. })), "{events:?}");
+    assert_eq!(Store::new(dir.path().join("state").join("update.json")).load().refused.as_deref(), Some("0.2.0"));
 }
