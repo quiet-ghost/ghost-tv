@@ -248,7 +248,8 @@ pub fn chrome_follow_box(s: Shell, l: ShellLayout) -> BoxPx {
     chrome_action(s, l, CHROME_FOLLOW)
 }
 
-priv fn chrome_box(s: Shell, l: ShellLayout, id: i32) -> BoxPx {
+/// Where a control sits; `w` is 0 when it is not on screen.
+pub fn chrome_box(s: Shell, l: ShellLayout, id: i32) -> BoxPx {
     if l.full {
         BoxPx {}
     } else if id == CHROME_SEARCH {
@@ -265,13 +266,65 @@ priv fn chrome_box(s: Shell, l: ShellLayout, id: i32) -> BoxPx {
 }
 
 /// Back also leaves the watch page, and forward returns to it, without any page history.
-priv fn chrome_enabled(s: Shell, id: i32) -> bool {
+pub fn chrome_enabled(s: Shell, id: i32) -> bool {
     if id == CHROME_BACK {
         s.scene == .Watch || catalog_can(s.catalog, false)
     } else if id == CHROME_FORWARD {
         (s.return_watch && s.item >= 0) || catalog_can(s.catalog, true)
     } else {
         true
+    }
+}
+
+/// The tooltip and accessible name of an enabled control, else empty. Every name is fixed text,
+/// so nothing typed can reach it.
+pub fn chrome_name(s: Shell, id: i32) -> str {
+    if !chrome_enabled(s, id) {
+        return ""
+    }
+    let twitch = s.catalog.twitch
+    if id >= CHROME_ROW {
+        let row = id - CHROME_ROW
+        return if row < chrome_count(twitch) { page_name(chrome_page(twitch, row)) } else { "" }
+    }
+    if id >= CHROME_FOLLOW && id <= CHROME_LIKE {
+        if s.scene != .Watch || s.item < 0 {
+            return ""
+        }
+        return if id == CHROME_FOLLOW {
+            if s.catalog.followed.contains(clip_avatar(s.item)) { "Unfollow creator" } else { "Follow creator" }
+        } else if id == CHROME_SAVE {
+            if s.catalog.saved.contains(s.item) { "Remove from Watch later" } else { "Save to Watch later" }
+        } else if s.catalog.liked.contains(s.item) {
+            "Remove like"
+        } else {
+            "Like"
+        }
+    }
+    if id == CHROME_MENU {
+        "Menu"
+    } else if id == CHROME_BACK {
+        "Back"
+    } else if id == CHROME_FORWARD {
+        "Forward"
+    } else if id == CHROME_SIDEBAR {
+        if s.hidden { "Show sidebar" } else { "Hide sidebar" }
+    } else if id == CHROME_SEARCH {
+        "Search offline videos"
+    } else if id == CHROME_PALETTE {
+        "Command palette"
+    } else if id == CHROME_QUEUE {
+        "Queue"
+    } else if id == CHROME_SETTINGS {
+        "Settings"
+    } else if id == CHROME_YOUTUBE {
+        "YouTube"
+    } else if id == CHROME_TWITCH {
+        "Twitch"
+    } else if id == CHROME_MODE {
+        if twitch { "Switch to YouTube" } else { "Switch to Twitch" }
+    } else {
+        ""
     }
 }
 
@@ -609,7 +662,28 @@ priv fn chrome_centred(l: ShellLayout, box: BoxPx, icon: ChromeIcon, color: i32)
 }
 
 priv fn chrome_back_plate(l: ShellLayout, box: BoxPx, color: i32) needs { Canvas } {
-    Canvas.rect(box.x, box.y, box.w, box.h, chrome_px(l, 10), color)
+    Canvas.rect(box.x, box.y, box.w, box.h, chrome_px(l, 8), color)
+}
+
+/// A plate inside the theme's hairline.
+priv fn chrome_framed(l: ShellLayout, box: BoxPx, color: i32) needs { Canvas } {
+    chrome_back_plate(l, box, l.ink.edge)
+    Canvas.rect(box.x + 1, box.y + 1, box.w - 2, box.h - 2, chrome_px(l, 7), color)
+}
+
+/// The keyboard focus ring. Call it before the control's own plate and icon, which cover the middle.
+priv fn chrome_focus_ring(s: Shell, l: ShellLayout, id: i32, box: BoxPx, radius: i32, color: i32, under: i32) needs { Canvas } {
+    if s.key_focus != id || box.w <= 0 {
+        return
+    }
+    let ring = std.num.max(chrome_px(l, 2), 1)
+    Canvas.rect(box.x - ring, box.y - ring, box.w + 2 * ring, box.h + 2 * ring, radius + ring, color)
+    Canvas.rect(box.x, box.y, box.w, box.h, radius, under)
+}
+
+/// A page's guide icon in the middle of `box`, for content that stands in for that page.
+pub fn chrome_page_mark(l: ShellLayout, page: Page, box: BoxPx, color: i32) needs { Canvas } {
+    chrome_centred(l, box, chrome_page_icon(page), color)
 }
 
 priv fn chrome_button(s: Shell, l: ShellLayout, id: i32, icon: ChromeIcon) needs { Canvas } {
@@ -618,6 +692,7 @@ priv fn chrome_button(s: Shell, l: ShellLayout, id: i32, icon: ChromeIcon) needs
         return
     }
     let enabled = chrome_enabled(s, id)
+    chrome_focus_ring(s, l, id, box, chrome_px(l, 8), l.ink.accent, l.ink.chrome)
     if enabled && s.hover == id {
         chrome_back_plate(l, box, l.ink.hover)
     }
@@ -630,8 +705,8 @@ priv fn chrome_paint_search(s: Shell, l: ShellLayout) needs { Canvas } {
     if box.w <= 0 {
         return
     }
-    let radius = chrome_px(l, 10)
-    Canvas.rect(box.x, box.y, box.w, box.h, radius, if s.hover == CHROME_SEARCH { l.ink.hover } else { l.ink.panel })
+    chrome_focus_ring(s, l, CHROME_SEARCH, box, chrome_px(l, 8), l.ink.accent, l.ink.chrome)
+    chrome_framed(l, box, if s.hover == CHROME_SEARCH { l.ink.hover } else { l.ink.panel })
     let size = chrome_px(l, 18)
     if box.w < chrome_px(l, 90) {
         chrome_centred(l, box, .Search, l.ink.subtle)
@@ -652,7 +727,8 @@ priv fn chrome_paint_search(s: Shell, l: ShellLayout) needs { Canvas } {
 priv fn chrome_paint_queue(s: Shell, l: ShellLayout) needs { Canvas } {
     let box = chrome_box(s, l, CHROME_QUEUE)
     let back = if s.hover == CHROME_QUEUE { l.ink.hover } else { l.ink.panel }
-    chrome_back_plate(l, box, back)
+    chrome_focus_ring(s, l, CHROME_QUEUE, box, chrome_px(l, 8), l.ink.accent, l.ink.chrome)
+    chrome_framed(l, box, back)
     let size = chrome_px(l, 18)
     let top = box.y + (box.h - size) / 2
     let count = s.queue.len()
@@ -690,7 +766,8 @@ priv fn chrome_paint_top(s: Shell, l: ShellLayout) needs { Canvas } {
 
     let palette = chrome_box(s, l, CHROME_PALETTE)
     let back = if s.hover == CHROME_PALETTE { l.ink.hover } else { l.ink.panel }
-    chrome_back_plate(l, palette, back)
+    chrome_focus_ring(s, l, CHROME_PALETTE, palette, chrome_px(l, 8), l.ink.accent, l.ink.chrome)
+    chrome_framed(l, palette, back)
     let wide = chrome_wide(l)
     let inset = chrome_px(l, if wide { 12 } else { 7 })
     Canvas.text(palette.x + inset, palette.y + (palette.h - chrome_px(l, 16)) / 2, palette.w - inset, chrome_px(l, 12), 1, l.ink.subtle, if wide { c"Ctrl K" } else { c"^K" })
@@ -703,19 +780,22 @@ priv fn chrome_paint_mode(s: Shell, l: ShellLayout) needs { Canvas } {
     let twitch = s.catalog.twitch
     if !chrome_labelled(l) {
         let box = chrome_box(s, l, CHROME_MODE)
-        chrome_back_plate(l, box, if s.hover == CHROME_MODE { l.ink.hover } else { l.ink.panel })
+        chrome_focus_ring(s, l, CHROME_MODE, box, chrome_px(l, 8), l.ink.accent, l.ink.chrome)
+        chrome_framed(l, box, if s.hover == CHROME_MODE { l.ink.hover } else { l.ink.panel })
         chrome_centred(l, box, if twitch { .Twitch } else { .YouTube }, l.ink.accent)
         return
     }
     let first = chrome_box(s, l, CHROME_YOUTUBE)
     let second = chrome_box(s, l, CHROME_TWITCH)
     let pad = chrome_px(l, 2)
-    Canvas.rect(first.x - pad, first.y - pad, second.x + second.w - first.x + 2 * pad, first.h + 2 * pad, chrome_px(l, 10), l.ink.panel)
+    let track = BoxPx { x: first.x - pad, y: first.y - pad, w: second.x + second.w - first.x + 2 * pad, h: first.h + 2 * pad }
+    chrome_framed(l, track, l.ink.panel)
     for id in CHROME_YOUTUBE..CHROME_MODE {
         let box = chrome_box(s, l, id)
         let selected = (id == CHROME_TWITCH) == twitch
+        chrome_focus_ring(s, l, id, box, chrome_px(l, 8), l.ink.accent, l.ink.panel)
         if selected {
-            chrome_back_plate(l, box, l.ink.raised)
+            chrome_framed(l, box, l.ink.raised)
         } else if s.hover == id {
             chrome_back_plate(l, box, l.ink.hover)
         }
@@ -755,9 +835,9 @@ priv fn chrome_paint_guide(s: Shell, l: ShellLayout) needs { Canvas } {
         }
         let page = chrome_page(twitch, row)
         let selected = s.catalog.page == page
+        chrome_focus_ring(s, l, id, box, chrome_px(l, 8), l.ink.accent, l.ink.chrome)
         if selected {
-            chrome_back_plate(l, box, l.ink.raised)
-            Canvas.rect(box.x, box.y + chrome_px(l, 9), chrome_px(l, 3), box.h - chrome_px(l, 18), chrome_px(l, 1), l.ink.accent)
+            chrome_framed(l, box, l.ink.raised)
         } else if s.hover == id {
             chrome_back_plate(l, box, l.ink.hover)
         }
@@ -791,6 +871,9 @@ priv fn chrome_paint_action(s: Shell, l: ShellLayout, id: i32, icon: ChromeIcon,
     } else {
         l.ink.hover
     }
+    // An accent ring would vanish into the filled button.
+    let ring = if prominent { l.ink.text } else { l.ink.accent }
+    chrome_focus_ring(s, l, id, box, box.h / 2, ring, l.ink.panel)
     Canvas.rect(box.x, box.y, box.w, box.h, box.h / 2, back)
     let label_color = if prominent { l.ink.on_accent } else { l.ink.text }
     let color = if on { l.ink.accent } else { label_color }
@@ -824,6 +907,27 @@ pub fn paint_chrome(s: Shell, l: ShellLayout) needs { Canvas } {
     chrome_paint_guide(s, l)
     chrome_paint_top(s, l)
     chrome_paint_actions(s, l)
+}
+
+test "chrome names every control on screen and no disabled one" {
+    let s = Shell {}
+    let l = shell_layout(s, 1280, 720, 100, false)
+    for id in CHROME_MENU..CHROME_END {
+        if chrome_enabled(s, id) && chrome_box(s, l, id).w > 0 {
+            assert !chrome_name(s, id).is_empty()
+        }
+    }
+    assert chrome_name(s, CHROME_SEARCH) == "Search offline videos"
+    assert chrome_name(s, CHROME_PALETTE) == "Command palette"
+    assert chrome_name(s, CHROME_SETTINGS) == "Settings"
+    assert chrome_name(s, CHROME_ROW) == "Home"
+    assert chrome_name(s, CHROME_BACK) == ""
+    assert chrome_name(s, CHROME_FOLLOW) == ""
+    assert chrome_name(s, CHROME_END) == ""
+    let watching = Shell { scene: .Watch, item: 0 }
+    assert chrome_name(watching, CHROME_BACK) == "Back"
+    assert chrome_name(watching, CHROME_FOLLOW) == "Unfollow creator"
+    assert chrome_name(watching, CHROME_SAVE) == "Save to Watch later"
 }
 
 test "chrome answers at its 1280 anchors" {

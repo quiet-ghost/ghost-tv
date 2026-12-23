@@ -8,6 +8,9 @@ pub extern service Canvas {
     fn line(x1: i32, y1: i32, x2: i32, y2: i32, thickness: i32, rgb: i32) -> () = "tv_line"
     fn text(x: i32, y: i32, max_width: i32, size: i32, bold: i32, rgb: i32, text: std.ffi.CStr) -> () = "tv_text"
     fn art(index: i32, x: i32, y: i32, w: i32, h: i32, radius: i32) -> () = "tv_art"
+    /// An editable line. `text` includes any preedit; caret, anchor and preedit ends are byte
+    /// offsets. The client origin places the input method's candidates.
+    fn field(x: i32, y: i32, width: i32, size: i32, ink: i32, accent: i32, selection: i32, text: std.ffi.CStr, caret: i32, anchor: i32, pre_start: i32, pre_end: i32, client_x: i32, client_y: i32) -> () = "tv_field"
     /// Places layer 2 above the video; all zeros hides it.
     fn popup(x: i32, y: i32, w: i32, h: i32) -> i32 = "tv_popup"
 }
@@ -34,7 +37,7 @@ pub fn ui_text(x: i32, y: i32, width: i32, size: i32, bold: i32, rgb: i32, text:
 }
 
 priv fn view_thumb(l: ShellLayout, item: i32, box: BoxPx) needs { Canvas } {
-    Canvas.art(item, box.x, box.y, box.w, box.h, view_px(l, 10))
+    Canvas.art(item, box.x, box.y, box.w, box.h, view_px(l, 8))
     let width = view_px(l, 36)
     let height = view_px(l, 18)
     let x = box.x + box.w - width - view_px(l, 6)
@@ -94,21 +97,22 @@ priv fn view_grid(s: Shell, l: ShellLayout) needs { Canvas } {
         }
         if s.hover == item || s.hover == 60 + item {
             let pad = view_px(l, 6)
-            Canvas.rect(box.x - pad, box.y - pad, box.w + pad * 2, box.h + view_px(l, 46) + pad * 2, view_px(l, 14), l.ink.hover)
+            Canvas.rect(box.x - pad, box.y - pad, box.w + pad * 2, box.h + view_px(l, 46) + pad * 2, view_px(l, 12), l.ink.hover)
         }
-        if s.focus == item {
+        // One ring at a time: a focused control takes it from the grid.
+        if s.focus == item && s.key_focus < 0 {
             let ring = view_px(l, 2)
-            Canvas.rect(box.x - ring, box.y - ring, box.w + ring * 2, box.h + ring * 2, view_px(l, 12), l.ink.accent)
+            Canvas.rect(box.x - ring, box.y - ring, box.w + ring * 2, box.h + ring * 2, view_px(l, 10), l.ink.accent)
         }
         let top = box.y + box.h + view_px(l, 8)
         let under = top + view_px(l, 19)
         if categories {
             // Each category is represented by one of its own clips.
-            Canvas.art(item, box.x, box.y, box.w, box.h, view_px(l, 10))
+            Canvas.art(item, box.x, box.y, box.w, box.h, view_px(l, 8))
             ui_text(box.x, top, box.w, view_px(l, 14), 1, l.ink.text, page_name(if item == 0 { .Studio } else { .Space }))
             Canvas.text(box.x, under, box.w, view_px(l, 12), 0, l.ink.subtle, if item == 0 { c"7 local clips" } else { c"5 local clips" })
         } else if channels {
-            Canvas.rect(box.x, box.y, box.w, box.h, view_px(l, 10), l.ink.raised)
+            Canvas.rect(box.x, box.y, box.w, box.h, view_px(l, 8), l.ink.raised)
             let size = std.num.min(box.h * 2 / 3, box.w)
             Canvas.art(clip_avatar(item), box.x + (box.w - size) / 2, box.y + (box.h - size) / 2, size, size, size / 2)
             ui_text(box.x, top, box.w, view_px(l, 14), 1, l.ink.text, clip_author(item))
@@ -159,10 +163,21 @@ priv fn view_empty(page: Page, l: ShellLayout, x: i32, y: i32, width: i32) needs
         .Search => c"Try a title or creator name.",
         _ => c"Home has every clip.",
     }
-    Canvas.rect(x, y, width, view_px(l, 72), view_px(l, 12), l.ink.hover)
-    let inner = width - view_px(l, 32)
-    Canvas.text(x + view_px(l, 16), y + view_px(l, 14), inner, view_px(l, 15), 1, l.ink.text, title)
-    Canvas.text(x + view_px(l, 16), y + view_px(l, 40), inner, view_px(l, 13), 0, l.ink.subtle, hint)
+    let height = view_px(l, 72)
+    Canvas.rect(x, y, width, height, view_px(l, 12), l.ink.edge)
+    Canvas.rect(x + 1, y + 1, width - 2, height - 2, view_px(l, 11), l.ink.hover)
+    // A narrow box gives the icon's room to the words.
+    let inset = view_px(l, 16)
+    if width >= view_px(l, 360) {
+        let size = view_px(l, 40)
+        let badge = BoxPx { x: x + view_px(l, 16), y: y + (height - size) / 2, w: size, h: size }
+        Canvas.rect(badge.x, badge.y, badge.w, badge.h, size / 2, l.ink.raised)
+        chrome_page_mark(l, page, badge, l.ink.accent)
+        inset = view_px(l, 68)
+    }
+    let inner = width - inset - view_px(l, 16)
+    Canvas.text(x + inset, y + view_px(l, 14), inner, view_px(l, 15), 1, l.ink.text, title)
+    Canvas.text(x + inset, y + view_px(l, 40), inner, view_px(l, 13), 0, l.ink.subtle, hint)
 }
 
 /// The route's title above the grid, and its empty state.
@@ -330,7 +345,9 @@ pub fn paint_shell(s: Shell, l: ShellLayout) -> bool needs { Canvas } {
     Canvas.rect(0, 0, l.w, l.h, 0, l.ink.chrome)
     // A hidden sidebar still leaves the panel an edge.
     let left = std.num.max(l.rail, edge)
-    Canvas.rect(left, l.top, l.w - left - edge, l.h - l.top - edge, view_px(l, 14), l.ink.panel)
+    let panel = BoxPx { x: left, y: l.top, w: l.w - left - edge, h: l.h - l.top - edge }
+    Canvas.rect(panel.x, panel.y, panel.w, panel.h, view_px(l, 14), l.ink.edge)
+    Canvas.rect(panel.x + 1, panel.y + 1, panel.w - 2, panel.h - 2, view_px(l, 13), l.ink.panel)
     if s.scene == .Watch {
         Canvas.rect(l.video.x, l.video.y, l.video.w, l.video.h, 0, 0x000000)
         view_details(s, l)
@@ -343,6 +360,8 @@ pub fn paint_shell(s: Shell, l: ShellLayout) -> bool needs { Canvas } {
     Canvas.rect(0, 0, l.w, l.top, 0, l.ink.chrome)
     Canvas.rect(0, l.h - edge, l.w, edge, 0, l.ink.chrome)
     paint_chrome(s, l)
+    // Last, so tooltips and toasts sit over the frame they describe.
+    paint_feedback(s, l)
     Canvas.paint_end() == 0
 }
 
@@ -391,6 +410,8 @@ pub fn paint_header(s: Shell, l: ShellLayout, paused: bool) -> bool needs { Canv
         return false
     }
     Canvas.rect(0, 0, l.video.w, l.header, 0, l.ink.raised)
+    // Sets the header apart from whatever it floats over.
+    Canvas.rect(0, 0, l.video.w, 1, 0, l.ink.edge)
     let frame_top = l.video.y - l.header
     let text_end = l.video.w
     for id in 31i32..34 {

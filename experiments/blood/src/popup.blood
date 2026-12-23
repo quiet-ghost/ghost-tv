@@ -2,7 +2,7 @@ namespace player
 
 /// The one popup over the shell (search suggestions, command palette, theme list and queue): its
 /// input while open and its drawing on layer 2. Boxes are client pixels; painting is popup-local.
-/// The settings panel shares the layer and draws and handles itself.
+/// The settings panel and context menus share the layer and draw and handle themselves.
 priv struct PopupFrame {
     box: BoxPx
     /// The title or input line at the top of the box.
@@ -35,6 +35,17 @@ priv fn popup_inside(b: BoxPx, x: i32, y: i32) -> bool {
 }
 
 priv fn popup_typed(kind: PanelKind) -> bool { kind == .Search || kind == .Palette || kind == .Themes }
+
+/// The part of the input line that takes the pointer, short of the close button.
+priv fn popup_field_box(l: ShellLayout, f: PopupFrame) -> BoxPx {
+    let close = popup_close_box(l, f)
+    BoxPx { w: std.num.max(close.x - f.field.x - popup_px(l, 6), 0), ..f.field }
+}
+
+/// Whether a client point is on the text field of an open popup.
+pub fn popup_in_field(s: Shell, l: ShellLayout, x: i32, y: i32) -> bool {
+    popup_typed(s.panel.kind) && popup_inside(popup_field_box(l, popup_frame(s, l, menu_rows(s))), x, y)
+}
 
 priv fn popup_title(kind: PanelKind) -> str {
     match kind {
@@ -346,6 +357,17 @@ priv fn popup_release(mut s: Shell, l: ShellLayout, f: PopupFrame, rows: Vec<Men
     popup_pick(rows, press)
 }
 
+/// Settles the popup after its text changed, however the change arrived.
+priv fn popup_edited(mut s: Shell) {
+    if s.panel.kind == .Themes && s.panel.text.trim().is_empty() {
+        let current = s.prefs.theme
+        panel_select_theme(mut s.panel, current)
+    }
+    // The rows under a held button may no longer be the ones it went down on.
+    s.panel.press = -1
+    s.panel.selecting = false
+}
+
 priv fn popup_edit(mut s: Shell, code: i32) -> Pick {
     // Backspace in an empty theme field leaves the list.
     if code == 23 && s.panel.kind == .Themes && s.panel.text.is_empty() {
@@ -354,13 +376,52 @@ priv fn popup_edit(mut s: Shell, code: i32) -> Pick {
     if !panel_edit(mut s.panel, code) {
         return .Ignore
     }
-    if s.panel.kind == .Themes && s.panel.text.trim().is_empty() {
-        let current = s.prefs.theme
-        panel_select_theme(mut s.panel, current)
+    // A clipboard request has changed nothing yet.
+    if code < 39 || code > 41 {
+        popup_edited(mut s)
     }
-    // The rows under a held button may no longer be the ones it went down on.
-    s.panel.press = -1
     .Redraw
+}
+
+/// Puts committed or pasted text into the open field.
+pub fn popup_commit(mut s: Shell, text: str) -> Pick {
+    if !popup_typed(s.panel.kind) {
+        return .Ignore
+    }
+    let composing = !s.panel.preedit.is_empty()
+    if !edit_insert(mut s.panel, text) {
+        // Refused text still ends the composition it came from.
+        s.panel.preedit = ""
+        return if composing { .Redraw } else { .Ignore }
+    }
+    popup_edited(mut s)
+    .Redraw
+}
+
+/// Starts a selection drag in the input line; rows and buttons never see this press.
+priv fn popup_select(mut s: Shell, x: i32, y: i32, extend: bool) -> Pick {
+    let stale = s.panel.hover != -1
+    s.panel.hover = -1
+    s.panel.press = -1
+    // Offsets into a composing line do not index the committed text.
+    if !s.panel.preedit.is_empty() {
+        return if stale { .Redraw } else { .Ignore }
+    }
+    s.panel.selecting = true
+    s.panel.point_x = x
+    s.panel.point_y = y
+    let hit = s.panel.hit_byte
+    let moved = hit >= 0 && edit_point(mut s.panel, hit, extend)
+    if moved || stale { .Redraw } else { .Ignore }
+}
+
+/// Extends the selection wherever the held pointer goes, even off the popup.
+priv fn popup_drag(mut s: Shell, x: i32, y: i32) -> Pick {
+    // Kept current so the theme list does not take the release point for a movement.
+    s.panel.point_x = x
+    s.panel.point_y = y
+    let hit = s.panel.hit_byte
+    if hit >= 0 && edit_point(mut s.panel, hit, true) { .Redraw } else { .Ignore }
 }
 
 /// One event while a popup is open. Everything is consumed here: the answer is what the user
@@ -373,16 +434,32 @@ pub fn popup_event(mut s: Shell, l: ShellLayout, code: i32, x: i32, y: i32) -> P
     if kind == .Settings {
         return settings_event(mut s, l, code, x, y)
     }
+    // Keys belong to the input method while it composes; only Escape reaches back to cancel it.
+    let pointer = code == 10 || code == 11 || code == 12 || code == 15 || code == 20 || code == 21 || code == 24 || code == 58
+    if popup_typed(kind) && !s.panel.preedit.is_empty() && !pointer && code != 38 && code != 57 {
+        if code != 5 {
+            return .Ignore
+        }
+        s.panel.preedit = ""
+        return .Redraw
+    }
     if code == 5 {
         return .Dismiss
     }
     let rows = menu_rows(s)
     let f = popup_frame(s, l, rows)
     match code {
-        8 => popup_step(mut s, l, f, rows, -1),
+        8 | 45 => popup_step(mut s, l, f, rows, -1),
         9 | 19 => popup_step(mut s, l, f, rows, 1),
-        10 => popup_motion(mut s, l, f, rows, x, y),
-        11 => {
+        10 => if s.panel.selecting {
+            popup_drag(mut s, x, y)
+        } else {
+            popup_motion(mut s, l, f, rows, x, y)
+        },
+        11 | 58 => if popup_typed(kind) && popup_inside(popup_field_box(l, f), x, y) {
+            popup_select(mut s, x, y, code == 58)
+        } else {
+            s.panel.selecting = false
             let target = popup_target(l, f, kind, rows, x, y)
             // Dismissing on the way down leaves nothing held for the release to click.
             if target == POPUP_OUTSIDE {
@@ -392,8 +469,13 @@ pub fn popup_event(mut s: Shell, l: ShellLayout, code: i32, x: i32, y: i32) -> P
                 s.panel.press = target
                 .Ignore
             }
-        }
-        12 => popup_release(mut s, l, f, rows, x, y),
+        },
+        12 => if s.panel.selecting {
+            s.panel.selecting = false
+            .Ignore
+        } else {
+            popup_release(mut s, l, f, rows, x, y)
+        },
         15 => if s.panel.hover == -1 {
             .Ignore
         } else {
@@ -405,8 +487,19 @@ pub fn popup_event(mut s: Shell, l: ShellLayout, code: i32, x: i32, y: i32) -> P
         21 => popup_wheel(mut s, f, rows, 1),
         24 => {
             s.panel.press = -1
+            s.panel.selecting = false
             .Ignore
         }
+        // The composition text is already on the panel, or about to be dropped from it.
+        38 | 57 => if popup_typed(kind) {
+            if code == 57 {
+                s.panel.preedit = ""
+            }
+            s.panel.selecting = false
+            .Redraw
+        } else {
+            .Ignore
+        },
         _ => if popup_typed(kind) {
             popup_edit(mut s, code)
         } else if code == 31 && kind == .Queue && f.selected >= 0 {
@@ -433,26 +526,12 @@ priv fn popup_advance(c: u8, size: i32) -> i32 {
     (em * size + 99) / 100
 }
 
-priv fn popup_measure(text: str, from: u64, to: u64, size: i32) -> i32 {
+priv fn popup_measure(text: str, size: i32) -> i32 {
     let width: i32 = 0
-    for at in from..to {
+    for at in 0..text.len() {
         width += popup_advance(text.byte(at), size)
     }
     width
-}
-
-/// Where a long input starts so that the caret stays inside `room`.
-priv fn popup_scrolled(text: str, caret: u64, room: i32, size: i32) -> u64 {
-    let used = popup_advance('|', size)
-    let start = caret
-    while start > 0 {
-        used += popup_advance(text.byte(start - 1), size)
-        if used > room {
-            break
-        }
-        start -= 1
-    }
-    start
 }
 
 priv fn popup_search_icon(l: ShellLayout, x: i32, y: i32, color: i32, back: i32) needs { Canvas } {
@@ -568,10 +647,64 @@ priv fn popup_icon(l: ShellLayout, pick: Pick, x: i32, y: i32, color: i32, back:
 /// A key cap ending at `right`; answers its width.
 priv fn popup_cap(l: ShellLayout, right: i32, y: i32, key: str) -> i32 needs { Canvas } {
     let size = popup_px(l, 11)
-    let width = popup_measure(key, 0, key.len(), size) + popup_px(l, 12)
+    let width = popup_measure(key, size) + popup_px(l, 12)
     Canvas.rect(right - width, y, width, popup_px(l, 20), popup_px(l, 5), l.ink.pressable)
     ui_text(right - width + popup_px(l, 6), y + popup_px(l, 3), width - popup_px(l, 8), size, 1, l.ink.subtle, key)
     width
+}
+
+/// The input line as shown; positions are bytes of `text`.
+priv struct PopupLine {
+    text: str
+    caret: u64
+    anchor: u64
+    pre_start: u64
+    pre_end: u64
+}
+
+/// The committed text, or with a composition in place of the selection and the caret after it.
+priv fn popup_line(p: Panel) -> PopupLine {
+    let length = p.text.len()
+    let caret = if p.all { length } else { std.num.min(p.caret, length) }
+    let anchor = if p.all { 0 } else { std.num.min(p.anchor, length) }
+    if p.preedit.is_empty() {
+        return PopupLine { text: p.text.clone(), caret, anchor, pre_start: 0, pre_end: 0 }
+    }
+    let from = p.text.floor_char_boundary(std.num.min(caret, anchor))
+    let to = p.text.floor_char_boundary(std.num.max(caret, anchor))
+    let text: str = ""
+    text.push(p.text[0..from])
+    text.push(p.preedit)
+    text.push(p.text[to..length])
+    let end = from + p.preedit.len()
+    PopupLine { text, caret: end, anchor: end, pre_start: from, pre_end: end }
+}
+
+/// Hands the line to the host, which shapes it and scrolls the caret into view.
+priv fn popup_paint_field(l: ShellLayout, f: PopupFrame, line: PopupLine, x: i32, y: i32, width: i32, size: i32) needs { Canvas } {
+    provide { std.mem.Arena } {
+        try {
+            Canvas.field(
+                x,
+                y,
+                width,
+                size,
+                l.ink.text,
+                l.ink.accent,
+                l.ink.pressable,
+                std.ffi.CStr.from_str(line.text)?,
+                line.caret.to_i32(),
+                line.anchor.to_i32(),
+                line.pre_start.to_i32(),
+                line.pre_end.to_i32(),
+                f.box.x + x,
+                f.box.y + y,
+            )
+        } catch {
+            // The editor refuses NUL, the one thing with no C form.
+            std.Malformed { .. } => {}
+        }
+    }
 }
 
 priv fn popup_paint_input(s: Shell, l: ShellLayout, f: PopupFrame) needs { Canvas } {
@@ -588,8 +721,8 @@ priv fn popup_paint_input(s: Shell, l: ShellLayout, f: PopupFrame) needs { Canva
     if room <= 0 {
         return
     }
-    if s.panel.text.is_empty() {
-        Canvas.rect(x, top, std.num.max(popup_px(l, 2), 1), size + popup_px(l, 3), 0, l.ink.accent)
+    let line = popup_line(s.panel)
+    if line.text.is_empty() {
         let hint = if themes {
             "Search themes"
         } else if palette {
@@ -597,22 +730,10 @@ priv fn popup_paint_input(s: Shell, l: ShellLayout, f: PopupFrame) needs { Canva
         } else {
             "Search titles and creators"
         }
+        // Clear of the caret, which the field draws even when empty.
         ui_text(x + popup_px(l, 7), top, room - popup_px(l, 7), size, 0, l.ink.subtle, hint)
-        return
     }
-    let length = s.panel.text.len()
-    let caret = std.num.min(s.panel.caret, length)
-    let start = popup_scrolled(s.panel.text, caret, room, size)
-    if s.panel.all {
-        let width = std.num.min(popup_measure(s.panel.text, start, length, size), room)
-        Canvas.rect(x, top - popup_px(l, 2), width, size + popup_px(l, 7), popup_px(l, 3), l.ink.pressable)
-    }
-    let before: view str = s.panel.text[start..caret]
-    let after: view str = s.panel.text[caret..length]
-    // Painting the same prefix over itself places the caret without knowing any glyph widths.
-    ui_text(x, top, room, size, 0, l.ink.text, "${before}|${after}")
-    ui_text(x, top, room, size, 0, l.ink.accent, "${before}|")
-    ui_text(x, top, room, size, 0, l.ink.text, "${before}")
+    popup_paint_field(l, f, line, x, top, room, size)
 }
 
 priv fn popup_paint_head(s: Shell, l: ShellLayout, f: PopupFrame) needs { Canvas } {
@@ -795,6 +916,10 @@ priv fn popup_paint_foot(s: Shell, l: ShellLayout, f: PopupFrame) needs { Canvas
 
 /// Paints the open popup and raises it, or takes it down; false if the host could not.
 pub fn paint_popup(s: Shell, l: ShellLayout) -> bool needs { Canvas } {
+    // A context menu borrows the layer, over a popup or over the bare shell.
+    if s.feedback.menu != 0 {
+        return paint_context(s, l)
+    }
     if s.panel.kind == .Closed {
         return Canvas.popup(0, 0, 0, 0) == 0
     }
@@ -845,6 +970,11 @@ priv fn popup_fits(kind: PanelKind, w: i32, h: i32, dpi: i32) {
     assert f.box.y >= 0 && f.box.y + f.box.h <= h
     let close = popup_close_box(l, f)
     assert popup_inside(f.box, close.x, close.y)
+    if popup_typed(kind) {
+        let field = popup_field_box(l, f)
+        assert field.w > 0 && popup_in_field(s, l, field.x, field.y)
+        assert !popup_in_field(s, l, close.x, close.y)
+    }
     for index in f.offset..f.end {
         let row = popup_row(l, f, kind, rows, index)
         assert row.x >= f.box.x && row.x + row.w <= f.box.x + f.box.w
@@ -888,6 +1018,9 @@ test "popup keeps the highlight on screen as focus wraps and scrolls" {
     assert s.panel.selected == count - 1
     let end = popup_frame(s, l, rows)
     assert popup_row(l, end, .Palette, rows, count - 1).w > 0
+    popup_event(mut s, l, 45, -1, -1)
+    assert s.panel.selected == count - 2
+    popup_event(mut s, l, 19, -1, -1)
     let wrapped = popup_event(mut s, l, 19, -1, -1)
     assert wrapped is .Redraw
     assert s.panel.selected == 0 && s.panel.offset == 0
@@ -1001,12 +1134,74 @@ test "popup theme typing highlights a match, then the current theme again" {
     assert back is .Dismiss
 }
 
-test "popup keeps the caret of a long input visible" {
-    let text = "wwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwww"
-    let start = popup_scrolled(text, text.len(), 100, 14)
-    assert start > 0
-    assert popup_measure(text, start, text.len(), 14) + popup_advance('|', 14) <= 100
-    assert popup_scrolled(text, 2, 100, 14) == 0
+test "popup field drag selects and never clicks a row" {
+    let s = Shell { panel: Panel { kind: .Palette } }
+    let l = shell_layout(s, 1280, 720, 100, false)
+    popup_commit(mut s, "set")
+    let rows = menu_rows(s)
+    let f = popup_frame(s, l, rows)
+    let field = popup_field_box(l, f)
+    let x = field.x + field.w / 2
+    let y = field.y + field.h / 2
+    let row = popup_row(l, f, .Palette, rows, 0)
+
+    s.panel.hit_byte = 1
+    popup_event(mut s, l, 11, x, y)
+    assert s.panel.selecting && s.panel.caret == 1 && s.panel.anchor == 1
+    s.panel.hit_byte = 3
+    let dragged = popup_event(mut s, l, 10, 2, 2)
+    assert dragged is .Redraw
+    assert s.panel.caret == 3 && s.panel.anchor == 1
+    let up = popup_event(mut s, l, 12, row.x + 4, row.y + 4)
+    assert up is .Ignore
+    assert !s.panel.selecting && s.panel.kind == .Palette
+
+    s.panel.hit_byte = 0
+    popup_event(mut s, l, 58, x, y)
+    assert s.panel.caret == 0 && s.panel.anchor == 1
+    popup_event(mut s, l, 24, -1, -1)
+    assert !s.panel.selecting
+    s.panel.hit_byte = 2
+    popup_event(mut s, l, 10, x, y)
+    assert s.panel.caret == 0
+}
+
+test "popup shows a composition over the selection and keeps keys from the popup" {
+    let p = Panel { kind: .Search, text: "héllo", caret: 3, anchor: 1, preedit: "ü" }
+    let line = popup_line(p)
+    assert line.text == "hüllo"
+    assert line.caret == 3 && line.anchor == 3 && line.pre_start == 1 && line.pre_end == 3
+
+    let s = Shell { panel: Panel { kind: .Palette, preedit: "に" } }
+    let l = shell_layout(s, 1280, 720, 100, false)
+    for code in [8i32, 9, 18, 19, 23, 45, 1113] {
+        let held = popup_event(mut s, l, code, -1, -1)
+        assert held is .Ignore
+    }
+    assert s.panel.text == "" && s.panel.selected == 0 && s.panel.preedit == "に"
+    let cancelled = popup_event(mut s, l, 5, -1, -1)
+    assert cancelled is .Redraw
+    assert s.panel.preedit == "" && s.panel.kind == .Palette
+    let dismissed = popup_event(mut s, l, 5, -1, -1)
+    assert dismissed is .Dismiss
+}
+
+test "popup commit edits only a text field, with the theme highlight rules" {
+    let s = Shell { panel: Panel { kind: .Themes } }
+    let l = shell_layout(s, 1280, 720, 100, false)
+    let typed = popup_commit(mut s, "nord")
+    assert typed is .Redraw
+    assert s.panel.text == "nord" && s.panel.selected == 0
+    let refused = popup_commit(mut s, "a\nb")
+    assert refused is .Ignore
+    assert s.panel.text == "nord" && s.panel.rejected
+    popup_event(mut s, l, 34, -1, -1)
+    popup_commit(mut s, " ")
+    assert s.panel.text == " " && s.panel.selected == s.prefs.theme
+
+    let queue = Shell { panel: Panel { kind: .Queue } }
+    let ignored = popup_commit(mut queue, "q")
+    assert ignored is .Ignore
 }
 
 test "popup removes and reorders queued clips" {

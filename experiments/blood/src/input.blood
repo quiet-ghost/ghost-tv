@@ -1,0 +1,310 @@
+namespace player
+
+// The demo's native text input and clipboard: what each packet does to the field, when the input
+// mode changes and the editing counts it publishes. The calls themselves stay in the event loop.
+
+// Codes the bridge adds for text input; player_host.h shares the numbers.
+pub const INPUT_COMMIT: i32 = 37
+pub const INPUT_PREEDIT: i32 = 38
+priv const INPUT_CUT: i32 = 40
+pub const INPUT_PASTE: i32 = 41
+pub const INPUT_PASTED: i32 = 42
+pub const INPUT_SHIFT_LEFT: i32 = 46
+pub const INPUT_SHIFT_RIGHT: i32 = 47
+priv const INPUT_ERROR: i32 = 56
+pub const INPUT_CANCEL: i32 = 57
+pub const INPUT_SHIFT_PRESS: i32 = 58
+/// The largest packet the bridge hands over, in bytes.
+pub const INPUT_TEXT_CAP: u64 = 4096
+
+@derive(Copy)
+pub struct InputState {
+    /// The mode the bridge was last given: 0 off, 1 search, 2 palette, 3 themes.
+    pub mode: i32 = 0
+    /// Paste requests still owed a reply in this mode.
+    pub pastes: i32 = 0
+}
+
+pub struct InputReply {
+    pub action: ShellAction = .None
+    /// What to tell the viewer, or empty. Never holds their text.
+    pub failure: str = ""
+}
+
+/// Whether the event loop handles a code itself, so it can never act as a shortcut.
+pub fn input_owned(code: i32) -> bool {
+    code == INPUT_COMMIT || code == INPUT_PREEDIT || code == INPUT_PASTED || code == INPUT_ERROR || code == INPUT_CANCEL
+}
+
+pub fn input_mode_for(s: Shell) -> i32 {
+    match s.panel.kind {
+        .Search => 1,
+        .Palette => 2,
+        .Themes => 3,
+        .Closed | .Queue | .Settings => 0,
+    }
+}
+
+/// Whether the pointer may move the caret, so the field has to be hit tested first.
+pub fn input_hits(s: Shell, code: i32) -> bool {
+    if input_mode_for(s) == 0 || s.feedback.menu != 0 {
+        return false
+    }
+    code == 11 || code == INPUT_SHIFT_PRESS || (s.panel.selecting && (code == 10 || code == 12))
+}
+
+/// The native mode calls now due, in order. A dropped composition restarts the current mode, so it
+/// cannot commit later; either way pending pastes are forgotten.
+pub fn input_transition(mut state: InputState, wanted: i32, dropped: bool) -> Vec<i32> {
+    let restart = dropped && wanted != 0 && wanted == state.mode
+    if wanted == state.mode && !restart {
+        return []
+    }
+    let calls: Vec<i32> = []
+    if restart {
+        calls.push(0)
+    }
+    calls.push(wanted)
+    state.mode = wanted
+    state.pastes = 0
+    calls
+}
+
+priv fn input_uncompose(mut s: Shell) -> ShellAction {
+    if s.panel.preedit.is_empty() {
+        return .None
+    }
+    s.panel.preedit = ""
+    .Popup
+}
+
+priv fn input_preedit(mut s: Shell, mode: i32, packet: Option<str>) -> ShellAction {
+    let next: str = ""
+    // A composition may start under the text menu, which then closes to show it.
+    if mode != 0 {
+        if packet is .Some(text) {
+            if edit_valid(text) {
+                next = text.clone()
+            }
+        }
+    }
+    if next == s.panel.preedit {
+        return .None
+    }
+    s.panel.preedit = next
+    s.panel.selecting = false
+    .Popup
+}
+
+/// Applies one owned event. `packet` is its text, `.None` if it has none or it was unreadable.
+pub fn input_apply(mut s: Shell, mut state: InputState, code: i32, packet: Option<str>) -> InputReply {
+    if code == INPUT_PREEDIT {
+        let mode = state.mode
+        return InputReply { action: input_preedit(mut s, mode, packet) }
+    }
+    if code == INPUT_CANCEL {
+        s.panel.selecting = false
+        return InputReply { action: input_uncompose(mut s) }
+    }
+    if code == INPUT_ERROR {
+        state.pastes = 0
+        return InputReply { action: input_uncompose(mut s), failure: "Text input failed. Try typing or pasting again." }
+    }
+    if code == INPUT_PASTED {
+        // A reply nobody is waiting for belongs to a field that is gone.
+        if state.pastes == 0 {
+            return InputReply {}
+        }
+        state.pastes -= 1
+    } else if code != INPUT_COMMIT {
+        return InputReply {}
+    }
+    // A menu takes typed text, though a paste chosen from it still arrives.
+    if state.mode == 0 || (code == INPUT_COMMIT && s.feedback.menu != 0) {
+        return InputReply { action: input_uncompose(mut s) }
+    }
+    let .Some(text) = packet else {
+        return InputReply { action: input_uncompose(mut s), failure: "That text could not be read. Try again." }
+    }
+    let composing = !s.panel.preedit.is_empty()
+    let action: ShellAction = .None
+    // An empty clipboard must not delete the selection.
+    if !text.is_empty() {
+        let pick = popup_commit(mut s, text)
+        action = navigate(mut s, pick)
+    }
+    // The composition is over, whether or not the text was accepted.
+    if composing {
+        s.panel.preedit = ""
+        action = .Popup
+    }
+    InputReply { action }
+}
+
+/// The clipboard request an edit left behind, cleared so that it runs once.
+pub fn input_request(mut s: Shell) -> i32 {
+    let request = s.panel.clipboard
+    s.panel.clipboard = 0
+    request
+}
+
+/// Follows a copy or cut. The selection is deleted only once the clipboard holds it.
+pub fn input_copied(mut s: Shell, request: i32, copied: bool) -> InputReply {
+    if !copied {
+        return InputReply { failure: "Could not copy to the clipboard. The text is unchanged." }
+    }
+    if request != INPUT_CUT {
+        return InputReply {}
+    }
+    let pick = popup_commit(mut s, "")
+    InputReply { action: navigate(mut s, pick) }
+}
+
+pub fn input_pasting(mut state: InputState, started: bool) -> InputReply {
+    if !started {
+        return InputReply { failure: "Could not paste from the clipboard. Try again." }
+    }
+    state.pastes += 1
+    InputReply {}
+}
+
+/// What to say about text the field turned down, or empty.
+pub fn input_refusal(mut s: Shell) -> str {
+    if !s.panel.rejected {
+        return ""
+    }
+    s.panel.rejected = false
+    "Text not added. Use one line of up to 1024 bytes."
+}
+
+/// `caret:anchor:preedit:menu:selected:tip:toast`, with lengths in bytes and never any text.
+pub fn interaction_status(s: Shell) -> str {
+    let preedit = s.panel.preedit.len()
+    let shown: i32 = if s.feedback.toast.is_empty() { 0 } else { 1 }
+    "${s.panel.caret}:${s.panel.anchor}:$preedit:${s.feedback.menu}:${s.feedback.selected}:${s.feedback.tip}:$shown"
+}
+
+priv fn input_search() -> Shell {
+    Shell { panel: Panel { kind: .Search } }
+}
+
+test "committed text is typed, never taken as a shortcut" {
+    let s = input_search()
+    let state = InputState { mode: 1 }
+    let quit = input_apply(mut s, mut state, INPUT_COMMIT, .Some("q"))
+    assert quit.action is .Popup
+    assert s.panel.text == "q" && s.panel.kind == .Search
+    input_apply(mut s, mut state, INPUT_COMMIT, .Some("é日"))
+    assert s.panel.text == "qé日" && s.panel.caret == 6
+
+    s.feedback.menu = 2
+    input_apply(mut s, mut state, INPUT_COMMIT, .Some("x"))
+    assert s.panel.text == "qé日"
+    let composing = input_apply(mut s, mut state, INPUT_PREEDIT, .Some("に"))
+    assert composing.action is .Popup && s.panel.preedit == "に"
+
+    let closed = Shell {}
+    let off = InputState {}
+    let ignored = input_apply(mut closed, mut off, INPUT_COMMIT, .Some("q"))
+    assert ignored.action is .None
+    assert closed.panel.text.is_empty()
+}
+
+test "a preedit is shown without being committed and cancels cleanly" {
+    let s = input_search()
+    let state = InputState { mode: 1 }
+    let shown = input_apply(mut s, mut state, INPUT_PREEDIT, .Some("にほ"))
+    assert shown.action is .Popup
+    assert s.panel.preedit == "にほ" && s.panel.text.is_empty()
+    assert interaction_status(s) == "0:0:6:0:0:-1:0"
+
+    let cancelled = input_apply(mut s, mut state, INPUT_CANCEL, .None)
+    assert cancelled.action is .Popup
+    assert s.panel.preedit.is_empty()
+    let again = input_apply(mut s, mut state, INPUT_CANCEL, .None)
+    assert again.action is .None
+    input_apply(mut s, mut state, INPUT_PREEDIT, .Some("two\nlines"))
+    assert s.panel.preedit.is_empty()
+}
+
+test "a paste applies only to the field that asked for it" {
+    let s = input_search()
+    let state = InputState { mode: 1 }
+    let unasked = input_apply(mut s, mut state, INPUT_PASTED, .Some("stray"))
+    assert unasked.action is .None
+    assert s.panel.text.is_empty()
+
+    input_pasting(mut state, true)
+    let moved = input_transition(mut state, 2, false)
+    assert moved.len() == 1 && moved[0] == 2
+    input_apply(mut s, mut state, INPUT_PASTED, .Some("late"))
+    assert s.panel.text.is_empty()
+
+    input_pasting(mut state, true)
+    input_apply(mut s, mut state, INPUT_PASTED, .Some("cats"))
+    assert s.panel.text == "cats" && state.pastes == 0
+}
+
+test "refused text and clipboard failures keep the field and report once" {
+    let s = input_search()
+    let state = InputState { mode: 1 }
+    input_apply(mut s, mut state, INPUT_COMMIT, .Some("one\ntwo"))
+    assert s.panel.text.is_empty()
+    assert !input_refusal(mut s).is_empty()
+    assert input_refusal(mut s).is_empty()
+
+    let unread = input_apply(mut s, mut state, INPUT_COMMIT, .None)
+    assert !unread.failure.is_empty()
+    let refused = input_pasting(mut state, false)
+    assert !refused.failure.is_empty() && state.pastes == 0
+}
+
+test "cut deletes the selection only after the copy succeeded" {
+    let s = Shell { panel: Panel { kind: .Search, text: "abc", caret: 3, anchor: 0, all: true } }
+    let failed = input_copied(mut s, INPUT_CUT, false)
+    assert s.panel.text == "abc" && !failed.failure.is_empty()
+    input_copied(mut s, 39, true)
+    assert s.panel.text == "abc"
+    let cut = input_copied(mut s, INPUT_CUT, true)
+    assert cut.action is .Popup
+    assert s.panel.text.is_empty()
+}
+
+test "the input mode follows the field and restarts to drop a composition" {
+    let state = InputState {}
+    let opened = input_transition(mut state, 1, false)
+    assert opened.len() == 1 && opened[0] == 1
+    assert input_transition(mut state, 1, false).is_empty()
+    let restarted = input_transition(mut state, 1, true)
+    assert restarted.len() == 2 && restarted[0] == 0 && restarted[1] == 1
+    let closed = input_transition(mut state, 0, true)
+    assert closed.len() == 1 && closed[0] == 0
+    assert input_mode_for(input_search()) == 1
+    assert input_mode_for(Shell {}) == 0
+}
+
+test "a drag over the field is hit tested until a menu covers it" {
+    let s = input_search()
+    assert input_hits(s, 11) && input_hits(s, INPUT_SHIFT_PRESS)
+    assert !input_hits(s, 10) && !input_hits(s, 12)
+    s.panel.selecting = true
+    assert input_hits(s, 10) && input_hits(s, 12)
+    s.feedback.menu = 2
+    assert !input_hits(s, 11) && !input_hits(s, 10)
+    assert !input_hits(Shell {}, 11)
+}
+
+test "a toast still expires with reduced motion" {
+    let s = Shell { feedback: Feedback { reduced: true, now: 1000 } }
+    toast(mut s, "Saved")
+    assert interaction_status(s) == "0:0:0:0:0:-1:1"
+    assert feedback_due(s) != std.u64.MAX
+    let ticks = 0
+    while feedback_due(s) != std.u64.MAX && ticks < 4 {
+        let due = feedback_due(s)
+        s.feedback.now = due
+        feedback_tick(mut s, due)
+        ticks += 1
+    }
+    assert s.feedback.toast.is_empty() && feedback_due(s) == std.u64.MAX
+}

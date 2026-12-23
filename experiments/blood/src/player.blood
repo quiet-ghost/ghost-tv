@@ -35,6 +35,20 @@ pub extern service Native {
     fn place(x: i32, y: i32, w: i32, h: i32, header: i32) -> i32 = "tv_place"
     /// Window DPI in percent.
     fn scale() -> i32 = "tv_scale"
+    /// Copies the current commit, preedit or paste text; returns its length, or negative.
+    fn input_text(mut out: [u8]) -> i32 = "tv_input_text"
+    /// 0 off, 1 search, 2 palette, 3 themes. A change cancels pending input.
+    fn input_mode(mode: i32) -> () = "tv_input_mode"
+    fn copy_text(text: [u8]) -> i32 = "tv_copy"
+    /// The text arrives later as its own event.
+    fn request_paste() -> i32 = "tv_paste"
+    fn reduced_motion() -> i32 = "tv_reduced_motion"
+    /// The byte offset in the painted field nearest `client_x`, or negative.
+    fn field_hit(client_x: i32) -> i32 = "tv_field_hit"
+    /// Replaces what accessibility clients are shown.
+    fn access(tree: std.ffi.CStr) -> () = "tv_access"
+    /// Publishes the demo's editing counts for harnesses.
+    fn interaction(status: std.ffi.CStr) -> i32 = "tv_interaction"
 }
 
 /// The demo's saved preferences. Without GTV_BLOOD_PROFILE no file is touched.
@@ -577,7 +591,7 @@ priv fn play(mode: OverlayMode) -> bool needs { Native, std.sys.Stdio } {
         if code == 4 {
             break true
         }
-        if code < 0 || code > 34 {
+        if code < 0 || code > INPUT_SHIFT_PRESS {
             break false
         }
         // 17 and up only drive the demo shell.
@@ -646,10 +660,19 @@ priv struct DemoScreen {
     look: str
     /// The colors the root was last painted with.
     ink: Ink
+    input: InputState
+    /// The editing status last published.
+    edit: str
+    /// The accessibility tree last handed to the bridge.
+    access: str
 }
 
 /// The event the demo acts on: typed characters stay text in a text field and are shortcuts elsewhere.
 pub fn demo_code(code: i32, typing: bool) -> i32 {
+    // Outside a text field Shift does not change an arrow.
+    if !typing && (code == INPUT_SHIFT_LEFT || code == INPUT_SHIFT_RIGHT) {
+        return code - INPUT_SHIFT_LEFT + 2
+    }
     if typing || code < TEXT_BASE + 32 || code > TEXT_BASE + 126 {
         return code
     }
@@ -676,7 +699,7 @@ pub fn demo_code(code: i32, typing: bool) -> i32 {
 
 /// Whether a normalized code is one the demo loop understands.
 priv fn demo_known(code: i32) -> bool {
-    (code >= 0 && code <= 36) || (code >= TEXT_BASE + 32 && code <= TEXT_BASE + 126)
+    (code >= 0 && code <= INPUT_SHIFT_PRESS) || (code >= TEXT_BASE + 32 && code <= TEXT_BASE + 126)
 }
 
 /// A queue takes precedence over repeating, or its end would never be reached.
@@ -691,10 +714,10 @@ priv fn demo_swallows(code: i32, popup: bool, mut held: bool) -> bool {
     if code == 14 || code == 16 {
         return false
     }
-    if code == 11 {
+    if code == 11 || code == INPUT_SHIFT_PRESS {
         held = popup
     }
-    let pointer = (code >= 10 && code <= 12) || code == 15 || code == 24
+    let pointer = (code >= 10 && code <= 12) || code == 15 || code == 24 || code == INPUT_SHIFT_PRESS
     let spent = popup || (held && pointer)
     if code == 12 || code == 24 {
         held = false
@@ -703,11 +726,12 @@ priv fn demo_swallows(code: i32, popup: bool, mut held: bool) -> bool {
 }
 
 priv fn demo_popup(shell: Shell) -> bool {
-    shell.panel.kind != .Closed
+    shell.panel.kind != .Closed || shell.feedback.menu != 0
 }
 
+/// A menu counts as typing, so no printable key can quit or drive playback behind it.
 priv fn demo_typing(shell: Shell) -> bool {
-    shell.panel.kind == .Search || shell.panel.kind == .Palette || shell.panel.kind == .Themes
+    shell.panel.kind == .Search || shell.panel.kind == .Palette || shell.panel.kind == .Themes || shell.feedback.menu != 0
 }
 
 priv fn demo_layout(shell: Shell) -> ShellLayout needs { Native } {
@@ -749,6 +773,8 @@ priv fn demo_status(demo: DemoScreen) -> str needs { Native } {
     line.push(" nav=$nav")
     let look = look_status(demo.shell)
     line.push(" look=$look")
+    let edit = interaction_status(demo.shell)
+    line.push(" edit=$edit")
     line
 }
 
@@ -784,6 +810,70 @@ priv fn demo_look(mut demo: DemoScreen) needs { Native, std.sys.Stdio } {
         }
     }
     demo.look = status.clone()
+}
+
+/// Publishes the editing counts when they changed.
+priv fn demo_interaction(mut demo: DemoScreen) needs { Native, std.sys.Stdio } {
+    let status = interaction_status(demo.shell)
+    if status == demo.edit {
+        return
+    }
+    provide { std.mem.Arena } {
+        let published = try { Native.interaction(std.ffi.CStr.from_str(status)?) } catch {
+            std.Malformed { .. } => -1,
+        }
+        if published != 0 {
+            std.sys.Stdio.eprintln("could not publish the editing status; the demo continues")
+        }
+    }
+    demo.edit = status.clone()
+}
+
+/// Refreshes what accessibility clients see. Only structural changes come here, never playback.
+priv fn demo_access(mut demo: DemoScreen) needs { Native, std.sys.Stdio } {
+    let tree = access_tree(demo.shell, demo.layout)
+    if tree == demo.access {
+        return
+    }
+    provide { std.mem.Arena } {
+        try { Native.access(std.ffi.CStr.from_str(tree)?) } catch {
+            std.Malformed { .. } => std.sys.Stdio.eprintln("could not update the accessibility tree; the demo continues"),
+        }
+    }
+    demo.access = tree.clone()
+}
+
+priv fn demo_packet() -> Option<str> needs { Native } {
+    let out = std.bytes.Bytes.zeroed(INPUT_TEXT_CAP)
+    let length = Native.input_text(mut out.slice_mut(0, INPUT_TEXT_CAP))
+    decode_value(out.view_of(), length)
+}
+
+/// Keeps the bridge's input mode on the open field.
+priv fn demo_input_mode(mut demo: DemoScreen, dropped: bool) needs { Native } {
+    let wanted = input_mode_for(demo.shell)
+    for mode in input_transition(mut demo.input, wanted, dropped) {
+        Native.input_mode(mode)
+    }
+}
+
+/// Carries out the copy, cut or paste the last edit asked for.
+priv fn demo_clipboard(mut demo: DemoScreen) -> InputReply needs { Native } {
+    let request = input_request(mut demo.shell)
+    if request == 0 || demo.input.mode == 0 {
+        return InputReply {}
+    }
+    if request == INPUT_PASTE {
+        let started = Native.request_paste() == 0
+        return input_pasting(mut demo.input, started)
+    }
+    let text = edit_selected(demo.shell.panel)
+    if text.is_empty() {
+        return InputReply {}
+    }
+    let bytes = std.bytes.of_str(text)
+    let copied = Native.copy_text(bytes) == 0
+    input_copied(mut demo.shell, request, copied)
 }
 
 /// The --loop flag repeats for this run on top of the saved preference.
@@ -882,6 +972,8 @@ priv fn demo_repaint(mut demo: DemoScreen) -> bool needs { Canvas, Native, std.s
     demo_publish(demo)
     demo_nav(mut demo)
     demo_look(mut demo)
+    demo_interaction(mut demo)
+    demo_access(mut demo)
     true
 }
 
@@ -931,6 +1023,7 @@ priv fn demo_apply(mut demo: DemoScreen, action: ShellAction, code: i32, was: Sc
             return false
         }
         std.sys.Stdio.eprintln("could not load that video; browsing still works. Choose another or restart the demo.")
+        toast(mut demo.shell, "Could not load that video. Choose another.")
         demo.shell.scene = .Browse
         demo.shell.item = -1
     }
@@ -1020,6 +1113,14 @@ priv fn demo_play(move shell: Shell) -> Option<str> needs { Canvas, Native, std.
         nav: "",
         look: "",
         ink,
+        input: InputState {},
+        edit: "",
+        access: "",
+    }
+    demo.shell.feedback.now = start
+    demo.shell.feedback.reduced = Native.reduced_motion() != 0
+    if demo.shell.prefs.storage == 2 {
+        toast(mut demo.shell, "Saved settings are read-only. Changes will not be kept.")
     }
     if !demo_repaint(mut demo) {
         return .None
@@ -1041,8 +1142,17 @@ priv fn demo_play(move shell: Shell) -> Option<str> needs { Canvas, Native, std.
         } else {
             NEVER
         }
-        let due = std.num.min(std.num.min(report_due, progress_due), std.num.min(hide_due, motion_due))
+        let notice_due = feedback_due(demo.shell)
+        let timer_due = std.num.min(std.num.min(report_due, progress_due), std.num.min(hide_due, motion_due))
+        let due = std.num.min(timer_due, notice_due)
         if now >= due {
+            if now >= notice_due {
+                demo.shell.feedback.now = now
+                if feedback_tick(mut demo.shell, now) && !demo_repaint(mut demo) {
+                    break false
+                }
+                demo_interaction(mut demo)
+            }
             if now >= report_due {
                 // Hidden controls take no samples, so progress is read here too.
                 let item = demo.shell.item
@@ -1080,6 +1190,7 @@ priv fn demo_play(move shell: Shell) -> Option<str> needs { Canvas, Native, std.
             continue
         }
         let at = Native.now_ms()
+        demo.shell.feedback.now = at
         if code == 13 {
             demo.layout = demo_layout(demo.shell)
             demo_size(mut demo)
@@ -1094,11 +1205,31 @@ priv fn demo_play(move shell: Shell) -> Option<str> needs { Canvas, Native, std.
         let was_dragging = demo.shell.dragging
         let playing = demo.shell.item
         let volume = demo.shell.prefs.volume
+        let composing = !demo.shell.panel.preedit.is_empty()
+        let hover = demo.shell.hover
+        let queued = demo.shell.queue.len().to_i32()
+        let saved = demo.shell.catalog.saved.len().to_i32()
+        let liked = demo.shell.catalog.liked.len().to_i32()
+        let followed = demo.shell.catalog.followed.len().to_i32()
+        demo.shell.panel.hit_byte = if input_hits(demo.shell, code) { std.num.max(Native.field_hit(x), -1) } else { -1 }
         // A finished file starts over next time, whatever the queue does now.
         if code == 22 && playing >= 0 {
             remember_position(mut demo.shell, playing, 0, true)
         }
-        let action = shell_event(mut demo.shell, demo.layout, code, x, y)
+        let action: ShellAction = .None
+        let failure: str = ""
+        if input_owned(code) {
+            let packet: Option<str> = if code == INPUT_COMMIT || code == INPUT_PREEDIT || code == INPUT_PASTED {
+                demo_packet()
+            } else {
+                .None
+            }
+            let reply = input_apply(mut demo.shell, mut demo.input, code, packet)
+            action = reply.action
+            failure = reply.failure.clone()
+        } else {
+            action = shell_event(mut demo.shell, demo.layout, code, x, y)
+        }
         if action == .Quit {
             break true
         }
@@ -1110,6 +1241,27 @@ priv fn demo_play(move shell: Shell) -> Option<str> needs { Canvas, Native, std.
         }
         if demo.shell.prefs.volume != volume {
             demo_volume(mut demo)
+        }
+        // Compares against the counts from before the event, so it runs ahead of any painting.
+        let noticed = feedback_after(mut demo.shell, code, hover, queued, saved, liked, followed)
+        // Escape, a click or a closed field can drop a composition the bridge still holds.
+        let dropped = composing && demo.shell.panel.preedit.is_empty() && code != INPUT_COMMIT && code != INPUT_PREEDIT && code != INPUT_CANCEL
+        demo_input_mode(mut demo, dropped)
+        let clip = demo_clipboard(mut demo)
+        if action == .None {
+            action = clip.action
+        }
+        if !clip.failure.is_empty() {
+            failure = clip.failure.clone()
+        }
+        let refusal = input_refusal(mut demo.shell)
+        if !refusal.is_empty() {
+            failure = refusal
+        }
+        // A held key that keeps being refused must not rebuild the root each time.
+        let warned = !failure.is_empty() && demo.shell.feedback.toast != failure
+        if warned {
+            toast(mut demo.shell, failure)
         }
         let repaint = replaced || action == .Paint
         if open && !was_open {
@@ -1149,8 +1301,8 @@ priv fn demo_play(move shell: Shell) -> Option<str> needs { Canvas, Native, std.
         } else if action == .Mute {
             send("cycle mute")
         }
-        // A theme preview, its cancel or a scheme change recolors the root without loading anything.
-        let restyled = !repaint && shell_ink(demo.shell) != demo.ink
+        // A theme preview, its cancel, a scheme change or a notice redraws the root without loading.
+        let restyled = !repaint && (noticed || warned || shell_ink(demo.shell) != demo.ink)
         if restyled {
             demo.layout = demo_layout(demo.shell)
             demo_size(mut demo)
@@ -1159,12 +1311,16 @@ priv fn demo_play(move shell: Shell) -> Option<str> needs { Canvas, Native, std.
             }
         }
         // Popup-only changes leave the cached root alone; a command that closed the popup hides it.
-        if !repaint && !restyled && (action == .Popup || (was_open && !open)) && !paint_popup(demo.shell, demo.layout) {
-            std.sys.Stdio.eprintln("the menu could not be drawn; the demo is closing")
-            break false
+        if !repaint && !restyled && (action == .Popup || (was_open && !open)) {
+            if !paint_popup(demo.shell, demo.layout) {
+                std.sys.Stdio.eprintln("the menu could not be drawn; the demo is closing")
+                break false
+            }
+            demo_access(mut demo)
         }
         demo_nav(mut demo)
         demo_look(mut demo)
+        demo_interaction(mut demo)
         let popup = was_open || open
         // A volume drag draws from the pointer, so its motion and the notices it causes need no sample each.
         let coalesced = (code == 10 || code == 14) && volume_dragging(demo.screen.controls)
@@ -1434,8 +1590,18 @@ test "typed characters are shortcuts only outside a text field" {
         assert demo_code(code, false) == code
         assert demo_code(code, true) == code
     }
-    assert demo_known(36) && demo_known(1032) && demo_known(1126)
-    assert !demo_known(-1) && !demo_known(37) && !demo_known(1031) && !demo_known(1127)
+    assert demo_known(36) && demo_known(INPUT_COMMIT) && demo_known(INPUT_SHIFT_PRESS) && demo_known(1032) && demo_known(1126)
+    assert !demo_known(-1) && !demo_known(59) && !demo_known(1031) && !demo_known(1127)
+    assert demo_code(INPUT_SHIFT_LEFT, false) == 2 && demo_code(INPUT_SHIFT_RIGHT, false) == 3
+    assert demo_code(INPUT_SHIFT_LEFT, true) == INPUT_SHIFT_LEFT
+}
+
+test "printable keys behind a menu are never shortcuts" {
+    let clip = Shell { feedback: Feedback { menu: 1 } }
+    let typing = demo_typing(clip)
+    assert demo_code(1113, typing) == 1113
+    assert demo_code(1032, typing) == 1032
+    assert !demo_typing(Shell {})
 }
 
 test "a queue takes precedence over repeating the current video" {
@@ -1483,6 +1649,20 @@ test "the controls never see popup input or the release of the click that closed
     assert !demo_swallows(16, true, mut held)
     assert !demo_swallows(14, true, mut held)
     assert !demo_swallows(1, false, mut held)
+}
+
+test "context menu and shift click gestures never reach the video controls" {
+    assert demo_popup(Shell { feedback: Feedback { menu: 1 } })
+    assert !demo_popup(Shell {})
+
+    let held = false
+    // A right press opens the menu and owes no release.
+    assert demo_swallows(43, true, mut held)
+    assert !demo_swallows(10, false, mut held)
+    assert demo_swallows(INPUT_SHIFT_PRESS, true, mut held)
+    assert demo_swallows(10, false, mut held)
+    assert demo_swallows(12, false, mut held)
+    assert !demo_swallows(12, false, mut held)
 }
 
 test "only audible playback opens a system audio output" {

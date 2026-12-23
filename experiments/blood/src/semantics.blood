@@ -1,0 +1,449 @@
+namespace player
+
+// The read-only accessibility view of the demo: one line per visible node,
+// `role<TAB>focused<TAB>selected<TAB>name<LF>`. Names are static labels or public clip data, never
+// anything typed or searched for, since other processes can read them.
+
+priv const ACCESS_NODES: i32 = 48
+priv const ACCESS_NAME: u64 = 128
+
+priv struct Access {
+    text: str = ""
+    count: i32 = 0
+}
+
+/// The name on one line, cut at a character boundary.
+priv fn access_clean(name: str) -> str {
+    let end = if name.len() > ACCESS_NAME { name.floor_char_boundary(ACCESS_NAME) } else { name.len() }
+    let clean = std.bytes.Bytes.with_capacity(end)
+    for at in 0..end {
+        let byte = name.byte(at)
+        clean.push_byte(if byte < 32 || byte == 127 { ' ' } else { byte })
+    }
+    try { clean.to_str()? } catch { std.Malformed { .. } => "" }
+}
+
+priv fn access_add(mut a: Access, role: str, focused: bool, selected: bool, name: str) {
+    if a.count >= ACCESS_NODES || name.is_empty() {
+        return
+    }
+    a.text.push(role)
+    a.text.push(if focused { "\t1" } else { "\t0" })
+    a.text.push(if selected { "\t1\t" } else { "\t0\t" })
+    a.text.push(access_clean(name))
+    a.text.push("\n")
+    a.count += 1
+}
+
+priv fn access_repeats(lowered: str, typed: str) -> bool {
+    let part = std.text.ascii_lower_str(typed.trim())
+    // Shorter fragments occur in almost any label and identify nothing.
+    part.len() >= 3 && lowered.contains(part)
+}
+
+/// Whether a message quotes something the viewer typed or searched for.
+priv fn access_quotes(s: Shell, message: str) -> bool {
+    let lowered = std.text.ascii_lower_str(message)
+    if access_repeats(lowered, s.panel.text) || access_repeats(lowered, s.panel.preedit) || access_repeats(lowered, s.catalog.term) {
+        return true
+    }
+    for term in s.catalog.recent {
+        if access_repeats(lowered, term) {
+            return true
+        }
+    }
+    false
+}
+
+/// A static name for a popup row. Row labels can hold typed text, so they are never read.
+priv fn access_pick(pick: Pick) -> str {
+    match pick {
+        .Play(item) => clip_title(item),
+        .Enqueue(item) => clip_title(item),
+        .Channel(item) => clip_author(item),
+        .Route(page) => page_name(page),
+        .ApplyTheme(index) => theme_name(index),
+        .SetScheme(value) => "${scheme_name(value)} color scheme",
+        .SetAccent(value) => "Accent ${hue_name(value)}",
+        .Results => "Search results",
+        .Recent(_) => "Recent search",
+        .Forget => "Clear recent searches",
+        .Search => "Search",
+        .Queue => "Queue",
+        .Settings => "Settings",
+        .Switch => "Switch mode",
+        .Hide => "Toggle sidebar",
+        .Fold => "Collapse sidebar",
+        .Next => "Play next",
+        .Clear => "Clear queue",
+        .Loop => "Loop single clip",
+        .Compact => "Compact grid",
+        .Resume => "Resume where you left off",
+        .Pause => "Play or pause",
+        .Mute => "Mute or unmute",
+        .ToggleMini => "Toggle mini player",
+        .Stop => "Stop playback",
+        .Save => "Watch later",
+        .Like => "Like",
+        .Follow => "Follow channel",
+        .Back => "Back",
+        .Forward => "Forward",
+        .ThemeMenu => "Change theme",
+        .EraseHistory => "Clear watch history",
+        .ResetProfile => "Reset demo",
+        _ => "Menu item",
+    }
+}
+
+priv fn access_menu(mut a: Access, s: Shell) {
+    let labels = context_labels(s)
+    let index: i32 = 0
+    for label in labels {
+        let active = index == s.feedback.selected
+        access_add(mut a, "menuitem", active, active, label)
+        index += 1
+    }
+}
+
+/// The search, palette, theme and queue popups: the input, the highlighted row and the buttons.
+priv fn access_popup(mut a: Access, s: Shell) {
+    let entry = match s.panel.kind {
+        .Search => "Search offline videos",
+        .Palette => "Command palette",
+        .Themes => "Search themes",
+        _ => "",
+    }
+    let typed = !entry.is_empty()
+    access_add(mut a, "entry", true, false, entry)
+    let rows = menu_rows(s)
+    let count = rows.len().to_i32()
+    let selected = std.num.clamp(s.panel.selected, 0, std.num.max(count - 1, 0))
+    if s.panel.kind == .Queue {
+        let index: i32 = 0
+        for row in rows {
+            let active = index == selected
+            access_add(mut a, "listitem", active, active, clip_title(row.clip))
+            index += 1
+        }
+        if count == 0 {
+            access_add(mut a, "status", false, false, "Nothing queued")
+        } else {
+            access_add(mut a, "button", false, false, "Play next")
+            access_add(mut a, "button", false, false, "Clear queue")
+        }
+    } else if count > 0 {
+        access_add(mut a, "listitem", !typed, true, access_pick(rows[selected.to_u64()].pick))
+    } else {
+        access_add(mut a, "status", false, false, "No suggestions")
+    }
+    access_add(mut a, "button", false, false, "Close")
+}
+
+priv fn access_button(mut a: Access, s: Shell, row: i32, name: str) {
+    let active = s.panel.selected == row
+    access_add(mut a, "button", active, active, name)
+}
+
+priv fn access_switch(mut a: Access, s: Shell, row: i32, on: bool, name: str) {
+    access_add(mut a, "check", s.panel.selected == row, on, name)
+}
+
+priv fn access_confirm(mut a: Access, s: Shell) {
+    let title = match s.panel.confirm {
+        1 => "Clear recent searches?",
+        2 => "Clear watch history?",
+        _ => "Reset this demo?",
+    }
+    let destroy = match s.panel.confirm {
+        1 => "Clear searches",
+        2 => "Clear history",
+        _ => "Reset demo",
+    }
+    // Only a selection of 1 destroys; anything else cancels.
+    let yes = s.panel.selected == 1
+    access_add(mut a, "status", false, false, title)
+    access_add(mut a, "button", !yes, !yes, "Cancel")
+    access_add(mut a, "button", yes, yes, destroy)
+}
+
+priv fn access_settings(mut a: Access, s: Shell) {
+    if s.panel.confirm != 0 {
+        access_confirm(mut a, s)
+        return
+    }
+    let tab = s.panel.tab
+    access_add(mut a, "tab", false, tab == 0, "General")
+    access_add(mut a, "tab", false, tab == 1, "Appearance")
+    access_add(mut a, "tab", false, tab != 0 && tab != 1, "Playback")
+    if tab == 0 {
+        access_switch(mut a, s, 0, s.compact, "Compact grid")
+        access_switch(mut a, s, 1, !s.hidden, "Show sidebar")
+        access_switch(mut a, s, 2, s.collapsed, "Collapse sidebar")
+        access_button(mut a, s, 3, "Clear recent searches")
+        access_button(mut a, s, 4, "Clear watch history")
+        access_button(mut a, s, 5, "Reset demo")
+    } else if tab == 1 {
+        let theme = s.prefs.theme
+        let stored = accent_for(s.prefs, theme)
+        let hue: i32 = if accent_options(theme, is_dark(s.prefs)).contains(stored) { stored } else { 0 }
+        access_button(mut a, s, 0, "Colour scheme: ${scheme_name(s.prefs.scheme)}")
+        access_button(mut a, s, 1, "Accent colour: ${hue_name(hue)}")
+        access_button(mut a, s, 2, "Search all themes")
+        access_add(mut a, "status", false, false, "Theme: ${theme_name(theme)}")
+    } else {
+        access_switch(mut a, s, 0, s.looping || s.prefs.forced_loop, "Loop single clip")
+        access_switch(mut a, s, 1, s.prefs.resume, "Resume clips")
+        access_button(mut a, s, 2, "Volume ${s.prefs.volume}%")
+    }
+    access_add(mut a, "button", false, false, "Close settings")
+}
+
+/// The top bar, side guide and library actions that are on screen and usable.
+priv fn access_chrome(mut a: Access, s: Shell, l: ShellLayout) {
+    for id in 100i32..128 {
+        if !chrome_enabled(s, id) || chrome_box(s, l, id).w <= 0 {
+            continue
+        }
+        let name = chrome_name(s, id)
+        let focused = s.key_focus == id
+        if id == 108 || id == 109 {
+            access_add(mut a, "tab", focused, (id == 109) == s.catalog.twitch, name)
+        } else if id >= 111 && id <= 113 {
+            let on = if id == 111 {
+                s.catalog.followed.contains(clip_avatar(s.item))
+            } else if id == 112 {
+                s.catalog.saved.contains(s.item)
+            } else {
+                s.catalog.liked.contains(s.item)
+            }
+            access_add(mut a, "check", focused, on, name)
+        } else {
+            let current = id >= 120 && name == page_name(s.catalog.page)
+            access_add(mut a, "button", focused, current, name)
+        }
+    }
+}
+
+/// The watch page's mini button, or the mini player's header buttons.
+priv fn access_player(mut a: Access, s: Shell, l: ShellLayout) {
+    for id in 30i32..34 {
+        if shell_button(l, id).w <= 0 {
+            continue
+        }
+        let name = match id {
+            30 => "Mini player",
+            31 => "Play or pause",
+            32 => "Expand player",
+            _ => "Stop playback",
+        }
+        access_add(mut a, "button", s.key_focus == id, false, name)
+    }
+}
+
+priv fn access_covered(s: Shell, l: ShellLayout, card: BoxPx) -> bool {
+    s.scene == .Mini && card.x >= l.video.x && card.x + card.w <= l.video.x + l.video.w && card.y >= l.video.y - l.header && card.y + card.h <= l.video.y + l.video.h
+}
+
+priv fn access_cards(mut a: Access, s: Shell, l: ShellLayout) {
+    let watching = s.scene == .Watch
+    let order = if watching { queue_order(s) } else { s.catalog.cards.clone() }
+    for item in order {
+        let card = shell_card(s, l, item)
+        if card.w <= 0 {
+            continue
+        }
+        // The grid ring is hidden while a control holds the keyboard.
+        let focused = !watching && s.key_focus < 0 && s.focus == item
+        if !focused && access_covered(s, l, card) {
+            continue
+        }
+        let name = if !watching && s.catalog.page == .Browse {
+            page_name(if item == 0 { .Studio } else { .Space })
+        } else if !watching && s.catalog.page == .Channels {
+            clip_author(item)
+        } else {
+            clip_title(item)
+        }
+        access_add(mut a, "listitem", focused, focused, name)
+    }
+}
+
+/// What assistive tools see now: the context menu, else the open popup, else the page's controls.
+pub fn access_tree(s: Shell, l: ShellLayout) -> str {
+    let a = Access {}
+    let open = s.feedback.menu != 0 || s.panel.kind != .Closed
+    if s.feedback.menu != 0 {
+        access_menu(mut a, s)
+    } else if s.panel.kind == .Settings {
+        access_settings(mut a, s)
+    } else if s.panel.kind != .Closed {
+        access_popup(mut a, s)
+    } else if !l.full {
+        access_chrome(mut a, s, l)
+        access_player(mut a, s, l)
+        if s.scene != .Browse && s.item >= 0 {
+            access_add(mut a, "status", false, false, "Now playing: ${clip_title(s.item)}")
+        }
+        access_cards(mut a, s, l)
+        if s.scene != .Watch && s.catalog.cards.is_empty() {
+            access_add(mut a, "status", false, false, "No clips on this page")
+        }
+    }
+    // Full screen paints no messages unless something is open over it.
+    if (open || !l.full) && !access_quotes(s, s.feedback.toast) {
+        access_add(mut a, "status", false, false, s.feedback.toast)
+    }
+    a.text.clone()
+}
+
+priv fn access_sample(s: Shell) -> str {
+    access_tree(s, shell_layout(s, 1280, 720, 100, false))
+}
+
+/// Every line has a known role, two flags and a bounded name.
+priv fn access_well_formed(tree: str) {
+    let lines = tree.lines()
+    assert lines.len() <= 48
+    let roles: Vec<str> = ["button", "entry", "listitem", "menuitem", "tab", "check", "status"]
+    for line in lines {
+        let parts = line.split("\t")
+        assert parts.len() == 4
+        assert roles.contains(parts[0])
+        assert parts[1] == "0" || parts[1] == "1"
+        assert parts[2] == "0" || parts[2] == "1"
+        assert !parts[3].is_empty() && parts[3].len() <= 128
+    }
+}
+
+test "access tree lists the browse controls and the focused card" {
+    let tree = access_sample(Shell {})
+    access_well_formed(tree)
+    assert tree.contains("listitem\t1\t1\tBig Buck Bunny meadow\n")
+    assert tree.contains("listitem\t0\t0\tArtemis I at night\n")
+    assert tree.contains("button\t0\t0\tSettings\n")
+    assert !tree.contains("entry\t")
+}
+
+test "access tree moves focus from the cards to a control" {
+    let tree = access_sample(Shell { key_focus: 107 })
+    assert tree.contains("button\t1\t0\tSettings\n")
+    assert tree.contains("listitem\t0\t0\tBig Buck Bunny meadow\n")
+}
+
+test "access tree names each popup input without echoing what was typed" {
+    let kinds: Vec<PanelKind> = [.Search, .Palette, .Themes]
+    let names: Vec<str> = ["Search offline videos", "Command palette", "Search themes"]
+    for at in 0..kinds.len() {
+        let s = Shell { panel: Panel { kind: kinds[at], text: "zanzibar", caret: 8 } }
+        s.catalog.recent.push("zanzibar nights")
+        let tree = access_sample(s)
+        access_well_formed(tree)
+        assert tree.contains("entry\t1\t0\t${names[at]}\n")
+        assert !tree.contains("zanzibar")
+        assert !tree.contains("Big Buck Bunny")
+    }
+}
+
+test "access tree names only the highlighted popup row" {
+    let palette = access_sample(Shell { panel: Panel { kind: .Palette } })
+    assert palette.contains("listitem\t0\t1\tSearch\n")
+    assert !palette.contains("listitem\t0\t0\t")
+
+    let search = Shell { panel: Panel { kind: .Search } }
+    search.catalog.recent.push("zanzibar")
+    let recent = access_sample(search)
+    assert recent.contains("listitem\t0\t1\tRecent search\n")
+    assert !recent.contains("zanzibar")
+}
+
+test "access tree follows the highlighted queue row" {
+    let tree = access_sample(Shell { queue: [3, 1], panel: Panel { kind: .Queue, selected: 1 } })
+    access_well_formed(tree)
+    assert tree.contains("listitem\t0\t0\tSintel dragon\n")
+    assert tree.contains("listitem\t1\t1\tArtemis I at night\n")
+    assert tree.contains("button\t0\t0\tClear queue\n")
+    let empty = access_sample(Shell { panel: Panel { kind: .Queue } })
+    assert empty.contains("status\t0\t0\tNothing queued\n")
+}
+
+test "access tree reports settings tabs, rows and switches" {
+    let general = access_sample(Shell { panel: Panel { kind: .Settings } })
+    access_well_formed(general)
+    assert general.contains("tab\t0\t1\tGeneral\n")
+    assert general.contains("check\t1\t0\tCompact grid\n")
+    assert general.contains("check\t0\t1\tShow sidebar\n")
+    assert general.contains("button\t0\t0\tReset demo\n")
+
+    let appearance = access_sample(Shell { panel: Panel { kind: .Settings, tab: 1, selected: 2 } })
+    access_well_formed(appearance)
+    assert appearance.contains("tab\t0\t1\tAppearance\n")
+    assert appearance.contains("button\t0\t0\tColour scheme: System\n")
+    assert appearance.contains("button\t1\t1\tSearch all themes\n")
+
+    let playback = access_sample(Shell { looping: true, panel: Panel { kind: .Settings, tab: 2 } })
+    access_well_formed(playback)
+    assert playback.contains("check\t1\t1\tLoop single clip\n")
+    assert playback.contains("check\t0\t1\tResume clips\n")
+    assert playback.contains("button\t0\t0\tVolume 100%\n")
+}
+
+test "access tree puts a confirmation's focus on Cancel first" {
+    let s = Shell { panel: Panel { kind: .Settings, confirm: 2 } }
+    let tree = access_sample(s)
+    access_well_formed(tree)
+    assert tree.contains("status\t0\t0\tClear watch history?\n")
+    assert tree.contains("button\t1\t1\tCancel\n")
+    assert tree.contains("button\t0\t0\tClear history\n")
+    s.panel.selected = 1
+    assert access_sample(s).contains("button\t1\t1\tClear history\n")
+}
+
+test "access tree shows only the context menu while it is open" {
+    let s = Shell { panel: Panel { kind: .Search, text: "zanzibar", caret: 8 } }
+    s.feedback.menu = 2
+    let tree = access_sample(s)
+    access_well_formed(tree)
+    let labels = context_labels(s)
+    assert !labels.is_empty()
+    assert tree.contains("menuitem\t1\t1\t${labels[0]}\n")
+    for label in labels {
+        assert tree.contains("\t${label}\n")
+    }
+    assert !tree.contains("entry\t") && !tree.contains("zanzibar")
+}
+
+test "access tree covers the watch page, the mini player and full screen" {
+    let watch = access_sample(Shell { scene: .Watch, item: 0 })
+    access_well_formed(watch)
+    assert watch.contains("button\t0\t0\tMini player\n")
+    assert watch.contains("status\t0\t0\tNow playing: Big Buck Bunny meadow\n")
+    assert watch.contains("listitem\t0\t0\tArtemis I at night\n")
+
+    let mini = access_sample(Shell { scene: .Mini, item: 0 })
+    access_well_formed(mini)
+    assert mini.contains("button\t0\t0\tExpand player\n")
+
+    let s = Shell { scene: .Watch, item: 0 }
+    s.feedback.toast = "Saved to Watch later"
+    assert access_tree(s, shell_layout(s, 1280, 720, 100, true)) == ""
+}
+
+test "access tree drops a message that quotes a search" {
+    let s = Shell {}
+    s.feedback.toast = "Saved to Watch later"
+    assert access_sample(s).contains("status\t0\t0\tSaved to Watch later\n")
+    s.catalog.recent.push("zanzibar")
+    s.feedback.toast = "No result for Zanzibar"
+    assert !access_sample(s).contains("Zanzibar")
+}
+
+test "access names stay on one bounded line" {
+    assert access_clean("a\tb\nc") == "a b c"
+    let long = ""
+    for _ in 0..80 {
+        long.push("é")
+    }
+    let cut = access_clean("x$long")
+    assert cut.len() == 127
+    assert cut.ends_with("é")
+}
