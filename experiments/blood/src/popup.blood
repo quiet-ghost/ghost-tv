@@ -317,7 +317,8 @@ priv fn popup_motion(mut s: Shell, l: ShellLayout, f: PopupFrame, rows: Vec<Menu
     }
     s.panel.hover = hover
     let index = popup_index(hover, rows.len().to_i32())
-    if index >= 0 {
+    // Typed lists leave Enter on the keyboard's row: a resized popup can slide under a still pointer.
+    if index >= 0 && !popup_typed(s.panel.kind) {
         s.panel.offset = f.offset
         s.panel.selected = index
     }
@@ -646,6 +647,10 @@ priv fn popup_paint_row(s: Shell, l: ShellLayout, f: PopupFrame, rows: Vec<MenuR
         ui_text(x + popup_px(l, 16), top + popup_px(l, 7), row.w - popup_px(l, 20), popup_px(l, 11), 1, POPUP_SUBTLE, rows[at].group)
     }
     let lit = index == f.selected
+    let hovered = !lit && popup_typed(kind) && s.panel.hover == index
+    if hovered {
+        Canvas.rect(x, y, row.w, row.h, popup_px(l, 10), POPUP_HOVER)
+    }
     if lit {
         Canvas.rect(x, y, row.w, row.h, popup_px(l, 10), POPUP_RAISED)
         Canvas.rect(x, y + popup_px(l, 11), popup_px(l, 3), row.h - popup_px(l, 22), popup_px(l, 1), POPUP_ACCENT)
@@ -657,7 +662,7 @@ priv fn popup_paint_row(s: Shell, l: ShellLayout, f: PopupFrame, rows: Vec<MenuR
     let pick = rows[at].pick
     let clip = rows[at].clip
     if clip < 0 {
-        let well = if lit { POPUP_PRESSABLE } else { POPUP_HOVER }
+        let well = if lit { POPUP_PRESSABLE } else if hovered { POPUP_RAISED } else { POPUP_HOVER }
         let inset = popup_px(l, 6)
         Canvas.rect(lead_x + inset, middle, size, size, popup_px(l, 8), well)
         popup_icon(l, pick, lead_x + 2 * inset, middle + inset, if lit { POPUP_ACCENT } else { POPUP_SUBTLE }, well)
@@ -872,6 +877,36 @@ test "popup typing returns the highlight to the first row" {
     let typed = popup_event(mut s, l, 1113, -1, -1)
     assert typed is .Redraw
     assert s.panel.text == "q" && s.panel.selected == 0
+}
+
+test "popup hover leaves Enter on the typed search" {
+    let s = Shell { panel: Panel { kind: .Search } }
+    let l = shell_layout(s, 960, 540, 100, false)
+    // "space"
+    for code in [1115i32, 1112, 1097, 1099, 1101] {
+        let typed = popup_event(mut s, l, code, -1, -1)
+        assert typed is .Redraw
+    }
+    let rows = menu_rows(s)
+    let channel: i32 = -1
+    for index in 0i32..rows.len().to_i32() {
+        if rows[index.to_u64()].pick is .Channel(_) {
+            channel = index
+            break
+        }
+    }
+    assert channel > 0
+    let row = popup_row(l, popup_frame(s, l, rows), .Search, rows, channel)
+    assert row.w > 0
+
+    let moved = popup_event(mut s, l, 10, row.x + row.w / 2, row.y + row.h / 2)
+    assert moved is .Redraw
+    assert s.panel.hover == channel && s.panel.selected == 0 && s.panel.offset == 0
+    let entered = popup_event(mut s, l, 18, -1, -1)
+    assert entered is .Results
+    let clicked = popup_click(mut s, l, row)
+    assert clicked is .Channel(_)
+    assert clicked == rows[channel.to_u64()].pick
 }
 
 test "popup keeps the caret of a long input visible" {

@@ -573,24 +573,27 @@ def drive_navigation(player):
     player.type("space")
     # Typed characters can arrive after later plain keys, so Enter waits for all of them.
     player.status("/ and typing to fill the search box", navigated("home", "search", 5), 3)
+    # A pointer resting over a suggestion must not take Enter from the keyboard selection.
+    player.mouse(WM_MOUSEMOVE, width // 2, height // 2)
     player.tap(VK_RETURN)
     results = navigated("search")
     player.status("Enter to show the search results",
                   lambda s: s.get("shell") == "browse" and results(s), 2.5)
 
+    # The results are clips 1 and 5; parking the pointer again leaves "=" to the focused first one.
+    player.mouse(WM_MOUSEMOVE, width - 2, height - 2)
     player.tap(VK_EQUALS)
-    one = player.status("= to queue the focused result",
-                        lambda s: nav_fields(s)[1:5] == ["search", "closed", "0", "1"], 2.5)
-    queued = nav_fields(one)[5]
+    queued, second = "1", "5"
+    player.status("= to queue the first result",
+                  lambda s: nav_fields(s)[1:6] == ["search", "closed", "0", "1", queued], 2.5)
     waiting = navigated("search", queued=queued)
 
     player.tap(VK_RIGHT)
     player.tap(VK_RETURN)
     watching = placed(player, "watch", "playing", after=0)
-    watch = player.status(
-        "Right and Enter to play another result and keep the queue",
-        lambda s: watching(s) and waiting(s) and s.get("item") not in ("-1", queued), 5)
-    playing, view = watch["item"], "watch"
+    player.status("Right and Enter to play the second result and keep the queue",
+                  lambda s: watching(s) and waiting(s) and s.get("item") == second, 5)
+    view = "watch"
     checks, skipped = ["search", "results", "queue", "play"], []
 
     if player.elapsed() < NAV_SEARCH_PLAYING_BEFORE:
@@ -606,7 +609,7 @@ def drive_navigation(player):
         view = "mini"
         shrunk = placed(player, view, "playing")
         player.status("search results to move the same video into the mini player",
-                      lambda s: shrunk(s) and waiting(s) and s.get("item") == playing, 2.5)
+                      lambda s: shrunk(s) and waiting(s) and s.get("item") == second, 2.5)
         checks += ["typing", "mini-on-navigate"]
     else:
         skipped.append("search-while-playing")
