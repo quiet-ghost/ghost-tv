@@ -31,11 +31,12 @@ SAMPLE = f"{ACCENTED} \u65E5\u672C \u05E9\u05DC\u05D5\u05DD {JOINED}"
 BYTES = len(SAMPLE.encode())
 
 # The search popup's input at 1280x720: its box, both ends of its text and a point inside it.
-FIELD = (380, 11, 900, 45)
-TEXT_START, TEXT_END, IN_FIELD = (421, 28), (835, 28), (500, 28)
+FIELD = (264, 8, 904, 48)
+# The start is left of the text, on the icon, so the caret lands at 0 whatever the font's metrics.
+TEXT_START, TEXT_END, IN_FIELD = (284, 28), (839, 28), (384, 28)
 SETTINGS_BUTTON, SETTINGS_AREA = (1248, 28), (1224, 4, 1272, 52)
-# The gutter between the rail and the first column, and a card far from the first one's menu.
-EMPTY, FAR_CARD = (200, 400), (1100, 560)
+# The gutter between the sidebar and the first column, and a card far from the first one's menu.
+EMPTY, FAR_CARD = (244, 400), (1100, 560)
 CHROME_SETTINGS = 107
 ATSPI_FOCUSED = 12
 

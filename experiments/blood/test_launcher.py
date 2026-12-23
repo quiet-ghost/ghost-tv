@@ -218,6 +218,170 @@ class Launch(unittest.TestCase):
                 self.assertEqual(self.run_globals["system_scheme"](), expected)
 
 
+class Providers(unittest.TestCase):
+    BUS = "unix:path=/nonexistent/bus"
+    # Stand-ins for what an owner's shell may hold that no provider process or player may see.
+    HOSTILE = {
+        "HTTPS_PROXY": "inherited", "NODE_OPTIONS": "inherited", "LD_PRELOAD": "inherited",
+        "PYTHONPATH": "inherited", "TWITCH_REDIRECT_URI": "inherited", "XDG_CONFIG_DIRS": "inherited",
+    }
+
+    def setUp(self):
+        self.run_globals = runpy.run_path(str(LAB / "run"))["parse"].__globals__
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+
+    def helper(self):
+        helper = self.root / "twitch/target/debug/blood-twitch"
+        helper.parent.mkdir(parents=True)
+        helper.touch(mode=0o700)
+        return helper
+
+    def access(self, environment):
+        with mock.patch.dict(os.environ, environment, clear=True), \
+                mock.patch.dict(self.run_globals, {"LAB": self.root}), \
+                contextlib.redirect_stderr(io.StringIO()):
+            return self.run_globals["twitch_access"]()
+
+    def test_provider_mode_needs_both_flags_and_mixes_with_nothing(self):
+        launch = mock.Mock()
+        with mock.patch.dict(self.run_globals, {"interactive_providers": launch}):
+            for flags in ([], ["--audio"]):
+                self.run_globals["parse"](["--providers", "--allow-network", *flags])("work")
+                launch.assert_called_with("work", flags)
+        for arguments in (
+            ["--providers"], ["--allow-network"], ["--providers", "--audio"],
+            ["--allow-network", "--providers"], ["--demo", "--providers", "--allow-network"],
+            ["--providers", "--allow-network", "--demo"], ["--providers", "--allow-network", "--loop"],
+            ["--providers", "--allow-network", "--no-save"], ["--providers", "--allow-network", "--no-overlay"],
+            ["--providers", "--allow-network", "--audio", "--audio"], ["--providers", "3"],
+            ["provider-smoke"], ["provider-smoke", ""], ["provider-smoke", "--allow-network"],
+        ):
+            with self.subTest(arguments=arguments):
+                self.assertIsNone(self.run_globals["parse"](arguments))
+
+    def test_provider_player_and_session_start_from_a_private_environment(self):
+        helper = self.helper()
+        seen = {}
+
+        @contextlib.contextmanager
+        def session(home, tools):
+            seen.update(home=home, tools=tools, env=dict(os.environ), cwd=Path.cwd())
+            yield 7
+
+        modules = {
+            "PIL": types.SimpleNamespace(Image=None),
+            "provider_session": types.SimpleNamespace(provider_session=session),
+            "provider_tools": types.SimpleNamespace(Tools=types.SimpleNamespace),
+        }
+        fakes = {
+            "LAB": self.root,
+            "build_blood": lambda _work: "player",
+            "build_worker": lambda _work: ("node", "main.js"),
+            "gpu_lock": contextlib.nullcontext,
+            "system_scheme": lambda: "light",
+            "session_call": mock.Mock(return_value=None),
+        }
+        outside = self.HOSTILE | INHERITED | INHERITED_INPUT | {
+            "DISPLAY": ":99", "HOME": str(self.root / "home"),
+            "DBUS_SESSION_BUS_ADDRESS": self.BUS, "TWITCH_CLIENT_ID": "abc123",
+        }
+        before = Path.cwd()
+        with mock.patch.dict(sys.modules, modules), mock.patch.dict(os.environ, outside, clear=True), \
+                mock.patch.dict(self.run_globals, fakes), \
+                mock.patch.object(subprocess, "Popen") as popen, \
+                contextlib.redirect_stderr(io.StringIO()):
+            popen.return_value.wait.return_value = 0
+            self.run_globals["parse"](["--providers", "--allow-network"])(self.root)
+
+        self.assertEqual(popen.call_args.args[0], ["player", "--providers", "7"])
+        self.assertEqual(popen.call_args.kwargs["pass_fds"], (7,))
+        self.assertEqual((seen["cwd"], popen.call_args.kwargs["cwd"]), (seen["home"], seen["home"]))
+        self.assertEqual(Path.cwd(), before)
+        private = self.HOSTILE.keys() | {
+            "DBUS_SESSION_BUS_ADDRESS", "TWITCH_CLIENT_ID", "GTV_BLOOD_PROFILE", "GTV_BLOOD_SCALE",
+            "GTV_BLOOD_A11Y_BUS",
+        }
+        for env in (seen["env"], popen.call_args.kwargs["env"]):
+            self.assertFalse(private & env.keys())
+            self.assertEqual(env["HOME"], str(seen["home"]))
+        tools = seen["tools"]
+        self.assertEqual((tools.vault_bus, tools.client_id), (self.BUS, "abc123"))
+        self.assertEqual(tools.twitch, (str(helper),))
+        self.assertEqual(tools.worker, ("node", "main.js"))
+        self.assertEqual(
+            (tools.resolver, tools.fetcher, tools.streamlink),
+            (("/usr/bin/yt-dlp",), ("/usr/bin/curl",), ("/usr/bin/streamlink",)),
+        )
+
+    def test_twitch_is_given_only_a_local_bus_and_a_well_formed_client_id(self):
+        self.assertEqual(self.access({"DBUS_SESSION_BUS_ADDRESS": self.BUS}), ((), "", ""))
+        helper = (str(self.helper()),)
+        self.assertEqual(self.access({"DBUS_SESSION_BUS_ADDRESS": self.BUS}), (helper, self.BUS, ""))
+        for address in ("tcp:host=127.0.0.1,port=1", "autolaunch:", self.BUS + ";tcp:host=a,port=1"):
+            with self.subTest(address=address):
+                self.assertEqual(self.access({"DBUS_SESSION_BUS_ADDRESS": address}), (helper, "", ""))
+        self.assertEqual(self.access({"TWITCH_CLIENT_ID": "Not an id"}), ((), "", ""))
+
+    def test_worker_is_bundled_into_a_new_folder_without_the_owner_environment(self):
+        script = self.root / "sidecars/youtube-worker/build.ts"
+        script.parent.mkdir(parents=True)
+        script.touch()
+        work = self.root / "work"
+        work.mkdir()
+
+        def bundle(command, **_options):
+            outdir = Path(command[-1])
+            # build.ts deletes this folder first.
+            self.assertFalse(outdir.exists())
+            self.assertIn(work, outdir.parents)
+            outdir.mkdir()
+            (outdir / "main.js").touch()
+
+        with mock.patch.dict(os.environ, self.HOSTILE, clear=True), \
+                mock.patch.dict(self.run_globals, {"ROOT": self.root}), \
+                mock.patch.object(self.run_globals["shutil"], "which", return_value="/usr/bin/node"), \
+                mock.patch.object(subprocess, "run", side_effect=bundle) as run:
+            node, main = self.run_globals["build_worker"](work)
+        self.assertEqual(node, "/usr/bin/node")
+        self.assertTrue(Path(main).is_file())
+        self.assertFalse(self.HOSTILE.keys() & run.call_args.kwargs["env"].keys())
+        self.assertIn(work, Path(run.call_args.kwargs["cwd"]).parents)
+
+    def test_a_failed_worker_build_leaves_youtube_off(self):
+        script = self.root / "sidecars/youtube-worker/build.ts"
+        script.parent.mkdir(parents=True)
+        script.touch()
+        with mock.patch.dict(self.run_globals, {"ROOT": self.root}), \
+                mock.patch.object(self.run_globals["shutil"], "which", return_value="/usr/bin/node"), \
+                mock.patch.object(subprocess, "run", side_effect=subprocess.CalledProcessError(1, "node")), \
+                contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(self.run_globals["build_worker"](self.root), ())
+
+    def test_provider_check_runs_isolated_with_fakes_only(self):
+        modules = {
+            "PIL": types.SimpleNamespace(Image=None, ImageChops=None, ImageStat=None),
+            "provider_smoke": types.SimpleNamespace(provider_smoke=mock.Mock()),
+        }
+        isolated = mock.Mock(return_value={})
+        build_worker = mock.Mock()
+        fakes = {
+            "build_blood": lambda _work: "player",
+            "build_worker": build_worker,
+            "make_fixture": lambda _work: "fixture",
+            "make_offline": lambda _work: "offline",
+            "isolated": isolated,
+        }
+        with mock.patch.dict(sys.modules, modules), mock.patch.dict(self.run_globals, fakes), \
+                mock.patch.object(self.run_globals["shutil"], "which", return_value="tool"), \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.run_globals["parse"](["provider-smoke", str(self.root / "shots")])(self.root)
+        self.assertEqual(isolated.call_args.args[2], 55)
+        self.assertEqual(isolated.call_args.kwargs, {"offline": "offline"})
+        build_worker.assert_not_called()
+
+
 class Batch(unittest.TestCase):
     """Play.cmd only runs on Windows, so these read it."""
 

@@ -22,7 +22,7 @@ STATE_LIMIT = 32768
 PROFILE_VARIABLES = ("GTV_BLOOD_PROFILE", "GTV_BLOOD_SCHEME")
 KEYS = SYMBOLS | {"Tab": 0xFF09, "Right": 0xFF53, "Down": 0xFF54}
 # The sidebar, which no popup or video covers, so only a theme change repaints it differently.
-RAIL_AREA = (0, 0, 160, 720)
+RAIL_AREA = (0, 0, 232, 720)
 # The host's fixed popup backdrop, which must not show around rounded corners in a light theme.
 STALE_BACKDROP = (0x19, 0x17, 0x24)
 # Rows of the settings tabs, counted from the top.
@@ -389,8 +389,8 @@ def fill_library(viewer, picks):
     viewer.key("i")
     viewer.settled("mini", item=2, loads=1)
 
-    for count, column in enumerate((1, 3, 0), 1):
-        viewer.click(*queue_at(column))
+    for count, position in enumerate((1, 3, 0), 1):
+        viewer.click(*queue_at(position))
         viewer.nav("a clip to queue", queued=count, first=1)
     viewer.click(*QUEUE_BUTTON)
     viewer.nav("the queue popup", panel="queue")

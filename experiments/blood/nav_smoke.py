@@ -8,7 +8,7 @@ from collections import namedtuple
 from pathlib import Path
 
 from bench import BenchError, Player, private_session, screenshot
-from demo_smoke import SIZE, Demo, x_display
+from demo_smoke import FIRST_CARD, SIZE, Demo, x_display
 from smoke import KEY_DOWN, KEY_UP, changed
 
 SHIFT, CONTROL, ALT = 1, 4, 8
@@ -29,9 +29,10 @@ def parse_nav(value):
     return Nav(*found.groups()[:3], *map(int, found.groups()[3:])) if found else None
 
 
-def queue_at(column, top=0):
-    """The centre of the queue button on a first-row grid card."""
-    return 210 + column * 266 + 250 - 20, 76 + top + 20
+def queue_at(position, top=0):
+    """The centre of the queue button on a grid card, by its place in the three-column page."""
+    row, column = divmod(position, 3)
+    return 256 + column * 338 + 322 - 20, 80 + row * 293 + top + 20
 
 
 def popup_box(demo):
@@ -114,7 +115,7 @@ def nav_smoke(executable: str, output: Path) -> dict:
         expect_nav("the initial status", mode="yt", page="home", panel="closed", draft=0, queued=0,
                    first=-1, sidebar=0, compact=0, loop=0)
         shot("home.png")
-        demo.click(300, 130)
+        demo.click(*FIRST_CARD)
         demo.settled("watch", item=0, loads=1)
         playing(0, 1)
         entry, labels = demo.entry(), demo.decoder_labels()

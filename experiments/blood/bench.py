@@ -317,16 +317,17 @@ def view_nodes(node):
     return found
 
 
-def player_command(arm, executable, fd, case_name="small"):
+def player_command(arm, executable, fd, case_name="small", provider_fd=None):
     # Without a Wayland socket every player takes X11 (Xwayland).
     env = {k: v for k, v in os.environ.items() if k not in ("WAYLAND_DISPLAY", "WAYLAND_SOCKET")}
     ipc = f"input-ipc-client=fd://{fd}"
     size = "{}x{}".format(*CASES[case_name][3:])
     if arm in BLOOD_FLAGS:
         return [executable, "--measure", str(fd), *BLOOD_FLAGS[arm]], env
-    # The interactive demo, measured by demo_smoke.py; deliberately not one of ARMS.
+    # The interactive demo, or with `provider_fd` its provider mode; deliberately not one of ARMS.
     if arm == "demo":
-        return [executable, "--demo", "--measure", str(fd)], env
+        source = ["--demo"] if provider_fd is None else ["--providers", str(provider_fd)]
+        return [executable, *source, "--measure", str(fd)], env
     if arm == "mpv":
         return [executable, *MPV_OPTIONS, f"--geometry={size}", f"--{ipc}", "fixture.mp4"], env
     env["SPIKE_MPV_OPTS"] = f"ao=null;dump-stats=stats.txt;load-scripts=no;ytdl=no;{ipc}"
@@ -337,14 +338,18 @@ def player_command(arm, executable, fd, case_name="small"):
 class Player:
     """A player process with mpv's JSON IPC on an inherited socket: nothing listens on disk."""
 
-    def __init__(self, arm, executable, case_name="small"):
+    def __init__(self, arm, executable, case_name="small", provider_fd=None):
+        if provider_fd is not None and arm != "demo":
+            raise BenchError("only the demo arm takes a provider socket")
         self.arm, self.buffer, self.sequence = arm, b"", 0
         self.sock, theirs = socket.socketpair()
         fd = fcntl.fcntl(theirs.fileno(), fcntl.F_DUPFD, 3)
         self.log = tempfile.TemporaryFile()
         try:
-            argv, env = player_command(arm, executable, fd, case_name)
-            self.proc = subprocess.Popen(argv, env=env, pass_fds=(fd,), stdin=subprocess.DEVNULL,
+            argv, env = player_command(arm, executable, fd, case_name, provider_fd)
+            # The provider socket stays open here; its session owns it.
+            inherited = (fd,) if provider_fd is None else (fd, provider_fd)
+            self.proc = subprocess.Popen(argv, env=env, pass_fds=inherited, stdin=subprocess.DEVNULL,
                                          stdout=subprocess.DEVNULL, stderr=self.log)
         except OSError as error:
             self.sock.close()

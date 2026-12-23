@@ -23,8 +23,8 @@ MINI, HEADER = (360, 203), 48
 RAIL = (235, 188, 186)
 SEEK_UP = 66
 # Where the video sits at 1280x720: the watch view, and the mini player in two corners.
-WATCH_AT, MINI_AT, SNAPPED_AT = (210, 76), (904, 501), (206, 120)
-FIRST_CARD = (300, 130)
+WATCH_AT, MINI_AT, SNAPPED_AT = (256, 80), (904, 501), (248, 120)
+FIRST_CARD = (400, 170)
 DEMO_KEYS = KEYS | {"i": 0x69, "Return": 0xFF0D, "Tab": 0xFF09}
 VIEWABLE = 2
 CASE = "window144"
@@ -282,8 +282,8 @@ def demo_smoke(executable: str, output: Path) -> dict:
 
         demo.click(*FIRST_CARD)
         watch = demo.settled("watch", item=0, loads=1)
-        if not near((watch.x, watch.y), WATCH_AT) or not near((watch.w, watch.h), (690, 388), 30):
-            player.fail(f"the watch video is at {box(watch)}, not near 690x388 at {WATCH_AT}")
+        if not near((watch.x, watch.y), WATCH_AT) or not near((watch.w, watch.h), (574, 323), 30):
+            player.fail(f"the watch video is at {box(watch)}, not near 574x323 at {WATCH_AT}")
         player.wait_playing()
         props, entry, labels = demo.evidence(0), demo.entry(), demo.decoder_labels()
         position = [player.position()]
