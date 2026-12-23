@@ -17,6 +17,7 @@ pull requests (conventional titles) ─▶ master ─▶ release PR "chore(maste
 - [The Linux AppImage](#the-linux-appimage)
 - [How updates work](#how-updates-work)
 - [The feed](#the-feed)
+- [The site's downloads](#the-sites-downloads)
 - [The tools list](#the-tools-list)
 - [Sentry](#sentry)
 - [Update signing keys](#update-signing-keys)
@@ -77,14 +78,14 @@ DEV-849). Types that aren't user-facing (`docs`, `ci`, `chore`, `refactor`, `tes
 | Job | What it does |
 | --- | --- |
 | Plan | Decides the kind of run (below) and the version, and checks the settings built into both builds: a release stops here if `GHOST_TV_SENTRY_DSN_APP`, `GHOST_TV_SENTRY_DSN_WORKER`, `GHOST_TV_UPDATE_PUBKEY`, `GHOST_TV_UPDATE_PUBKEY_SPARE`, `GHOST_TV_TOOLS_PUBKEY` or `GHOST_TV_TOOLS_PUBKEY_SPARE` is missing; another run warns, and without the update keys builds with a channel. |
-| Linux AppImage (build) | Restores runtime.yml's LGPL libmpv/FFmpeg package from its cache (or builds it the same way), builds the app in the manylinux_2_28 container and the AppImage (`scripts/appimage/build.sh`), generates `THIRD_PARTY_NOTICES.md`. |
+| Linux AppImage (build) | Restores runtime.yml's LGPL libmpv/FFmpeg package from its cache (or builds it the same way; a release always builds it, see [What a release trusts](#what-a-release-trusts)), builds the app in the manylinux_2_28 container and the AppImage (`scripts/appimage/build.sh`), generates `THIRD_PARTY_NOTICES.md`. |
 | AppImage on ubuntu-22.04 / 24.04 | `scripts/appimage/smoke.sh` on each runner, and again in a clean `ubuntu` container with only the libraries a desktop has (no libva, so the bundled fallback is used); `scripts/appimage/release-mode.sh` on each runner ([Release mode](#release-mode)). |
-| Windows runtime | Restores runtime.yml's LGPL libmpv/FFmpeg package for Windows from its cache (or cross-builds it the same way, on Linux). |
+| Windows runtime | Restores runtime.yml's LGPL libmpv/FFmpeg package for Windows from its cache (or cross-builds it the same way, on Linux; a release always builds it). |
 | Windows setup (build) | On `windows-latest`: `scripts/windows/build.ts` builds the viewer, the setup, the compiled worker and the install folder, and from it the update zip and the setup ([Windows](#windows)); then `scripts/windows/update-builds.ts` builds the app twice more for the update check (A and B, [Checking the Windows updater](#checking-the-windows-updater)), into the `windows-ci` artifact only. |
 | Windows setup on windows-latest | `scripts/windows/smoke.ts`: installs, checks, upgrades and uninstalls the setup on a clean runner, and runs `scripts/windows/release-mode.ts` on the installed app; then `scripts/windows/update-smoke.ts` updates a setup install from A to B and through its failure cases. Both run with a standard user's rights. A release waits for this job. |
 | Feed, checksums, GitHub Release | `stable.json` and its minisign signature, `SHA256SUMS`, the notes; uploads everything to the draft and publishes it. |
 | Sentry | Checks the debug files, then (release runs only) creates the Sentry release `ghost-tv@X.Y.Z` and uploads the app's debug info and sources and the worker's source maps ([Sentry](#sentry)). |
-| Site downloads | Writes `apps/site/public/release.json` from the feed, commits it to master as `chore(site): downloads for vX.Y.Z`, and runs the Site workflow. |
+| Site downloads (deploy) | Checks the published release as the site will use it, then starts the Site workflow on master, which deploys the site with the new downloads, and waits for that run; nothing is committed ([The site's downloads](#the-sites-downloads)). |
 
 **Kinds of run:**
 
@@ -109,6 +110,59 @@ DEV-849). Types that aren't user-facing (`docs`, `ci`, `chore`, `refactor`, `tes
 `stable.json.minisig`, `SHA256SUMS`, `THIRD_PARTY_NOTICES.md`, the LGPL source offers
 `libmpv-<mpv>-ffmpeg-<ffmpeg>-lgpl-linux-x64-sources.tar` and `…-windows-x64-sources.tar` (the
 exact sources and build scripts), and yt-dlp's source `yt-dlp-<version>.tar.gz`.
+
+### What a release trusts
+
+Whatever can write this repository's Actions cache (a workflow run on `master`, for one) can put
+any files under a cache key, including a checksum file that agrees with them. So a release (kind
+`release`, a `vX.Y.Z` tag) restores no cache whose contents could reach what it signs, or what
+decides whether it's published, unchecked. The Plan job's `trust-cache` output is `true` only for
+the kinds `dry-run` and `test`; for `release`, for any kind added later and for an empty value it
+isn't, and every job reads anything but `true` as "build from source, download afresh". Skipping
+a restore also skips the save, so a release writes none of those entries for later runs.
+
+| Cache | A release | Why |
+| --- | --- | --- |
+| `runtime-linux-*`, `runtime-windows-*` (the finished libmpv/FFmpeg packages) | Not used: built from source | Checked only against the `SHA256SUMS` in the same entry. The build isn't reproducible ([runtime-builds.md](runtime-builds.md#ci-cost-and-caching)), so no digest in git could check it instead. |
+| `runtime-sources-windows-*` (the runtime's source tarballs and llvm-mingw) | Not used: downloaded | `fetch-sources.sh` checks every kept file against `sources.txt` and clones `git` entries again, so a cached copy would be safe; the release downloads them anyway, so its source offer comes straight from upstream. The Linux build never restored this cache. |
+| `runtime-ccache-*` | Not used | Only runtime.yml restores it. A poisoned ccache would change compiled code unchecked, so the release builds keep it out. |
+| Bun (`oven-sh/setup-bun`), in both build jobs and the Windows smoke test | Not used: downloaded | The action checks a cached Bun only by the version it reports. Each job also checks the Bun against `bun-runtime-pins.txt` before running it (below). |
+| npm (`actions/setup-node`, `cache: npm`), in both build jobs, the Windows smoke test and the site job | Used | `npm ci` checks every package against its `integrity` in `package-lock.json`, cached or not. |
+| Rust (`target`, `~/.cargo`) | None restored | The release workflow has no Rust cache: each build compiles everything. Cargo checks every crates.io crate against its checksum in `Cargo.lock`; the `rune` crates are git dependencies, which `Cargo.lock` pins by commit. A `target` cache could change the binary unchecked, so don't add one to the release jobs. |
+| Pinned downloads (`scripts/appimage/pins.txt`, `scripts/windows/pins.txt`, `bun-runtime-pins.txt`) | No Actions cache | Downloaded in the run; `fetch.sh`, `pins.ts` and `bun-runtime.ts` check each file's SHA-256 before use, including a file already on disk. |
+
+The AppImage smoke jobs, `publish` and `sentry` restore no cache: `publish` runs `setup-node`
+without `cache`, and `sentry`'s sentry-cli comes from `pins.txt` through `fetch.sh`.
+
+**Downloaded on every run, and how each is pinned.** These reach the shipped files or the jobs
+that gate them without an Actions cache, so a release trusts them as they are:
+
+- **The runtime's sources and llvm-mingw**: SHA-256 (a commit for `git` entries) in
+  `scripts/runtime/sources.txt`.
+- **meson and ninja** for both runtime builds: wheels pinned by SHA-256 in
+  `scripts/runtime/build-tools.txt`, installed with `pip --require-hashes --only-binary :all:`.
+- **Bun**: `setup-bun` downloads the release zip from GitHub and checks nothing. Before Bun first
+  runs, `sidecars/youtube-worker/check-bun.ts` (Linux: in `build.sh`; Windows smoke test: its own
+  step) and `build-exe.ts` (Windows build) check its SHA-256 against the `host` lines in
+  `bun-runtime-pins.txt`.
+- **The manylinux_2_28 image**: pinned by digest in runtime.yml.
+- **dnf packages in that container** (`build-linux.sh`: nasm, ccache, patch, the `-devel` headers
+  and link stubs): not pinned. Whatever AlmaLinux 8's mirrors serve that day, checked by dnf
+  against AlmaLinux's package signatures. nasm assembles code that ships.
+- **apt packages on the runners** (the Windows runtime build: nasm, ccache, zip; the validators and
+  Mesa for the checks): not pinned; Ubuntu's mirrors, checked by apt against the archive
+  signatures.
+- **Toolchains and actions**: rustup's toolchain (the channel `rust-toolchain.toml` pins, checked
+  against rustup's manifest), Node from `setup-node`, `cargo-about` from `taiki-e/install-action`,
+  the actions themselves (by tag) and the runner images.
+
+**A release needs the network.** A cache hit used to hide an upstream outage; a release now
+downloads every source mirror in `sources.txt` (and clones libplacebo's tag from GitHub or
+VideoLAN), PyPI, AlmaLinux's and Ubuntu's package mirrors, and Bun's GitHub release. When one is
+down, the build job fails at that step (`fetch-sources: no mirror of … gave the pinned file`, a
+failed clone, or pip, dnf or apt's own error) and `publish` never starts, so nothing is drafted,
+signed or published. Once the mirror is back, rerun the release workflow on the tag (Re-run all
+jobs).
 
 ## The Linux AppImage
 
@@ -239,7 +293,12 @@ Each release attaches `stable.json` (schema 1) and its signature `stable.json.mi
       "url": "https://github.com/quiet-ghost/ghost-tv/releases/download/v0.1.1/ghost-tv-0.1.1-windows-x86_64.zip",
       "size": 73400320,
       "sha256": "<64 hex digits>",
-      "rollout_percent": 100
+      "rollout_percent": 100,
+      "download": {
+        "url": "https://github.com/quiet-ghost/ghost-tv/releases/download/v0.1.1/ghost-tv-0.1.1-windows-x86_64-setup.exe",
+        "size": 73450000,
+        "sha256": "<64 hex digits>"
+      }
     }
   }
 }
@@ -257,6 +316,9 @@ Each release attaches `stable.json` (schema 1) and its signature `stable.json.mi
 - Unknown fields are ignored, so later releases can add some. Changing what a field means needs
   `schema: 2`, which older installs refuse (they keep running and stop updating).
 - The **Linux** target is the AppImage itself.
+- `download` (optional; the updater ignores it) is what people download for that platform from
+  the site when it isn't the updater's file: the Windows setup. It's in the feed so the site's
+  Windows download is signed like the rest. The release workflow writes it for Windows, always.
 - The **Windows** target is a zip of the install folder's contents, `ghost-tv.exe` at the
   zip's top (not inside a folder). Entries may not leave the folder (`..`, absolute paths) or be
   links. It's unpacked whole and replaces the whole folder, so it must hold everything the app
@@ -270,14 +332,78 @@ minisign -S -s ghost-tv-update.key -m stable.json -t "ghost-tv 0.1.1 stable"
 ```
 
 minisign's default (prehashed) signatures, as the app refuses legacy ones (`-l`). Before
-publishing, the workflow checks the signature against `GHOST_TV_UPDATE_PUBKEY`, the key built
+publishing, the workflow checks the signature, prehashed only (`minisign -V -H`), against `GHOST_TV_UPDATE_PUBKEY`, the key built
 into the app: a signing key that doesn't match stops the release. The site's `release.json` is
-written from the same feed (`scripts/release/site.ts`), so the download page and the updater offer
-the same files and checksums.
+made from the same feed ([The site's downloads](#the-sites-downloads)), so the download page and the
+updater offer the same files and checksums.
 
 **A release build sets no `GHOST_TV_CHANNEL`**: the updater runs only in a build without one. A
 test or dry run without the update keys sets the channel to its kind, which lets it build without
 them and keeps its updater off.
+
+## The site's downloads
+
+The download table on <https://ghost-tv.quietghost.dev> reads `/release.json`. It isn't committed
+for a release (master takes changes only through pull requests): the Site workflow
+(`.github/workflows/site.yml`) makes it on every deploy, from the latest published release, with
+`scripts/release/site.ts`:
+
+1. GitHub's latest release (`releases/latest`: published, not a prerelease, so never a tools list).
+2. Its `stable.json` and `stable.json.minisig`, the signature verified with
+   `GHOST_TV_UPDATE_PUBKEY` or `GHOST_TV_UPDATE_PUBKEY_SPARE`, the keys the app trusts, and only a
+   prehashed one (`minisign -V -H`; a legacy `-l` signature is refused, as the app refuses it).
+3. The feed must name the release's own version (its tag is `v` and the version) and, when the
+   release workflow started the deploy, the version it published. GitHub can take a moment to
+   report a new release as latest, so with that version given it tries again for about a minute
+   while the latest release is an older one, or while GitHub reports no latest release yet but
+   lists one as published (right after the first release); no other failure is retried. If a
+   newer release is already the latest (a rerun of an old release's job), it doesn't wait: the
+   site builds from the newer one, so there is nothing to deploy, and it exits 3 having written
+   nothing.
+4. Each download from the signed feed: the AppImage from the Linux target, the Windows setup from the
+   Windows target's `download` (never the update zip). Each must be a file of that release, at the
+   size, and with the SHA-256 GitHub reports for it, that the feed says.
+5. `release.json`: the version, the release notes link, and per platform the file, URL, SHA-256
+   and size. Then wrangler deploys.
+
+**Where the Windows setup's size and hash come from:** the signed feed. The publish job writes them
+from the setup it has checked against the build job's digests, signs the feed, and the site job
+checks the published setup against those digests again before it starts the deploy. So the site's
+setup hash is as trustworthy as the AppImage's. `SHA256SUMS` isn't used: it isn't signed.
+
+**Before the first release** (no published release, or only tools prereleases), `release.json`
+is the placeholder committed in `apps/site/public/release.json`, `{"version": null, …}`, and the
+page shows "Coming soon"; no key is needed. That committed file is only ever this placeholder
+(for `wrangler dev`, and the tests check the two are the same); the deploy writes over it.
+
+**When the Site workflow fails** (GitHub can't be reached, the feed doesn't verify or names
+another version, a file is missing or isn't the one the feed names, a key variable is missing),
+`site.ts` writes nothing, the run fails with the reason, and that run deploys nothing: the live
+site keeps the downloads it shows. Fix the cause and run Actions › Site › Run workflow on master.
+A pull request that changes the site or these scripts runs the same steps without deploying.
+
+**When the release's `site` job fails**, the release is already published (and latest, unless
+GitHub hadn't caught up yet). Its checks (the feed against `GHOST_TV_UPDATE_PUBKEY`, the published
+setup and the feed's entry for it against the build) stop *this* run from deploying, and its error
+says so; they don't stop a later deploy. Whenever the release is the latest, any Site run (a push
+to master that changes the site, or one by hand) builds from it, trusting its signed feed, which
+the publish job checked against the build before signing. So if a check found the published files
+really are wrong, delete or fix the release before then: installed apps update from the same feed.
+
+**How the job waits for the deploy:** it starts master's Site workflow on master through the
+dispatch API, which answers with the new run's id; if GitHub answers without one, it takes the
+newest manual run of `site.yml` on master created since two minutes before (for clock skew), and
+fails if none appears within 2 minutes. It then watches that run, for at most 20 minutes in all. A
+watch that stops before the run finishes (a network error) is watched once more; a run that
+failed isn't waited for again. A run the Site workflow's queue cancelled (a newer run replaced it)
+passes once the live site's `release.json` names the version. A dispatch GitHub refuses, a run
+that fails, or one still unfinished at the end fails the job with the run's address and what to do:
+fix what it reports, then run Actions › Site › Run workflow on master with `expect` set to the
+version. So a release run is green only when the site offers the release, or when a newer release
+is already the latest (its summary says so; nothing is deployed).
+
+**After rotating the update keys** to new ones, the latest release's feed (signed with a key the
+variables no longer name) stops verifying, and site deploys fail until the next release.
 
 ## The tools list
 
@@ -754,12 +880,36 @@ worker report (`release()` in `apps/desktop/src/telemetry/mod.rs`, which passes 
 | `ghost-tv.debug`, the app's DWARF line tables and symbols | `build-app.sh` (`objcopy --only-keep-debug`); the shipped binary keeps a build ID, which is the debug ID Sentry matches | `SENTRY_PROJECT_APP` |
 | `ghost-tv.src.zip`, the Rust sources that debug info names (ghost-tv's and the crates'; not std's) | `build-app.sh` (`sentry-cli debug-files bundle-sources`, where the sources are) | `SENTRY_PROJECT_APP`, as the same debug ID's sources |
 | `worker-sourcemaps/`, the worker's `dist/*.js` and their maps with the sources inlined | `build.sh` (`sentry-cli sourcemaps inject` gives each file and its map a debug ID before the worker is copied into the AppImage), then `scripts/release/sourcemaps.ts` | `SENTRY_PROJECT_WORKER`, with the release |
+| `ghost_tv.pdb`, the Windows app's line tables and symbols | `build.ts` (Cargo's PDB, `debug = "line-tables-only"`); the shipped `ghost-tv.exe` names only `ghost_tv.pdb` and its GUID and age, the debug ID Sentry matches (`/PDBALTPATH:%_PDB%`) | `SENTRY_PROJECT_APP` |
+| `ghost-tv.exe`, the very exe in the published zip (and the setup) | taken out of the zip by the `sentry` job; it carries the unwind tables Sentry uses to walk a native stack (x64 PE files do, PDBs don't), and its code ID lets Sentry find the PDB | `SENTRY_PROJECT_APP` |
+| `ghost_tv.src.zip`, the sources that PDB names (ghost-tv's and the crates'; not std's) | `build.ts` (`sentry-cli debug-files bundle-sources`, on the Windows runner where the sources are) | `SENTRY_PROJECT_APP`, as the same debug ID's sources |
 
 The worker's files are matched by debug ID, not by path, so it doesn't matter where the AppImage
 is mounted (`/tmp/.mount_…`). That's why a release build runs the worker without
 `--enable-source-maps`: Node's mapping would hide the debug IDs from Sentry. The shipped maps
 leave the sources out (the worker needs only positions); the uploaded ones have them, so Sentry
 shows the code around each frame. Our sources are public anyway, and the packages' are on npm.
+
+Sentry can only match a native frame to these files through the event's list of loaded images
+(`debug_meta.images`: a binary's name, load address, code ID and debug ID); without one no
+uploaded file would ever be used, on Linux or Windows. The app lists exactly one image, its own,
+named by file name alone (`ghost-tv.exe`, `ghost-tv`, and `ghost_tv.pdb` as its debug file), so
+a report names neither the folder it runs from nor other software loaded into it
+(`apps/desktop/src/telemetry/images.rs`). Frames in system and other libraries stay addresses.
+It doesn't use the SDK's `debug-images` integration, which reads every loaded module at each
+start: the app reads the list (`sentry-debug-images`) once reports are on, on a thread of its
+own under `catch_unwind`, picks the entry whose path is the running program's
+(`std::env::current_exe()`; in an AppImage that's the mounted `usr/bin/ghost-tv`, which `AppRun`
+starts), and adds it to events in `before_send`. A report sent before that, or if the reading
+fails, goes without it. Frames carry no module paths of their own: the backtrace integration's
+`package` is the crate's name, and a release binary has no debug info to give frames a source
+path on the user's PC.
+
+Only `ghost-tv.exe` reports among the Windows programs. The setup and `ghost-tv-uninstall.exe`
+(`apps/setup`) have no Sentry client; `ghost-tv-pack.exe` never ships; yt-dlp, Streamlink and
+QuickJS-NG are other projects' builds; the libmpv and FFmpeg DLLs report nothing themselves, and a
+frame inside them stays an address (their debug info isn't uploaded). The worker reports, as
+below.
 
 The Windows worker is compiled (`npm run build:exe`) and none of this applies to it: Bun maps its
 stack traces itself, from the source map built into the executable, so its reports already name
@@ -769,16 +919,73 @@ Sentry's context lines never read a file of the same relative name elsewhere.
 
 The `sentry` job does it after the release is published: `releases new` (both projects),
 `releases set-commits --auto` (needs the repository in Sentry's GitHub integration; without it,
-a warning and no commits), `debug-files upload`, `sourcemaps upload`, `releases finalize`. It needs
-the `release` environment's `SENTRY_AUTH_TOKEN` and the variables `SENTRY_ORG`,
+a warning and no commits), `debug-files upload` (Linux's files, then Windows', with `--require-all`
+on the Windows debug ID), `sourcemaps upload`, `releases finalize`. It needs the `release`
+environment's `SENTRY_AUTH_TOKEN` and the variables `SENTRY_ORG`,
 `SENTRY_PROJECT_APP` and `SENTRY_PROJECT_WORKER` ([What the owner sets up](#what-the-owner-sets-up));
 without any of them it warns and skips, and the release stays published. Rerun the job once
-they're set. Test and dry runs only check the files (a usable debug file, its sources' debug ID,
-matching debug IDs in each worker file and its map) and upload nothing; `smoke.sh` checks the
-shipped worker's debug IDs too.
+they're set. Every run checks the files before anything could be uploaded, and test and dry runs
+upload nothing ("nothing uploaded for a dry-run run" in the job summary):
+
+- Linux: a usable debug file, its sources' debug ID, matching debug IDs in each worker file and its
+  map; `smoke.sh` checks the shipped worker's debug IDs too.
+- Windows: the `windows` and `debug-windows` artifacts are what the build made (their digests,
+  through the job outputs as every artifact); the setup carries the published zip byte for byte
+  (`scripts/windows/payload.ts`); neither, nor the release's Windows files, holds a `.pdb` or a
+  source bundle; `ghost_tv.pdb`, the `ghost-tv.exe` taken from the zip and `ghost_tv.src.zip`
+  are usable (`debug`, `unwind`, `sources`) and share one debug ID; and that ID is the one the
+  shipped app reported for itself in `smoke-windows`.
+
+`smoke-windows` gets that ID from a real report: `scripts/windows/report-check.ts` unpacks the
+zip into an empty profile, turns reports on in its `settings.json`, points `SENTRY_DSN_APP` at a
+loopback stand-in and starts `ghost-tv.exe` with a stand-in worker that ends at once, which the app
+reports. Its `settings.json` also turns off update checks and tool updates, so the check never
+reaches the network, even in a release run (a dry run's build has both off anyway). The event must
+list exactly one image, named `ghost-tv.exe`, with the exe's own debug ID, code ID and PDB name
+(`ghost_tv.pdb`, no build path), a non-zero load address, and the exe's `SizeOfImage` as its size:
+the range Sentry places a frame's address in. (The SDK on its own sends the module's base with a
+size counted from the first code section, which leaves the code's last 4 KB outside; the app sends
+`SizeOfImage`, the tail of the code ID, instead.) Nothing the app sent, in any envelope item, may
+name the temporary profile, the runner's user, a drive-letter or network-share path, a `file:`
+URL or a URL-encoded drive path. Nothing goes to Sentry. That a real frame's address falls inside
+that range and symbolicates is shown only by the check after the first release (below, step 4):
+the event caught here has no stack.
+
+`sentry-cli` runs on the build machines beside what ships, and every run is guarded: `build.ts`
+and `build-app.sh` take the digests of the files already built before `bundle-sources` and stop
+if it changed any; `build.sh` does the same around `sourcemaps inject` for the app, its
+libraries, the AppDir so far, the runtime, the downloads and every tracked file. What stays
+unguarded is the one thing that call must change: the worker's `dist/*.js` and their maps, which
+it rewrites to add the debug IDs and which then ship in the AppImage. Only the pin stands between a
+bad `sentry-cli` and those files. (The Windows worker is compiled by Bun, and `sentry-cli` never
+touches it.)
+
+The pins, in `scripts/windows/pins.txt` and `scripts/appimage/pins.txt`, were checked against two
+sources: the GitHub release's asset digests and the same version's npm packages
+(`@sentry/cli-win32-x64`, `@sentry/cli-linux-x64`). To move them to another version:
+
+1. Change the version and URL of `sentry-cli` in both files (the same version: the build and the
+   upload must agree), and set their digests to `-`.
+2. Print the new digests (`node scripts/windows/pins.ts --print-sha <dir> sentry-cli`,
+   `scripts/appimage/fetch.sh --print-sha <dir> sentry-cli`) and compare each with the GitHub
+   release's asset digest.
+3. Compare the new binaries with the npm packages': download `@sentry/cli-win32-x64` and
+   `@sentry/cli-linux-x64` of that version (`npm pack`), check each tarball against npm's
+   `integrity` hash (`npm view <package>@<version> dist.integrity`), and check that
+   `package/bin/sentry-cli.exe` and `package/bin/sentry-cli` have the digests from step 2.
+4. Paste the digests only when all three agree, then run a dry run of the Release workflow.
+
+`build.ts` refuses a source bundle holding a file from anywhere but this repository (and its
+`target` folder), Cargo's registry and git checkouts, the Rust toolchain's debugger visualizers, and
+the Visual C++ and Windows SDK headers. The Linux bundle has the same kinds of files (the
+container's `/w`, its Cargo home, GCC's and glibc's headers). The paths in both name only CI
+machines: `/w` in the Linux container, `D:\a\ghost-tv\ghost-tv` and the runner's own account
+(`C:\Users\runneradmin\.cargo`, `.rustup`) on Windows, plus paths that some crates' prebuilt
+objects carry from their maintainers' machines (`ring`'s); none from a person's PC, as only CI's
+builds are uploaded.
 
 **Checking a release's reports are readable** (after the first release with the token, as part of
-DEV-827's smoke test):
+the first release's smoke test on real machines):
 
 1. In Sentry, *Releases › ghost-tv@X.Y.Z* lists both projects, and *Project settings › Debug
    Files* of `ghost-tv-app` shows `ghost-tv.debug` and its sources with the debug ID the run's
@@ -793,6 +1000,14 @@ DEV-827's smoke test):
    frames should name `ghost_tv::…` functions with `.rs` files, lines and the code around them.
    Addresses only, with "missing debug file", mean the uploaded debug ID isn't the binary's:
    `readelf -n` on the AppImage's `usr/bin/ghost-tv` (`--appimage-extract`) shows its build ID.
+4. On Windows: *Debug Files* of `ghost-tv-app` also lists `ghost_tv.pdb` (`debug`),
+   `ghost-tv.exe` (`unwind`) and its sources under the Windows debug ID the job summary names.
+   Turn on reports in the installed app and make an app report (a stream that fails to play). Its
+   Event JSON's *debug_meta* lists one image, `ghost-tv.exe`, with that debug ID (an event sent in
+   the first moments after reports are turned on may have none); a crash's frames name `ghost_tv::…` functions, `.rs` files and lines, with the code
+   around them. A message-only error (most app reports) has no frames to show. "Missing debug
+   file" for `ghost_tv.pdb` means the IDs differ: `sentry-cli debug-files check` on the installed
+   `ghost-tv.exe` prints the debug ID it carries.
 
 ## Update signing keys
 
@@ -899,8 +1114,8 @@ Once, in the repository's settings on GitHub:
 
    | Variable | What |
    | --- | --- |
-   | `GHOST_TV_UPDATE_PUBKEY` | the current public key, the `RW…` line of `ghost-tv-update.pub` |
-   | `GHOST_TV_UPDATE_PUBKEY_SPARE` | the spare's public key, the `RW…` line of `ghost-tv-update-spare.pub` |
+   | `GHOST_TV_UPDATE_PUBKEY` | the current public key, the `RW…` line of `ghost-tv-update.pub`; the Site workflow also checks the release's feed with it |
+   | `GHOST_TV_UPDATE_PUBKEY_SPARE` | the spare's public key, the `RW…` line of `ghost-tv-update-spare.pub`; the Site workflow accepts a feed signed with it too, as the app does |
    | `GHOST_TV_TOOLS_PUBKEY` | the tools list's current public key, the `RW…` line of `ghost-tv-tools.pub` ([Tools list keys](#tools-list-keys)); a release run stops without it (as without the update keys), since a release built without it would never update yt-dlp and Streamlink |
    | `GHOST_TV_TOOLS_PUBKEY_SPARE` | the tools list's spare public key, from `ghost-tv-tools-spare.pub`; a release run stops without it too |
    | `GHOST_TV_SENTRY_DSN_APP` | the DSN of the Sentry project `ghost-tv-app` (DEV-854) |
@@ -912,6 +1127,9 @@ Once, in the repository's settings on GitHub:
    A release run stops in Plan, before either build starts, if a `GHOST_TV_*` variable above is
    missing (a release build can't compile without the update keys, DEV-824); without `SENTRY_AUTH_TOKEN` or the `SENTRY_*`
    variables it publishes and warns that nothing went to Sentry.
+
+The release needs no way past master's ruleset: nothing in it pushes to master (the site's
+downloads are made when it deploys).
 
 The keys themselves: [Update signing keys](#update-signing-keys). The tools list's own switch
 (the `tools` environment and `GHOST_TV_TOOLS_PUBLISH`): [The Tools workflow](#the-tools-workflow).
@@ -978,7 +1196,7 @@ Its other messages don't reach a terminal.
 | File | From |
 | --- | --- |
 | `.ghost-tv-install` | the marker that makes the folder a ghost-tv install (`ghost-tv-pack mark`) |
-| `ghost-tv.exe` | the viewer (`--no-default-features`), release, with the same `GHOST_TV_*` settings as the AppImage; its icon and manifest built in; its PDB (line tables) goes to the `debug-windows` artifact, kept for Sentry (DEV-838 uploads it), never into the install |
+| `ghost-tv.exe` | the viewer (`--no-default-features`), release, with the same `GHOST_TV_*` settings as the AppImage; its icon and manifest built in; its PDB (line tables) and the sources it names go to the `debug-windows` artifact and from there to Sentry ([Sentry](#sentry)), never into the install |
 | `ghost-tv-uninstall.exe` | `ghost-tv-setup` without a payload: the uninstaller |
 | `ghost-tv-youtube-worker.exe` | the compiled worker (`npm ci && npm run build:exe`, its Bun checked against pins as below, then `exe-smoke.ts`) |
 | `libmpv-2.dll`, `av*.dll`, `sw*.dll` | runtime.yml's `runtime-windows-x64` package (`bin/`), LGPL, beside the exe under their own names so they can be replaced |
@@ -1242,11 +1460,14 @@ before and after instead. It isn't a separate standard account either.
 **In the release workflow**, every build job publishes the SHA-256 of the files it uploads as job
 outputs (`scripts/release/sums.sh`, tested): `runtime-windows` for the runtime zip, its
 `SHA256SUMS` and the source tar, checked by `windows` before `build.ts` uses the zip; the smoke
-jobs check their artifacts against them before they run anything; and `publish` checks every
-artifact, and the feed's hashes against them, before it signs or uploads. A check passes only when
-the folder holds exactly the listed files, at any depth, hidden or not. The site job takes
-`stable.json` and its signature from the published release and verifies them with
-`GHOST_TV_UPDATE_PUBKEY` before it writes `release.json`. The release attaches the Linux build's `THIRD_PARTY_NOTICES.md` and the Windows
+jobs check their artifacts against them before they run anything; `publish` checks every
+artifact, and the feed's hashes against them, before it signs or uploads; and `sentry` checks the
+`windows` and `debug-windows` artifacts before it checks or uploads the debug files. A check passes only when
+the folder holds exactly the listed files, at any depth, hidden or not. The publish job also
+checks the feed's Windows `download` (the setup) against the build's digests before signing. The
+site job takes `stable.json` and its signature from the published release, verifies them with
+`GHOST_TV_UPDATE_PUBKEY`, checks the published setup and the feed's entry for it against the build's
+digests, and only then starts the site's deploy and waits for it ([The site's downloads](#the-sites-downloads)). The release attaches the Linux build's `THIRD_PARTY_NOTICES.md` and the Windows
 install's own as `THIRD_PARTY_NOTICES-windows.md` (it adds the Visual C++ runtime's version).
 
 **On a real Windows PC** (what CI can't show): download the `windows` artifact of a Release run
@@ -1315,9 +1536,12 @@ the test builds' packages, their feed and a version that fails its first start.
 20. (Test builds.) The B that fails its first start: A comes back at once and says the update
     didn't start properly; Update still fetches it.
 
-**Known gaps, for later issues:** signing (DEV-850); uploading the PDB to Sentry (DEV-838); a
-progress window (the setup shows nothing for the few seconds it unpacks); files that aren't
-ghost-tv's inside ghost-tv's own subfolders (the rule looks only at the install's top level).
+**Known gaps, for later issues:** signing the setup and the programs; a progress window (the setup
+shows nothing for the few seconds it unpacks); symbols for the libmpv and FFmpeg DLLs (frames
+inside them stay addresses in Sentry); a Windows report symbolicated in Sentry, which no CI run
+can show (CI checks the files and the report's debug ID, not Sentry's processing); and files that
+aren't ghost-tv's inside ghost-tv's own subfolders (the rule looks only at the install's top level).
+
 ### The Bun in the worker and the Bun that builds it
 
 The compiled worker carries the runtime of the Bun `sidecars/package.json` pins (`packageManager`),
@@ -1375,8 +1599,10 @@ but that key isn't on keys.openpgp.org or keyserver.ubuntu.com, so the signature
 with the key from a source you trust, `gpg --verify SHASUMS256.txt.asc` too.
 
 **What isn't checked.** `oven-sh/setup-bun@v2` (by tag, like every action here) downloads Bun's
-GitHub release zip, or restores it from an Actions cache, and checks nothing itself; build-exe.ts's
-host check is what catches a different Bun. Before that check, nothing of Bun's runs unless `bun` on
+GitHub release zip, or on a run other than a release restores it from an Actions cache, and checks
+nothing itself; build-exe.ts's host check is what catches a different Bun, and check-bun.ts makes
+the same check where Bun runs without build-exe.ts (the AppImage build, the Windows smoke test).
+Before that check, nothing of Bun's runs unless `bun` on
 `PATH` is a shim, which is then run once to ask where Bun is (the file it names is what's hashed
 and run). Node, npm and the npm packages bundled into the worker are trusted as `package-lock.json`
 pins them, as for the Linux build.
@@ -1548,15 +1774,21 @@ what each run takes on them, for planning and for the repository's 10 GB cache, 
 - **Release**, Linux part: about 27 runner minutes a run (measured 2026-12-02 on a dry run and a
   test tag): the build job takes 21–23 minutes, 15 of them the app's release build in the
   container (no Rust cache, to keep the repository's 10 GB cache for CI); the two smoke jobs about a
-  minute each; the feed and release under a minute. The runtime comes from runtime.yml's cache; a
-  cache miss adds its build (about 25 minutes).
+  minute each; the feed and release under a minute. A dry run takes the runtime from runtime.yml's
+  cache. A release (or a dry run that misses the cache) builds it in the job, which adds its
+  sources (19–27 seconds) and its build in the container (7.5–9 minutes, no ccache) to the job:
+  about 8–9 minutes more (measured 2026-12-08).
 - **Release**, Windows part: the setup's build on `windows-latest` (the app's release build without a
   Rust cache, the setup, the worker, the notices: 9 to 15 minutes; then the update check's two
   test builds, which compile only the app's crate (at `opt-level=1`) and the updater again: 5 to
   8 minutes, against 10 at the release's own level) and the smoke test (about 3 minutes), then the
   update check (about 7 minutes: each case starts the app, which checks 10 seconds after it
   starts). Measured on dry runs on 2026-12-08. The Windows runtime comes from runtime.yml's cache
-  like the Linux one.
+  like the Linux one; a release cross-builds it on Linux first (sources
+  14–17 seconds, build 5.8–6.2 minutes), so the setup's build starts about 6 minutes later.
+- On a release both chains grow at once, so the run's critical path grows by the longer of the
+  two, the Linux one's 8–9 minutes. Whole-run times vary more than that with runner queues (cached
+  dry runs on the same branch took 24 and 29 minutes).
 - A pull request that changes `scripts/appimage/`, `scripts/windows/`, `scripts/release/`,
   `apps/setup/`, what the in-app update depends on (`crates/ghost-update/`,
   `crates/ghost-sys/src/windows.rs`, `apps/desktop/src/shell/update.rs`, `apps/desktop/src/main.rs`)

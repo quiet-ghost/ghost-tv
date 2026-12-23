@@ -724,6 +724,27 @@ mod tests {
     }
 
     #[test]
+    fn loaded_images_keep_what_sentry_matches_and_lose_the_profile() {
+        use sentry::protocol::{DebugImage, DebugMeta, SymbolicDebugImage};
+        let scrub = Scrub { home: Some(r"C:\Users\Sample Viewer"), accounts: &[] };
+        let image = SymbolicDebugImage {
+            name: r"C:\Users\Sample Viewer\AppData\Local\Programs\ghost-tv\ghost-tv.exe".into(),
+            arch: None,
+            image_addr: 0x7ff6_1234_0000_u64.into(),
+            image_size: 0x277_a000,
+            image_vmaddr: 0_u64.into(),
+            id: "68c5c829-d5d5-4595-b98e-ec6e00660016-1".parse().expect("a debug ID"),
+            code_id: Some("6b1596ca277a000".parse().expect("a code ID")),
+            debug_file: Some("ghost_tv.pdb".into()),
+        };
+        let event = sentry::protocol::Event { debug_meta: std::borrow::Cow::Owned(DebugMeta { images: vec![image.clone().into()], ..Default::default() }), ..Default::default() };
+        let Some(out) = scrub.report(event) else { panic!("the event survives scrubbing") };
+        let [DebugImage::Symbolic(kept)] = out.debug_meta.images.as_slice() else { panic!("one symbolic image: {:?}", out.debug_meta) };
+        assert_eq!(kept.name, r"~\AppData\Local\Programs\ghost-tv\ghost-tv.exe");
+        assert_eq!(SymbolicDebugImage { name: image.name.clone(), ..kept.clone() }, image, "the IDs, addresses and PDB name are as they were");
+    }
+
+    #[test]
     fn keys_are_scrubbed_the_last_in_key_order_winning_a_collision() {
         let scrub = Scrub { home: Some(r"C:\Users\Sample Viewer"), accounts: &[] };
         let files = serde_json::json!({ r"C:\Users\Sample Viewer\x": 1, "c:/users/sample viewer/x": 2, "~/x": 3, r"C:\Users\Sample Viewer\y": [4] });
