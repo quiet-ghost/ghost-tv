@@ -26,11 +26,16 @@ FLAGS = ("--loop", "--audio", "--no-overlay")
 DEMO_FLAGS = ("--loop", "--audio", "--no-save")
 # They name the saved demo profile and the system colour scheme. Ones inherited from outside are dropped.
 PRIVATE_ENV = ("GTV_BLOOD_PROFILE", "GTV_BLOOD_SCHEME")
+# Only the launcher or a private harness may set these, so inherited ones are dropped too.
+INPUT_ENV = ("GTV_BLOOD_A11Y_BUS", "GTV_BLOOD_SCALE")
+# A single local socket; network, launcher and multiple addresses are refused.
+A11Y_REPLY = re.compile(r"\('(unix:(?:path|abstract)=/[A-Za-z0-9_./\\*%-]*(?:,guid=[0-9a-f]{32})?)',\)\s*")
 USAGE = (
     "usage: ./run [--loop] [--audio] [--no-overlay] | "
     "./run bench [small|window60|window144|uhd144] | ./run smoke NEW_DIR\n"
     "       ./run --demo [--loop] [--audio] [--no-save] | ./run demo-smoke NEW_DIR | ./run demo-bench\n"
-    "       ./run nav-smoke NEW_DIR | ./run profile-smoke NEW_DIR"
+    "       ./run nav-smoke NEW_DIR | ./run profile-smoke NEW_DIR\n"
+    "       ./run input-smoke NEW_DIR | ./run input-bench"
 )
 SAFE_PATH = "/usr/local/bin:/usr/bin:/bin"
 # Seconds; keeps a player on screen for under 20 s even if it hangs.
@@ -38,6 +43,8 @@ PLAY_CAP = 18
 SMOKE_CAP = 19.5
 # The restart check launches several players in turn; bench.Player holds each one under 20 s.
 RESTART_CAP = 3 * SMOKE_CAP
+# Also several players in turn.
+INPUT_CAP = 55
 # Includes the 4 s idle sample taken before the player starts.
 MEASURE_CAP = 23.5
 SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
@@ -364,33 +371,85 @@ def demo_profile():
     return Path(state) / "ghost-tv-blood-demo"
 
 
-def system_scheme():
-    """The desktop's light or dark hint; dark when it states no preference."""
+def session_call(destination, path, method, *arguments):
+    """One bounded gdbus call on the desktop's session bus; None when it cannot be made."""
     gdbus = shutil.which("gdbus", path=SAFE_PATH)
     bus = {key: os.environ[key] for key in ("DBUS_SESSION_BUS_ADDRESS", "XDG_RUNTIME_DIR") if key in os.environ}
+    if not gdbus or not bus:
+        return None
+    command = [
+        gdbus, "call", "--session", "--timeout", "1", "--dest", destination,
+        "--object-path", path, "--method", method, *arguments,
+    ]
+    try:
+        return subprocess.run(
+            command, env=bus, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=2
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+
+
+def portal_setting(namespace, key, pattern):
+    """What `pattern` captures from the desktop portal's setting, else None."""
     # Older portals lack ReadOne.
-    for method in ("ReadOne", "Read") if gdbus and bus else ():
-        command = [
-            gdbus, "call", "--session", "--timeout", "1",
-            "--dest", "org.freedesktop.portal.Desktop",
-            "--object-path", "/org/freedesktop/portal/desktop",
-            "--method", f"org.freedesktop.portal.Settings.{method}",
-            "org.freedesktop.appearance", "color-scheme",
-        ]
-        try:
-            reply = subprocess.run(
-                command, env=bus, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=2
-            )
-        except (OSError, subprocess.TimeoutExpired):
+    for method in ("ReadOne", "Read"):
+        reply = session_call(
+            "org.freedesktop.portal.Desktop", "/org/freedesktop/portal/desktop",
+            f"org.freedesktop.portal.Settings.{method}", namespace, key,
+        )
+        if reply is None:
             break
-        found = re.search(r"uint32 (\d+)", reply.stdout)
+        found = re.search(pattern, reply.stdout)
         if reply.returncode == 0 and found:
-            # 1 prefers dark, 2 prefers light, anything else is no preference.
-            if found[1] in ("1", "2"):
-                return "dark" if found[1] == "1" else "light"
-            break
+            return found[1]
+    return None
+
+
+def system_scheme():
+    """The desktop's light or dark hint; dark when it states no preference."""
+    # 1 prefers dark, 2 prefers light, anything else is no preference.
+    value = portal_setting("org.freedesktop.appearance", "color-scheme", r"uint32 (\d+)")
+    if value in ("1", "2"):
+        return "dark" if value == "1" else "light"
     theme = os.environ.get("GTK_THEME", "").lower()
     return "light" if theme.endswith((":light", "-light")) else "dark"
+
+
+def reduced_motion():
+    """Whether to start without motion: set by hand, else hinted by GTK or the desktop portal."""
+    manual = os.environ.get("GTV_BLOOD_REDUCED_MOTION")
+    if manual is not None:
+        return manual == "1"
+    if os.environ.get("GTK_ENABLE_ANIMATIONS") == "0":
+        return True
+    if portal_setting("org.freedesktop.appearance", "reduced-motion", r"uint32 (\d+)") == "1":
+        return True
+    return portal_setting("org.gnome.desktop.interface", "enable-animations", r"<(true|false)>") == "false"
+
+
+def accessibility_bus():
+    """The accessibility bus's address, which is separate from the session bus; else None."""
+    reply = session_call("org.a11y.Bus", "/org/a11y/bus", "org.a11y.Bus.GetAddress")
+    found = A11Y_REPLY.fullmatch(reply.stdout) if reply and reply.returncode == 0 else None
+    return found[1] if found else None
+
+
+def demo_input():
+    """What only the player of an interactive demo is given for input and accessibility."""
+    # XMODIFIERS names the X input method.
+    env = {key: os.environ[key] for key in ("XMODIFIERS",) if key in os.environ}
+    if reduced_motion():
+        env["GTV_BLOOD_REDUCED_MOTION"] = "1"
+    address = accessibility_bus()
+    if address:
+        env["GTV_BLOOD_A11Y_BUS"] = address
+    else:
+        print(
+            "run: no accessibility bus found, so screen readers cannot read the demo; "
+            "it works otherwise",
+            file=sys.stderr,
+        )
+    return env
 
 
 def saved_demo():
@@ -421,8 +480,10 @@ def interactive(work, flags, demo=False):
             env["XAUTHORITY"] = str(authority)
         with gpu_lock():
             # Added last, so that no build or media tool is ever given them.
-            if demo and "--no-save" not in flags:
-                env |= saved_demo()
+            if demo:
+                env |= demo_input()
+                if "--no-save" not in flags:
+                    env |= saved_demo()
             # Only the demo or --loop may stay on screen, and hold the lock, without a limit.
             cap = None if demo or "--loop" in flags else PLAY_CAP
             if cap is None:
@@ -525,15 +586,19 @@ def run_bench(work, case_name):
         raise Fail("results are not comparable; see the reasons above")
 
 
-def run_smoke(work, output, demo=False, nav=False, restart=False):
+def run_smoke(work, output, demo=False, nav=False, restart=False, typing=False):
     try:
         from PIL import Image, ImageChops, ImageStat  # noqa: F401
     except ImportError as error:
         raise Fail(f"smoke needs Pillow for {sys.executable} ({error}); install python-pillow") from None
     if not shutil.which("grim", path=SAFE_PATH):
         raise Fail(f"smoke needs grim in {SAFE_PATH} for screenshots; install it and rerun")
+    if typing and not shutil.which("xsel", path=SAFE_PATH):
+        raise Fail(f"input-smoke needs xsel in {SAFE_PATH} for the private clipboard; install it and rerun")
 
-    if restart:
+    if typing:
+        from input_smoke import input_smoke as check
+    elif restart:
         from profile_smoke import profile_smoke as check
     elif nav:
         from nav_smoke import nav_smoke as check
@@ -553,7 +618,7 @@ def run_smoke(work, output, demo=False, nav=False, restart=False):
         output.mkdir(mode=0o700)
     except FileExistsError:
         raise Fail(refusal) from None
-    cap = RESTART_CAP if restart else SMOKE_CAP
+    cap = INPUT_CAP if typing else RESTART_CAP if restart else SMOKE_CAP
     result = isolated(
         work, fixture, cap, lambda: check(executable, output), offline=offline
     )
@@ -576,6 +641,21 @@ def run_demo_bench(work):
     print(json.dumps(result))
 
 
+def run_input_bench(work):
+    if not shutil.which("xrandr", path=SAFE_PATH):
+        raise Fail(f"input-bench needs xrandr in {SAFE_PATH} to verify Xwayland's mode; install it and rerun")
+
+    from input_bench import input_bench
+
+    executable = build_blood(work)
+    fixture = make_fixture(work)
+    offline = make_offline(work)
+    result = isolated(
+        work, fixture, SMOKE_CAP, lambda: input_bench(executable), "small", offline=offline
+    )
+    print(json.dumps(result))
+
+
 def parse(arguments):
     """The action for these arguments, or None when they are not a valid command."""
     match arguments:
@@ -593,8 +673,12 @@ def parse(arguments):
             return lambda work: run_smoke(work, output, demo=True, nav=True)
         case ["profile-smoke", output] if output and not output.startswith("-"):
             return lambda work: run_smoke(work, output, demo=True, restart=True)
+        case ["input-smoke", output] if output and not output.startswith("-"):
+            return lambda work: run_smoke(work, output, demo=True, typing=True)
         case ["demo-bench"]:
             return run_demo_bench
+        case ["input-bench"]:
+            return run_input_bench
         case ["--demo", *flags] if set(flags) <= set(DEMO_FLAGS) and len(set(flags)) == len(flags):
             return lambda work: interactive(work, flags, demo=True)
         case flags if set(flags) <= set(FLAGS) and len(set(flags)) == len(flags):
@@ -607,7 +691,7 @@ def main(arguments):
     if action is None:
         print(USAGE, file=sys.stderr)
         return 2
-    for name in PRIVATE_ENV:
+    for name in PRIVATE_ENV + INPUT_ENV:
         os.environ.pop(name, None)
     for number in SIGNALS:
         signal.signal(number, interrupted)

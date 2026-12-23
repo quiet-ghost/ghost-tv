@@ -5,7 +5,9 @@ demo media in offline/. The player probe runs first, then two demo probes as sep
 views and the mini player, then search and the queue. Then two demo launches share a temporary
 profile: the first changes preferences and the library, the second must restore them without playing.
 Last, two short launches find that profile locked, then from an unsupported version, and must leave it
-as it is.
+as it is. Two more share another profile to edit non-ASCII text, use the context menus, read the
+window through MSAA and find the saved search again after a restart. The Windows clipboard is never
+read or written, and IME composition is not exercised.
 
 Input is posted only to the window of the process started here, so focus, the pointer and the
 keyboard are never touched. Passing says nothing about GPU hardware, frame rate or scanout.
@@ -22,6 +24,7 @@ import sys
 import tempfile
 import threading
 import time
+import uuid
 from collections import deque
 from ctypes import wintypes as wt
 from pathlib import Path
@@ -45,10 +48,22 @@ MIN_FRAMES = 30
 
 WM_CLOSE, WM_KEYDOWN, WM_KEYUP, WM_CHAR = 0x0010, 0x0100, 0x0101, 0x0102
 WM_MOUSEMOVE, WM_LBUTTONDOWN, WM_LBUTTONUP = 0x0200, 0x0201, 0x0202
-MK_LBUTTON = 0x0001
+WM_RBUTTONDOWN, WM_RBUTTONUP = 0x0204, 0x0205
+MK_LBUTTON, MK_RBUTTON, MK_SHIFT = 0x0001, 0x0002, 0x0004
 VK_ESCAPE, VK_SPACE, VK_RIGHT, VK_DOWN, VK_F = 0x1B, 0x20, 0x27, 0x28, ord("F")
 VK_RETURN, VK_I = 0x0D, ord("I")
 VK_TAB, VK_LEFT = 0x09, 0x25
+VK_BACK, VK_HOME, VK_APPS = 0x08, 0x24, 0x5D
+# MSAA's client object, integer variant, roles and focus bit.
+OBJID_CLIENT, VT_I4, STATE_FOCUSED = 0xFFFFFFFC, 3, 0x4
+ROLE_MENUITEM, ROLE_LISTITEM, ROLE_TEXT, ROLE_BUTTON = 0x0C, 0x22, 0x2A, 0x2B
+ACCESS_LIMIT = 48
+# Accented, CJK and right-to-left text, then a combining mark and a joined emoji, each one grapheme.
+EDIT_HEAD = "\u6f22\u5b57 \u05e9\u05dc\u05d5\u05dd \u00e9"
+EDIT_TAIL = ("e\u0301", "\U0001F468\u200D\U0001F469\u200D\U0001F467")
+EDIT_QUERY = "zqxv \u05e9\u05dc\u05d5\u05dd e\u0301 \U0001F469"
+# Fragments of what is typed above, which the player must never print or expose.
+PRIVATE = ("zqxv", "\u6f22\u5b57", "\u05e9\u05dc\u05d5\u05dd", "\U0001F469")
 # The "=" and "/" keys of the US layout.
 VK_EQUALS, VK_SLASH = 0xBB, 0xBF
 DEMO_ITEMS = 12
@@ -127,6 +142,7 @@ class Player:
         self.history = deque(maxlen=6)
         # The demo's latest view fields, which it may print apart from the status line.
         self.shell = {}
+        self.leaked = False
         self.proc = subprocess.Popen(
             [str(executable), *arguments], cwd=work,
             env=private_environment(work) | (extra or {}),
@@ -143,7 +159,9 @@ class Player:
 
     def read_output(self):
         for line in iter(self.proc.stdout.readline, ""):
-            if line.startswith("status ") or any(name in line for name in ("shell=", "nav=", "look=")):
+            self.leaked = self.leaked or any(word in line for word in PRIVATE)
+            views = ("shell=", "nav=", "look=", "edit=")
+            if line.startswith("status ") or any(name in line for name in views):
                 self.history.append(line.strip()[:600])
                 self.lines.put(line)
         self.lines.put(None)
@@ -229,7 +247,7 @@ class Player:
             if line is None:
                 self.fail(f"the player's output closed while waiting for {what}")
             fields = dict(word.partition("=")[::2] for word in line.split() if "=" in word)
-            views = ("shell", "item", "paints", "video", "nav", "look")
+            views = ("shell", "item", "paints", "video", "nav", "look", "edit")
             self.shell.update((name, fields[name]) for name in views if name in fields)
             if not line.startswith("status "):
                 continue
@@ -263,8 +281,10 @@ class Player:
     def text(self, text):
         """Posts characters themselves, which keeps their order against later keys and clicks."""
         self.drain()
-        for letter in text:
-            self.post(WM_CHAR, ord(letter), 1)
+        # One message per UTF-16 unit, so characters outside the basic plane arrive as surrogates.
+        units = text.encode("utf-16-le")
+        for at in range(0, len(units), 2):
+            self.post(WM_CHAR, int.from_bytes(units[at:at + 2], "little"), 1)
 
     def mouse(self, message, x, y, buttons=0):
         self.post(message, buttons, (x & 0xFFFF) | ((y & 0xFFFF) << 16))
@@ -276,6 +296,111 @@ class Player:
         self.mouse(WM_LBUTTONDOWN, *start, MK_LBUTTON)
         self.mouse(WM_MOUSEMOVE, *end, MK_LBUTTON)
         self.mouse(WM_LBUTTONUP, *end)
+
+
+class Variant(ct.Structure):
+    _fields_ = [("vt", wt.WORD), ("reserved", wt.WORD * 3), ("value", ct.c_ssize_t),
+                ("extra", ct.c_void_p)]
+
+
+def variant_number(variant):
+    return variant.value & 0xFFFFFFFF if variant.vt == VT_I4 else 0
+
+
+def com_method(pointer, index, *arguments):
+    """A method of a COM object by its place in the vtable."""
+    table = ct.cast(pointer, ct.POINTER(ct.POINTER(ct.c_void_p))).contents
+    return ct.WINFUNCTYPE(ct.c_long, ct.c_void_p, *arguments)(table[index])
+
+
+@contextlib.contextmanager
+def com_apartment():
+    ole32 = ct.WinDLL("ole32")
+    ole32.CoInitializeEx.restype, ole32.CoInitializeEx.argtypes = ct.c_long, [ct.c_void_p, wt.DWORD]
+    ole32.CoUninitialize.restype, ole32.CoUninitialize.argtypes = None, []
+    result = ole32.CoInitializeEx(None, 0)
+    if result < 0:
+        raise SmokeError(f"COM could not be initialized for MSAA: HRESULT {result & 0xFFFFFFFF:#x}")
+    try:
+        yield
+    finally:
+        ole32.CoUninitialize()
+
+
+def accessible(player):
+    """(role, state, name) for each child of the player window's MSAA client object."""
+    if not player.owns(player.window):
+        player.fail("the window no longer belongs to the player; MSAA was not queried")
+    oleacc, oleaut32 = ct.WinDLL("oleacc"), ct.WinDLL("oleaut32")
+    oleacc.AccessibleObjectFromWindow.restype = ct.c_long
+    oleacc.AccessibleObjectFromWindow.argtypes = [wt.HWND, wt.DWORD, ct.c_void_p,
+                                                  ct.POINTER(ct.c_void_p)]
+    oleaut32.SysStringLen.restype, oleaut32.SysStringLen.argtypes = wt.UINT, [ct.c_void_p]
+    oleaut32.SysFreeString.restype, oleaut32.SysFreeString.argtypes = None, [ct.c_void_p]
+    accessible_iid = uuid.UUID("618736e0-3c3d-11cf-810c-00aa00389b71")
+    iid = (ct.c_ubyte * 16).from_buffer_copy(accessible_iid.bytes_le)
+    root = ct.c_void_p()
+    result = oleacc.AccessibleObjectFromWindow(player.window, OBJID_CLIENT, iid, ct.byref(root))
+    if result != 0 or not root:
+        return []
+    try:
+        count = ct.c_long()
+        # IAccessible: get_accChildCount 8, get_accName 10, get_accRole 13, get_accState 14.
+        if com_method(root, 8, ct.POINTER(ct.c_long))(root, ct.byref(count)) != 0:
+            return []
+        if count.value > ACCESS_LIMIT:
+            player.fail(f"MSAA lists {count.value} children, more than {ACCESS_LIMIT}")
+        nodes = []
+        for child in range(1, count.value + 1):
+            which = Variant(vt=VT_I4, value=child)
+            text, role, state = ct.c_void_p(), Variant(), Variant()
+            name = ""
+            if com_method(root, 10, Variant, ct.POINTER(ct.c_void_p))(root, which,
+                                                                      ct.byref(text)) == 0 and text:
+                name = ct.wstring_at(text, oleaut32.SysStringLen(text))
+                oleaut32.SysFreeString(text)
+            com_method(root, 13, Variant, ct.POINTER(Variant))(root, which, ct.byref(role))
+            com_method(root, 14, Variant, ct.POINTER(Variant))(root, which, ct.byref(state))
+            nodes.append((variant_number(role), variant_number(state), name))
+        return nodes
+    finally:
+        com_method(root, 2)(root)
+
+
+def wait_accessible(player, what, ready, timeout=2.5):
+    """Polls MSAA, which answers at once, unlike the once-a-second status line."""
+    limit = player.limit(timeout)
+    while True:
+        nodes = accessible(player)
+        if any(word in name for _, _, name in nodes for word in PRIVATE):
+            player.fail("MSAA exposes typed text")
+        if ready(nodes):
+            return nodes
+        if time.monotonic() >= limit or player.proc.poll() is not None:
+            player.fail(f"MSAA never showed {what}")
+        time.sleep(0.05)
+
+
+def has_node(role, name, focused=False):
+    return lambda nodes: any(
+        node_role == role and node_name == name and (not focused or state & STATE_FOCUSED)
+        for node_role, state, node_name in nodes)
+
+
+def text_menu(selected):
+    """Ready once exactly the text menu is listed with `selected` focused."""
+    def ready(nodes):
+        items = [(name.casefold(), bool(state & STATE_FOCUSED))
+                 for role, state, name in nodes if role == ROLE_MENUITEM]
+        return items == [(name, name == selected)
+                         for name in ("copy", "cut", "paste", "select all")]
+
+    return ready
+
+
+def clip_menu(nodes):
+    focused = [bool(state & STATE_FOCUSED) for role, state, _ in nodes if role == ROLE_MENUITEM]
+    return len(focused) > 1 and focused[0] and not any(focused[1:])
 
 
 def check_rendering(player, status):
@@ -794,6 +919,132 @@ def drive_profile_restore(player, accent, position):
     close_demo(player)
 
 
+def edit_fields(status):
+    """The demo's editor status: caret, anchor, preedit bytes, menu, menu row, tooltip and toast."""
+    parts = status.get("edit", "").strip('"').split(":")
+    try:
+        return [int(part) for part in parts] if len(parts) == 7 else []
+    except ValueError:
+        return []
+
+
+def searching(text, anchor=None, queued=None):
+    """Ready once the search box holds `text`, by byte count, with the caret at its end."""
+    size = len(text.encode())
+    box = navigated("home", "search", size, queued)
+    wanted = [size, size if anchor is None else anchor, 0, 0]
+    return lambda status: box(status) and edit_fields(status)[:4] == wanted
+
+
+def modified_click(player, point, down, up, held, released=0):
+    player.drain()
+    player.mouse(WM_MOUSEMOVE, *point)
+    player.mouse(down, *point, held)
+    player.mouse(up, *point, released)
+    width, height = player.client_size()
+    player.mouse(WM_MOUSEMOVE, width - 2, height - 2)
+
+
+def drive_unicode_edit(player):
+    """Edits mixed-script text by grapheme and selection, then searches for non-ASCII text."""
+    player.wait_window(6)
+    home = navigated("home")
+    player.status("the Home page with an idle editor",
+                  lambda s: s.get("shell") == "browse" and home(s)
+                  and edit_fields(s)[2:4] == [0, 0], 6)
+    wait_accessible(
+        player, "the Settings button and the first clip",
+        lambda nodes: has_node(ROLE_BUTTON, "Settings")(nodes)
+        and has_node(ROLE_LISTITEM, "Big Buck Bunny meadow")(nodes))
+    scale = layout_scale(player)
+    width, _ = player.client_size()
+    # Inside the top bar's search field and right of everything typed here.
+    field = (width // 2 + 40 * scale // 100, 28 * scale // 100)
+    entry = has_node(ROLE_TEXT, "Search offline videos", True)
+
+    player.text("/")
+    player.status("/ to open the search box", searching(""), 3)
+    wait_accessible(player, "the focused search box", entry)
+    mixed = EDIT_HEAD + "".join(EDIT_TAIL)
+    player.text(mixed)
+    player.status("non-ASCII text and surrogate pairs in the search box", searching(mixed), 2.5)
+
+    player.tap(VK_BACK)
+    player.tap(VK_BACK)
+    player.status("two Backspaces to remove two whole graphemes", searching(EDIT_HEAD), 2.5)
+
+    size = len(EDIT_HEAD.encode())
+    player.tap(VK_HOME)
+    modified_click(player, field, WM_LBUTTONDOWN, WM_LBUTTONUP, MK_LBUTTON | MK_SHIFT, MK_SHIFT)
+    player.status("Home and Shift+click to select the whole text",
+                  searching(EDIT_HEAD, anchor=0), 2.5)
+
+    player.tap(VK_RIGHT)
+    modified_click(player, field, WM_RBUTTONDOWN, WM_RBUTTONUP, MK_RBUTTON)
+    wait_accessible(player, "the text menu after a right click", text_menu("copy"))
+    player.tap(VK_ESCAPE)
+    wait_accessible(player, "the search box after Escape closed the menu", entry)
+    player.tap(VK_APPS)
+    wait_accessible(player, "the text menu after the Menu key", text_menu("copy"))
+    for _ in range(3):
+        player.tap(VK_DOWN)
+    # Enter waits for this, so it can never run a clipboard action.
+    wait_accessible(player, "Select all focused", text_menu("select all"))
+    player.tap(VK_RETURN)
+    player.status("Select all from the menu", searching(EDIT_HEAD, anchor=0), 2.5)
+
+    player.text(EDIT_QUERY)
+    player.status("typing to replace the selection", searching(EDIT_QUERY), 2.5)
+    player.tap(VK_RETURN)
+    results = navigated("search")
+    player.status("Enter to run the non-ASCII search", results, 2.5)
+    close_demo(player)
+
+
+def drive_unicode_restore(player):
+    """The restart keeps the non-ASCII recent search; also runs a clip's context menu."""
+    player.wait_window(6)
+    home = navigated("home")
+    player.status("the restart to accept the saved non-ASCII search",
+                  lambda s: s.get("shell") == "browse" and home(s)
+                  and look_fields(s)[7:8] == ["1"] and look_fields(s)[12:13] == ["1"], 6)
+
+    player.tap(VK_APPS)
+    wait_accessible(player, "the first clip's menu", clip_menu)
+    player.tap(VK_RETURN)
+    queued = navigated("home", queued=0)
+    player.status("the clip menu to queue the first clip",
+                  lambda s: queued(s) and edit_fields(s)[3:4] == [0], 2.5)
+
+    player.text("/")
+    player.status("/ to open the search box", searching("", queued=0), 3)
+    wait_accessible(player, "the focused search box",
+                    has_node(ROLE_TEXT, "Search offline videos", True))
+    player.tap(VK_RETURN)
+    results = navigated("search", queued=0)
+    player.status("Enter to repeat the saved search", results, 2.5)
+    close_demo(player)
+
+
+def unicode_smoke(folder, executable):
+    """Two launches that share a temporary profile: edit and search, then restart."""
+    with tempfile.TemporaryDirectory(prefix="blood-unicode-", ignore_cleanup_errors=True) as temporary:
+        profile = Path(temporary).resolve() / PROFILE_DIR
+        profile.mkdir()
+        extra = {"GTV_BLOOD_PROFILE": str(profile)}
+        state = profile / "state.txt"
+        saved = f"\nrecent={EDIT_QUERY}\n".encode()
+        with com_apartment():
+            _, first = run_demo(folder, executable, drive_unicode_edit, extra)
+            if not state.is_file() or saved not in state.read_bytes():
+                raise SmokeError("the profile did not keep the non-ASCII search as UTF-8")
+            _, second = run_demo(folder, executable, drive_unicode_restore, extra)
+            if saved not in state.read_bytes():
+                raise SmokeError("the restarted demo lost the non-ASCII search")
+    print(f"unicode smoke passed in {first:.1f} s and {second:.1f} s, checks: surrogates graphemes "
+          "shift-click text-menu clip-menu select-all replace search restart msaa no-typed-text")
+
+
 @contextlib.contextmanager
 def held_unshared(file):
     """Holds `file` open without sharing, as a running player holds its lock."""
@@ -869,9 +1120,13 @@ def run_demo(folder, executable, drive_probe, extra=None):
             player = Player(executable, work, errors, ("--demo", "--probe"), extra)
             try:
                 result = drive_probe(player)
-                return result, player.elapsed()
+                seconds = player.elapsed()
             finally:
                 player.stop()
+        stderr = (work / "stderr.txt").read_text(encoding="utf-8", errors="replace")
+        if player.leaked or any(word in stderr for word in PRIVATE):
+            raise SmokeError("the player printed typed text")
+        return result, seconds
 
 
 def demo_smoke(folder, executable):
@@ -892,8 +1147,9 @@ def demo_smoke(folder, executable):
     if skipped:
         print(f"SKIPPED, not tested (slow run, no time left): {' '.join(skipped)}")
     profile_smoke(folder, executable)
-    print("Not covered in the demo: clicks on cards or inside panels, the palette, shortcuts with "
-          "modifiers, expand, audio.")
+    unicode_smoke(folder, executable)
+    print("Not covered in the demo: clicks on cards or panel rows, the palette, Control shortcuts, "
+          "expand, audio, IME composition, the Windows clipboard.")
 
 
 def smoke(folder):
