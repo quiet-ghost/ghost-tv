@@ -39,17 +39,20 @@ Windows 10 1803 or later.
 | `Play.cmd once` | muted, the 15 s clip once, controls hide on their own |
 | `Play.cmd once-off` | muted, once, no on-screen controls |
 | `Play.cmd once-shown` | muted, once, controls always shown |
-| `Play.cmd demo` | the [offline demo](#offline-demo), muted and looping |
+| `Play.cmd demo` | the [offline demo](#offline-demo), muted, [saving your choices](#what-is-saved) |
+| `Play.cmd demo-temp` | the offline demo, muted, reading and writing no profile |
 
 `Play.cmd` checks the DLL's hash and runs the player with a private temporary profile and working
-folder, `%TEMP%\BloodPlayer-<number>-<number>`, which it removes on a normal exit. It passes no other
+folder, `%TEMP%\BloodPlayer-<number>-<number>`, which it removes on a normal exit; the only thing
+kept is the file `demo` [saves](#what-is-saved). It passes no other
 arguments on. If you stop it from the console (Ctrl+C or closing the console window), that folder
 can stay behind: once the player has ended, delete it by hand.
 
 After `prepare` you can also start the program from this folder yourself:
 `.\BloodPlayer.exe [--loop] [--audio] [--no-overlay | --show-controls]`. A direct run skips the hash
-check and the private profile; the player still loads no mpv config or scripts. Without `--audio` it
-opens no sound output, and without `--loop` it quits at the end of the clip.
+check and the private temporary folders; the player still loads no mpv config or scripts, and saves
+nothing. Without `--audio` it opens no sound output, and without `--loop` it quits at the end of the
+clip.
 
 `--probe` is for the CI smoke test only. It forces WARP (Direct3D in software) and software
 decoding, so nothing it reports is a GPU measurement. The smoke test posts input to that window to
@@ -63,9 +66,9 @@ Play.cmd demo
 ```
 
 It needs the same one-time `Play.cmd prepare`, then opens a collection of 12 local clips you can
-browse, search, queue, watch, move into a draggable in-app mini-player and restore. It is muted,
-starts with single-clip loop on and runs until you quit or close the window. Nothing is fetched
-while it runs.
+browse, search, queue, watch, move into a draggable in-app mini-player and restore. It is muted and
+runs until you quit or close the window. Single-clip loop is off until you turn it on in settings.
+Nothing is fetched while it runs.
 
 The clips are **motion studies**: a digital camera move over one openly licensed still, with a sine
 tone. They are not excerpts from the films named beside them. Credits are in `DEMO-CREDITS.md`,
@@ -74,9 +77,8 @@ beside this file in the download and one folder up in the source tree.
 The switch at the top of the sidebar changes between a YouTube side (Home, Shorts, Subscriptions, History, Watch later,
 Liked) and a Twitch side (Following, Browse, Streams, Channels), both built from the same local
 clips, with Studio and Space pages on both. Shorts is empty, as there are no vertical clips, and
-nothing is live. There are no accounts, network requests or real data; the two channels followed at
-start are synthetic samples. History, searches, Save, Like and Follow marks, the queue and settings
-are forgotten when the demo closes.
+nothing is live. There are no accounts, network requests or real data; the two channels a new
+profile follows are synthetic samples.
 
 | Input | Action |
 |---|---|
@@ -84,7 +86,7 @@ are forgotten when the demo closes.
 | Mouse wheel | scroll the page, or a long panel such as the palette |
 | `/` | search, with suggestions |
 | Ctrl+K | command palette: commands, settings, clips, pages, recent searches and playback actions |
-| Ctrl+P | settings: single-clip loop, compact grid, hide or collapse the sidebar, clear recent searches |
+| Ctrl+P | [settings and themes](#settings-and-themes), opening on General |
 | Ctrl+B | hide or show the sidebar, as does the header's sidebar button; the hamburger collapses it (in a narrow window it hides or shows it) |
 | Alt+Left, Alt+Right | back and forward; back from watch moves the clip to mini first |
 | Card queue button, `+` or `=` | queue or unqueue a clip |
@@ -103,22 +105,73 @@ only). Up, Down and Tab move the selection and Enter runs it. A click outside a 
 The queue panel plays, moves up, removes (also with Delete) or clears queued clips.
 
 When a clip ends, the next queued clip plays. With an empty queue it repeats if **Loop single clip**
-is on; turn that off in settings to return to browsing instead.
+is on, and otherwise the demo returns to browsing.
 
-In watch, the [controls](#controls) below work too. While a clip plays, including in the mini-player, the
-arrow keys seek and change volume; Tab still moves through the page behind the mini-player. One in-process libmpv and one video child window
-stay alive for the whole run. Switching between watch and mini, or dragging, moves that window and
+### Settings and themes
+
+Settings is drawn over the video and has General (grid, sidebar, clearing and reset), Appearance
+(color scheme, accent, theme) and Playback (loop, resume, volume) tabs. Tab changes tabs, Up and Down
+move between rows, Left and Right change the volume, Enter acts, Escape closes, and everything can be
+clicked. Clearing and reset ask first, with Cancel selected.
+
+All 47 bundled themes are offered in light and dark, with a preview while you pick and an accent
+remembered per theme. A new profile uses Rosé Pine, the System scheme and the theme's own accent.
+System uses the Windows app mode (`AppsUseLightTheme`), read once when
+`Play.cmd demo` starts, and is dark if that cannot be read. With `Play.cmd demo-temp` it is always
+dark. In the command palette, type `theme`, `light`, `dark`, `system`, `accent purple` or
+`accent default`.
+
+The [main README](../README.md#settings-and-themes) has the rest; in the download, this file stands
+alone.
+
+### What is saved
+
+`Play.cmd demo` keeps one text file, `%LOCALAPPDATA%\ghost-tv-blood-demo\state.txt`, using your real
+`%LOCALAPPDATA%`. `Play.cmd demo-temp`, the other modes and `BloodPlayer.exe` run directly keep
+nothing.
+
+It holds appearance and layout choices, loop, volume, resume, history, playback positions, Save, Like
+and Follow marks, recent searches and queue order, but not what was playing, mute or sound. It uses
+schema version 1 and is at most 32768 bytes. An empty `state.lock` beside it keeps a second demo out
+and can remain after the demo closes. It is not
+encrypted, so anyone who can read it can see your history and searches. No login or credential store
+is used.
+
+It is written once, when the demo closes cleanly, and only if something changed: stopping from the
+console loses that run's changes. With the controls hidden, progress is noted in memory once a
+second, so a saved position can trail where you quit by about a second. The next start opens on
+browse and plays nothing until you choose. A clip left between 1 and 14 s of its 15 s then continues
+from there, unless resume is off.
+
+If the file is damaged, from an unknown version or unsafe to use, or another demo holds it, the run
+is read-only and the file is left as it is. To start over after damage, close the demo and move
+`state.txt` aside yourself. Reset clears the choices in the demo but deletes no files. A stored clip or
+channel that the library no longer has is ignored, and dropped the next time a changed profile is
+saved.
+
+The folder must be on a plain drive path (`C:\...`, not a network `\\server` path) shorter than 230
+characters, with no junction, symbolic link or other reparse point along it; otherwise the run is
+read-only. A read-only `state.txt` still loads; saving then fails at exit, with a message, and the
+file is left intact.
+
+In watch, the [controls](#controls) below work too, except that Escape follows the table above.
+While a clip plays, including in the mini-player, the arrow keys seek and change volume; Tab still
+moves through the page behind the mini-player. One in-process libmpv and one video child window stay
+alive for the whole run. Switching between watch and mini, or dragging, moves that window and
 reloads nothing, so the playing clip keeps its decoder instance; stopping or choosing another clip
 ends that decoder's work. Direct3D 11 still draws into the window directly. The interface around it
 is drawn with GDI into a cached memory bitmap, apart from the video. Search, the palette, the queue
 and settings use a second child window stacked above the video, which does not take focus.
 
 With `--demo`, the player needs the generated `offline` folder in its working folder, which
-`Play.cmd demo` sets up. The automated Windows smoke test also runs the demo separately with
-`--demo --probe`, in software, so it says nothing about GPU performance. The virtual 4K demo
-benchmark and `./run nav-smoke NEW_DIR` are Linux only.
+`Play.cmd demo` and `demo-temp` set up. The automated Windows smoke test (`smoke.py`, run by CI)
+also runs the demo with `--demo --probe`, in software, so it says nothing about GPU performance. It
+includes a save-and-restart check of two launches on a temporary profile, never yours. The virtual
+4K demo benchmark, `./run nav-smoke NEW_DIR` and `./run profile-smoke NEW_DIR` are Linux only.
 
 ## Controls
+
+For the fixture player, and for the offline demo's watch view as noted [above](#offline-demo).
 
 | Input | Action |
 |---|---|
@@ -287,4 +340,5 @@ The output folder is ready to run. Unlike the CI artifact, it already holds `lib
 ## Licences
 
 `LICENSE` covers ghost-tv, `LICENSE.LGPL` covers libmpv and `notices/blood/` covers the Blood code
-built into the program. `DEMO-CREDITS.md` credits the images the offline demo is made from.
+built into the program. `LICENSE.opencode-rune` covers the demo's theme colors.
+`DEMO-CREDITS.md` credits the images the offline demo is made from.
