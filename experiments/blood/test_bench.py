@@ -1,10 +1,13 @@
+import contextlib
 import os
+import runpy
 import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
 
 import bench
+import demo_smoke
 
 GPU_LINE = "mpv-surface: frames stay on the GPU (self-test passed in 3ms)\n"
 CPU_LINE = "mpv-surface: the GPU-only frame path failed, copying frames through the CPU from now on: x\n"
@@ -201,6 +204,72 @@ class Display(unittest.TestCase):
         self.assertEqual(notes(2.0, 8.0), [])
         self.assertEqual(notes(45.0, 30.0), [])
         self.assertEqual(notes(None, 45.0), [])
+
+
+class Launcher(unittest.TestCase):
+    def setUp(self):
+        self.parse = runpy.run_path(str(Path(__file__).with_name("run")))["parse"]
+
+    def routed(self, arguments):
+        """What the parsed action would call, with nothing built or started; None when refused."""
+        calls = []
+        fakes = {name: lambda _work, *rest, name=name, **options: calls.append((name, rest, options))
+                 for name in ("interactive", "run_smoke", "run_demo_bench")}
+        with mock.patch.dict(self.parse.__globals__, fakes):
+            action = self.parse(arguments)
+            if action is None:
+                return None
+            action("work")
+        return calls
+
+    def test_demo_commands_and_the_flags_they_keep(self):
+        for arguments, call in (
+            (["--demo"], ("interactive", ([],), {"demo": True})),
+            (["--demo", "--loop", "--audio"], ("interactive", (["--loop", "--audio"],), {"demo": True})),
+            (["demo-smoke", "shots"], ("run_smoke", ("shots",), {"demo": True})),
+            (["demo-bench"], ("run_demo_bench", (), {})),
+            (["--loop", "--no-overlay"], ("interactive", (["--loop", "--no-overlay"],), {})),
+            (["smoke", "shots"], ("run_smoke", ("shots",), {})),
+        ):
+            with self.subTest(arguments=arguments):
+                self.assertEqual(self.routed(arguments), [call])
+
+    def test_bad_demo_commands_are_refused(self):
+        for arguments in (["--loop", "--demo"], ["--demo", "--no-overlay"], ["--demo", "--loop", "--loop"],
+                          ["demo-smoke"], ["demo-smoke", "--loop"], ["demo-bench", "uhd144"]):
+            with self.subTest(arguments=arguments):
+                self.assertIsNone(self.routed(arguments))
+
+
+class DemoChecks(unittest.TestCase):
+    def evidence(self, path):
+        props = good_props(**{"path": path, "current-ao": "null"})
+        player = mock.Mock()
+        player.get.side_effect = props.get
+        player.fail.side_effect = bench.BenchError
+        return demo_smoke.Demo(player, None, None).evidence(0)
+
+    def test_the_measured_demo_starts_with_the_demo_flag_on_x11(self):
+        with mock.patch.dict(os.environ, {"WAYLAND_DISPLAY": "wayland-9"}):
+            argv, env = bench.player_command("demo", "/bin/player", 7)
+        self.assertEqual(argv, ["/bin/player", "--demo", "--measure", "7"])
+        self.assertNotIn("WAYLAND_DISPLAY", env)
+        self.assertNotIn("demo", bench.ARMS)
+
+    def test_the_scene_may_be_reported_relative_or_absolute(self):
+        with tempfile.TemporaryDirectory() as directory, contextlib.chdir(directory):
+            # As in demo-bench, where the first scene is a link to the benchmark clip.
+            Path("fixture.mp4").touch()
+            Path("offline").mkdir()
+            Path("offline/scene-0.mp4").symlink_to(Path("fixture.mp4").absolute())
+            for path in ("offline/scene-0.mp4", str(Path("offline/scene-0.mp4").absolute())):
+                self.assertEqual(self.evidence(path)["path"], path)
+            for path in (None, "offline/scene-1.mp4", str(Path("fixture.mp4").absolute()),
+                         "/elsewhere/offline/scene-0.mp4"):
+                with self.subTest(path=path), self.assertRaises(bench.BenchError) as refused:
+                    self.evidence(path)
+                self.assertNotIn(directory, str(refused.exception))
+                self.assertNotIn("elsewhere", str(refused.exception))
 
 
 class FakePlayer:

@@ -324,6 +324,9 @@ def player_command(arm, executable, fd, case_name="small"):
     size = "{}x{}".format(*CASES[case_name][3:])
     if arm in BLOOD_FLAGS:
         return [executable, "--measure", str(fd), *BLOOD_FLAGS[arm]], env
+    # The interactive demo, measured by demo_smoke.py; deliberately not one of ARMS.
+    if arm == "demo":
+        return [executable, "--demo", "--measure", str(fd)], env
     if arm == "mpv":
         return [executable, *MPV_OPTIONS, f"--geometry={size}", f"--{ipc}", "fixture.mp4"], env
     env["SPIKE_MPV_OPTS"] = f"ao=null;dump-stats=stats.txt;load-scripts=no;ytdl=no;{ipc}"

@@ -3,7 +3,7 @@
 A side-by-side video player: Blood owns lifecycle, settings, controls and telemetry, while libmpv,
 linked in-process through a small C bridge, decodes and presents into a native window. It measures a
 **rendering path**, not a language, and is not a claim about GPU cost. The app is unaffected: this
-is not a port, and there is no mini-player.
+is not a port. A separate [offline demo](#offline-demo) tries an in-app mini-player inside the lab.
 
 Everything below describes Linux (X11) unless it says otherwise. For the experimental native Windows
 prototype, see [Windows](#windows-experimental).
@@ -12,8 +12,8 @@ prototype, see [Windows](#windows-experimental).
 
 Linux x86_64 on an NVIDIA desktop (X11 or Xwayland) with:
 
-- libmpv 0.42.0 and libX11 with headers, Blood 0.0.19, `/usr/bin/python3` 3.10 or newer,
-  `ffmpeg` with libx264
+- libmpv 0.42.0, libX11 and Cairo (with its Xlib surface) with headers, Blood 0.0.19,
+  `/usr/bin/python3` 3.10 or newer, `ffmpeg` with libx264
 - for `bench` and `smoke`: Sway, Xwayland, `/dev/dri/renderD128`
 - for `smoke` only: `grim`, and Pillow for `/usr/bin/python3`
 - for `bench` only: the repository's Rust toolchain, the `mpv` command and `xrandr`; optionally
@@ -36,7 +36,8 @@ URLs are accepted. The only input is a generated, moving 15 s `fixture.mp4` (192
 H.264, 440 Hz AAC tone). The launcher builds what it needs.
 
 The built player takes the same three flags. The harness instead starts it as `--measure FD`,
-optionally followed by one of `--no-overlay` or `--show-controls`.
+optionally followed by one of `--no-overlay` or `--show-controls`. The offline demo has its own
+[commands](#offline-demo).
 
 ## Controls
 
@@ -62,6 +63,78 @@ End of file quits unless `--loop` is set. A status line with playback state, pos
 context, decoder, window size and drop counters is printed each second; a value mpv cannot supply
 shows as unavailable, not zero.
 
+## Offline demo
+
+Browse a small collection, watch a clip, carry it into a draggable in-app mini-player and bring it
+back. It runs on Linux and [Windows](windows/README.md#offline-demo) without reaching any website.
+
+```sh
+cd experiments/blood
+./run --demo                  # muted; stays until you press Q or close the window
+./run --demo --loop --audio   # replay each clip, with sound
+./run demo-smoke NEW_DIR      # automated check at a small size; NEW_DIR must not exist yet
+./run demo-bench              # watch against mini on a private virtual 4K output
+```
+
+`--demo` comes first; only `--loop` and `--audio` may follow it. Without `--loop`, the end of a clip
+returns to the collection. Unlike the runs above, an interactive demo has no time limit, and it
+holds the GPU lock until you close it.
+
+The posters and the 12 silent-by-default clips are generated locally from openly licensed stills.
+The clips are **motion studies**, a digital camera move over one image with a sine tone, not
+excerpts from the films named beside them. [`DEMO-CREDITS.md`](DEMO-CREDITS.md) lists every source.
+
+| Input | Action |
+|---|---|
+| Click a card | play it |
+| Tab, arrows, Enter | move through the collection and open the focused clip |
+| Mouse wheel | scroll the collection |
+| Home, Studio, Space | filter the collection |
+| `I` | switch between watch and mini |
+| Backspace | watch to mini |
+| "Mini player" button | below the video in watch |
+| Drag the mini header or video | move it; on release it snaps to the nearest corner |
+| Click the mini video, or its expand button | back to watch |
+| Mini pause and close buttons | pause or resume; stop and return to the collection |
+| `k`, Space, `m` | pause and mute, in watch and mini |
+| Escape | leave fullscreen, then watch to mini, then close mini |
+| `q`, window close | quit |
+
+Watch keeps the player controls and fullscreen described above, and while a clip plays the arrow
+keys seek and change volume as usual. A mini-player shows only its header and a thin progress line.
+
+### How the video stays put
+
+- One libmpv handle and one video child window live for the whole run. Watch and mini only move or
+  resize that child's native slot, so the playing clip keeps its decoder instance and is not
+  reloaded. Stopping returns to browse and hides the slot; stopping or choosing another clip ends
+  that decoder's work, while the handle and window remain.
+- mpv still draws straight into its own window (direct VO). The player reads back and uploads no
+  video pixels, draws nothing in the parent per frame and does not poll for events.
+- The interface around the video is drawn separately and cached: Cairo into an X11 background pixmap
+  on Linux, GDI into a memory bitmap on Windows. It is repainted for changes such as view, selection,
+  hover or pause, not on playback ticks or while the mini-player is dragged.
+- Blood owns the layout, styling, hit testing, input and transitions; C only provides windows and
+  drawing primitives. This is not Blood's `pkg/ui`, whose Linux external texture hooks are stubs.
+
+### Automated demo runs
+
+Both run in the private Sway, muted, under the same GPU lock, and fail at once if it is held.
+
+- `demo-smoke` drives the demo with synthetic events and saves screenshots into `NEW_DIR`, with the
+  same limits as [`smoke`](#smoke). It cannot inspect the decoder object itself: for continuity it
+  checks the X11 child window IDs, the playback clock, the video track and codec names with
+  `hwdec-current`, and the count of files mpv actually started loading.
+- `demo-bench` uses a 3840x2160@144 virtual output with a 2560x1440 client, and puts the generated
+  1080p30 `fixture.mp4` in place of the first clip, so that watch and mini play the same video. It
+  prints JSON; read it as [Reading the numbers](#reading-the-numbers) describes. Nothing is
+  established about a physical screen or about real-world media.
+
+Each second the demo prints a `shell=` line with the view, item, count of interface repaints and the
+video's rectangle beside the usual status. The harness reads the same state, plus the number of
+files loaded, from the mpv property `user-data/blood-shell`:
+`view:item:paints:x:y:width:height:loads`.
+
 ## How the controls are drawn
 
 Blood lays the controls out in the window's physical pixels and builds them as ASS vector events.
@@ -79,8 +152,9 @@ with libass. mpv's own on-screen controller, OSD bar and input handling are off.
 - If libmpv cannot take the overlay, the player stops with a message. Use `--no-overlay`.
 
 Blood 0.0.19's `pkg/ui` cannot take external video on Linux: its external texture hooks are stubs.
-Embedding the video in a Blood UI needs those imports first; uploading pixels through the CPU
-would not test the path of interest.
+Embedding the video in a `pkg/ui` interface needs those imports first; uploading pixels through the
+CPU would not test the path of interest. The [offline demo](#offline-demo) places a native video
+window inside its own interface instead.
 
 ## Safety
 
@@ -88,7 +162,8 @@ would not test the path of interest.
   ghost-tv settings or keyring.
 - `bench` and `smoke` run inside a private headless Sway, so they take no focus. Interactive
   runs open a window on your desktop.
-- Every visible run lasts under 20 s, paused or not, except `--loop`, which you asked for.
+- Every visible run lasts under 20 s, paused or not, except `--loop` and `--demo`, which you asked
+  for.
 - GPU runs take a lock at `/tmp/opencode/ghost-tv-gpu.lock`, one per measurement. If it is held,
   the launcher fails at once; run it again when the other run ends.
 
@@ -198,7 +273,8 @@ short clip on one GPU with `ao=null` supports descriptive comparisons only.
 ## Windows (experimental)
 
 A native Windows x64 prototype uses the same Blood controls, state and ASS overlay, with a Win32
-window and an in-process libmpv drawing with Direct3D 11. It plays only the generated fixture. Its
+window and an in-process libmpv drawing with Direct3D 11. It plays only generated local media: the
+fixture, or the offline demo's clips. Its
 CI smoke test renders in software (WARP), so it says nothing about GPU performance, and no
 measurements from Windows hardware are recorded here. The Linux harness (`./run`, `bench`, `smoke`)
 does not run it.

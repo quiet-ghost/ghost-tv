@@ -1,5 +1,5 @@
 #!/usr/bin/python3 -B
-"""Build and launch the Blood player: ./run [FLAGS] | bench [CASE] | smoke NEW_DIR (see USAGE)."""
+"""Build and launch the Blood player and its offline demo (see USAGE)."""
 
 import contextlib
 import ctypes
@@ -22,9 +22,11 @@ ROOT = LAB.parents[1]
 LOCK = Path("/tmp/opencode/ghost-tv-gpu.lock")
 ARMS = ("blood", "hidden", "visible", "rust", "mpv")
 FLAGS = ("--loop", "--audio", "--no-overlay")
+DEMO_FLAGS = ("--loop", "--audio")
 USAGE = (
     "usage: ./run [--loop] [--audio] [--no-overlay] | "
-    "./run bench [small|window60|window144|uhd144] | ./run smoke NEW_DIR"
+    "./run bench [small|window60|window144|uhd144] | ./run smoke NEW_DIR\n"
+    "       ./run --demo [--loop] [--audio] | ./run demo-smoke NEW_DIR | ./run demo-bench"
 )
 SAFE_PATH = "/usr/local/bin:/usr/bin:/bin"
 # Seconds; keeps a player on screen for under 20 s even if it hangs.
@@ -120,6 +122,15 @@ def make_fixture(work):
     return fixture
 
 
+def make_offline(work):
+    import demo_media
+
+    folder = work / "offline"
+    with process_state(base_env(work), work):
+        demo_media.generate(folder, "ffmpeg")
+    return folder
+
+
 def shared_directory():
     parent = LOCK.parent
     parent.mkdir(mode=0o700, exist_ok=True)
@@ -178,12 +189,20 @@ def gpu_lock():
 
 
 @contextlib.contextmanager
-def profile(work, fixture):
+def profile(work, fixture, offline=None, first_scene=None):
     with tempfile.TemporaryDirectory(prefix="arm.", dir=work) as directory:
         base = Path(directory)
         home = base / "home"
         home.mkdir(mode=0o700)
-        (home / "fixture.mp4").symlink_to(fixture)
+        if fixture:
+            (home / "fixture.mp4").symlink_to(fixture)
+        if offline:
+            media = home / "offline"
+            media.mkdir(mode=0o700)
+            for source in offline.iterdir():
+                # The demo bench plays the benchmark clip in place of the first scene.
+                swapped = first_scene and source.name == "scene-0.mp4"
+                (media / source.name).symlink_to(first_scene if swapped else source)
         yield base, home, base_env(home)
 
 
@@ -315,9 +334,9 @@ def process_state(env, cwd):
         os.environ.update(old_env)
 
 
-def isolated(work, fixture, cap, call, case_name="small"):
+def isolated(work, fixture, cap, call, case_name="small", offline=None, first_scene=None):
     with (
-        profile(work, fixture) as (base, home, env),
+        profile(work, fixture, offline, first_scene) as (base, home, env),
         gpu_lock(),
         private_sway(base, home, env, case_name) as session,
         process_state(session, home),
@@ -330,12 +349,13 @@ def isolated(work, fixture, cap, call, case_name="small"):
             signal.setitimer(signal.ITIMER_REAL, 0)
 
 
-def interactive(work, flags):
+def interactive(work, flags, demo=False):
     if not os.environ.get("DISPLAY"):
         raise Fail("DISPLAY is unset; run from an X11 or Xwayland session, or use ./run bench")
     executable = build_blood(work)
-    fixture = make_fixture(work)
-    with profile(work, fixture) as (_base, home, env):
+    fixture = None if demo else make_fixture(work)
+    offline = make_offline(work) if demo else None
+    with profile(work, fixture, offline) as (_base, home, env):
         keep = ["DISPLAY", "XAUTHORITY", "XDG_RUNTIME_DIR"]
         if "--audio" in flags:
             keep += ["PULSE_SERVER", "PIPEWIRE_REMOTE", "PIPEWIRE_RUNTIME_DIR"]
@@ -345,11 +365,13 @@ def interactive(work, flags):
         if "XAUTHORITY" not in env and authority.is_file():
             env["XAUTHORITY"] = str(authority)
         with gpu_lock():
-            # Only an explicit --loop may stay on screen, and hold the lock, without a limit.
-            cap = None if "--loop" in flags else PLAY_CAP
+            # Only the demo or --loop may stay on screen, and hold the lock, without a limit.
+            cap = None if demo or "--loop" in flags else PLAY_CAP
             if cap is None:
-                print(f"run: looping until Q or window close; {LOCK} stays held", file=sys.stderr)
-            player = subprocess.Popen([executable, *flags], cwd=home, env=env)
+                state = "demo open" if demo else "looping"
+                print(f"run: {state} until Q or window close; {LOCK} stays held", file=sys.stderr)
+            command = [executable, *(["--demo"] if demo else []), *flags]
+            player = subprocess.Popen(command, cwd=home, env=env)
             try:
                 code = player.wait(timeout=cap)
             except subprocess.TimeoutExpired:
@@ -444,7 +466,7 @@ def run_bench(work, case_name):
         raise Fail("results are not comparable; see the reasons above")
 
 
-def run_smoke(work, output):
+def run_smoke(work, output, demo=False):
     try:
         from PIL import Image, ImageChops, ImageStat  # noqa: F401
     except ImportError as error:
@@ -452,7 +474,10 @@ def run_smoke(work, output):
     if not shutil.which("grim", path=SAFE_PATH):
         raise Fail(f"smoke needs grim in {SAFE_PATH} for screenshots; install it and rerun")
 
-    import smoke
+    if demo:
+        from demo_smoke import demo_smoke as check
+    else:
+        from smoke import smoke as check
 
     output = Path(output).absolute()
     refusal = f"{output} already exists; name a new directory so nothing is overwritten"
@@ -460,11 +485,30 @@ def run_smoke(work, output):
         raise Fail(refusal)
     executable = build_blood(work)
     fixture = make_fixture(work)
+    offline = make_offline(work) if demo else None
     try:
         output.mkdir(mode=0o700)
     except FileExistsError:
         raise Fail(refusal) from None
-    result = isolated(work, fixture, SMOKE_CAP, lambda: smoke.smoke(executable, output))
+    result = isolated(
+        work, fixture, SMOKE_CAP, lambda: check(executable, output), offline=offline
+    )
+    print(json.dumps(result))
+
+
+def run_demo_bench(work):
+    if not shutil.which("xrandr", path=SAFE_PATH):
+        raise Fail(f"demo-bench needs xrandr in {SAFE_PATH} to verify Xwayland's mode; install it and rerun")
+
+    from demo_smoke import demo_bench
+
+    executable = build_blood(work)
+    fixture = make_fixture(work)
+    offline = make_offline(work)
+    result = isolated(
+        work, fixture, MEASURE_CAP, lambda: demo_bench(executable), "window144",
+        offline=offline, first_scene=fixture,
+    )
     print(json.dumps(result))
 
 
@@ -479,6 +523,12 @@ def parse(arguments):
                 return lambda work: run_bench(work, case_name)
         case ["smoke", output] if output and not output.startswith("-"):
             return lambda work: run_smoke(work, output)
+        case ["demo-smoke", output] if output and not output.startswith("-"):
+            return lambda work: run_smoke(work, output, demo=True)
+        case ["demo-bench"]:
+            return run_demo_bench
+        case ["--demo", *flags] if set(flags) <= set(DEMO_FLAGS) and len(set(flags)) == len(flags):
+            return lambda work: interactive(work, flags, demo=True)
         case flags if set(flags) <= set(FLAGS) and len(set(flags)) == len(flags):
             return lambda work: interactive(work, flags)
     return None
