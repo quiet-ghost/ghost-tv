@@ -15,12 +15,11 @@ priv struct Access {
 /// The name on one line, cut at a character boundary.
 priv fn access_clean(name: str) -> str {
     let end = if name.len() > ACCESS_NAME { name.floor_char_boundary(ACCESS_NAME) } else { name.len() }
-    let clean = std.bytes.Bytes.with_capacity(end)
-    for at in 0..end {
-        let byte = name.byte(at)
-        clean.push_byte(if byte < 32 || byte == 127 { ' ' } else { byte })
+    let clean = ""
+    for c in name[0..end].chars() {
+        std.text.push_scalar(mut clean, if c < 32 || c == 127 { 32 } else { c })
     }
-    try { clean.to_str()? } catch { std.Malformed { .. } => "" }
+    clean
 }
 
 priv fn access_add(mut a: Access, role: str, focused: bool, selected: bool, name: str) {
@@ -446,4 +445,20 @@ test "access names stay on one bounded line" {
     let cut = access_clean("x$long")
     assert cut.len() == 127
     assert cut.ends_with("é")
+
+    let raw = ""
+    let expected = ""
+    let points: Vec<u32> = [0, 31, 127, 133, 8232, 128512]
+    for c in points {
+        std.text.push_scalar(mut raw, c)
+        std.text.push_scalar(mut expected, if c < 128 { 32 } else { c })
+    }
+    assert access_clean(raw) == expected
+
+    let wide = ""
+    for _ in 0..124 {
+        wide.push("x")
+    }
+    assert access_clean("${wide}🎬") == "${wide}🎬"
+    assert access_clean("${wide}x🎬") == "${wide}x"
 }

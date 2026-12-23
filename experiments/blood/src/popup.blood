@@ -706,8 +706,13 @@ priv fn popup_paint_field(l: ShellLayout, f: PopupFrame, line: PopupLine, x: i32
                 f.box.y + y,
             )
         } catch {
-            // The editor refuses NUL, the one thing with no C form.
-            std.Malformed { .. } => {}
+            // Redraw on NUL so the field isn't blank and Windows refreshes its click positions.
+            std.Malformed { .. } => {
+                Canvas.field(
+                    x, y, width, size, l.ink.text, l.ink.accent, l.ink.pressable,
+                    c"Text unavailable", 0, 0, 0, 0, f.box.x + x, f.box.y + y,
+                )
+            }
         }
     }
 }
@@ -1215,6 +1220,16 @@ test "popup commit edits only a text field, with the theme highlight rules" {
     let queue = Shell { panel: Panel { kind: .Queue } }
     let ignored = popup_commit(mut queue, "q")
     assert ignored is .Ignore
+}
+
+test "popup refuses a NUL commit over a composed Unicode selection" {
+    let s = Shell { panel: Panel { kind: .Search, text: "héllo", caret: 3, anchor: 1, preedit: "ü" } }
+    let text: str = "a"
+    std.text.push_scalar(mut text, 0)
+    let refused = popup_commit(mut s, text)
+    assert refused is .Redraw
+    assert s.panel.text == "héllo" && s.panel.caret == 3 && s.panel.anchor == 1
+    assert s.panel.preedit == "" && s.panel.rejected
 }
 
 test "popup removes and reorders queued clips" {
