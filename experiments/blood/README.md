@@ -15,10 +15,14 @@ Linux x86_64 on an NVIDIA desktop (X11 or Xwayland) with:
 
 - libmpv 0.42.0, libX11 and Cairo (with its Xlib surface) with headers, Blood 0.0.19,
   `/usr/bin/python3` 3.10 or newer, `ffmpeg` with libx264
+- PangoCairo and GLib/GIO (`gio-2.0`) with headers, for text fields and accessibility. The include
+  paths in `package.blood` are Arch Linux's
 - for `bench` and `smoke`: Sway, Xwayland, `/dev/dri/renderD128`
-- for `smoke` only: `grim`, and Pillow for `/usr/bin/python3`
-- for `bench` only: the repository's Rust toolchain, the `mpv` command and `xrandr`; optionally
-  `glxinfo`, to confirm NVIDIA GL, and `nvidia-smi`
+- for the `smoke` commands: `grim`, and Pillow for `/usr/bin/python3`
+- for `input-smoke`: also `xsel`, `dbus-daemon` and `gdbus`
+- for `bench`, `demo-bench` and `input-bench`: `xrandr`
+- for `bench` only: the repository's Rust toolchain and the `mpv` command; optionally `glxinfo`, to
+  confirm NVIDIA GL, and `nvidia-smi`
 
 ## Run
 
@@ -78,6 +82,8 @@ cd experiments/blood
 ./run demo-smoke NEW_DIR      # automated playback check at a small size; NEW_DIR must not exist yet
 ./run nav-smoke NEW_DIR       # automated navigation check at a small size; NEW_DIR must not exist yet
 ./run profile-smoke NEW_DIR   # automated settings and restart check; NEW_DIR must not exist yet
+./run input-smoke NEW_DIR     # automated text, clipboard and focus check; NEW_DIR must not exist yet
+./run input-bench             # input and scroll timing on a private virtual display
 ./run demo-bench              # watch against mini on a private virtual 4K output
 ```
 
@@ -124,7 +130,8 @@ When a clip ends, the next queued clip plays, in watch or mini as before. With a
 | Input | Action |
 |---|---|
 | Click a card | play it, or open its category or channel tile |
-| Tab, arrows, Enter; mouse wheel | move through the page and open the focused card; scroll |
+| Tab, Shift+Tab, arrows, Enter; mouse wheel | [move focus](#keyboard-focus) and activate it; scroll |
+| Right-click, Menu or Shift+F10 | open the [context menu](#context-menus) |
 | `/` | search, with suggestions |
 | Ctrl+K | command palette: commands, settings, clips, pages and recent searches; the wheel scrolls it |
 | Ctrl+P | [settings](#settings-and-themes), opening on General |
@@ -139,13 +146,14 @@ When a clip ends, the next queued clip plays, in watch or mini as before. With a
 | Mini pause and close buttons | pause or resume; stop and return to browsing |
 | `k`, Space | pause or resume |
 | `m` | mute or unmute |
-| Escape | close an open panel, else leave fullscreen, then watch to mini, then close mini |
+| Escape | cancel composition; else close a menu or panel, else leave fullscreen, then watch to mini, then close mini |
 | `q`, window close | quit |
 
-While search or the palette is open, printable keys, including `q`, Space and Shift+N, are typed
-text (ASCII only). The usual editing keys work (Left, Right, Home, End, Ctrl+A, Backspace, Delete);
-Up, Down and Tab move the selection, and Enter runs it. In the queue, Delete removes the selected
-row. A click outside a panel only closes it. Watch keeps the player controls and fullscreen
+While search, the palette or the theme list is open, typing goes to its [text field](#text-fields),
+including `q`, Space and Shift+N, and unrelated shortcuts are blocked. Ctrl+K still toggles the
+palette, or returns from the theme list to the commands, unless text is being composed. Up, Down and
+Tab move the selection (Shift+Tab goes back), and Enter runs it. In the queue, Delete removes the
+selected row. A click outside a panel only closes it. Watch keeps the player controls and fullscreen
 described above, except that Escape follows this table, and while a clip plays the arrow keys seek
 and change volume as usual.
 
@@ -155,6 +163,108 @@ and, if clips are queued, play the next one.
 The palette also reaches themes and appearance: type `theme` or `change theme` and press Enter for
 the theme list; `light`, `dark` or `system` sets the color scheme; `accent purple` or
 `accent default` sets the accent.
+
+### Text fields
+
+Search, the command palette and theme search share one single-line editor.
+
+| Input | Action |
+|---|---|
+| Left, Right, Home, End | move the caret; Left and Right step over one whole character as you see it |
+| Ctrl+Left, Ctrl+Right | move by word |
+| Shift with any of the above | extend the selection |
+| Ctrl+A | select all |
+| Backspace, Delete | delete the selection, or one character |
+| Ctrl+Backspace, Ctrl+Delete | delete by word |
+| Ctrl+C, Ctrl+X, Ctrl+V | [copy, cut, paste](#clipboard) |
+| Click, Shift+click, drag | place the caret, extend, select |
+
+A character here is a Unicode grapheme cluster (UAX #29), so an accented letter or an emoji sequence
+is not split. The field scrolls to keep the caret in view.
+
+### Input methods
+
+Composed text from an input method appears underlined at the caret and replaces the selection only
+when you commit it. While composing, shortcuts, Enter and the arrows are ignored by the demo, Escape
+cancels the composition before it would close the panel, and the context menu does not open. Losing
+focus or closing the field cancels it too. The candidate window is asked to open below the caret.
+
+- **Linux:** input arrives through X11's input method protocol (XIM), so an input method needs to
+  offer XIM, also under Xwayland. Without one, Ctrl+Shift+U, then the hexadecimal code point, then
+  Enter types that character; Escape cancels.
+- **Windows:** the system's input methods (IMM32) and ordinary Unicode character input.
+
+The automated runs do not use a real input method, so no particular one is known to work.
+
+### Clipboard
+
+Copy and Cut act on the selection only; a cut removes it only once the copy has succeeded. These and
+Paste use the system clipboard (`CLIPBOARD` on X11), only while a text field is open and only when
+you ask. A paste arrives a moment after the request and is not applied to a different field.
+
+Pasted text must be a single line without control characters, and the field must stay within its
+limit. Otherwise the whole paste is rejected with a message; nothing is cut short. A trailing line
+break also counts. On X11, copied text may not outlive the demo unless a clipboard manager keeps it.
+
+### Context menus
+
+Right-click a clip card or a queue button, or press Menu or Shift+F10 for the focused card: queue or
+unqueue, Save, Like and Follow. In a text field the menu has Copy, Cut, Paste and Select all, and
+keeps what you typed and selected. Escape or a click outside closes a menu and does nothing else.
+Empty space has no menu.
+
+### Keyboard focus
+
+Tab and Shift+Tab move through the cards and on to the controls in the header and sidebar; Shift+Tab
+from the first card goes to the Settings button. A focused control has a ring, and Enter activates
+it. Closing a panel puts focus back.
+
+### Tooltips and messages
+
+Resting the pointer on a control or queue button names it. Actions and failures show a short message.
+Both are drawn in the interface around the video, never over it, expire by themselves and are not
+shown in fullscreen.
+
+### Accessibility
+
+The demo describes what is visible to the platform's accessibility interface: names, roles, focus and
+selection of at most 48 items, such as controls, clip titles, menu items, settings rows and the queue.
+
+- **Windows:** MSAA, with focus and change notifications.
+- **Linux:** AT-SPI. Every interactive `./run --demo`, including with `--no-save`, asks the desktop's
+  session bus for its accessibility bus and, if there is one, publishes this description there. It is
+  not opt-in, so other programs on that bus can read it. The built player run directly publishes only
+  on a bus whose address is given in `GTV_BLOOD_A11Y_BUS`; `input-smoke` gives it a private one.
+
+This is a read-only subset of names, roles, focus and selection, not full accessibility or screen
+reader support. Nothing can be activated through it, it has no
+text interface, and what you type, your search history and file paths are never exposed. No screen
+reader has been tested.
+
+### Reduced motion
+
+Messages slide in briefly. With reduced motion they appear without the slide and still expire. It is
+on with `GTV_BLOOD_REDUCED_MOTION=1`, and also:
+
+- **Linux:** with `GTK_ENABLE_ANIMATIONS=0`. An interactive `./run --demo`, including with `--no-save`,
+  also asks the desktop portal, and turns it on if the portal reports reduced motion or GNOME's
+  animations turned off. There, `GTV_BLOOD_REDUCED_MOTION` set to any other value overrides these
+  hints. The built player run directly asks no portal.
+- **Windows:** when client area animations are turned off.
+
+The launcher reads these from your environment for an interactive demo only; its automated runs do not
+pass them on.
+
+### Unicode limits
+
+- A field holds at most 1024 bytes of UTF-8, which is fewer characters outside ASCII. One commit or
+  paste from the system is limited to 4096 bytes before that check.
+- Text is shaped by Pango on Linux and Uniscribe on Windows with the fonts installed; a missing font
+  shows as a placeholder. The caret moves in logical order, which in right-to-left and mixed text
+  differs from the visual order.
+- Search ignores letter case, including on accented letters (`ÉTÉ` matches `Été`), but does not
+  normalise: `e` does not match `é`, nor do composed and decomposed spellings match each other.
+- The interface itself is in English.
 
 There are no accounts, network requests, live streams or real subscription data. The demo borrows
 ghost-tv's navigation and settings ideas; it is not the app and does not match it feature for
@@ -232,9 +342,14 @@ after the demo closes.
   file is left intact.
 
 The file is not encrypted, so anyone who can read it can see your history and recent searches. It
-holds no media paths, and no login or keyring is involved. `--no-save`, `demo-bench`, the smoke
-runs other than `profile-smoke` and the player run directly read and write no profile;
-`profile-smoke` uses a temporary one of its own.
+holds no media paths, and no login or keyring is involved. `--no-save`, `demo-bench`, `input-bench`,
+`demo-smoke`, `nav-smoke` and the player run directly read and write no profile of yours;
+`profile-smoke` and `input-smoke` create temporary profiles of their own.
+
+Recent searches may now contain any text the field accepts, under the same schema version 1. Earlier
+builds of the demo read printable ASCII up to 64 bytes only: they treat a profile holding a longer or
+non-ASCII search as damaged, open read-only and leave the file as it is. Clear recent searches in this
+build before going back to one.
 
 ### How the video stays put
 
@@ -242,15 +357,17 @@ runs other than `profile-smoke` and the player run directly read and write no pr
   resize that child's native slot, so the playing clip keeps its decoder instance and is not
   reloaded. Stopping returns to browse and hides the slot; stopping or choosing another clip ends
   that decoder's work, while the handle and window remain.
-- Search, the palette, the queue and settings are drawn in a second native child window stacked
+- Search, the palette, the queue, settings and context menus are drawn in a second native child window stacked
   above the video. It does not take focus: input still arrives at the main window.
 - mpv still draws straight into its own window (direct VO). The player reads back and uploads no
   video pixels, draws nothing in the parent per frame and does not poll for events.
 - The interface around the video is drawn separately and cached: Cairo into an X11 background pixmap
   on Linux, GDI into a memory bitmap on Windows. It is repainted for changes such as view, selection,
   hover or pause, not on playback ticks or while the mini-player is dragged.
-- Blood owns the layout, styling, hit testing, input and transitions; C only provides windows and
-  drawing primitives. This is not Blood's `pkg/ui`, whose Linux external texture hooks are stubs.
+- Blood owns the layout, styling, hit testing, editing, input and transitions; C only provides
+  windows, drawing primitives and the system's text input, shaping, clipboard and accessibility.
+- Tooltips and messages wake the player only to appear, slide and expire. Nothing is redrawn
+  periodically once they are gone. This is not Blood's `pkg/ui`, whose Linux external texture hooks are stubs.
 
 ### Automated demo runs
 
@@ -261,6 +378,11 @@ These run in the private Sway, muted, under the same GPU lock, and fail at once 
   checks the X11 child window IDs, the playback clock, the video track and codec names with
   `hwdec-current`, and the count of files mpv actually started loading.
 - `nav-smoke` drives search, pages and the queue the same way, with synthetic events only.
+- `input-smoke` drives text editing, menus and focus at 1280x720, types Unicode through the
+  Ctrl+Shift+U entry, and uses `xsel` and a private D-Bus to check clipboard and accessibility. The
+  clipboard and buses are the private session's, never yours. It restarts the player on a temporary
+  profile to check that a Unicode search is kept.
+- [`input-bench`](#input-and-scroll-timing) times input and scrolling.
 - `profile-smoke` launches the demo several times, one after another. Restarts on one temporary
   profile check that settings, theme, library and resume position survive without autoplay; further
   runs check that a demo without a profile, or with a damaged one, writes nothing. It never touches
@@ -275,6 +397,11 @@ video's rectangle beside the usual status. The harness reads the same state, plu
 files loaded, from the mpv property `user-data/blood-shell`:
 `view:item:paints:x:y:width:height:loads`.
 
+Editing state is printed as `edit=` and published as `user-data/blood-edit`, as numbers only:
+`caret:anchor:composition bytes:menu:menu item:tooltip:message`. Caret and anchor are byte offsets,
+menu is `0` none, `1` clip or `2` text, the item counts from zero, tooltip is a control id or `-1`,
+and message is `1` while one shows.
+
 Navigation state is printed as `nav=` and published as `user-data/blood-nav`, with no typed text:
 `mode:page:panel:draft length:queue length:first queued:sidebar:compact:loop`. On a new profile it
 starts as `yt:home:closed:0:0:-1:0:0:0`. An empty queue has first item `-1`; sidebar is `0`
@@ -286,6 +413,18 @@ The themes are ids and the rest are numbers: scheme is `0` System, `1` Light or 
 is `0` none, `1` writable or `2` read-only. The last items before volume are counts. A new profile
 without storage reads `rosepine:rosepine:0:1:0:0:0:0:0:0:0:2:0:100:1`. No typed text or path is
 printed.
+
+### Input and scroll timing
+
+`./run input-bench` runs the offline demo in the private Sway on a 1280x720 output, resizes its
+window to 640x360, sends it synthetic input and prints JSON. Its timings are what the harness
+observes: from sending an event until the player reports the result or the popup's pixels show it.
+They include X11 delivery, the player's handling and the harness's own waiting.
+They are not key-to-screen or wheel-to-screen latency, and say nothing about a physical keyboard, an
+input method, frame pacing, scrolling smoothness, a real display or Windows.
+
+Run it several times with other work stopped, report the median with the lowest and highest, and
+compare only runs made on the same machine with the same build settings. No results are recorded here.
 
 ## How the controls are drawn
 
@@ -313,6 +452,9 @@ window inside its own interface instead.
 - Players get a private working directory, `HOME` and XDG folders: no mpv config, scripts, ytdl,
   ghost-tv settings or keyring. The only file kept is the interactive demo's
   [profile](#what-is-saved), and mpv is not told where it is.
+- Automated runs never read or write your clipboard, buses or input method settings. An interactive
+  demo does use your session: it asks the session bus for [portal settings](#reduced-motion) and the
+  [accessibility bus](#accessibility), and uses the clipboard when you copy, cut or paste.
 - `bench` and `smoke` run inside a private headless Sway, so they take no focus. Interactive
   runs open a window on your desktop.
 - Every visible run lasts under 20 s, paused or not, except `--loop` and `--demo`, which you asked
@@ -327,7 +469,7 @@ cd experiments/blood
 blood check && blood test && blood lint
 blood build -o /tmp/opencode/ghost-tv-blood-player
 /usr/bin/python3 -B generate_themes.py --check   # src/theme_data.blood matches the bundled themes
-/usr/bin/python3 -B -m unittest test_bench
+/usr/bin/python3 -B -m unittest discover
 ```
 
 Run `unset ARGV0` first in shells that set it (AppImage terminals), or toolchain proxies misfire.

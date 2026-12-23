@@ -82,7 +82,8 @@ profile follows are synthetic samples.
 
 | Input | Action |
 |---|---|
-| Click a card; Tab or arrows, then Enter | play a clip, or open its category or channel tile |
+| Click a card; Tab, Shift+Tab or arrows, then Enter | play a clip, or open its category or channel tile; Tab also reaches the header and sidebar controls |
+| Right-click, Menu or Shift+F10 | context menu for a clip, or for the text field |
 | Mouse wheel | scroll the page, or a long panel such as the palette |
 | `/` | search, with suggestions |
 | Ctrl+K | command palette: commands, settings, clips, pages, recent searches and playback actions |
@@ -97,15 +98,46 @@ profile follows are synthetic samples.
 | Mini pause and close buttons | pause or resume; stop and return to browsing |
 | `k`, Space | pause or resume |
 | `m` | mute or unmute |
-| Escape | close an open panel, else leave fullscreen, then watch to mini, then close mini |
+| Escape | cancel composition; else close a menu or panel, else leave fullscreen, then watch to mini, then close mini |
 | `q`, window close | quit |
 
-While search or the palette is open, printable keys, including `q` and Space, are typed text (ASCII
-only). Up, Down and Tab move the selection and Enter runs it. A click outside a panel only closes it.
-The queue panel plays, moves up, removes (also with Delete) or clears queued clips.
+While search, the palette or the theme list is open, typing goes to its [text field](#text-input), and
+unrelated shortcuts are blocked. Up, Down and Tab move the selection and Enter runs it. A click outside
+a panel only closes it. The queue panel plays, moves up, removes (also with Delete) or clears queued clips.
 
 When a clip ends, the next queued clip plays. With an empty queue it repeats if **Loop single clip**
 is on, and otherwise the demo returns to browsing.
+
+### Text input
+
+The search, palette and theme fields accept Unicode, including your Windows input methods. Left and
+Right move by whole character (grapheme cluster), Ctrl+Left and Ctrl+Right by word, Home and End to
+the ends, and Shift extends the selection. Backspace and Delete remove a character or the selection,
+and a word with Ctrl. Ctrl+A selects all. Click places the caret, Shift+click extends and dragging
+selects.
+
+Composed text is underlined until committed. Meanwhile shortcuts, Enter and the arrows are ignored by
+the demo. Escape, a mouse click or losing focus cancels the composition, as on Linux.
+
+Ctrl+C, Ctrl+X and Ctrl+V, or the context menu's Copy, Cut and Paste, use the Windows clipboard, only
+while a field is open and only when you ask. A paste with a line break or other control character, or
+one that would pass the field's 1024 bytes of UTF-8, is rejected whole; nothing is cut short.
+
+Uniscribe shapes text with the installed fonts. The caret moves in logical order, which in
+right-to-left and mixed text differs from the visual order. Search ignores letter case, including on
+accented letters (`ÉTÉ` matches `Été`), but does not normalise: `e` does not match `é`, nor do composed
+and decomposed spellings match each other.
+
+### Menus, messages and accessibility
+
+The clip menu has queue, Save, Like and Follow. Resting on a control names it, and actions and
+failures show a short message; both stay off the video, expire and are hidden in fullscreen. The slide
+they use is dropped when Windows has client area animations turned off, or when
+`GTV_BLOOD_REDUCED_MOTION=1` is set for `Play.cmd` or the player.
+
+Through MSAA the demo exposes the names, roles, focus and selection of at most 48 visible items, with
+notifications. This is not full accessibility. It is read-only: nothing can be activated through it,
+it has no text interface, and it exposes no typed text, search history or paths. No screen reader has been tested.
 
 ### Settings and themes
 
@@ -136,6 +168,10 @@ schema version 1 and is at most 32768 bytes. An empty `state.lock` beside it kee
 and can remain after the demo closes. It is not
 encrypted, so anyone who can read it can see your history and searches. No login or credential store
 is used.
+
+Recent searches may contain Unicode. Earlier builds read printable ASCII up to 64 bytes only, and
+treat a profile with a longer or non-ASCII search as damaged: they open read-only and leave it as it
+is. Clear recent searches before going back to one.
 
 It is written once, when the demo closes cleanly, and only if something changed: stopping from the
 console loses that run's changes. With the controls hidden, progress is noted in memory once a
@@ -168,8 +204,10 @@ With `--demo`, the player needs the generated `offline` folder in its working fo
 also runs the demo with `--demo --probe`, in software, so it says nothing about GPU performance. It
 includes a save-and-restart check of two launches on a temporary profile, never yours, then two more
 WARP launches, one with that profile's lock held and one on an unsupported version, which must be
-read-only and leave the file as it was. The virtual 4K demo benchmark, `./run nav-smoke NEW_DIR` and
-`./run profile-smoke NEW_DIR` are Linux only.
+read-only and leave the file as it was. For text input it posts Unicode characters, including
+surrogate pairs, and asks the window for its MSAA object; it runs no real input method. The virtual 4K
+demo benchmark, `./run nav-smoke NEW_DIR`, `./run profile-smoke NEW_DIR`, `./run input-smoke NEW_DIR`
+and `./run input-bench` are Linux only, so no input timing is measured on Windows.
 
 ## Controls
 
@@ -326,6 +364,9 @@ builds from them.
    ```powershell
    pwsh -File experiments/blood/windows/build.ps1 -Seed C:\path\to\seed -OutDir C:\path\to\BloodPlayer
    ```
+
+The build also links the Windows SDK's `imm32`, `usp10`, `ole32`, `oleaut32`, `oleacc` and `uuid`
+libraries, for input methods, text shaping and accessibility. Nothing further is downloaded.
 
 The output folder is ready to run. Unlike the CI artifact, it already holds `libmpv-2.dll`.
 
