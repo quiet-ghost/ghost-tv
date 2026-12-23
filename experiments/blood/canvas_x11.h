@@ -1,11 +1,13 @@
 // The demo's static drawing: each layer is painted once into a pixmap that the X server keeps as
 // a window's background, so damage and moves need no redraw. Included by bridge.c only, which
-// owns `display`, `window` and `frame`.
+// owns `display`, `window`, `frame` and `provider_mode`.
 #ifndef TV_CANVAS_X11_H
 #define TV_CANVAS_X11_H
 
 #include <cairo/cairo-xlib.h>
+#include <fcntl.h>
 #include <pango/pangocairo.h>
+#include <sys/stat.h>
 
 #define LAYERS 3
 #define POPUP_LAYER 2
@@ -158,18 +160,9 @@ static void rounded_path(double x, double y, double w, double h, double radius)
 }
 
 // Covers are tightly packed BGRA, which is cairo's own pixel layout on a little-endian machine.
-static cairo_surface_t *poster(int32_t index)
+// NULL unless the file holds exactly one.
+static cairo_surface_t *read_cover(FILE *file)
 {
-    if (index < 0 || index >= POSTERS)
-        return NULL;
-    if (posters[index])
-        return posters[index];
-
-    char path[40];
-    snprintf(path, sizeof path, "offline/cover-%d.bgra", (int)index);
-    FILE *file = fopen(path, "rb");
-    if (!file)
-        return NULL;
     cairo_surface_t *image =
         cairo_image_surface_create(CAIRO_FORMAT_RGB24, POSTER_WIDTH, POSTER_HEIGHT);
     int complete = cairo_surface_status(image) == CAIRO_STATUS_SUCCESS;
@@ -183,13 +176,73 @@ static cairo_surface_t *poster(int32_t index)
         complete = complete && fgetc(file) == EOF;
         cairo_surface_mark_dirty(image);
     }
-    fclose(file);
     if (!complete) {
         cairo_surface_destroy(image);
         return NULL;
     }
-    posters[index] = image;
     return image;
+}
+
+static cairo_surface_t *poster(int32_t index)
+{
+    if (index < 0 || index >= POSTERS)
+        return NULL;
+    // Provider slots only ever show what tv_provider_art put there.
+    if (posters[index] || provider_mode)
+        return posters[index];
+
+    char path[40];
+    snprintf(path, sizeof path, "offline/cover-%d.bgra", (int)index);
+    FILE *file = fopen(path, "rb");
+    if (!file)
+        return NULL;
+    posters[index] = read_cover(file);
+    fclose(file);
+    return posters[index];
+}
+
+// Thumbnails come only from the private media folder in the working directory, never via links.
+static FILE *open_thumbnail(int32_t ticket, int32_t ordinal)
+{
+    int folder = open("media", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (folder < 0)
+        return NULL;
+    struct stat info;
+    int fd = -1;
+    if (fstat(folder, &info) == 0 && info.st_uid == geteuid() && !(info.st_mode & 022)) {
+        char name[32];
+        snprintf(name, sizeof name, "t%d-%d.bgra", (int)ticket, (int)ordinal);
+        // Nonblocking, so a pipe in its place cannot stall the window before it is refused.
+        fd = openat(folder, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    }
+    close(folder);
+    if (fd < 0)
+        return NULL;
+    FILE *file = NULL;
+    if (fstat(fd, &info) == 0 && S_ISREG(info.st_mode) && info.st_uid == geteuid() &&
+        info.st_size == (off_t)POSTER_WIDTH * POSTER_HEIGHT * 4)
+        file = fdopen(fd, "rb");
+    if (!file)
+        close(fd);
+    return file;
+}
+
+int32_t tv_provider_art(int32_t slot, int32_t ticket, int32_t ordinal)
+{
+    if (!provider_mode || slot < 0 || slot >= POSTERS || ticket < 1 || ticket > 99999999 ||
+        ordinal < 0 || ordinal > 7)
+        return -1;
+    FILE *file = open_thumbnail(ticket, ordinal);
+    if (!file)
+        return -1;
+    cairo_surface_t *image = read_cover(file);
+    fclose(file);
+    if (!image)
+        return -1;
+    if (posters[slot])
+        cairo_surface_destroy(posters[slot]);
+    posters[slot] = image;
+    return 0;
 }
 
 int32_t tv_paint_begin(int32_t layer, int32_t w, int32_t h)
@@ -403,6 +456,9 @@ void tv_art(int32_t index, int32_t x, int32_t y, int32_t w, int32_t h, int32_t r
         return;
     cairo_surface_t *image = poster(index);
     if (!image) {
+        // A missing provider thumbnail leaves the card's placeholder instead of stalling the UI.
+        if (provider_mode)
+            return;
         fprintf(stderr,
                 "blood bridge: cannot read offline/cover-%d.bgra as a %dx%d BGRA cover; "
                 "this repaint is dropped; regenerate the demo media with ./run --demo\n",
@@ -421,6 +477,17 @@ void tv_art(int32_t index, int32_t x, int32_t y, int32_t w, int32_t h, int32_t r
     cairo_scale(pen, scale, scale);
     cairo_set_source_surface(pen, image, 0, 0);
     cairo_pattern_set_extend(cairo_get_source(pen), CAIRO_EXTEND_PAD);
+    cairo_paint(pen);
+    cairo_restore(pen);
+}
+
+void tv_dim(void)
+{
+    // Only the window's own picture: the video is a child window, which this never touches.
+    if (!pen || draft_layer != 0)
+        return;
+    cairo_save(pen);
+    cairo_set_source_rgba(pen, 0, 0, 0, 0.55);
     cairo_paint(pen);
     cairo_restore(pen);
 }

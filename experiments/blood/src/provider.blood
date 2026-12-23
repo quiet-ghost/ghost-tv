@@ -1,0 +1,1377 @@
+namespace player
+
+// State for the opt-in online providers. Nothing here does IO: requests wait in `outbox` for the
+// runtime to send, and replies arrive through `provider_receive`. Shell card ids are slot numbers,
+// so queued and playing items keep their slot while pages change around them. Nothing is saved.
+
+priv const PROVIDER_SLOTS: i32 = 12
+priv const PROVIDER_LAST_TICKET: i32 = 99999999
+priv const PROVIDER_RETRY_CONTROL: i32 = 115
+priv const PROVIDER_PROMPT: str = "Sign in to Twitch to see who you follow."
+priv const PROVIDER_GONE: str = "The provider helper disconnected. Retry after restarting the player."
+
+pub struct Media {
+    pub key: str = ""
+    pub title: str = ""
+    pub author: str = ""
+    pub duration: str = ""
+    pub metadata: str = ""
+    pub art: bool = false
+}
+
+pub struct Provider {
+    pub enabled: bool = false
+    /// 0 idle, 1 loading, 2 ready, 3 empty, 4 resolving, 5 error, 6 signed out, 7 signing in.
+    pub phase: i32 = 0
+    pub message: str = ""
+    pub slots: Vec<Media> = []
+    /// The slot waiting to play, or -1.
+    pub pending: i32 = -1
+    pub play_ticket: i32 = 0
+    pub search_ticket: i32 = 0
+    /// At most one datagram, for the runtime to send and clear after each event.
+    pub outbox: str = ""
+    pub art_slot: i32 = -1
+    pub art_index: i32 = -1
+    pub login: str = ""
+    pub code: str = ""
+    /// 0 closed, 1 picker, 2 Twitch choices, 3 waiting, 4 account menu, 5 YouTube explanation.
+    pub dialog: i32 = 0
+    pub choice: i32 = 0
+    pub held: i32 = -1
+    ticket: i32 = 0
+    /// The catalog request still unanswered (S, Q, B, F, A or O), else empty.
+    verb: str = ""
+    query: str = ""
+    /// What the retry key repeats: a verb, P for playback, or empty.
+    retry: str = ""
+    retry_key: str = ""
+    /// The slot of each row of the last page, or -1, for matching thumbnails.
+    results: Vec<i32> = []
+    /// The pending item was chosen by hand, so it opens on the watch page.
+    opening: bool = false
+    /// The current item finished while the next one was still resolving.
+    ended: bool = false
+    dead: bool = false
+}
+
+priv fn provider_filled(s: Shell, item: i32) -> bool {
+    provider_has_slot(s, item) && !s.provider.slots[item.to_u64()].key.is_empty()
+}
+
+priv fn provider_has_slot(s: Shell, item: i32) -> bool { item >= 0 && item.to_u64() < s.provider.slots.len() }
+
+pub fn media_title(s: Shell, item: i32) -> str {
+    if !s.provider.enabled {
+        return clip_title(item)
+    }
+    if provider_has_slot(s, item) { s.provider.slots[item.to_u64()].title.clone() } else { "" }
+}
+
+pub fn media_author(s: Shell, item: i32) -> str {
+    if !s.provider.enabled {
+        return clip_author(item)
+    }
+    if provider_has_slot(s, item) { s.provider.slots[item.to_u64()].author.clone() } else { "" }
+}
+
+pub fn media_duration(s: Shell, item: i32) -> str {
+    if !s.provider.enabled {
+        return if item >= 0 && item < PROVIDER_SLOTS { "0:15" } else { "" }
+    }
+    if provider_has_slot(s, item) { s.provider.slots[item.to_u64()].duration.clone() } else { "" }
+}
+
+pub fn media_art(s: Shell, item: i32) -> bool {
+    if !s.provider.enabled {
+        return item >= 0 && item < PROVIDER_SLOTS
+    }
+    provider_has_slot(s, item) && s.provider.slots[item.to_u64()].art
+}
+
+/// Replaces the sample library with an empty, signed-out one.
+pub fn provider_start(mut s: Shell) {
+    let slots: Vec<Media> = []
+    for _ in 0i32..PROVIDER_SLOTS {
+        slots.push(Media {})
+    }
+    s.provider = Provider { enabled: true, slots }
+    s.catalog = Catalog { cards: [], followed: [] }
+    s.queue.clear()
+    s.panel = Panel {}
+    s.item = -1
+    s.focus = -1
+    s.scroll = 0
+    s.return_watch = false
+    shell_show(mut s, .Browse)
+}
+
+priv fn provider_pinned(s: Shell, slot: i32) -> bool {
+    slot == s.item || slot == s.provider.pending || s.queue.contains(slot)
+}
+
+priv fn provider_find(s: Shell, key: str) -> i32 {
+    for slot in 0i32..PROVIDER_SLOTS {
+        if provider_filled(s, slot) && s.provider.slots[slot.to_u64()].key == key {
+            return slot
+        }
+    }
+    -1
+}
+
+priv fn provider_card(target: i32) -> bool {
+    (target >= 0 && target < PROVIDER_SLOTS) || (target >= 60 && target < 60 + PROVIDER_SLOTS)
+}
+
+/// A slot may now hold something else, so no held button may still act on it.
+priv fn provider_release(mut s: Shell) {
+    if provider_card(s.hover) {
+        s.hover = -1
+    }
+    if provider_card(s.press) {
+        s.press = -1
+    }
+    s.panel.press = -1
+    s.panel.hover = -1
+    if !s.catalog.cards.contains(s.focus) {
+        let first = s.catalog.cards.get_cloned(0) ?? -1
+        s.focus = first
+    }
+}
+
+priv fn provider_clear_page(mut s: Shell) {
+    s.catalog.cards.clear()
+    s.scroll = 0
+    s.provider.results.clear()
+    s.provider.art_slot = -1
+    for slot in 0i32..PROVIDER_SLOTS {
+        if provider_has_slot(s, slot) && !provider_pinned(s, slot) {
+            s.provider.slots[slot.to_u64()] = Media {}
+        }
+    }
+    provider_release(mut s)
+}
+
+/// Forgets everything belonging to the account or service; true when something was playing.
+priv fn provider_teardown(mut s: Shell) -> bool {
+    let playing = s.item >= 0
+    s.item = -1
+    s.queue.clear()
+    s.return_watch = false
+    s.provider.pending = -1
+    s.provider.verb = ""
+    s.provider.query = ""
+    s.provider.retry = ""
+    s.provider.retry_key = ""
+    s.provider.login = ""
+    s.provider.code = ""
+    s.provider.message = ""
+    s.provider.dialog = 0
+    s.provider.held = -1
+    s.provider.art_index = -1
+    s.provider.opening = false
+    s.provider.ended = false
+    s.catalog.term = ""
+    s.panel.selected = 0
+    s.panel.offset = 0
+    provider_clear_page(mut s)
+    shell_show(mut s, .Browse)
+    playing
+}
+
+priv fn provider_settle(s: Shell) -> i32 {
+    let signed_out = s.catalog.twitch && s.provider.login.is_empty()
+    if signed_out && (s.provider.verb == "A" || s.provider.verb == "F") {
+        7
+    } else if s.provider.pending >= 0 {
+        4
+    } else if !s.provider.verb.is_empty() {
+        1
+    } else if signed_out {
+        6
+    } else if !s.catalog.cards.is_empty() {
+        2
+    } else if s.catalog.page == .Home {
+        0
+    } else {
+        3
+    }
+}
+
+priv fn provider_close(mut s: Shell) -> ShellAction {
+    if s.panel.kind == .Closed {
+        return .None
+    }
+    s.panel = Panel {}
+    .Popup
+}
+
+priv fn provider_halt(mut s: Shell) -> ShellAction {
+    s.item = -1
+    s.provider.ended = false
+    s.return_watch = false
+    shell_show(mut s, .Browse)
+    .Stop
+}
+
+priv fn provider_refuse(mut s: Shell, message: str) -> ShellAction {
+    s.provider.message = message.clone()
+    s.provider.phase = 5
+    .Paint
+}
+
+/// While a sign-out is unanswered nothing may supersede it, or the saved secret could survive.
+priv fn provider_busy(mut s: Shell) -> bool {
+    if s.provider.dead {
+        s.provider.message = PROVIDER_GONE
+        true
+    } else if s.provider.verb == "O" {
+        s.provider.message = "Still signing out of Twitch. Try again in a moment."
+        true
+    } else {
+        false
+    }
+}
+
+priv fn provider_ticket(mut s: Shell) -> bool {
+    if s.provider.ticket < PROVIDER_LAST_TICKET {
+        s.provider.ticket += 1
+        return true
+    }
+    // No newer request can supersede what is outstanding, so it is cancelled instead.
+    provider_cancel(mut s)
+    s.provider.retry = ""
+    s.provider.retry_key = ""
+    s.provider.message = "The request limit is reached. Restart the player to continue."
+    s.provider.phase = 5
+    false
+}
+
+/// Sends a catalog or account request, which supersedes every pending job.
+priv fn provider_request(mut s: Shell, verb: str, query: str) -> ShellAction {
+    if !provider_ticket(mut s) {
+        return .Paint
+    }
+    let halted = s.provider.pending >= 0 && s.provider.ended
+    let ticket = s.provider.ticket
+    s.provider.pending = -1
+    s.provider.opening = false
+    s.provider.search_ticket = ticket
+    s.provider.verb = verb.clone()
+    s.provider.query = query.clone()
+    s.provider.retry = ""
+    s.provider.retry_key = ""
+    s.provider.message = ""
+    s.provider.code = ""
+    s.provider.outbox = if verb == "S" || verb == "Q" { "$verb\t$ticket\t$query" } else { "$verb\t$ticket" }
+    provider_clear_page(mut s)
+    s.provider.phase = provider_settle(s)
+    if halted { provider_halt(mut s) } else { .Paint }
+}
+
+/// Drops whatever is pending; playback already running stays. `.None` when nothing could be.
+priv fn provider_cancel(mut s: Shell) -> ShellAction {
+    let verb: str = s.provider.verb.clone()
+    let pending = s.provider.pending
+    if s.provider.dead || verb == "O" || (verb.is_empty() && pending < 0) {
+        return .None
+    }
+    let halted = pending >= 0 && s.provider.ended
+    if verb.is_empty() {
+        let key: str = s.provider.slots[pending.to_u64()].key.clone()
+        s.provider.retry = "P"
+        s.provider.retry_key = key
+    } else {
+        s.provider.retry = verb
+    }
+    s.provider.verb = ""
+    s.provider.pending = -1
+    s.provider.opening = false
+    s.provider.code = ""
+    s.provider.results.clear()
+    s.provider.art_slot = -1
+    s.provider.outbox = "C"
+    s.provider.message = "Canceled."
+    s.provider.phase = provider_settle(s)
+    if halted { provider_halt(mut s) } else { .Paint }
+}
+
+/// Asks for an item. Whatever is playing carries on until the new one is ready.
+priv fn provider_play(mut s: Shell, item: i32, opening: bool) -> ShellAction {
+    if !provider_filled(s, item) {
+        return .None
+    }
+    if provider_busy(mut s) {
+        return .Paint
+    }
+    if item == s.item && !s.provider.ended {
+        // A replacement left running could still take over the stream, so it is cancelled.
+        if s.provider.pending >= 0 {
+            let searching = !s.provider.verb.is_empty()
+            provider_cancel(mut s)
+            if !searching {
+                s.provider.retry = ""
+                s.provider.retry_key = ""
+                s.provider.message = ""
+            }
+        }
+        s.queue.retain { queued => queued != item }
+        s.return_watch = false
+        shell_show(mut s, .Watch)
+        s.provider.phase = provider_settle(s)
+        return .Paint
+    }
+    if item == s.provider.pending {
+        s.provider.opening = opening
+        return .Paint
+    }
+    if !provider_ticket(mut s) {
+        return .Paint
+    }
+    let ticket = s.provider.ticket
+    let key: str = s.provider.slots[item.to_u64()].key.clone()
+    s.provider.pending = item
+    s.provider.play_ticket = ticket
+    s.provider.opening = opening
+    s.provider.retry = ""
+    s.provider.retry_key = ""
+    s.provider.message = ""
+    s.provider.outbox = "P\t$ticket\t$key"
+    s.provider.phase = provider_settle(s)
+    .Paint
+}
+
+priv fn provider_prompt(mut s: Shell, page: Page, message: str) -> ShellAction {
+    s.panel = Panel {}
+    s.catalog.page = page
+    provider_clear_page(mut s)
+    s.provider.message = message.clone()
+    s.provider.phase = provider_settle(s)
+    .Paint
+}
+
+/// Changes service, leaving nothing of the old one behind and contacting neither.
+priv fn provider_switch(mut s: Shell) -> ShellAction {
+    if s.provider.verb == "O" {
+        s.provider.message = "Still signing out of Twitch. Try again in a moment."
+        return .Paint
+    }
+    let playing = provider_teardown(mut s)
+    let twitch = !s.catalog.twitch
+    s.catalog.twitch = twitch
+    s.catalog.page = if twitch { .Following } else { .Home }
+    s.panel = Panel {}
+    if s.provider.dead {
+        s.provider.message = PROVIDER_GONE
+        s.provider.phase = 5
+    } else {
+        s.provider.outbox = "Z"
+        s.provider.message = if twitch { PROVIDER_PROMPT } else { "" }
+        s.provider.phase = provider_settle(s)
+    }
+    if playing { .Stop } else { .Paint }
+}
+
+priv fn provider_search(mut s: Shell, term: str) -> ShellAction {
+    if provider_busy(mut s) {
+        return .Paint
+    }
+    if !wire_query(term) {
+        s.panel = Panel {}
+        s.provider.message = "That search is too long or has unsupported characters. Try a shorter one."
+        return .Paint
+    }
+    if s.catalog.twitch && s.provider.login.is_empty() {
+        return provider_prompt(mut s, .Following, "Sign in to Twitch to search live channels.")
+    }
+    s.panel = Panel {}
+    s.return_watch = false
+    if s.scene == .Watch {
+        shell_show(mut s, .Mini)
+    }
+    s.catalog.page = .Search
+    s.catalog.term = term.clone()
+    let verb: str = if s.catalog.twitch { "Q" } else { "S" }
+    provider_request(mut s, verb, term)
+}
+
+priv fn provider_retry(mut s: Shell) -> ShellAction {
+    let what: str = s.provider.retry.clone()
+    if what.is_empty() || s.provider.dead {
+        return .None
+    }
+    if what == "O" {
+        return provider_account(mut s, "O")
+    }
+    if what == "P" {
+        let slot = provider_find(s, s.provider.retry_key)
+        return provider_play(mut s, slot, true)
+    }
+    if what == "S" || what == "Q" {
+        let term: str = s.provider.query.clone()
+        return provider_search(mut s, term)
+    }
+    // Signing in only ever starts from its own button.
+    if what == "A" || s.provider.login.is_empty() {
+        s.provider.dialog = 2
+        s.provider.choice = 0
+        return .Paint
+    }
+    provider_request(mut s, what, "")
+}
+
+priv fn provider_route(mut s: Shell, page: Page) -> ShellAction {
+    if page != .Home && page != .Following && page != .Streams {
+        return provider_close(mut s)
+    }
+    // Choosing the page already shown, or the retry control, repeats what failed there.
+    let again = page == s.catalog.page || s.key_focus == PROVIDER_RETRY_CONTROL || s.hover == PROVIDER_RETRY_CONTROL
+    // Replaying a video or repeating a sign-out is left to the retry key.
+    let reloads = !s.provider.retry.is_empty() && s.provider.retry != "P" && s.provider.retry != "O"
+    if again && reloads && s.provider.phase == 5 {
+        s.panel = Panel {}
+        return provider_retry(mut s)
+    }
+    if s.provider.verb == "O" {
+        s.provider.message = "Still signing out of Twitch. Try again in a moment."
+        return .Paint
+    }
+    if page == .Home {
+        if s.catalog.twitch {
+            return provider_switch(mut s)
+        }
+        s.panel = Panel {}
+        s.return_watch = false
+        if s.scene == .Watch {
+            shell_show(mut s, .Mini)
+        }
+        let action: ShellAction = if s.provider.verb.is_empty() { .None } else { provider_cancel(mut s) }
+        s.catalog.page = .Home
+        s.catalog.term = ""
+        provider_clear_page(mut s)
+        s.provider.message = ""
+        s.provider.retry = ""
+        s.provider.phase = provider_settle(s)
+        return if action == .Stop { .Stop } else { .Paint }
+    }
+    if !s.catalog.twitch {
+        let action = provider_switch(mut s)
+        s.catalog.page = page
+        return action
+    }
+    if s.provider.login.is_empty() || s.provider.dead {
+        return provider_prompt(mut s, page, PROVIDER_PROMPT)
+    }
+    s.panel = Panel {}
+    s.return_watch = false
+    if s.scene == .Watch {
+        shell_show(mut s, .Mini)
+    }
+    s.catalog.page = page
+    s.catalog.term = ""
+    let verb: str = if page == .Following { "F" } else { "B" }
+    provider_request(mut s, verb, "")
+}
+
+/// Back only leaves the watch page: there is no page history to replay without refetching.
+priv fn provider_back(mut s: Shell) -> ShellAction {
+    if s.scene != .Watch {
+        return provider_close(mut s)
+    }
+    s.panel = Panel {}
+    s.provider.opening = false
+    shell_show(mut s, .Mini)
+    s.return_watch = true
+    .Paint
+}
+
+priv fn provider_forward(mut s: Shell) -> ShellAction {
+    let closed = provider_close(mut s)
+    if !s.return_watch || s.scene != .Mini || s.item < 0 {
+        return closed
+    }
+    s.return_watch = false
+    shell_show(mut s, .Watch)
+    .Paint
+}
+
+priv fn provider_stop(mut s: Shell) -> ShellAction {
+    let playing = s.item >= 0
+    let canceled = if s.provider.pending >= 0 { provider_cancel(mut s) } else { ShellAction.None }
+    let closed = provider_close(mut s)
+    if playing || canceled == .Stop {
+        provider_halt(mut s)
+    } else if canceled == .Paint {
+        .Paint
+    } else {
+        closed
+    }
+}
+
+priv fn provider_queued(mut s: Shell, index: i32, opening: bool) -> ShellAction {
+    if index < 0 {
+        return .None
+    }
+    let .Some(item) = s.queue.get_cloned(index.to_u64()) else { return provider_close(mut s) }
+    s.panel = Panel {}
+    provider_play(mut s, item, opening)
+}
+
+/// `.None` leaves the pick to the shell; anything the providers cannot do is swallowed.
+pub fn provider_pick(mut s: Shell, pick: Pick) -> Option<ShellAction> {
+    match pick {
+        .Account => .Some(connect_open(mut s)),
+        .Results => {
+            let term: str = s.panel.text.trim().clone()
+            if term.is_empty() {
+                return .Some(ShellAction.None)
+            }
+            .Some(provider_search(mut s, term))
+        },
+        .Switch => .Some(provider_switch(mut s)),
+        .Route(page) => .Some(provider_route(mut s, page)),
+        .Play(item) => {
+            s.panel = Panel {}
+            s.return_watch = false
+            .Some(provider_play(mut s, item, true))
+        },
+        .Take(index) => .Some(provider_queued(mut s, index, true)),
+        .Next => .Some(provider_queued(mut s, 0, false)),
+        .Stop => .Some(provider_stop(mut s)),
+        .Back => .Some(provider_back(mut s)),
+        .Forward => .Some(provider_forward(mut s)),
+        .Enqueue(item) => if provider_filled(s, item) { Option.None } else { .Some(ShellAction.None) },
+        .Ignore | .Redraw | .Dismiss | .Search | .Palette | .Queue | .Settings => Option.None,
+        .Remove(_) | .Raise(_) | .Clear | .Pause | .Mute | .ToggleMini => Option.None,
+        .Fold | .Hide | .Loop | .Compact | .Volume(_) => Option.None,
+        .ThemeMenu | .ApplyTheme(_) | .SetScheme(_) | .SetAccent(_) => Option.None,
+        _ => .Some(provider_close(mut s)),
+    }
+}
+
+/// Twitch account verbs: A sign in, F use the saved sign-in, B top streams, O sign out, C cancel.
+pub fn provider_account(mut s: Shell, verb: str) -> ShellAction {
+    if verb == "C" {
+        let dialog = s.provider.dialog
+        s.provider.dialog = 0
+        s.provider.code = ""
+        // Dismissing a menu must not cancel an unrelated load.
+        if dialog != 0 && dialog != 3 {
+            return .Paint
+        }
+        let action = provider_cancel(mut s)
+        return if action == .Stop { .Stop } else { .Paint }
+    }
+    if verb != "A" && verb != "F" && verb != "B" && verb != "O" {
+        return .None
+    }
+    if provider_busy(mut s) {
+        return .Paint
+    }
+    if verb == "B" {
+        return if s.catalog.twitch { provider_route(mut s, .Streams) } else {
+            let action = provider_switch(mut s)
+            s.catalog.page = .Streams
+            action
+        }
+    }
+    // Signed in, Following is only a page: the queue and what is playing stay.
+    if verb == "F" && !s.provider.login.is_empty() {
+        s.provider.dialog = 0
+        return provider_route(mut s, .Following)
+    }
+    s.panel = Panel {}
+    let playing = provider_teardown(mut s)
+    s.catalog.twitch = true
+    s.catalog.page = .Following
+    s.catalog.term = ""
+    let action = provider_request(mut s, verb, "")
+    if s.provider.verb != verb {
+        // Nothing was sent, so the helper still has to drop the old account's jobs.
+        s.provider.outbox = "Z"
+        if verb == "O" {
+            s.provider.message = "Sign-out did not start, so the saved Twitch sign-in may remain. Restart the player."
+        }
+        return if playing { .Stop } else { action }
+    }
+    if verb == "O" {
+        s.provider.dialog = 0
+        s.provider.message = "Signing out of Twitch..."
+    } else {
+        s.provider.dialog = 3
+        s.provider.choice = 0
+    }
+    if playing { .Stop } else { action }
+}
+
+/// The current item finished: move to the head of the queue without undocking, else stop.
+pub fn provider_end(mut s: Shell) -> ShellAction {
+    if s.item < 0 {
+        return .None
+    }
+    s.provider.ended = true
+    if s.provider.pending >= 0 {
+        return .Paint
+    }
+    let .Some(next) = s.queue.get_cloned(0) else { return provider_halt(mut s) }
+    let action = provider_play(mut s, next, false)
+    if s.provider.pending < 0 { provider_halt(mut s) } else { action }
+}
+
+/// Codes: 5 Escape, 61 retry, 62 account. `.None` leaves the key to the shell.
+pub fn provider_key(mut s: Shell, code: i32) -> Option<ShellAction> {
+    match code {
+        5 => {
+            let action = provider_cancel(mut s)
+            if action == .None { Option.None } else { .Some(action) }
+        },
+        61 => .Some(provider_retry(mut s)),
+        62 => .Some(connect_open(mut s)),
+        _ => Option.None,
+    }
+}
+
+priv fn provider_fault(code: str, twitch: bool) -> str {
+    let service: str = if twitch { "Twitch" } else { "YouTube" }
+    if code == "auth" && twitch {
+        "Twitch sign-in is no longer valid. Sign in again."
+    } else if code == "auth" {
+        "YouTube wants a sign-in, which this player cannot do, so a retry will not help."
+    } else if code == "blocked" {
+        "$service blocked this request, so there is no retry."
+    } else if code == "invalid" {
+        "$service sent an unreadable response. Retry or try something else."
+    } else if code == "tool" {
+        "A required local tool is missing or did not start. Check the README, then restart."
+    } else if code == "offline" {
+        "Could not connect to $service. Check the connection, then retry."
+    } else if code == "timeout" {
+        "$service did not answer in time. Retry when ready."
+    } else if code == "unsupported" {
+        "This item cannot play here and a retry will not help. Choose another."
+    } else if code == "denied" {
+        "Twitch sign-in was declined. Start again to sign in."
+    } else if code == "expired" {
+        "The Twitch code expired. Start again for a new one."
+    } else if code == "vault" {
+        "The system keyring is missing or locked. Unlock it, then try again."
+    } else if code == "config" {
+        "Twitch sign-in is misconfigured. Check the client ID, then restart."
+    } else {
+        "The $service request failed. Retry or choose something else."
+    }
+}
+
+priv fn provider_receive_rows(mut s: Shell, rows: Vec<Media>) -> ShellAction {
+    let verb: str = s.provider.verb.clone()
+    let twitch = verb != "S"
+    if twitch && s.provider.login.is_empty() {
+        s.provider.verb = ""
+        s.provider.dialog = 0
+        return provider_refuse(mut s, provider_fault("invalid", true))
+    }
+    provider_clear_page(mut s)
+    let hidden = false
+    for at in 0..rows.len() {
+        let row: Media = rows[at].clone()
+        // A row from the other service is never listed.
+        if row.key.is_empty() || wire_live(row.key) != twitch {
+            s.provider.results.push(-1)
+            continue
+        }
+        let slot = provider_find(s, row.key)
+        if slot >= 0 {
+            row.art = s.provider.slots[slot.to_u64()].art
+        } else {
+            for free in 0i32..PROVIDER_SLOTS {
+                if provider_has_slot(s, free) && !provider_filled(s, free) && !provider_pinned(s, free) {
+                    slot = free
+                    break
+                }
+            }
+        }
+        if slot < 0 || s.catalog.cards.contains(slot) {
+            hidden = hidden || slot < 0
+            s.provider.results.push(-1)
+            continue
+        }
+        s.provider.slots[slot.to_u64()] = row
+        s.catalog.cards.push(slot)
+        s.provider.results.push(slot)
+    }
+    s.provider.verb = ""
+    s.provider.retry = ""
+    if s.provider.dialog == 3 {
+        s.provider.dialog = 0
+    }
+    s.provider.message = if hidden {
+        "Some results are hidden. Remove queued items to make room."
+    } else if !s.catalog.cards.is_empty() {
+        ""
+    } else if verb == "S" || verb == "Q" {
+        "No results. Try another search."
+    } else {
+        "No live channels right now."
+    }
+    provider_release(mut s)
+    let first = s.catalog.cards.get_cloned(0) ?? -1
+    s.focus = first
+    s.provider.phase = provider_settle(s)
+    .Paint
+}
+
+priv fn provider_receive_user(mut s: Shell, login: str) -> ShellAction {
+    let playing = false
+    if !s.provider.login.is_empty() && s.provider.login != login {
+        let verb: str = s.provider.verb.clone()
+        let query: str = s.provider.query.clone()
+        let term: str = s.catalog.term.clone()
+        playing = provider_teardown(mut s)
+        s.provider.verb = verb
+        s.provider.query = query
+        s.catalog.term = term
+    }
+    s.provider.login = login.clone()
+    s.provider.code = ""
+    if s.provider.dialog == 2 || s.provider.dialog == 3 {
+        s.provider.dialog = 0
+    }
+    s.provider.message = ""
+    s.provider.phase = provider_settle(s)
+    if playing { .Stop } else { .Paint }
+}
+
+/// A sign-in that fails while the dialog waits says why there, above its way back.
+priv fn provider_fail_dialog(mut s: Shell) {
+    s.provider.dialog = 3
+    s.provider.phase = 5
+}
+
+priv fn provider_receive_signed_out(mut s: Shell) -> ShellAction {
+    if s.provider.verb == "O" {
+        s.provider.verb = ""
+        s.provider.message = "Signed out of Twitch."
+        s.provider.phase = provider_settle(s)
+        return .Paint
+    }
+    let waiting = s.provider.dialog == 3
+    let playing = provider_teardown(mut s)
+    // The helper may still hold the lost session's streams and keys.
+    s.provider.outbox = "Z"
+    s.provider.retry = "A"
+    s.provider.message = "No saved Twitch sign-in. Retry with a device code."
+    s.provider.phase = provider_settle(s)
+    if waiting {
+        provider_fail_dialog(mut s)
+    }
+    if playing { .Stop } else { .Paint }
+}
+
+priv fn provider_receive_catalog_error(mut s: Shell, code: str) -> ShellAction {
+    let verb: str = s.provider.verb.clone()
+    s.provider.verb = ""
+    s.provider.code = ""
+    s.provider.results.clear()
+    let waiting = s.provider.dialog == 3 && (verb == "A" || verb == "F")
+    if verb == "O" {
+        s.provider.retry = "O"
+        return provider_refuse(mut s, "Sign-out did not finish, so the saved Twitch sign-in may remain. Try again.")
+    }
+    let account_codes: Vec<str> = ["auth", "denied", "expired", "vault", "config"]
+    let account = account_codes.contains(code)
+    if verb != "S" && account {
+        let playing = provider_teardown(mut s)
+        s.provider.outbox = "Z"
+        s.provider.retry = if verb == "A" { "A" } else { "F" }
+        s.provider.message = provider_fault(code, true)
+        s.provider.phase = if code == "vault" || code == "config" { 5 } else { 6 }
+        if waiting {
+            provider_fail_dialog(mut s)
+        }
+        return if playing { .Stop } else { .Paint }
+    }
+    // A block or a sign-in wall is the service saying no, so it is not repeated.
+    let refused = code == "blocked" || code == "unsupported" || code == "auth"
+    s.provider.retry = if refused { "" } else { verb }
+    if waiting {
+        provider_fail_dialog(mut s)
+    }
+    provider_refuse(mut s, provider_fault(code, s.catalog.twitch))
+}
+
+priv fn provider_receive_play_error(mut s: Shell, code: str) -> ShellAction {
+    let key: str = s.provider.slots[s.provider.pending.to_u64()].key.clone()
+    let refused = code == "blocked" || code == "unsupported" || code == "auth"
+    s.provider.pending = -1
+    s.provider.opening = false
+    s.provider.retry = if refused { "" } else { "P" }
+    s.provider.retry_key = key
+    let action = provider_refuse(mut s, provider_fault(code, s.catalog.twitch))
+    if s.provider.ended { provider_halt(mut s) } else { action }
+}
+
+priv fn provider_receive_ready(mut s: Shell, key: str) -> ShellAction {
+    let slot = s.provider.pending
+    if !provider_filled(s, slot) || s.provider.slots[slot.to_u64()].key != key {
+        return .None
+    }
+    s.provider.pending = -1
+    s.provider.ended = false
+    s.provider.retry = ""
+    s.provider.retry_key = ""
+    s.provider.message = ""
+    s.item = slot
+    s.queue.retain { queued => queued != slot }
+    if s.panel.kind == .Queue {
+        let last = std.num.max(s.queue.len().to_i32() - 1, 0)
+        s.panel.selected = std.num.clamp(s.panel.selected, 0, last)
+        s.panel.offset = std.num.clamp(s.panel.offset, 0, last)
+        s.panel.press = -1
+        s.panel.hover = -1
+    }
+    if s.provider.opening || s.scene == .Browse {
+        s.return_watch = false
+        shell_show(mut s, .Watch)
+    }
+    s.provider.opening = false
+    s.provider.phase = provider_settle(s)
+    .Load
+}
+
+/// Applies one datagram. Anything malformed, superseded or unasked for changes nothing.
+pub fn provider_receive(mut s: Shell, packet: str) -> ShellAction {
+    if !s.provider.enabled || s.provider.dead {
+        return .None
+    }
+    let .Some(reply) = wire_parse(packet) else { return .None }
+    let playback = s.provider.pending >= 0 && reply.ticket == s.provider.play_ticket
+    let current = reply.ticket == s.provider.search_ticket
+    let waiting = current && !s.provider.verb.is_empty()
+    let account = waiting && s.provider.verb != "S"
+    match reply.kind {
+        .Rows => if waiting && s.provider.verb != "O" { provider_receive_rows(mut s, reply.rows) } else { .None },
+        .Thumb => {
+            if !current || reply.ordinal.to_u64() >= s.provider.results.len() {
+                return .None
+            }
+            let slot = s.provider.results[reply.ordinal.to_u64()]
+            if !provider_filled(s, slot) || s.provider.slots[slot.to_u64()].key != reply.text {
+                return .None
+            }
+            s.provider.art_slot = slot
+            s.provider.art_index = reply.ordinal
+            .Paint
+        },
+        .File | .Live => if playback { provider_receive_ready(mut s, reply.text) } else { .None },
+        .Device => {
+            if !waiting || s.provider.verb != "A" || s.provider.dialog != 3 {
+                return .None
+            }
+            s.provider.code = reply.text.clone()
+            s.provider.phase = 7
+            .Paint
+        },
+        .User => if account && s.provider.verb != "O" { provider_receive_user(mut s, reply.text) } else { .None },
+        .SignedOut => if account { provider_receive_signed_out(mut s) } else { .None },
+        .Failed => if waiting {
+            provider_receive_catalog_error(mut s, reply.text)
+        } else if playback {
+            provider_receive_play_error(mut s, reply.text)
+        } else {
+            .None
+        },
+    }
+}
+
+/// The helper is gone (`disconnected`), or the current media would not play.
+pub fn provider_failure(mut s: Shell, disconnected: bool) -> ShellAction {
+    if disconnected {
+        if s.provider.dead {
+            return .None
+        }
+        let playing = provider_teardown(mut s)
+        s.provider.dead = true
+        s.provider.outbox = ""
+        s.provider.message = PROVIDER_GONE
+        s.provider.phase = 5
+        return if playing { .Stop } else { .Paint }
+    }
+    if !provider_filled(s, s.item) {
+        return .None
+    }
+    let key: str = s.provider.slots[s.item.to_u64()].key.clone()
+    s.provider.retry = "P"
+    s.provider.retry_key = key
+    s.provider.message = "Playback failed. Press R to retry, or choose something else."
+    // A replacement already on its way stays pending and opens when it arrives.
+    if s.provider.pending < 0 {
+        s.provider.phase = 5
+    }
+    provider_halt(mut s)
+}
+
+/// `phase:cards:art:pending:search:play:dialog:signed`, numbers only.
+pub fn provider_status(s: Shell) -> str {
+    let cards = s.catalog.cards.len()
+    let art: i32 = 0
+    for item in s.catalog.cards {
+        if media_art(s, item) {
+            art += 1
+        }
+    }
+    let signed: i32 = if s.provider.login.is_empty() { 0 } else { 1 }
+    "${s.provider.phase}:$cards:$art:${s.provider.pending}:${s.provider.search_ticket}:${s.provider.play_ticket}:${s.provider.dialog}:$signed"
+}
+
+priv fn provider_sample() -> Shell {
+    let s = Shell {}
+    provider_start(mut s)
+    s
+}
+
+/// Stands in for the runtime taking the datagram to send.
+priv fn provider_sent(mut s: Shell) -> str {
+    let sent: str = s.provider.outbox.clone()
+    s.provider.outbox = ""
+    sent
+}
+
+priv fn provider_row(key: str, title: str) -> str { "\n$key\t$title\tLocal author\t0:15\t—" }
+
+priv fn provider_videos(mut s: Shell, term: str) {
+    s.panel = Panel { kind: .Search, text: term.clone() }
+    provider_pick(mut s, .Results)
+    let ticket = s.provider.search_ticket
+    let one = provider_row("youtube:DemoClip001", "Local orbit")
+    let two = provider_row("youtube:DemoClip002", "Local forest")
+    provider_receive(mut s, "R\t$ticket$one$two")
+    s.provider.outbox = ""
+}
+
+priv fn provider_ready(mut s: Shell) -> ShellAction {
+    let kind: str = if s.catalog.twitch { "L" } else { "V" }
+    let ticket = s.provider.play_ticket
+    let key: str = s.provider.slots[s.provider.pending.to_u64()].key.clone()
+    provider_receive(mut s, "$kind\t$ticket\t$key")
+}
+
+priv fn provider_signed_in() -> Shell {
+    let s = provider_sample()
+    provider_account(mut s, "F")
+    let ticket = s.provider.search_ticket
+    provider_receive(mut s, "U\t$ticket\tfixture")
+    let one = provider_row("twitch:localone", "Local one")
+    let two = provider_row("twitch:localtwo", "Local two")
+    provider_receive(mut s, "R\t$ticket$one$two")
+    s.provider.outbox = ""
+    s
+}
+
+test "provider starts empty and signed out with nothing to send" {
+    let s = provider_sample()
+    assert s.provider.enabled && s.provider.slots.len() == 12
+    assert s.catalog.cards.is_empty() && s.catalog.followed.is_empty() && s.queue.is_empty()
+    assert s.provider.outbox.is_empty() && s.item == -1
+    assert media_title(s, 0) == "" && media_author(s, -1) == "" && media_duration(s, 12) == ""
+    assert !media_art(s, 0)
+    assert provider_status(s) == "0:0:0:-1:0:0:0:0"
+    let demo = Shell {}
+    assert media_title(demo, 3) == clip_title(3) && media_author(demo, 3) == clip_author(3)
+    assert media_art(demo, 3) && media_duration(demo, 3) == "0:15"
+}
+
+test "provider searches only on a real query and fills matching replies" {
+    let s = provider_sample()
+    s.panel = Panel { kind: .Search, text: "   " }
+    provider_pick(mut s, .Results)
+    assert s.provider.outbox.is_empty() && s.panel.kind == .Search
+
+    s.panel.text = " orbit "
+    provider_pick(mut s, .Results)
+    assert provider_sent(mut s) == "S\t1\torbit"
+    assert s.catalog.page == .Search && s.provider.phase == 1 && s.panel.kind == .Closed
+
+    let row = provider_row("youtube:DemoClip001", "Local orbit")
+    let other = provider_row("twitch:localone", "Local one")
+    let stale = provider_receive(mut s, "R\t9$row")
+    let account = provider_receive(mut s, "U\t1\tfixture")
+    assert stale is .None
+    assert account is .None
+    let filled = provider_receive(mut s, "R\t1$other$row")
+    assert filled is .Paint
+    assert s.catalog.cards.len() == 1 && media_title(s, s.catalog.cards[0]) == "Local orbit"
+    assert s.provider.phase == 2 && !media_art(s, s.catalog.cards[0])
+
+    let wrong = provider_receive(mut s, "T\t1\t1\tyoutube:DemoClip002")
+    let skipped = provider_receive(mut s, "T\t1\t0\ttwitch:localone")
+    let beyond = provider_receive(mut s, "T\t1\t7\tyoutube:DemoClip001")
+    assert wrong is .None
+    assert skipped is .None
+    assert beyond is .None
+    let art = provider_receive(mut s, "T\t1\t1\tyoutube:DemoClip001")
+    assert art is .Paint
+    assert s.provider.art_slot == s.catalog.cards[0] && s.provider.art_index == 1
+}
+
+test "provider keeps the old item playing until the new one is ready" {
+    let s = provider_sample()
+    provider_videos(mut s, "local")
+    let first = s.catalog.cards[0]
+    let second = s.catalog.cards[1]
+    provider_pick(mut s, .Play(first))
+    assert provider_sent(mut s) == "P\t2\tyoutube:DemoClip001"
+    assert s.item == -1 && s.provider.phase == 4 && s.scene == .Browse
+
+    let other = provider_receive(mut s, "V\t2\tyoutube:DemoClip002")
+    let old = provider_receive(mut s, "V\t1\tyoutube:DemoClip001")
+    assert other is .None
+    assert old is .None
+    let loaded = provider_ready(mut s)
+    assert loaded is .Load
+    assert s.item == first && s.scene == .Watch && s.provider.pending == -1
+
+    s.queue.push(second)
+    provider_pick(mut s, .Next)
+    assert s.item == first && s.queue.len() == 1 && s.provider.pending == second
+    let again = provider_receive(mut s, "V\t2\tyoutube:DemoClip001")
+    assert again is .None
+    let next = provider_ready(mut s)
+    assert next is .Load
+    assert s.item == second && s.queue.is_empty()
+}
+
+test "provider pins playing and queued items across searches" {
+    let s = provider_sample()
+    provider_videos(mut s, "local")
+    let first = s.catalog.cards[0]
+    let second = s.catalog.cards[1]
+    provider_pick(mut s, .Play(first))
+    provider_ready(mut s)
+    s.queue.push(second)
+
+    s.panel = Panel { kind: .Search, text: "coast" }
+    provider_pick(mut s, .Results)
+    assert s.scene == .Mini && s.item == first
+    let row = provider_row("youtube:DemoClip003", "Local coast")
+    let same = provider_row("youtube:DemoClip001", "Local orbit")
+    let ticket = s.provider.search_ticket
+    provider_receive(mut s, "R\t$ticket$row$same")
+    assert media_title(s, first) == "Local orbit" && media_title(s, second) == "Local forest"
+    let found = s.catalog.cards[0]
+    assert found != first && found != second && s.catalog.cards[1] == first
+}
+
+test "provider hides results rather than reusing a queued slot" {
+    let s = provider_sample()
+    provider_videos(mut s, "local")
+    for slot in 0i32..12 {
+        if !s.queue.contains(slot) {
+            s.queue.push(slot)
+        }
+    }
+    s.panel = Panel { kind: .Search, text: "more" }
+    provider_pick(mut s, .Results)
+    let row = provider_row("youtube:DemoClip003", "Local coast")
+    let ticket = s.provider.search_ticket
+    provider_receive(mut s, "R\t$ticket$row")
+    assert s.queue.len() == 12 && media_title(s, 0) == "Local orbit"
+    assert s.catalog.cards.is_empty() && s.provider.message.contains("hidden")
+}
+
+test "provider signs in only when asked and drops the code once approved" {
+    let s = provider_sample()
+    provider_pick(mut s, .Switch)
+    assert provider_sent(mut s) == "Z" && s.catalog.twitch && s.provider.phase == 6
+    provider_pick(mut s, .Route(.Following))
+    assert s.provider.outbox.is_empty()
+
+    provider_account(mut s, "A")
+    assert provider_sent(mut s) == "A\t1" && s.provider.dialog == 3 && s.provider.phase == 7
+    provider_receive(mut s, "D\t1\tABCD-1234")
+    assert s.provider.code == "ABCD-1234"
+    assert !provider_status(s).contains("ABCD")
+    provider_receive(mut s, "U\t1\tfixture")
+    assert s.provider.code.is_empty() && s.provider.dialog == 0 && s.provider.login == "fixture"
+    let row = provider_row("twitch:localone", "Local one")
+    provider_receive(mut s, "R\t1$row")
+    assert s.catalog.cards.len() == 1 && s.provider.phase == 2
+    provider_pick(mut s, .Route(.Streams))
+    assert provider_sent(mut s) == "B\t2"
+}
+
+test "provider signs out without claiming success early" {
+    let s = provider_signed_in()
+    let playing = s.catalog.cards[0]
+    provider_pick(mut s, .Play(playing))
+    provider_ready(mut s)
+    let queued = s.catalog.cards[1]
+    s.queue.push(queued)
+
+    let out = provider_account(mut s, "O")
+    let ticket = s.provider.search_ticket
+    assert out is .Stop
+    assert provider_sent(mut s) == "O\t$ticket"
+    assert s.provider.login.is_empty() && s.queue.is_empty() && s.item == -1 && media_title(s, playing) == ""
+
+    // Neither Escape nor leaving may cancel the deletion.
+    let escaped = provider_key(mut s, 5)
+    provider_pick(mut s, .Switch)
+    provider_account(mut s, "A")
+    assert escaped is .None
+    assert s.catalog.twitch && s.provider.outbox.is_empty()
+
+    provider_receive(mut s, "E\t$ticket\tvault")
+    assert s.provider.phase == 5 && s.provider.message.contains("may remain")
+    provider_key(mut s, 61)
+    let retried = s.provider.search_ticket
+    assert provider_sent(mut s) == "O\t$retried"
+    provider_receive(mut s, "O\t$retried")
+    assert s.provider.phase == 6 && s.provider.message == "Signed out of Twitch."
+}
+
+test "provider clears the account when its sign-in fails" {
+    let s = provider_signed_in()
+    let card = s.catalog.cards[0]
+    provider_pick(mut s, .Play(card))
+    provider_ready(mut s)
+    provider_pick(mut s, .Route(.Streams))
+    let ticket = s.provider.search_ticket
+    provider_sent(mut s)
+    let failed = provider_receive(mut s, "E\t$ticket\tauth")
+    assert failed is .Stop
+    assert provider_sent(mut s) == "Z" && s.provider.login.is_empty() && s.item == -1
+    assert s.catalog.cards.is_empty() && s.provider.phase == 6
+
+    // Retry offers the sign-in choices and sends nothing by itself.
+    provider_key(mut s, 61)
+    assert s.provider.dialog == 2 && s.provider.outbox.is_empty()
+}
+
+test "provider keeps a failed sign-in in its dialog until dismissed" {
+    let s = provider_sample()
+    provider_account(mut s, "A")
+    provider_sent(mut s)
+    provider_receive(mut s, "E\t1\tdenied")
+    assert s.provider.dialog == 3 && s.provider.phase == 5 && s.provider.code.is_empty()
+    provider_account(mut s, "C")
+    assert s.provider.dialog == 0 && s.provider.outbox == "Z"
+
+    provider_sent(mut s)
+    provider_account(mut s, "F")
+    provider_sent(mut s)
+    provider_receive(mut s, "O\t2")
+    assert s.provider.dialog == 3 && s.provider.phase == 5 && s.provider.login.is_empty()
+    assert s.provider.message.contains("No saved")
+    assert provider_sent(mut s) == "Z"
+    provider_key(mut s, 61)
+    assert s.provider.dialog == 2 && s.provider.outbox.is_empty()
+}
+
+test "provider drops the previous account when the identity changes" {
+    let s = provider_signed_in()
+    let queued = s.catalog.cards[0]
+    s.queue.push(queued)
+    provider_pick(mut s, .Route(.Streams))
+    let ticket = s.provider.search_ticket
+    provider_receive(mut s, "U\t$ticket\tsomeoneelse")
+    assert s.provider.login == "someoneelse" && s.queue.is_empty()
+    let row = provider_row("twitch:localtwo", "Local two")
+    provider_receive(mut s, "R\t$ticket$row")
+    assert s.catalog.cards.len() == 1
+}
+
+test "provider cancel ignores the late reply and can be retried" {
+    let s = provider_sample()
+    s.panel = Panel { kind: .Search, text: "orbit" }
+    provider_pick(mut s, .Results)
+    provider_sent(mut s)
+    let escaped = provider_key(mut s, 5)
+    assert escaped is .Some(.Paint)
+    assert provider_sent(mut s) == "C"
+    let row = provider_row("youtube:DemoClip001", "Local orbit")
+    let late = provider_receive(mut s, "R\t1$row")
+    assert late is .None
+    let idle = provider_key(mut s, 5)
+    assert idle is .None
+    provider_key(mut s, 61)
+    assert provider_sent(mut s) == "S\t2\torbit"
+
+    provider_account(mut s, "A")
+    provider_sent(mut s)
+    provider_account(mut s, "C")
+    assert provider_sent(mut s) == "C" && s.provider.dialog == 0 && s.provider.phase == 6
+    let code = provider_receive(mut s, "D\t3\tABCD-1234")
+    assert code is .None
+    assert s.provider.code.is_empty()
+}
+
+test "provider advances the queue at end of file without leaving the dock" {
+    let s = provider_sample()
+    provider_videos(mut s, "local")
+    let first = s.catalog.cards[0]
+    let second = s.catalog.cards[1]
+    provider_pick(mut s, .Play(first))
+    provider_ready(mut s)
+    provider_pick(mut s, .ToggleMini)
+    shell_show(mut s, .Mini)
+    s.queue.push(second)
+    provider_end(mut s)
+    assert provider_sent(mut s) == "P\t3\tyoutube:DemoClip002" && s.queue.len() == 1
+    let next = provider_ready(mut s)
+    assert next is .Load
+    assert s.scene == .Mini && s.item == second && s.queue.is_empty()
+    let last = provider_end(mut s)
+    assert last is .Stop
+    assert s.item == -1 && s.scene == .Browse
+}
+
+test "provider reports failures and never repeats a block" {
+    let s = provider_sample()
+    provider_videos(mut s, "local")
+    let card = s.catalog.cards[0]
+    provider_pick(mut s, .Play(card))
+    provider_sent(mut s)
+    provider_receive(mut s, "E\t2\toffline")
+    assert s.provider.phase == 5 && s.provider.pending == -1
+    provider_key(mut s, 61)
+    assert provider_sent(mut s) == "P\t3\tyoutube:DemoClip001"
+    provider_receive(mut s, "E\t3\tblocked")
+    provider_key(mut s, 61)
+    assert s.provider.outbox.is_empty()
+
+    provider_pick(mut s, .Play(card))
+    provider_ready(mut s)
+    provider_sent(mut s)
+    let failed = provider_failure(mut s, false)
+    assert failed is .Stop
+    assert s.item == -1 && s.provider.phase == 5
+    provider_key(mut s, 61)
+    assert provider_sent(mut s) == "P\t5\tyoutube:DemoClip001"
+}
+
+test "provider disconnect forgets everything and sends nothing more" {
+    let s = provider_signed_in()
+    let card = s.catalog.cards[0]
+    provider_pick(mut s, .Play(card))
+    provider_ready(mut s)
+    let gone = provider_failure(mut s, true)
+    assert gone is .Stop
+    assert s.provider.login.is_empty() && s.catalog.cards.is_empty() && s.item == -1
+    assert s.provider.outbox.is_empty() && s.provider.phase == 5
+    provider_account(mut s, "F")
+    provider_pick(mut s, .Switch)
+    provider_key(mut s, 61)
+    assert s.provider.outbox.is_empty()
+}
+
+test "provider swallows demo-only picks and passes shell ones through" {
+    let s = provider_sample()
+    for pick in [Pick.Save, Pick.Like, Pick.Follow, Pick.Forget, Pick.EraseHistory, Pick.ResetProfile, Pick.Resume] {
+        let handled = provider_pick(mut s, pick)
+        assert handled is .Some(.None)
+    }
+    let unsupported = provider_pick(mut s, .Route(.History))
+    let empty = provider_pick(mut s, .Enqueue(0))
+    assert unsupported is .Some(.None)
+    assert empty is .Some(.None)
+    for pick in [Pick.Settings, Pick.Queue, Pick.Loop, Pick.ThemeMenu, Pick.Mute] {
+        let passed = provider_pick(mut s, pick)
+        assert passed.is_none()
+    }
+    provider_videos(mut s, "local")
+    let card = s.catalog.cards[0]
+    let queueable = provider_pick(mut s, .Enqueue(card))
+    assert queueable.is_none()
+    assert s.catalog.recent.is_empty() && s.catalog.history.is_empty()
+}
+test "provider cancels a replacement when the playing item is chosen again" {
+    let s = provider_sample()
+    provider_videos(mut s, "local")
+    let first = s.catalog.cards[0]
+    let second = s.catalog.cards[1]
+    provider_pick(mut s, .Play(first))
+    provider_ready(mut s)
+    provider_pick(mut s, .Play(second))
+    provider_sent(mut s)
+    provider_pick(mut s, .Play(first))
+    assert provider_sent(mut s) == "C"
+    assert s.item == first && s.provider.pending == -1 && s.provider.phase == 2
+    assert s.provider.message.is_empty()
+    let late = provider_receive(mut s, "V\t3\tyoutube:DemoClip002")
+    assert late is .None
+    provider_key(mut s, 61)
+    assert s.provider.outbox.is_empty()
+}
+
+test "provider opens Following from the account menu without signing in again" {
+    let s = provider_signed_in()
+    let playing = s.catalog.cards[0]
+    let queued = s.catalog.cards[1]
+    provider_pick(mut s, .Play(playing))
+    provider_ready(mut s)
+    s.queue.push(queued)
+    assert s.scene == .Watch
+    s.provider.dialog = 4
+    let followed = provider_account(mut s, "F")
+    assert followed is .Paint
+    assert s.provider.dialog == 0 && s.scene == .Mini && s.item == playing
+    assert s.queue.len() == 1 && s.provider.login == "fixture"
+    let ticket = s.provider.search_ticket
+    assert provider_sent(mut s) == "F\t$ticket"
+}
+
+test "provider stops failed media while its replacement stays pending" {
+    let s = provider_sample()
+    provider_videos(mut s, "local")
+    let first = s.catalog.cards[0]
+    let second = s.catalog.cards[1]
+    provider_pick(mut s, .Play(first))
+    provider_ready(mut s)
+    provider_pick(mut s, .Play(second))
+    let failed = provider_failure(mut s, false)
+    assert failed is .Stop
+    assert s.item == -1 && s.provider.pending == second && s.provider.phase == 4
+    let next = provider_ready(mut s)
+    assert next is .Load
+    assert s.item == second && s.scene == .Watch
+}
+
+test "provider never repeats a refused request on the retry key" {
+    let s = provider_signed_in()
+    provider_pick(mut s, .Route(.Streams))
+    let ticket = s.provider.search_ticket
+    provider_sent(mut s)
+    provider_receive(mut s, "E\t$ticket\tblocked")
+    provider_key(mut s, 61)
+    assert s.provider.outbox.is_empty() && s.provider.dialog == 0
+}
+
+test "provider cancels what is pending once tickets run out" {
+    let s = provider_sample()
+    provider_videos(mut s, "local")
+    let first = s.catalog.cards[0]
+    let second = s.catalog.cards[1]
+    provider_pick(mut s, .Play(first))
+    s.provider.ticket = PROVIDER_LAST_TICKET
+    provider_pick(mut s, .Play(second))
+    assert provider_sent(mut s) == "C"
+    assert s.provider.pending == -1 && s.provider.phase == 5
+    provider_key(mut s, 61)
+    assert s.provider.outbox.is_empty()
+
+    let account = provider_signed_in()
+    account.provider.ticket = PROVIDER_LAST_TICKET
+    provider_account(mut account, "O")
+    assert provider_sent(mut account) == "Z" && account.provider.message.contains("may remain")
+}
+
+test "provider tolerates account requests before its slots exist" {
+    let s = Shell { provider: Provider { enabled: true } }
+    provider_account(mut s, "A")
+    assert s.provider.outbox == "A\t1"
+    let ticket = s.provider.search_ticket
+    provider_receive(mut s, "U\t$ticket\tfixture")
+    let row = provider_row("twitch:localone", "Local one")
+    provider_receive(mut s, "R\t$ticket$row")
+    assert s.catalog.cards.is_empty()
+}

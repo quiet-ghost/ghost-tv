@@ -1,8 +1,9 @@
 namespace player
 
-// The read-only accessibility view of the demo: one line per visible node,
-// `role<TAB>focused<TAB>selected<TAB>name<LF>`. Names are static labels or public clip data, never
-// anything typed or searched for, since other processes can read them.
+// The read-only accessibility view of the shell: one line per visible node,
+// `role<TAB>focused<TAB>selected<TAB>name<LF>`. Other processes can read it, so names never carry
+// anything typed or searched for. Demo names may be public clip data; a provider session uses only
+// static labels, never media metadata, account handles or sign-in codes.
 
 priv const ACCESS_NODES: i32 = 48
 priv const ACCESS_NAME: u64 = 128
@@ -54,9 +55,22 @@ priv fn access_quotes(s: Shell, message: str) -> bool {
     false
 }
 
+/// What a provider session calls any result, whose own title is private.
+priv fn access_media(s: Shell) -> str { if s.catalog.twitch { "Stream" } else { "Video" } }
+
 /// A static name for a popup row. Row labels can hold typed text, so they are never read.
-priv fn access_pick(pick: Pick) -> str {
+priv fn access_pick(s: Shell, pick: Pick) -> str {
+    if s.provider.enabled {
+        match pick {
+            .Play(_) => return if s.catalog.twitch { "Play stream" } else { "Play video" },
+            .Enqueue(_) => return "Add to queue",
+            .Channel(_) => return "Channel",
+            .Take(_) => return "Queued item",
+            _ => {}
+        }
+    }
     match pick {
+        .Account => "Account",
         .Play(item) => clip_title(item),
         .Enqueue(item) => clip_title(item),
         .Channel(item) => clip_author(item),
@@ -104,10 +118,22 @@ priv fn access_menu(mut a: Access, s: Shell) {
     }
 }
 
+priv fn access_search(s: Shell) -> str {
+    if !s.provider.enabled {
+        "Search offline videos"
+    } else if !s.catalog.twitch {
+        "Search YouTube"
+    } else if menu_searchable(s) {
+        "Search Twitch"
+    } else {
+        "Sign in to search Twitch"
+    }
+}
+
 /// The search, palette, theme and queue popups: the input, the highlighted row and the buttons.
 priv fn access_popup(mut a: Access, s: Shell) {
     let entry = match s.panel.kind {
-        .Search => "Search offline videos",
+        .Search => access_search(s),
         .Palette => "Command palette",
         .Themes => "Search themes",
         _ => "",
@@ -121,7 +147,8 @@ priv fn access_popup(mut a: Access, s: Shell) {
         let index: i32 = 0
         for row in rows {
             let active = index == selected
-            access_add(mut a, "listitem", active, active, clip_title(row.clip))
+            let name = if s.provider.enabled { "Queued item ${index + 1}" } else { clip_title(row.clip) }
+            access_add(mut a, "listitem", active, active, name)
             index += 1
         }
         if count == 0 {
@@ -131,7 +158,7 @@ priv fn access_popup(mut a: Access, s: Shell) {
             access_add(mut a, "button", false, false, "Clear queue")
         }
     } else if count > 0 {
-        access_add(mut a, "listitem", !typed, true, access_pick(rows[selected.to_u64()].pick))
+        access_add(mut a, "listitem", !typed, true, access_pick(s, rows[selected.to_u64()].pick))
     } else {
         access_add(mut a, "status", false, false, "No suggestions")
     }
@@ -139,12 +166,12 @@ priv fn access_popup(mut a: Access, s: Shell) {
 }
 
 priv fn access_button(mut a: Access, s: Shell, row: i32, name: str) {
-    let active = s.panel.selected == row
+    let active = settings_selected(s) == row
     access_add(mut a, "button", active, active, name)
 }
 
 priv fn access_switch(mut a: Access, s: Shell, row: i32, on: bool, name: str) {
-    access_add(mut a, "check", s.panel.selected == row, on, name)
+    access_add(mut a, "check", settings_selected(s) == row, on, name)
 }
 
 priv fn access_confirm(mut a: Access, s: Shell) {
@@ -166,7 +193,7 @@ priv fn access_confirm(mut a: Access, s: Shell) {
 }
 
 priv fn access_settings(mut a: Access, s: Shell) {
-    if s.panel.confirm != 0 {
+    if settings_asking(s) != 0 {
         access_confirm(mut a, s)
         return
     }
@@ -178,9 +205,13 @@ priv fn access_settings(mut a: Access, s: Shell) {
         access_switch(mut a, s, 0, s.compact, "Compact grid")
         access_switch(mut a, s, 1, !s.hidden, "Show sidebar")
         access_switch(mut a, s, 2, s.collapsed, "Collapse sidebar")
-        access_button(mut a, s, 3, "Clear recent searches")
-        access_button(mut a, s, 4, "Clear watch history")
-        access_button(mut a, s, 5, "Reset demo")
+        if !s.provider.enabled || !s.catalog.recent.is_empty() {
+            access_button(mut a, s, 3, "Clear recent searches")
+        }
+        if !s.provider.enabled {
+            access_button(mut a, s, 4, "Clear watch history")
+            access_button(mut a, s, 5, "Reset demo")
+        }
     } else if tab == 1 {
         let theme = s.prefs.theme
         let stored = accent_for(s.prefs, theme)
@@ -191,10 +222,26 @@ priv fn access_settings(mut a: Access, s: Shell) {
         access_add(mut a, "status", false, false, "Theme: ${theme_name(theme)}")
     } else {
         access_switch(mut a, s, 0, s.looping || s.prefs.forced_loop, "Loop single clip")
-        access_switch(mut a, s, 1, s.prefs.resume, "Resume clips")
-        access_button(mut a, s, 2, "Volume ${s.prefs.volume}%")
+        if !s.provider.enabled {
+            access_switch(mut a, s, 1, s.prefs.resume, "Resume clips")
+        }
+        let row: i32 = if s.provider.enabled { 1 } else { 2 }
+        access_button(mut a, s, row, "Volume ${s.prefs.volume}%")
     }
     access_add(mut a, "button", false, false, "Close settings")
+}
+
+/// A control's name. Provider controls that could show account or search text are named here.
+priv fn access_control(s: Shell, id: i32) -> str {
+    if !s.provider.enabled {
+        return chrome_name(s, id)
+    }
+    match id {
+        104 => access_search(s),
+        114 => if s.provider.login.is_empty() { "Connect account" } else { "Account menu" },
+        115 => "Retry",
+        _ => chrome_name(s, id),
+    }
 }
 
 /// The top bar, side guide and library actions that are on screen and usable.
@@ -203,7 +250,11 @@ priv fn access_chrome(mut a: Access, s: Shell, l: ShellLayout) {
         if !chrome_enabled(s, id) || chrome_box(s, l, id).w <= 0 {
             continue
         }
-        let name = chrome_name(s, id)
+        // A provider session has no library marks.
+        if s.provider.enabled && id >= 111 && id <= 113 {
+            continue
+        }
+        let name = access_control(s, id)
         let focused = s.key_focus == id
         if id == 108 || id == 109 {
             access_add(mut a, "tab", focused, (id == 109) == s.catalog.twitch, name)
@@ -246,7 +297,9 @@ priv fn access_covered(s: Shell, l: ShellLayout, card: BoxPx) -> bool {
 priv fn access_cards(mut a: Access, s: Shell, l: ShellLayout) {
     let watching = s.scene == .Watch
     let order = if watching { queue_order(s) } else { s.catalog.cards.clone() }
+    let position: i32 = 0
     for item in order {
+        position += 1
         let card = shell_card(s, l, item)
         if card.w <= 0 {
             continue
@@ -256,7 +309,9 @@ priv fn access_cards(mut a: Access, s: Shell, l: ShellLayout) {
         if !focused && access_covered(s, l, card) {
             continue
         }
-        let name = if !watching && s.catalog.page == .Browse {
+        let name = if s.provider.enabled {
+            "${access_media(s)} $position"
+        } else if !watching && s.catalog.page == .Browse {
             page_name(if item == 0 { .Studio } else { .Space })
         } else if !watching && s.catalog.page == .Channels {
             clip_author(item)
@@ -267,11 +322,84 @@ priv fn access_cards(mut a: Access, s: Shell, l: ShellLayout) {
     }
 }
 
-/// What assistive tools see now: the context menu, else the open popup, else the page's controls.
+priv fn access_choice(mut a: Access, s: Shell, choice: i32, role: str, name: str) {
+    let active = s.provider.choice == choice
+    access_add(mut a, role, active, active, name)
+}
+
+/// The connect and account dialogs. The sign-in code is painted only, so it is never named.
+priv fn access_connect(mut a: Access, s: Shell) {
+    match s.provider.dialog {
+        1 => {
+            access_add(mut a, "status", false, false, "Connect")
+            access_choice(mut a, s, 0, "button", "YouTube")
+            access_choice(mut a, s, 1, "button", "Twitch")
+        },
+        2 => {
+            access_add(mut a, "status", false, false, "Connect Twitch")
+            access_choice(mut a, s, 0, "button", "Sign in with device code")
+            access_choice(mut a, s, 1, "button", "Use saved sign-in")
+        },
+        3 => {
+            let state = if s.provider.phase == 5 {
+                "Twitch sign-in failed"
+            } else if s.provider.code.is_empty() {
+                "Waiting for Twitch"
+            } else {
+                "Enter the code on screen at twitch.tv/activate"
+            }
+            access_add(mut a, "status", false, false, state)
+        },
+        4 => {
+            access_choice(mut a, s, 0, "menuitem", "Following")
+            access_choice(mut a, s, 1, "menuitem", "Settings")
+            access_choice(mut a, s, 2, "menuitem", "Change theme")
+            access_choice(mut a, s, 3, "menuitem", "Sign out")
+            return
+        },
+        _ => {
+            access_add(mut a, "status", false, false, "YouTube sign-in is not supported")
+            access_choice(mut a, s, 0, "button", "Search YouTube")
+        },
+    }
+    // A failed wait has nothing left to cancel; its button only goes back.
+    let failed = s.provider.dialog == 3 && s.provider.phase == 5
+    access_add(mut a, "button", s.provider.dialog == 3, false, if failed { "Back" } else { "Cancel" })
+}
+
+/// The provider's progress or failure, worded from its phase rather than from its message.
+priv fn access_phase(s: Shell) -> str {
+    match s.provider.phase {
+        1 => "Loading",
+        3 => "No results",
+        4 => "Preparing playback",
+        5 => "The request failed. Press R to try again.",
+        6 => "Signed out of Twitch. Press A to connect.",
+        7 => "Signing in to Twitch",
+        _ => "",
+    }
+}
+
+/// The message to announce, or nothing where it may be private.
+priv fn access_message(s: Shell) -> str {
+    let message: str = s.feedback.toast.clone()
+    if !s.provider.enabled {
+        return if access_quotes(s, message) { "" } else { message }
+    }
+    // Provider text can carry names or codes, so only known static messages are repeated.
+    let known: Vec<str> = ["Added to queue", "Removed from queue", "Queue cleared"]
+    if message.is_empty() || known.contains(message) { message } else { "Message shown on screen" }
+}
+
+/// What assistive tools see now: a provider dialog, else the context menu, else the open popup,
+/// else the page's controls.
 pub fn access_tree(s: Shell, l: ShellLayout) -> str {
     let a = Access {}
-    let open = s.feedback.menu != 0 || s.panel.kind != .Closed
-    if s.feedback.menu != 0 {
+    let dialog = s.provider.enabled && s.provider.dialog != 0
+    let open = dialog || s.feedback.menu != 0 || s.panel.kind != .Closed
+    if dialog {
+        access_connect(mut a, s)
+    } else if s.feedback.menu != 0 {
         access_menu(mut a, s)
     } else if s.panel.kind == .Settings {
         access_settings(mut a, s)
@@ -281,16 +409,20 @@ pub fn access_tree(s: Shell, l: ShellLayout) -> str {
         access_chrome(mut a, s, l)
         access_player(mut a, s, l)
         if s.scene != .Browse && s.item >= 0 {
-            access_add(mut a, "status", false, false, "Now playing: ${clip_title(s.item)}")
+            let playing = if s.provider.enabled { "Now playing" } else { "Now playing: ${clip_title(s.item)}" }
+            access_add(mut a, "status", false, false, playing)
+        }
+        if s.provider.enabled {
+            access_add(mut a, "status", false, false, access_phase(s))
         }
         access_cards(mut a, s, l)
-        if s.scene != .Watch && s.catalog.cards.is_empty() {
+        if !s.provider.enabled && s.scene != .Watch && s.catalog.cards.is_empty() {
             access_add(mut a, "status", false, false, "No clips on this page")
         }
     }
     // Full screen paints no messages unless something is open over it.
-    if (open || !l.full) && !access_quotes(s, s.feedback.toast) {
-        access_add(mut a, "status", false, false, s.feedback.toast)
+    if open || !l.full {
+        access_add(mut a, "status", false, false, access_message(s))
     }
     a.text.clone()
 }
@@ -461,4 +593,113 @@ test "access names stay on one bounded line" {
     }
     assert access_clean("${wide}🎬") == "${wide}🎬"
     assert access_clean("${wide}x🎬") == "${wide}x"
+}
+
+/// A provider shell holding values that must never reach the tree.
+priv fn access_provider() -> Shell {
+    let s = Shell { provider: Provider { enabled: true, login: "privatehandle", code: "PRIV-CODE" } }
+    let secret = Media {
+        key: "youtube:PrivateKey1",
+        title: "private title",
+        author: "private author",
+        duration: "9:99",
+        metadata: "private metadata",
+    }
+    s.provider.slots = [secret]
+    s.catalog.cards = [0]
+    s
+}
+
+priv fn access_discreet(tree: str) {
+    access_well_formed(tree)
+    let lowered = std.text.ascii_lower_str(tree)
+    for word in ["private", "priv-code", "9:99", "zanzibar", "big buck bunny"] {
+        assert !lowered.contains(word)
+    }
+}
+
+test "access tree names provider controls and results without their data" {
+    let s = access_provider()
+    let tree = access_sample(s)
+    access_discreet(tree)
+    assert tree.contains("button\t0\t0\tAccount menu\n")
+    assert tree.contains("\tVideo 1\n")
+    s.provider.login = ""
+    assert access_sample(s).contains("button\t0\t0\tConnect account\n")
+
+    s.scene = .Watch
+    s.item = 0
+    let watch = access_sample(s)
+    access_discreet(watch)
+    assert watch.contains("status\t0\t0\tNow playing\n")
+}
+
+test "access tree lists each connect dialog and never the code" {
+    let names: Vec<str> = ["Twitch", "Use saved sign-in", "Cancel", "Sign out", "Search YouTube"]
+    for at in 0i32..5 {
+        let s = access_provider()
+        s.provider.dialog = at + 1
+        let tree = access_sample(s)
+        access_discreet(tree)
+        assert tree.contains("\t${names[at.to_u64()]}\n")
+        assert !tree.contains("Video 1")
+    }
+    let waiting = access_provider()
+    waiting.provider.dialog = 3
+    assert access_sample(waiting).contains("Enter the code on screen at twitch.tv/activate")
+    let account = access_provider()
+    account.provider.dialog = 4
+    account.provider.choice = 3
+    assert access_sample(account).contains("menuitem\t1\t1\tSign out\n")
+}
+
+test "access tree offers Back after a failed sign-in" {
+    let s = access_provider()
+    s.provider.dialog = 3
+    s.provider.phase = 5
+    s.provider.message = "private failure"
+    let tree = access_sample(s)
+    access_discreet(tree)
+    assert tree.contains("status\t0\t0\tTwitch sign-in failed\n")
+    assert tree.contains("button\t1\t0\tBack\n")
+    assert !tree.contains("Waiting for Twitch") && !tree.contains("Cancel")
+}
+
+test "access tree announces provider failures and messages as static text" {
+    let s = access_provider()
+    s.provider.phase = 5
+    s.provider.message = "private failure"
+    s.feedback.toast = "private toast"
+    let tree = access_sample(s)
+    access_discreet(tree)
+    assert tree.contains("status\t0\t0\tThe request failed. Press R to try again.\n")
+    assert tree.contains("status\t0\t0\tMessage shown on screen\n")
+    s.feedback.toast = "Added to queue"
+    assert access_sample(s).contains("status\t0\t0\tAdded to queue\n")
+}
+
+test "access tree offers only provider settings and popups" {
+    let s = access_provider()
+    s.panel = Panel { kind: .Settings }
+    let general = access_sample(s)
+    access_discreet(general)
+    assert general.contains("check\t0\t1\tShow sidebar\n")
+    for gone in ["Clear recent searches", "Clear watch history", "Reset demo"] {
+        assert !general.contains(gone)
+    }
+    s.panel = Panel { kind: .Settings, tab: 2, selected: 1 }
+    let playback = access_sample(s)
+    assert playback.contains("button\t1\t1\tVolume 100%\n")
+    assert !playback.contains("Resume")
+
+    s.queue = [0]
+    s.panel = Panel { kind: .Queue }
+    let queue = access_sample(s)
+    access_discreet(queue)
+    assert queue.contains("listitem\t1\t1\tQueued item 1\n")
+
+    s.panel = Panel { kind: .Search, text: "zanzibar", caret: 8 }
+    let search = access_sample(s)
+    access_discreet(search)
+    assert search.contains("entry\t1\t0\tSearch YouTube\n")
 }

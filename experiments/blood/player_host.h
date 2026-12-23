@@ -78,6 +78,10 @@ enum {
     TV_COMPOSE_CANCEL = 57,
     // Shift and left button down in a text field; the release is TV_RELEASE.
     TV_SHIFT_PRESS = 58,
+    // A provider datagram is waiting, or its socket closed; tv_provider_read tells which.
+    TV_PROVIDER = 59,
+    // The provider's current file failed; the player stays usable.
+    TV_MEDIA_ERROR = 60,
     // Most bytes one text packet carries.
     TV_TEXT_CAP = 4096,
     // A printable ASCII key press in the demo is TV_TEXT plus its character.
@@ -95,10 +99,12 @@ void tv_mpv_close(void);
 int32_t tv_mpv_event(void);
 
 int32_t tv_option(const char *key, const char *value);
-// Initializes mpv and shows the window. 0 plays fixture.mp4; 1 idles until tv_load.
+// Initializes mpv and shows the window. 0 plays fixture.mp4; 1 idles until tv_load; 2 is the demo
+// window in provider mode, which idles until tv_provider_load and keeps mpv's log off.
 int32_t tv_start(int32_t demo);
 // Demo only: plays offline/scene-<item>.mp4 (0 to 11) unpaused from `resume_ms` (0 to 13999), or
-// stops for -1. tv_read reports no time-pos until that file has started playing.
+// stops for -1. tv_read reports no time-pos until that file has started playing. Provider mode
+// only accepts -1.
 int32_t tv_load(int32_t item, int32_t resume_ms);
 // Sets user-data/blood-shell to `message`, ":" and the number of files mpv has started.
 int32_t tv_publish(const char *message);
@@ -112,6 +118,24 @@ int32_t tv_command(const char *cmd);
 // Returns the number of bytes copied, without a terminator, or -1.
 int32_t tv_read(const char *property, uint8_t *out, size_t capacity);
 int32_t tv_overlay(const char *ass, int32_t w, int32_t h);
+
+// Provider mode. Calls return 0, or a negative value on failure, unless noted. All but
+// tv_provider_load and tv_provider_status belong to the Linux host and fail on Windows.
+
+// Adopts the launcher's private SOCK_SEQPACKET descriptor.
+int32_t tv_provider_open(int32_t fd);
+// Sends one datagram without blocking.
+int32_t tv_provider_send(const uint8_t *bytes, size_t length);
+// Returns the length of the waiting datagram, or a negative value on failure.
+int32_t tv_provider_read(uint8_t *out, size_t capacity);
+// Replaces cached artwork `slot` with media/t<ticket>-<ordinal>.bgra.
+int32_t tv_provider_art(int32_t slot, int32_t ticket, int32_t ordinal);
+// Hands over the pipe that came with the last live reply, or -1. The caller then owns it.
+int32_t tv_provider_pipe(void);
+// Plays media/play-<ticket>.mp4, or for `live` 1 the MPEG-TS from tv_provider_pipe.
+int32_t tv_provider_load(int32_t ticket, int32_t live);
+// Sets user-data/blood-provider to `status`: digits, ':' and '-' only.
+int32_t tv_provider_status(const char *status);
 
 // The demo's saved preferences, in profile.c. Only GTV_BLOOD_PROFILE enables any file access.
 
@@ -202,6 +226,8 @@ void tv_field(int32_t x, int32_t y, int32_t width, int32_t size, int32_t ink, in
 int32_t tv_field_hit(int32_t client_x);
 // Draws offline/cover-<index>.bgra cropped to fill the rounded box.
 void tv_art(int32_t index, int32_t x, int32_t y, int32_t w, int32_t h, int32_t radius);
+// Darkens what has been drawn on layer 0, behind a panel. Never touches video.
+void tv_dim(void);
 // Shows the drawing; the host keeps it until the next one. Returns 0 or -1.
 int32_t tv_paint_end(void);
 

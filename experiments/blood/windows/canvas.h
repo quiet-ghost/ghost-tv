@@ -537,6 +537,16 @@ void tv_art(int32_t index, int32_t x, int32_t y, int32_t w, int32_t h, int32_t r
     }
 }
 
+void tv_dim(void)
+{
+    if (!canvas.dc || canvas.layer != LAYER_ROOT)
+        return;
+    GdiFlush();
+    size_t count = (size_t)canvas.surface.width * (size_t)canvas.surface.height;
+    for (size_t i = 0; i < count; i++)
+        canvas.pixels[i] = mix(canvas.pixels[i], 0, 0.55f);
+}
+
 int32_t tv_paint_end(void)
 {
     if (!canvas.dc)

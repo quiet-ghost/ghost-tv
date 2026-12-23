@@ -50,6 +50,8 @@ pub struct Shell {
     pub feedback: Feedback = Feedback {}
     /// The chrome control holding keyboard focus, or -1 while the grid (or the video) has it.
     pub key_focus: i32 = -1
+    /// Online sources; disabled for the offline collection.
+    pub provider: Provider = Provider {}
 }
 
 /// `Pass` hands the event to the video controls; `Header` repaints only the mini header; `Move`
@@ -95,6 +97,9 @@ priv fn shell_inside(b: BoxPx, x: i32, y: i32) -> bool {
 /// Popups whose input line takes typed text.
 priv fn shell_typed(kind: PanelKind) -> bool { kind == .Search || kind == .Palette || kind == .Themes }
 
+/// Room for the full rail, the wider grid margins and the fixed side column.
+priv fn shell_wide(w: i32, scale: i32) -> bool { w >= shell_px(scale, 1100) }
+
 /// Too narrow for a labelled rail or the "Up next" column.
 priv fn shell_narrow(w: i32, scale: i32) -> bool { w < shell_px(scale, 900) }
 
@@ -102,7 +107,7 @@ priv fn shell_narrow(w: i32, scale: i32) -> bool { w < shell_px(scale, 900) }
 priv fn shell_compact(w: i32, h: i32, scale: i32) -> bool { w < shell_px(scale, 600) || h < shell_px(scale, 400) }
 
 priv fn shell_pad(w: i32, h: i32, scale: i32) -> i32 {
-    shell_px(scale, if shell_compact(w, h, scale) { 10 } else { 20 })
+    shell_px(scale, if shell_compact(w, h, scale) { 10 } else if shell_wide(w, scale) { 24 } else { 20 })
 }
 
 pub fn shell_layout(s: Shell, w: i32, h: i32, dpi: i32, full: bool) -> ShellLayout {
@@ -111,13 +116,14 @@ pub fn shell_layout(s: Shell, w: i32, h: i32, dpi: i32, full: bool) -> ShellLayo
     let scale = std.num.clamp(std.num.min(dpi, room_scale), 100, 200)
     let narrow = shell_narrow(w, scale)
     let tight = shell_compact(w, h, scale)
-    let labelled: i32 = if narrow || s.collapsed { 62 } else if w < shell_px(scale, 1100) { 150 } else { 190 }
+    let wide = shell_wide(w, scale)
+    let labelled: i32 = if narrow || s.collapsed { 62 } else if wide { 232 } else { 150 }
     let rail = if s.hidden { 0 } else { shell_px(scale, labelled) }
     let top = shell_px(scale, if tight { 44 } else { 56 })
     let pad = shell_pad(w, h, scale)
     let gap = shell_px(scale, 16)
     let content = w - rail - 2 * pad
-    let least: i32 = if s.compact { 170 } else { 220 }
+    let least: i32 = if s.compact { 170 } else if wide { 270 } else { 220 }
     let most: i32 = if s.compact { 8 } else { 6 }
     let cols = std.num.clamp((content + gap) / (shell_px(scale, least) + gap), 2, most)
     let l = ShellLayout { w, h, scale, rail, top, cols, video: BoxPx {}, header: 0, minimize: BoxPx {}, full: false, ink: shell_ink(s) }
@@ -129,6 +135,8 @@ pub fn shell_layout(s: Shell, w: i32, h: i32, dpi: i32, full: bool) -> ShellLayo
         } else {
             let side = if narrow {
                 0
+            } else if wide {
+                shell_px(scale, 402) + pad
             } else {
                 shell_px(scale, if content < shell_px(scale, 900) { 270 } else { 340 }) + pad
             }
@@ -209,7 +217,8 @@ priv struct ShellGrid {
 priv fn shell_grid(s: Shell, l: ShellLayout) -> ShellGrid {
     let pad = shell_pad(l.w, l.h, l.scale)
     let gap = shell_px(l.scale, 16)
-    let label = shell_px(l.scale, 56)
+    // Wide cards keep room for a two line title above the channel and view lines.
+    let label = shell_px(l.scale, if shell_wide(l.w, l.scale) { 96 } else { 56 })
     let width = std.num.max((l.w - l.rail - 2 * pad - (l.cols - 1) * gap) / l.cols, 16)
     let height = shell_tall(width)
     let pitch = height + label + gap
@@ -230,7 +239,7 @@ priv fn shell_place(s: Shell, l: ShellLayout, position: i32) -> BoxPx {
             return BoxPx {}
         }
         let tight = l.w - l.rail - 2 * pad < shell_px(l.scale, 900)
-        let width = shell_px(l.scale, if tight { 120 } else { 144 })
+        let width = shell_px(l.scale, if shell_wide(l.w, l.scale) { 168 } else if tight { 120 } else { 144 })
         let height = shell_tall(width)
         // The gap above the first one holds the "Up next" heading.
         let y = l.top + pad + shell_px(l.scale, 28) + position * (height + shell_px(l.scale, 12))
@@ -422,9 +431,20 @@ priv fn shell_focus(mut s: Shell, l: ShellLayout, code: i32) -> ShellAction {
     .Paint
 }
 
-/// Tab order outside the grid. Settings is last, so Shift+Tab from the first card lands on it.
-priv fn shell_controls() -> Vec<i32> {
-    [108, 109, 110, 120, 121, 122, 123, 124, 125, 126, 127, 111, 112, 113, 100, 101, 102, 103, 104, 105, 106, 107]
+/// Tab order outside the grid, ending on the top right control so Shift+Tab from the first card
+/// lands on it.
+priv fn shell_controls(s: Shell) -> Vec<i32> {
+    let order: Vec<i32> = [108, 109, 110, 120, 121, 122, 123, 124, 125, 126, 127, 111, 112, 113]
+    if s.provider.enabled {
+        order.push(115)
+    }
+    for id in [100i32, 101, 102, 103, 104, 105, 106, 107] {
+        order.push(id)
+    }
+    if s.provider.enabled {
+        order.push(114)
+    }
+    order
 }
 
 priv fn shell_reachable(s: Shell, l: ShellLayout, id: i32) -> bool {
@@ -452,7 +472,7 @@ priv fn shell_reveal(mut s: Shell, l: ShellLayout, id: i32) -> bool {
 
 /// The next focusable control after position `at` of the Tab order, or -1 past either end.
 priv fn shell_control(mut s: Shell, l: ShellLayout, at: i32, step: i32) -> i32 {
-    let order = shell_controls()
+    let order = shell_controls(s)
     let next = at + step
     while next >= 0 && next < order.len().to_i32() {
         let id = order[next.to_u64()]
@@ -475,7 +495,7 @@ priv fn shell_traverse(mut s: Shell, l: ShellLayout, step: i32) -> ShellAction {
             return shell_focus(mut s, l, if step > 0 { 19 } else { 2 })
         }
     }
-    let order = shell_controls()
+    let order = shell_controls(s)
     let outside: i32 = if step > 0 { -1 } else { order.len().to_i32() }
     let from = if s.key_focus >= 0 { shell_position(order, s.key_focus) } else { outside }
     let id = shell_control(mut s, l, from, step)
@@ -732,6 +752,45 @@ priv fn shell_popup_event(mut s: Shell, l: ShellLayout, code: i32, x: i32, y: i3
     popup_event(mut s, l, 19, x, y)
 }
 
+/// Keys and pointer events that move through or press the sign-in dialog. Typed text, clipboard,
+/// input method and shortcut codes never reach it or anything under it.
+priv fn shell_dialog_code(code: i32) -> bool {
+    match code {
+        1 | 2 | 3 | 5 | 8 | 9 | 10 | 11 | 12 | 15 | 18 | 19 | 24 | 32 | 33 | 45 | 58 => true,
+        _ => false,
+    }
+}
+
+priv fn shell_dialog(mut s: Shell, l: ShellLayout, code: i32, x: i32, y: i32) -> ShellAction {
+    if !shell_dialog_code(code) {
+        return .None
+    }
+    // A press that dismisses the dialog must leave nothing held for its release.
+    s.press = -1
+    s.hover = -1
+    s.inside = false
+    let scene = s.scene
+    let action = connect_event(mut s, l, code, x, y)
+    if action == .Load || s.scene != scene {
+        s.key_focus = -1
+    }
+    action
+}
+
+/// Retry, cancel and account keys for online sources; `.None` leaves the code to the shell.
+priv fn shell_provider_key(mut s: Shell, l: ShellLayout, code: i32) -> Option<ShellAction> {
+    let full = l.full && s.scene == .Watch
+    // Escape belongs to full screen and to a focused control before it cancels a request.
+    if code != 61 && code != 62 && (code != 5 || full || s.key_focus >= 0) {
+        return .None
+    }
+    // A dialog would take the release of a drag, and full screen has no room for one.
+    if code == 62 && (full || s.dragging || s.press >= 0) {
+        return .Some(ShellAction.None)
+    }
+    provider_key(mut s, code)
+}
+
 /// Applies one bridge event. Pointer coordinates are client pixels; `l` is the layout on screen.
 pub fn shell_event(mut s: Shell, l: ShellLayout, code: i32, x: i32, y: i32) -> ShellAction {
     let action = shell_route(mut s, l, code, x, y)
@@ -755,6 +814,9 @@ priv fn shell_route(mut s: Shell, l: ShellLayout, code: i32, x: i32, y: i32) -> 
     }
     if code == 14 || code == 16 {
         return if s.scene == .Browse { .None } else { .Pass }
+    }
+    if s.provider.enabled && s.provider.dialog != 0 {
+        return shell_dialog(mut s, l, code, x, y)
     }
     // While composing, every key is the input method's; Escape drops only its text.
     // Composition updates still go on to repaint the field.
@@ -816,6 +878,11 @@ priv fn shell_route(mut s: Shell, l: ShellLayout, code: i32, x: i32, y: i32) -> 
             s.key_focus = -1
         }
         return action
+    }
+    if s.provider.enabled {
+        if shell_provider_key(mut s, l, code) is .Some(handled) {
+            return handled
+        }
     }
     // Apart from skipping ahead, full screen belongs to the video controls.
     if full {
@@ -917,7 +984,7 @@ test "shell opens the first card by key or click" {
 
     let s = Shell {}
     let card = shell_card(s, shell_sample(s), 0)
-    assert card.x == 210 && card.y == 76 && card.w == 250
+    assert card == BoxPx { x: 256, y: 80, w: 322, h: 181 }
     let clicked = shell_click(mut s, 300, 130)
     assert clicked is .Load
     assert s.item == 0
@@ -926,10 +993,10 @@ test "shell opens the first card by key or click" {
 test "shell changes view without loading the same item again" {
     let s = Shell { scene: .Watch, item: 0 }
     let watch = shell_sample(s)
-    assert watch.video == BoxPx { x: 210, y: 76, w: 690, h: 388 }
+    assert watch.video == BoxPx { x: 256, y: 80, w: 574, h: 323 }
     assert shell_card(s, watch, 0).w == 0
-    assert shell_card(s, watch, 1).x == 920
-    let button = shell_click(mut s, 838, 498)
+    assert shell_card(s, watch, 1) == BoxPx { x: 854, y: 108, w: 168, h: 95 }
+    let button = shell_click(mut s, 768, 437)
     assert button is .Paint
     let mini = shell_sample(s)
     assert mini.video == BoxPx { x: 904, y: 501, w: 360, h: 203 }
@@ -956,12 +1023,12 @@ test "shell drags the mini player to a content corner without expanding it" {
     assert nudged is .None
     assert moved is .Move
     let held = shell_sample(s)
-    assert held.video.x == 190 && held.video.y == 104
+    assert held.video.x == 232 && held.video.y == 104
     let dropped = shell_send(mut s, 12, 20, 20)
     assert dropped is .Move
     assert s.scene == .Mini && s.corner == 0
     let snapped = shell_sample(s)
-    assert snapped.video == BoxPx { x: 206, y: 120, w: 360, h: 203 }
+    assert snapped.video == BoxPx { x: 248, y: 120, w: 360, h: 203 }
     let expanded = shell_click(mut s, 300, 200)
     assert expanded is .Paint
     assert s.scene == .Watch
@@ -1009,7 +1076,7 @@ test "shell moves focus through a page and leaves room for its heading" {
     let l = shell_sample(s)
     assert page_inset(s, l) == 32
     assert shell_card(s, l, 0).w == 0
-    assert shell_card(s, l, 1).y == 108
+    assert shell_card(s, l, 1).y == 112
     let first = shell_send(mut s, 19, 0, 0)
     let right = shell_send(mut s, 3, 0, 0)
     assert first is .Paint
@@ -1023,13 +1090,24 @@ test "shell moves focus through a page and leaves room for its heading" {
 test "shell lays out the side rail and a denser grid" {
     assert shell_layout(Shell { collapsed: true }, 1280, 720, 100, false).rail == 62
     assert shell_layout(Shell { hidden: true }, 1280, 720, 100, false).rail == 0
-    assert shell_layout(Shell {}, 1280, 720, 100, false).cols == 4
+    assert shell_layout(Shell {}, 1280, 720, 100, false).cols == 3
     assert shell_layout(Shell { compact: true }, 1280, 720, 100, false).cols == 5
+    assert shell_layout(Shell {}, 1100, 720, 100, false).rail == 232
+    assert shell_layout(Shell {}, 1099, 720, 100, false).rail == 150
+
+    let s = Shell {}
+    let l = shell_sample(s)
+    assert shell_card(s, l, 1).x == 594 && shell_card(s, l, 2).x == 932
+    assert shell_card(s, l, 3) == BoxPx { x: 256, y: 373, w: 322, h: 181 }
+    let first = queue_button(l, shell_card(s, l, 0))
+    let third = queue_button(l, shell_card(s, l, 2))
+    assert first.x + first.w / 2 == 558 && first.y + first.h / 2 == 100
+    assert third.x + third.w / 2 == 1234
 }
 
 test "shell queues from a card corner or the plus key without playing" {
     let s = Shell {}
-    let clicked = shell_click(mut s, 440, 96)
+    let clicked = shell_click(mut s, 558, 100)
     assert clicked is .Paint
     assert s.queue == [0]
     assert s.scene == .Browse && s.item == -1
@@ -1054,7 +1132,7 @@ test "shell tiles open their page" {
     shell_click(mut s, 300, 150)
     assert s.catalog.page == .Channel && s.item == -1
     catalog_open(mut s.catalog, .Browse, "", -1)
-    shell_click(mut s, 576, 150)
+    shell_click(mut s, 700, 150)
     assert s.catalog.page == .Space && s.item == -1
 }
 
@@ -1315,7 +1393,7 @@ test "shell tabs from the last card through the controls and back to the first" 
     let left = shell_send(mut s, 19, 0, 0)
     assert left is .Paint
     assert s.key_focus == 108
-    for expected in [109i32, 120, 121, 122, 123, 124, 125, 126, 127, 100, 103, 104, 105, 106, 107] {
+    for expected in [109i32, 120, 121, 122, 123, 124, 125, 126, 127, 100, 103, 104, 106, 107] {
         shell_send(mut s, 19, 0, 0)
         assert s.key_focus == expected
     }
@@ -1332,6 +1410,14 @@ test "shell reverses from the first card to settings and round to the last" {
     let along = shell_send(mut s, 45, 0, 0)
     assert along is .Paint
     assert s.key_focus == 106
+    // The palette button has no room in the desktop header, though its shortcut still works.
+    shell_send(mut s, 45, 0, 0)
+    assert s.key_focus == 104
+    let palette = shell_send(mut s, 25, 0, 0)
+    assert palette is .Popup
+    assert s.panel.kind == .Palette
+    shell_send(mut s, 5, 0, 0)
+    assert s.panel.kind == .Closed && s.key_focus == 104
     s.key_focus = 108
     shell_send(mut s, 45, 0, 0)
     assert s.key_focus == -1 && s.focus == s.catalog.cards[s.catalog.cards.len() - 1]
@@ -1355,7 +1441,7 @@ test "shell activates a focused control and returns to it when its popup closes"
 }
 
 test "shell takes the focus ring back with Escape, an arrow or the pointer" {
-    let s = Shell { key_focus: 105 }
+    let s = Shell { key_focus: 106 }
     let queued = shell_send(mut s, 36, 0, 0)
     assert queued is .None
     assert s.queue.is_empty()
@@ -1363,17 +1449,17 @@ test "shell takes the focus ring back with Escape, an arrow or the pointer" {
     assert escaped is .Paint
     assert s.key_focus == -1
 
-    s.key_focus = 105
+    s.key_focus = 106
     let arrow = shell_send(mut s, 3, 0, 0)
     assert arrow is .Paint
     assert s.key_focus == -1 && s.focus == 0
 
-    s.key_focus = 105
+    s.key_focus = 106
     let pressed = shell_send(mut s, 11, 300, 130)
     assert pressed is .Paint
     assert s.key_focus == -1
 
-    let watch = Shell { scene: .Watch, item: 0, key_focus: 105 }
+    let watch = Shell { scene: .Watch, item: 0, key_focus: 106 }
     let video = shell_send(mut watch, 11, 500, 300)
     assert video is .Pass
 }
@@ -1521,4 +1607,40 @@ test "shell lets playback notices past a context menu and closes it at the end o
     let ended = shell_send(mut s, 22, 0, 0)
     assert ended is .Stop
     assert s.feedback.menu == 0
+}
+
+test "shell sign-in dialog takes no typed, clipboard or shortcut input" {
+    let s = Shell { provider: Provider { enabled: true, dialog: 2 } }
+    for code in [6i32, 7, 17, 23, 25, 26, 27, 28, 29, 30, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 57, 1078, 1113] {
+        let swallowed = shell_send(mut s, code, 300, 130)
+        assert swallowed is .None
+    }
+    assert s.provider.dialog == 2 && s.panel.kind == .Closed && s.feedback.menu == 0
+    assert s.scene == .Browse && s.item == -1 && s.queue.is_empty() && !s.hidden
+    let resized = shell_send(mut s, 13, 0, 0)
+    let quit = shell_send(mut s, 4, 0, 0)
+    assert resized is .Paint
+    assert quit is .Quit
+}
+
+test "shell opens no account dialog over a drag or full screen" {
+    let mini = Shell { scene: .Mini, item: 0, provider: Provider { enabled: true } }
+    shell_send(mut mini, 11, 1000, 600)
+    shell_send(mut mini, 10, 500, 300)
+    let dragged = shell_send(mut mini, 62, 0, 0)
+    assert dragged is .None
+    assert mini.provider.dialog == 0 && mini.dragging
+
+    let watch = Shell { scene: .Watch, item: 0, provider: Provider { enabled: true } }
+    let full = shell_layout(watch, 1280, 720, 100, true)
+    let covered = shell_event(mut watch, full, 62, 0, 0)
+    assert covered is .None
+    assert watch.provider.dialog == 0
+}
+
+test "shell adds the account controls to the Tab order only for online sources" {
+    let demo = shell_controls(Shell {})
+    assert !demo.contains(114) && !demo.contains(115)
+    let online = shell_controls(Shell { provider: Provider { enabled: true } })
+    assert online.contains(115) && online[online.len() - 1] == 114
 }

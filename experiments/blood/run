@@ -1,5 +1,5 @@
 #!/usr/bin/python3 -B
-"""Build and launch the Blood player and its offline demo (see USAGE)."""
+"""Build and launch the Blood player, its offline demo and its opt-in providers (see USAGE)."""
 
 import contextlib
 import ctypes
@@ -29,13 +29,15 @@ PRIVATE_ENV = ("GTV_BLOOD_PROFILE", "GTV_BLOOD_SCHEME")
 # Only the launcher or a private harness may set these, so inherited ones are dropped too.
 INPUT_ENV = ("GTV_BLOOD_A11Y_BUS", "GTV_BLOOD_SCALE")
 # A single local socket; network, launcher and multiple addresses are refused.
-A11Y_REPLY = re.compile(r"\('(unix:(?:path|abstract)=/[A-Za-z0-9_./\\*%-]*(?:,guid=[0-9a-f]{32})?)',\)\s*")
+LOCAL_BUS = r"unix:(?:path|abstract)=/[A-Za-z0-9_./\\*%-]*(?:,guid=[0-9a-f]{32})?"
+A11Y_REPLY = re.compile(rf"\('({LOCAL_BUS})',\)\s*")
 USAGE = (
     "usage: ./run [--loop] [--audio] [--no-overlay] | "
     "./run bench [small|window60|window144|uhd144] | ./run smoke NEW_DIR\n"
     "       ./run --demo [--loop] [--audio] [--no-save] | ./run demo-smoke NEW_DIR | ./run demo-bench\n"
     "       ./run nav-smoke NEW_DIR | ./run profile-smoke NEW_DIR\n"
-    "       ./run input-smoke NEW_DIR | ./run input-bench"
+    "       ./run input-smoke NEW_DIR | ./run input-bench\n"
+    "       ./run --providers --allow-network [--audio] | ./run provider-smoke NEW_DIR"
 )
 SAFE_PATH = "/usr/local/bin:/usr/bin:/bin"
 # Seconds; keeps a player on screen for under 20 s even if it hangs.
@@ -445,7 +447,7 @@ def demo_input():
         env["GTV_BLOOD_A11Y_BUS"] = address
     else:
         print(
-            "run: no accessibility bus found, so screen readers cannot read the demo; "
+            "run: no accessibility bus found, so screen readers cannot read the player; "
             "it works otherwise",
             file=sys.stderr,
         )
@@ -463,6 +465,19 @@ def saved_demo():
     return dict(zip(PRIVATE_ENV, (str(demo_profile()), system_scheme())))
 
 
+def desktop_env(audio):
+    """What a player on the owner's screen needs from the real environment to show and be heard."""
+    keep = ["DISPLAY", "XAUTHORITY", "XDG_RUNTIME_DIR"]
+    if audio:
+        keep += ["PULSE_SERVER", "PIPEWIRE_REMOTE", "PIPEWIRE_RUNTIME_DIR"]
+    env = {key: os.environ[key] for key in keep if key in os.environ}
+    # HOME is replaced, so the default X authority file has to be named.
+    authority = Path.home() / ".Xauthority"
+    if "XAUTHORITY" not in env and authority.is_file():
+        env["XAUTHORITY"] = str(authority)
+    return env
+
+
 def interactive(work, flags, demo=False):
     if not os.environ.get("DISPLAY"):
         raise Fail("DISPLAY is unset; run from an X11 or Xwayland session, or use ./run bench")
@@ -470,14 +485,7 @@ def interactive(work, flags, demo=False):
     fixture = None if demo else make_fixture(work)
     offline = make_offline(work) if demo else None
     with profile(work, fixture, offline) as (_base, home, env):
-        keep = ["DISPLAY", "XAUTHORITY", "XDG_RUNTIME_DIR"]
-        if "--audio" in flags:
-            keep += ["PULSE_SERVER", "PIPEWIRE_REMOTE", "PIPEWIRE_RUNTIME_DIR"]
-        env |= {key: os.environ[key] for key in keep if key in os.environ}
-        # HOME is replaced, so the default X authority file has to be named.
-        authority = Path.home() / ".Xauthority"
-        if "XAUTHORITY" not in env and authority.is_file():
-            env["XAUTHORITY"] = str(authority)
+        env |= desktop_env("--audio" in flags)
         with gpu_lock():
             # Added last, so that no build or media tool is ever given them.
             if demo:
@@ -496,6 +504,103 @@ def interactive(work, flags, demo=False):
                 code = player.wait(timeout=cap)
             except subprocess.TimeoutExpired:
                 raise Fail(f"player still running after {PLAY_CAP} s; stopped it") from None
+    if code:
+        raise Fail(f"player exited with status {code}; see its messages above")
+
+
+def build_worker(work):
+    """The YouTube worker's command, bundled under `work`; empty when it cannot be built."""
+    node = shutil.which("node", path=SAFE_PATH)
+    script = ROOT / "sidecars/youtube-worker/build.ts"
+    if node and script.is_file():
+        private = Path(tempfile.mkdtemp(prefix="worker.", dir=work))
+        # build.ts deletes its output folder first, so it only gets one that does not exist yet.
+        bundle = private / "dist"
+        # Its errors name local folders, so they are not shown.
+        with contextlib.suppress(OSError, subprocess.SubprocessError):
+            subprocess.run(
+                [node, str(script.resolve()), str(bundle)], cwd=private, env=base_env(private),
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                check=True, timeout=60,
+            )
+            if (bundle / "main.js").is_file():
+                # Outside the repository nothing else marks the bundle as ES modules.
+                (bundle / "package.json").write_text('{"type":"module"}\n')
+                return node, str(bundle / "main.js")
+    print(
+        "run: YouTube search is off because its worker could not be built; it needs Node 22.18 or "
+        "newer in a system folder and npm ci run in the project folder",
+        file=sys.stderr,
+    )
+    return ()
+
+
+def twitch_access():
+    """The Twitch helper's command, desktop bus and public client id; empty when unavailable."""
+    helper = LAB / "twitch/target/debug/blood-twitch"
+    if not helper.is_file() or not os.access(helper, os.X_OK):
+        print(
+            "run: Twitch is off because its helper is not built; in experiments/blood run "
+            "cargo build --manifest-path twitch/Cargo.toml --locked",
+            file=sys.stderr,
+        )
+        return (), "", ""
+    client_id = os.environ.get("TWITCH_CLIENT_ID", "").strip()
+    if client_id and not re.fullmatch(r"[a-z0-9]{1,64}", client_id):
+        print(
+            "run: Twitch is off because TWITCH_CLIENT_ID is not a client id; unset or correct it",
+            file=sys.stderr,
+        )
+        return (), "", ""
+    bus = os.environ.get("DBUS_SESSION_BUS_ADDRESS", "")
+    if not re.fullmatch(LOCAL_BUS, bus):
+        print("run: no local desktop bus, so a Twitch sign-in cannot be saved or restored", file=sys.stderr)
+        bus = ""
+    return (str(helper),), bus, client_id
+
+
+def interactive_providers(work, flags):
+    """The player with live services. Nothing contacts them until the owner asks in the window."""
+    if sys.platform != "linux":
+        raise Fail("--providers needs Linux; use --demo here")
+    if not os.environ.get("DISPLAY"):
+        raise Fail("DISPLAY is unset; run from an X11 or Xwayland session")
+    try:
+        from PIL import Image  # noqa: F401
+    except ImportError:
+        raise Fail(f"--providers needs Pillow for {sys.executable}; install python-pillow") from None
+    from provider_session import provider_session
+    from provider_tools import Tools
+
+    executable = build_blood(work)
+    worker = build_worker(work)
+    # Read before the environment is replaced; only the Twitch helper is given the last two.
+    twitch, vault_bus, client_id = twitch_access()
+    tools = Tools(
+        worker=worker,
+        resolver=("/usr/bin/yt-dlp",),
+        fetcher=("/usr/bin/curl",),
+        twitch=twitch,
+        streamlink=("/usr/bin/streamlink",),
+        vault_bus=vault_bus,
+        client_id=client_id,
+    )
+    with profile(work, None) as (_base, home, env):
+        env |= desktop_env("--audio" in flags)
+        with gpu_lock():
+            env |= demo_input() | {"GTV_BLOOD_SCHEME": system_scheme()}
+            print(f"run: providers open until Q or window close; {LOCK} stays held", file=sys.stderr)
+            try:
+                # The session and its helpers inherit neither the owner's environment nor folder.
+                with process_state(env, home), provider_session(home, tools) as channel:
+                    player = subprocess.Popen(
+                        [executable, "--providers", str(channel), *flags],
+                        cwd=home, env=env, stdin=subprocess.DEVNULL, pass_fds=(channel,),
+                    )
+                    code = player.wait()
+            except OSError as error:
+                # The full message could name private folders.
+                raise Fail(f"the provider player could not run ({error.strerror}); rerun to retry") from None
     if code:
         raise Fail(f"player exited with status {code}; see its messages above")
 
@@ -586,7 +691,7 @@ def run_bench(work, case_name):
         raise Fail("results are not comparable; see the reasons above")
 
 
-def run_smoke(work, output, demo=False, nav=False, restart=False, typing=False):
+def run_smoke(work, output, demo=False, nav=False, restart=False, typing=False, providers=False):
     try:
         from PIL import Image, ImageChops, ImageStat  # noqa: F401
     except ImportError as error:
@@ -596,7 +701,9 @@ def run_smoke(work, output, demo=False, nav=False, restart=False, typing=False):
     if typing and not shutil.which("xsel", path=SAFE_PATH):
         raise Fail(f"input-smoke needs xsel in {SAFE_PATH} for the private clipboard; install it and rerun")
 
-    if typing:
+    if providers:
+        from provider_smoke import provider_smoke as check
+    elif typing:
         from input_smoke import input_smoke as check
     elif restart:
         from profile_smoke import profile_smoke as check
@@ -618,7 +725,7 @@ def run_smoke(work, output, demo=False, nav=False, restart=False, typing=False):
         output.mkdir(mode=0o700)
     except FileExistsError:
         raise Fail(refusal) from None
-    cap = INPUT_CAP if typing else RESTART_CAP if restart else SMOKE_CAP
+    cap = INPUT_CAP if typing or providers else RESTART_CAP if restart else SMOKE_CAP
     result = isolated(
         work, fixture, cap, lambda: check(executable, output), offline=offline
     )
@@ -675,6 +782,10 @@ def parse(arguments):
             return lambda work: run_smoke(work, output, demo=True, restart=True)
         case ["input-smoke", output] if output and not output.startswith("-"):
             return lambda work: run_smoke(work, output, demo=True, typing=True)
+        case ["provider-smoke", output] if output and not output.startswith("-"):
+            return lambda work: run_smoke(work, output, demo=True, providers=True)
+        case ["--providers", "--allow-network", *flags] if flags in ([], ["--audio"]):
+            return lambda work: interactive_providers(work, flags)
         case ["demo-bench"]:
             return run_demo_bench
         case ["input-bench"]:

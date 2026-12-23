@@ -6,6 +6,7 @@ pub struct Playback {
     pub width: i32
     pub height: i32
     pub position_ms: i64
+    /// Zero while unknown; -1 marks a live stream, which cannot seek.
     pub duration_ms: i64
     pub paused: bool
     pub muted: bool
@@ -136,7 +137,10 @@ priv fn volume_command(current: i32, wanted: i32) -> str {
 
 /// Steps from the pending target when there is one, since samples lag behind rapid presses.
 priv fn step_command(mut c: Controls, p: Playback, delta: i64) -> str {
-    if p.duration_ms <= 0 {
+    if p.duration_ms < 0 {
+        return ""
+    }
+    if p.duration_ms == 0 {
         return "seek ${delta / 1000} relative+exact"
     }
     let current = if c.pending >= 0 { c.pending } else { p.position_ms }
@@ -495,7 +499,10 @@ priv fn draw_row(mut out: str, c: Controls, p: Playback, l: ControlLayout) {
         ass_shape(mut out, WHITE, dim)
         ass_disc(mut out, at, l.row_y, control_px(l, if under == .Volume { 7 } else { 5 }))
     }
-    if l.has_clock {
+    if l.has_clock && p.duration_ms < 0 {
+        // A live pipe's position counts from when it was opened, so no time is worth showing.
+        ass_text(mut out, l.clock_x, l.row_y, 4, control_px(l, 22), WHITE, "LIVE")
+    } else if l.has_clock {
         let label = clock_text(shown_position(c, p))
         label.push(r"{\1a&H58&}  /  ")
         label.push(clock_text(p.duration_ms))
@@ -682,4 +689,27 @@ test "drawing marks the accent and drops the clock in narrow windows" {
     let narrow = draw_controls(Controls {}, Playback { width: 320, height: 180, ..p })
     assert !narrow.contains("0:15")
     assert draw_controls(Controls {}, Playback { width: 0, ..p }) == ""
+}
+
+test "a live stream shows a static overlay" {
+    let live = Playback { duration_ms: -1, ..sample_playback() }
+    let early = draw_controls(Controls {}, live)
+    assert early.contains("LIVE")
+    assert !early.contains("0:03")
+    assert early == draw_controls(Controls {}, Playback { position_ms: 90000, ..live })
+}
+
+test "a live stream never seeks by key or pointer" {
+    let live = Playback { duration_ms: -1, ..sample_playback() }
+    let c = Controls {}
+    let back = control_event(mut c, live, 2, 0, 0, 100)
+    let ahead = control_event(mut c, live, 3, 0, 0, 110)
+    let over = control_event(mut c, live, 10, 640, 654, 120)
+    let down = control_event(mut c, live, 11, 640, 654, 130)
+    let moved = control_event(mut c, live, 10, 900, 654, 140)
+    let up = control_event(mut c, live, 12, 900, 654, 150)
+    assert back == "" && ahead == ""
+    assert over == "" && down == "" && moved == "" && up == ""
+    assert control_hit(live, 640, 654) == .Video
+    assert c.pending == -1
 }

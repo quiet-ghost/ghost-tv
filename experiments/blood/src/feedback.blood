@@ -8,6 +8,8 @@ pub struct Feedback {
     pub menu: i32 = 0
     /// The clip a clip menu acts on, or -1.
     pub item: i32 = -1
+    /// Which online clip that was; a later page can reuse its slot.
+    key: str = ""
     pub selected: i32 = 0
     /// The control whose tooltip is showing, or -1.
     pub tip: i32 = -1
@@ -57,6 +59,19 @@ priv fn feedback_inside(b: BoxPx, x: i32, y: i32) -> bool {
 
 priv fn context_typing(s: Shell) -> bool { s.panel.kind is .Search | .Palette | .Themes }
 
+priv fn context_key(s: Shell, item: i32) -> str {
+    if !s.provider.enabled || item < 0 || item.to_u64() >= s.provider.slots.len() {
+        return ""
+    }
+    s.provider.slots[item.to_u64()].key.clone()
+}
+
+/// An online clip menu outlives its clip when a reply reuses the slot or starts playing it.
+priv fn context_stale(s: Shell) -> bool {
+    let item = s.feedback.item
+    s.provider.enabled && s.feedback.menu == 1 && (item == s.item || context_key(s, item) != s.feedback.key)
+}
+
 priv fn context_actions(s: Shell) -> Vec<i32> {
     let actions: Vec<i32> = []
     if s.feedback.menu == 1 {
@@ -64,9 +79,12 @@ priv fn context_actions(s: Shell) -> Vec<i32> {
         if s.feedback.item != s.item {
             actions.push(CONTEXT_QUEUE)
         }
-        actions.push(CONTEXT_SAVE)
-        actions.push(CONTEXT_LIKE)
-        actions.push(CONTEXT_FOLLOW)
+        // Library lists belong to the offline collection.
+        if !s.provider.enabled {
+            actions.push(CONTEXT_SAVE)
+            actions.push(CONTEXT_LIKE)
+            actions.push(CONTEXT_FOLLOW)
+        }
     } else if s.feedback.menu == 2 {
         actions.push(CONTEXT_COPY)
         actions.push(CONTEXT_CUT)
@@ -144,6 +162,7 @@ priv fn context_row(f: ContextFrame, x: i32, y: i32) -> i32 {
 priv fn context_close(mut s: Shell) {
     s.feedback.menu = 0
     s.feedback.item = -1
+    s.feedback.key = ""
     s.feedback.selected = 0
     s.feedback.press = -1
 }
@@ -155,6 +174,8 @@ priv fn context_show(mut s: Shell, menu: i32, item: i32, x: i32, y: i32) -> Shel
     s.feedback.pending = -1
     s.feedback.menu = menu
     s.feedback.item = item
+    let key = context_key(s, item)
+    s.feedback.key = key
     s.feedback.selected = 0
     s.feedback.press = -1
     s.feedback.x = x
@@ -169,7 +190,7 @@ priv fn context_show(mut s: Shell, menu: i32, item: i32, x: i32, y: i32) -> Shel
 /// A right click (43) or the menu key (44) with no menu open.
 priv fn context_open(mut s: Shell, l: ShellLayout, code: i32, x: i32, y: i32) -> ShellAction {
     // A held drag still owes its release, and an input method owns the field while composing.
-    if s.dragging || !s.panel.preedit.is_empty() {
+    if s.dragging || !s.panel.preedit.is_empty() || (s.provider.enabled && s.provider.dialog != 0) {
         return .None
     }
     if context_typing(s) {
@@ -190,7 +211,9 @@ priv fn context_open(mut s: Shell, l: ShellLayout, code: i32, x: i32, y: i32) ->
     if code == 43 {
         let target = shell_hit(s, l, x, y)
         let item = if target >= 60 && target < 72 { target - 60 } else { target }
-        return if tiles || item < 0 || item >= 12 { .None } else { context_show(mut s, 1, item, x, y) }
+        // Online, the playing clip has no action left to offer.
+        let empty = s.provider.enabled && item == s.item
+        return if tiles || item < 0 || item >= 12 || empty { .None } else { context_show(mut s, 1, item, x, y) }
     }
     if s.key_focus >= 0 || tiles {
         return .None
@@ -203,7 +226,7 @@ priv fn context_open(mut s: Shell, l: ShellLayout, code: i32, x: i32, y: i32) ->
         s.catalog.cards.get_cloned(0) ?? -1
     }
     let near = if s.scene == .Watch { l.video } else { shell_card(s, l, item) }
-    if item < 0 || near.w <= 0 {
+    if item < 0 || near.w <= 0 || (s.provider.enabled && item == s.item) {
         return .None
     }
     let inset = feedback_px(l, 16)
@@ -214,6 +237,10 @@ priv fn context_open(mut s: Shell, l: ShellLayout, code: i32, x: i32, y: i32) ->
 priv fn context_run(mut s: Shell, action: i32) -> ShellAction {
     if !context_enabled(s, action) {
         return .None
+    }
+    if context_stale(s) {
+        context_close(mut s)
+        return .Popup
     }
     let item = s.feedback.item
     context_close(mut s)
@@ -355,7 +382,7 @@ pub fn paint_context(s: Shell, l: ShellLayout) -> bool needs { Canvas } {
     Canvas.rect(1, 1, box.w - 2, box.h - 2, feedback_px(l, 9), l.ink.panel)
     let inset = f.pad + feedback_px(l, 10)
     if f.head > 0 {
-        ui_text(inset, f.pad + feedback_px(l, 6), box.w - 2 * inset, feedback_px(l, 12), 1, l.ink.subtle, clip_title(s.feedback.item))
+        ui_text(inset, f.pad + feedback_px(l, 6), box.w - 2 * inset, feedback_px(l, 12), 1, l.ink.subtle, media_title(s, s.feedback.item))
         Canvas.rect(1, f.pad + f.head - feedback_px(l, 3), box.w - 2, 1, 0, l.ink.raised)
     }
     let index: i32 = 0
@@ -452,7 +479,11 @@ pub fn feedback_after(mut s: Shell, code: i32, old_hover: i32, old_queue: i32, o
         context_close(mut s)
         changed = true
     }
-    let quiet = s.panel.kind != .Closed || s.feedback.menu != 0 || s.dragging
+    if context_stale(s) {
+        context_close(mut s)
+        changed = true
+    }
+    let quiet = s.panel.kind != .Closed || s.feedback.menu != 0 || s.dragging || s.provider.dialog != 0
     if quiet || code == 11 || code == 12 || s.hover != old_hover {
         changed = changed || s.feedback.tip >= 0
         s.feedback.tip = -1
@@ -582,7 +613,7 @@ pub fn paint_feedback(s: Shell, l: ShellLayout) needs { Canvas } {
         let box = BoxPx { y: place.y + feedback_px(l, s.feedback.slide), ..place }
         feedback_plate(l, box, 13, s.feedback.toast)
     }
-    if s.feedback.tip >= 0 && s.feedback.menu == 0 && s.panel.kind == .Closed {
+    if s.feedback.tip >= 0 && s.feedback.menu == 0 && s.panel.kind == .Closed && s.provider.dialog == 0 {
         let box = feedback_tip_box(s, l)
         if box.w > 0 {
             feedback_plate(l, box, 12, feedback_name(s, s.feedback.tip))
@@ -634,7 +665,8 @@ test "context menu offers no queue row for the playing clip" {
 
 test "context menu ignores empty space, tiles and a focused control" {
     let s = Shell {}
-    let empty = context_send(mut s, 43, 700, 715)
+    // The gap between the first two columns.
+    let empty = context_send(mut s, 43, 586, 715)
     assert empty is .None
     s.key_focus = 107
     let control = context_send(mut s, 44, -1, -1)
@@ -805,4 +837,33 @@ test "feedback keeps notices and tips clear of the video" {
             assert tip.w == 0 || !feedback_covered(l, tip)
         }
     }
+}
+
+priv fn context_online() -> Shell {
+    let s = Shell { provider: Provider { enabled: true, slots: [Media { key: "youtube:DemoClip001" }] } }
+    s.catalog.cards = [0]
+    s
+}
+
+test "context menu offers only the queue for an online clip and nothing for the playing one" {
+    let s = context_online()
+    let opened = context_send(mut s, 43, 300, 130)
+    assert opened is .Popup
+    assert context_labels(s) == ["Add to queue"]
+
+    let playing = context_online()
+    playing.scene = .Watch
+    playing.item = 0
+    let refused = context_send(mut playing, 44, -1, -1)
+    assert refused is .None
+    assert playing.feedback.menu == 0
+}
+
+test "context menu drops a clip whose slot was reused" {
+    let s = context_online()
+    context_send(mut s, 43, 300, 130)
+    s.provider.slots[0].key = "youtube:DemoClip002"
+    let chosen = context_send(mut s, 18, -1, -1)
+    assert chosen is .Popup
+    assert s.feedback.menu == 0 && s.queue.is_empty()
 }

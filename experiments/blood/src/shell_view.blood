@@ -13,11 +13,14 @@ pub extern service Canvas {
     fn field(x: i32, y: i32, width: i32, size: i32, ink: i32, accent: i32, selection: i32, text: std.ffi.CStr, caret: i32, anchor: i32, pre_start: i32, pre_end: i32, client_x: i32, client_y: i32) -> () = "tv_field"
     /// Places layer 2 above the video; all zeros hides it.
     fn popup(x: i32, y: i32, w: i32, h: i32) -> i32 = "tv_popup"
+    /// Darkens the layer 0 paint in progress, behind a modal.
+    fn dim() -> () = "tv_dim"
 }
 
 // Badges sit on pictures, so they stay dark under light themes too.
 priv const VIEW_BADGE: i32 = 0x0D0C14
 priv const VIEW_BADGE_TEXT: i32 = 0xF2F0FA
+priv const VIEW_LIVE: i32 = 0xAB3B5E
 
 /// Design pixels at 100% to physical pixels.
 priv fn view_px(l: ShellLayout, units: i32) -> i32 {
@@ -36,14 +39,132 @@ pub fn ui_text(x: i32, y: i32, width: i32, size: i32, bold: i32, rgb: i32, text:
     }
 }
 
-priv fn view_thumb(l: ShellLayout, item: i32, box: BoxPx) needs { Canvas } {
-    Canvas.art(item, box.x, box.y, box.w, box.h, view_px(l, 8))
-    let width = view_px(l, 36)
+/// Design widths from 1100 up get the roomy desktop composition.
+priv fn view_wide(l: ShellLayout) -> bool { l.w >= view_px(l, 1100) }
+
+/// Approximate advance of a sans-serif glyph in thousandths of its size; the host cannot measure.
+priv fn view_advance(c: u32) -> i32 {
+    if c >= 0x2E80 || c == 0x2014 {
+        1000
+    } else if (c >= 0x0300 && c <= 0x036F) || c == 0x200D || c == 0xFE0F {
+        0
+    } else {
+        match c {
+            32 | 73 => 280,
+            33 | 39 | 44 | 46 | 58 | 59 | 105 | 106 | 108 | 124 => 290,
+            40 | 41 | 45 | 47 | 91 | 93 | 102 | 114 | 116 => 370,
+            109 | 77 => 870,
+            87 => 950,
+            64 => 980,
+            119 => 780,
+            _ => if c >= 65 && c <= 90 { 700 } else { 580 },
+        }
+    }
+}
+
+priv fn view_measure(text: str, size: i32) -> i32 {
+    let total: i32 = 0
+    for c in text.chars() {
+        total += view_advance(c) * size
+    }
+    total / 1000
+}
+
+priv fn view_bytes(c: u32) -> u64 {
+    if c < 0x80 { 1 } else if c < 0x800 { 2 } else if c < 0x10000 { 3 } else { 4 }
+}
+
+priv struct ViewLines {
+    first: str
+    rest: str
+}
+
+/// Splits after the last word that fits, or inside a word too long for one line.
+priv fn view_wrap(text: str, width: i32, size: i32) -> ViewLines {
+    // A margin under the real width, so the first line is not cut short by an ellipsis.
+    let limit = width * 950
+    let used: i32 = 0
+    let at: u64 = 0
+    let space: u64 = 0
+    for c in text.chars() {
+        used += view_advance(c) * size
+        if used > limit {
+            let cut = if c != 32 && space > 0 { space } else { at }
+            if cut > 0 {
+                return ViewLines { first: text[0..cut].trim().clone(), rest: text[cut..text.len()].trim().clone() }
+            }
+        }
+        if c == 32 {
+            space = at
+        }
+        at += view_bytes(c)
+    }
+    ViewLines { first: text.clone(), rest: "" }
+}
+
+/// A bold title on up to two lines; returns how many it took.
+priv fn view_title(x: i32, y: i32, width: i32, size: i32, leading: i32, rgb: i32, title: str) -> i32 needs { Canvas } {
+    let lines = view_wrap(title, width, size)
+    ui_text(x, y, width, size, 1, rgb, lines.first)
+    if lines.rest.is_empty() {
+        return 1
+    }
+    ui_text(x, y + leading, width, size, 1, rgb, lines.rest)
+    2
+}
+
+/// The provider's facts line; the offline clips have none.
+priv fn view_metadata(s: Shell, item: i32) -> str {
+    if !s.provider.enabled || item < 0 || item.to_u64() >= s.provider.slots.len() {
+        return ""
+    }
+    let facts = s.provider.slots[item.to_u64()].metadata.clone()
+    if facts == "—" { "" } else { facts }
+}
+
+priv fn view_initial(name: str) -> str {
+    for end in 1u64..=4 {
+        if end <= name.len() && name.is_char_boundary(end) {
+            return name[0..end].clone()
+        }
+    }
+    ""
+}
+
+/// Providers send no channel pictures, so their channels show an initial.
+priv fn view_avatar(s: Shell, l: ShellLayout, item: i32, x: i32, y: i32, size: i32) needs { Canvas } {
+    if !s.provider.enabled {
+        Canvas.art(clip_avatar(item), x, y, size, size, size / 2)
+        return
+    }
+    Canvas.rect(x, y, size, size, size / 2, l.ink.pressable)
+    let initial = view_initial(media_author(s, item))
+    let font = size * 2 / 5
+    ui_text(x + (size - view_measure(initial, font)) / 2, y + (size - font * 6 / 5) / 2, size, font, 1, l.ink.text, initial)
+}
+
+priv fn view_picture(s: Shell, l: ShellLayout, item: i32, box: BoxPx) needs { Canvas } {
+    if media_art(s, item) {
+        Canvas.art(item, box.x, box.y, box.w, box.h, view_px(l, 8))
+    } else {
+        Canvas.rect(box.x, box.y, box.w, box.h, view_px(l, 8), l.ink.raised)
+    }
+}
+
+priv fn view_thumb(s: Shell, l: ShellLayout, item: i32, box: BoxPx) needs { Canvas } {
+    view_picture(s, l, item, box)
+    let duration = media_duration(s, item)
+    if duration.is_empty() || duration == "—" {
+        return
+    }
+    let font = view_px(l, 12)
+    let width = view_measure(duration, font) + view_px(l, 10)
     let height = view_px(l, 18)
-    let x = box.x + box.w - width - view_px(l, 6)
-    let y = box.y + box.h - height - view_px(l, 6)
-    Canvas.rect(x, y, width, height, view_px(l, 5), VIEW_BADGE)
-    Canvas.text(x + view_px(l, 6), y + view_px(l, 2), width - view_px(l, 8), view_px(l, 11), 1, VIEW_BADGE_TEXT, c"0:15")
+    let inset = view_px(l, if box.w < view_px(l, 200) { 6 } else { 8 })
+    let x = box.x + box.w - width - inset
+    let y = box.y + box.h - height - inset
+    Canvas.rect(x, y, width, height, view_px(l, 5), if duration == "LIVE" { VIEW_LIVE } else { VIEW_BADGE })
+    ui_text(x + view_px(l, 5), y + view_px(l, 2), width - view_px(l, 5), font, 1, VIEW_BADGE_TEXT, duration)
 }
 
 /// A plus that becomes a tick once queued. The playing clip cannot be queued, so it has none.
@@ -53,6 +174,10 @@ priv fn view_queue_button(s: Shell, l: ShellLayout, item: i32, card: BoxPx) need
         return
     }
     let queued = s.queue.contains(item)
+    // Offered under the pointer only, so pictures stay clean at rest.
+    if !queued && s.hover != item && s.hover != 60 + item {
+        return
+    }
     let back = if queued {
         l.ink.accent
     } else if s.hover == 60 + item {
@@ -87,9 +212,34 @@ priv fn view_clip_count(author_item: i32) -> str {
     if count == 1 { "1 local clip" } else { "$count local clips" }
 }
 
+/// Title, channel and facts under a grid card.
+priv fn view_card_words(s: Shell, l: ShellLayout, item: i32, box: BoxPx) needs { Canvas } {
+    let wide = view_wide(l)
+    let top = box.y + box.h + view_px(l, if wide { 12 } else { 8 })
+    let size = view_px(l, if wide { 36 } else { 28 })
+    // Narrow cards give the whole width to the title.
+    let indent = if box.w >= view_px(l, 150) { size + view_px(l, if wide { 12 } else { 10 }) } else { 0 }
+    if indent > 0 {
+        view_avatar(s, l, item, box.x, top + view_px(l, if wide { 0 } else { 2 }), size)
+    }
+    let x = box.x + indent
+    if !wide {
+        // The narrow grid's label band holds one line each.
+        ui_text(x, top, box.w - indent, view_px(l, 14), 1, l.ink.text, media_title(s, item))
+        ui_text(x, top + view_px(l, 19), box.w - indent, view_px(l, 12), 0, l.ink.subtle, media_author(s, item))
+        return
+    }
+    let room = box.w - indent - view_px(l, 8)
+    let rows = view_title(x, top, room, view_px(l, 15), view_px(l, 21), l.ink.text, media_title(s, item))
+    let under = top + rows * view_px(l, 21) + view_px(l, 4)
+    ui_text(x, under, room, view_px(l, 12), 0, l.ink.subtle, media_author(s, item))
+    ui_text(x, under + view_px(l, 19), room, view_px(l, 12), 0, l.ink.subtle, view_metadata(s, item))
+}
+
 priv fn view_grid(s: Shell, l: ShellLayout) needs { Canvas } {
-    let categories = s.catalog.page == .Browse
-    let channels = s.catalog.page == .Channels
+    let categories = !s.provider.enabled && s.catalog.page == .Browse
+    let channels = !s.provider.enabled && s.catalog.page == .Channels
+    let label = view_px(l, if view_wide(l) { 96 } else { 46 })
     for item in 0i32..12 {
         let box = shell_card(s, l, item)
         if box.w <= 0 {
@@ -97,7 +247,7 @@ priv fn view_grid(s: Shell, l: ShellLayout) needs { Canvas } {
         }
         if s.hover == item || s.hover == 60 + item {
             let pad = view_px(l, 6)
-            Canvas.rect(box.x - pad, box.y - pad, box.w + pad * 2, box.h + view_px(l, 46) + pad * 2, view_px(l, 12), l.ink.hover)
+            Canvas.rect(box.x - pad, box.y - pad, box.w + pad * 2, box.h + label + pad * 2, view_px(l, 12), l.ink.hover)
         }
         // One ring at a time: a focused control takes it from the grid.
         if s.focus == item && s.key_focus < 0 {
@@ -108,39 +258,100 @@ priv fn view_grid(s: Shell, l: ShellLayout) needs { Canvas } {
         let under = top + view_px(l, 19)
         if categories {
             // Each category is represented by one of its own clips.
-            Canvas.art(item, box.x, box.y, box.w, box.h, view_px(l, 8))
+            view_picture(s, l, item, box)
             ui_text(box.x, top, box.w, view_px(l, 14), 1, l.ink.text, page_name(if item == 0 { .Studio } else { .Space }))
             Canvas.text(box.x, under, box.w, view_px(l, 12), 0, l.ink.subtle, if item == 0 { c"7 local clips" } else { c"5 local clips" })
         } else if channels {
             Canvas.rect(box.x, box.y, box.w, box.h, view_px(l, 8), l.ink.raised)
             let size = std.num.min(box.h * 2 / 3, box.w)
-            Canvas.art(clip_avatar(item), box.x + (box.w - size) / 2, box.y + (box.h - size) / 2, size, size, size / 2)
-            ui_text(box.x, top, box.w, view_px(l, 14), 1, l.ink.text, clip_author(item))
+            view_avatar(s, l, item, box.x + (box.w - size) / 2, box.y + (box.h - size) / 2, size)
+            ui_text(box.x, top, box.w, view_px(l, 14), 1, l.ink.text, media_author(s, item))
             ui_text(box.x, under, box.w, view_px(l, 12), 0, l.ink.subtle, view_clip_count(item))
         } else {
-            view_thumb(l, item, box)
+            view_thumb(s, l, item, box)
             view_queue_button(s, l, item, box)
-            // Narrow cards give the whole width to the title.
-            let indent = if box.w >= view_px(l, 150) { view_px(l, 38) } else { 0 }
-            if indent > 0 {
-                let size = view_px(l, 28)
-                Canvas.art(clip_avatar(item), box.x, top + view_px(l, 2), size, size, size / 2)
-            }
-            ui_text(box.x + indent, top, box.w - indent, view_px(l, 14), 1, l.ink.text, clip_title(item))
-            ui_text(box.x + indent, under, box.w - indent, view_px(l, 12), 0, l.ink.subtle, clip_author(item))
+            view_card_words(s, l, item, box)
         }
     }
 }
 
 priv fn view_heading(s: Shell) -> str {
+    let live = s.provider.enabled
     match s.catalog.page {
-        .Following => "Following · local clips",
+        .Following => if live { "Following · live now" } else { "Following · local clips" },
         .Browse => "Browse categories",
-        .Streams => "Streams · local archive",
-        .Channel => clip_author(s.catalog.channel),
-        .Search => "Results for “${s.catalog.term}”",
+        .Streams => if live { "Streams" } else { "Streams · local archive" },
+        .Channel => if live { "Channel" } else { clip_author(s.catalog.channel) },
+        .Search => if live && s.catalog.twitch { "Results for “${s.catalog.term}” on Twitch" } else { "Results for “${s.catalog.term}”" },
         _ => page_name(s.catalog.page),
     }
+}
+
+/// What the provider is doing, or what to do next. Never account names or codes.
+priv fn view_status_text(s: Shell) -> str {
+    let phase = s.provider.phase
+    // The model's fixed messages say whether a retry can help, so nothing is appended.
+    let note = s.provider.message.clone()
+    if note.is_empty() {
+        note = match phase {
+            1 => "Loading…",
+            3 => "No results. Try different words.",
+            4 => "Loading video…",
+            5 => "The request failed.",
+            6 => "Not signed in to Twitch. Press A to connect an account.",
+            7 => "Waiting for Twitch sign-in…",
+            _ => if !s.catalog.twitch {
+                "Search works without an account. YouTube sign-in isn't available here."
+            } else if s.provider.login.is_empty() {
+                "Not signed in to Twitch. Press A to connect an account."
+            } else {
+                "Choose Following or Streams to load live channels."
+            },
+        }
+    }
+    note
+}
+
+/// A provider page with no cards: its name and the reason, centred like a desktop message.
+priv fn view_message(s: Shell, l: ShellLayout) needs { Canvas } {
+    let area = l.w - l.rail
+    let centre = l.rail + area / 2 - view_px(l, 4)
+    let limit = std.num.max(std.num.min(view_px(l, 520), area - view_px(l, 32)), 1)
+    let y = l.top + page_inset(s, l) + std.num.min(view_px(l, 96), (l.h - l.top) / 4)
+    let name = page_name(s.catalog.page)
+    let size = view_px(l, 18)
+    let width = std.num.min(view_measure(name, size), limit)
+    ui_text(centre - width / 2, y, limit, size, 1, l.ink.text, name)
+    let font = view_px(l, 14)
+    let lines = view_wrap(view_status_text(s), limit, font)
+    let first = std.num.min(view_measure(lines.first, font), limit)
+    ui_text(centre - first / 2, y + view_px(l, 31), limit, font, 0, l.ink.subtle, lines.first)
+    if !lines.rest.is_empty() {
+        let second = std.num.min(view_measure(lines.rest, font), limit)
+        ui_text(centre - second / 2, y + view_px(l, 51), limit, font, 0, l.ink.subtle, lines.rest)
+    }
+}
+
+/// Progress and failures while cards or a video are up, away from the mini player's side.
+priv fn view_status(s: Shell, l: ShellLayout) needs { Canvas } {
+    if !s.provider.enabled || (s.scene != .Watch && s.catalog.cards.is_empty()) {
+        return
+    }
+    let phase = s.provider.phase
+    if phase != 1 && phase != 4 && phase != 5 && phase != 7 && s.provider.message.is_empty() {
+        return
+    }
+    let note = view_status_text(s)
+    let font = view_px(l, 13)
+    let inset = view_px(l, 16)
+    let width = std.num.min(view_measure(note, font) + view_px(l, 32), std.num.max(l.w - l.rail - 2 * inset, 1))
+    let right = s.scene == .Mini && (s.corner == 0 || s.corner == 2)
+    let x = if right { l.w - inset - width } else { l.rail + inset }
+    let height = view_px(l, 32)
+    let y = l.h - view_px(l, 14) - height
+    Canvas.rect(x, y, width, height, view_px(l, 8), l.ink.edge)
+    Canvas.rect(x + 1, y + 1, width - 2, height - 2, view_px(l, 7), l.ink.raised)
+    ui_text(x + view_px(l, 12), y + view_px(l, 8), width - view_px(l, 20), font, 0, l.ink.text, note)
 }
 
 /// Says why a page has no cards and what fills it.
@@ -183,17 +394,26 @@ priv fn view_empty(page: Page, l: ShellLayout, x: i32, y: i32, width: i32) needs
 /// The route's title above the grid, and its empty state.
 priv fn view_page(s: Shell, l: ShellLayout) needs { Canvas } {
     // The same margin as the grid, so the title lines up with the cards.
-    let pad = view_px(l, if l.w < view_px(l, 600) || l.h < view_px(l, 400) { 10 } else { 20 })
+    let wide = view_wide(l)
+    let pad = view_px(l, if wide { 24 } else if l.w < view_px(l, 600) || l.h < view_px(l, 400) { 10 } else { 20 })
     let x = l.rail + pad
     let width = l.w - x - pad
     let inset = page_inset(s, l)
-    if inset > 0 {
-        ui_text(x, l.top + pad, width, view_px(l, 18), 1, l.ink.text, view_heading(s))
+    let empty = s.catalog.cards.is_empty()
+    // A provider's empty page is named by its message instead.
+    if inset > 0 && !(s.provider.enabled && empty) {
+        ui_text(x, l.top + pad, width, view_px(l, if wide { 20 } else { 18 }), 1, l.ink.text, view_heading(s))
     }
-    if s.catalog.cards.is_empty() {
+    if !empty {
+        return
+    }
+    if s.provider.enabled {
+        view_message(s, l)
+    } else {
         view_empty(s.catalog.page, l, x, l.top + pad + inset, std.num.min(width, view_px(l, 420)))
     }
 }
+
 /// A screen with a small filled picture in its lower right corner.
 priv fn view_icon_mini(l: ShellLayout, x: i32, y: i32, color: i32) needs { Canvas } {
     let stroke = std.num.max(view_px(l, 2), 1)
@@ -233,17 +453,29 @@ priv fn view_details(s: Shell, l: ShellLayout) needs { Canvas } {
     let title_top = video.y + video.h + view_px(l, 14)
     let title_width = view_row_width(l, video.x, title_top, title_top + view_px(l, 28))
     if title_width > 0 {
-        ui_text(video.x, title_top, title_width, view_px(l, 20), 1, l.ink.text, clip_title(s.item))
+        ui_text(video.x, title_top, title_width, view_px(l, 20), 1, l.ink.text, media_title(s, s.item))
     }
 
     let channel_top = title_top + view_px(l, 36)
     let size = view_px(l, 36)
     let name_x = video.x + size + view_px(l, 10)
     let name_width = view_name_width(s, l, name_x, channel_top, channel_top + size)
-    Canvas.art(clip_avatar(s.item), video.x, channel_top, size, size, size / 2)
+    view_avatar(s, l, s.item, video.x, channel_top, size)
     if name_width > 0 {
-        ui_text(name_x, channel_top + view_px(l, 1), name_width, view_px(l, 14), 1, l.ink.text, clip_author(s.item))
-        Canvas.text(name_x, channel_top + view_px(l, 20), name_width, view_px(l, 12), 0, l.ink.subtle, c"Offline collection")
+        if s.provider.enabled {
+            ui_text(name_x, channel_top + view_px(l, 9), name_width, view_px(l, 15), 1, l.ink.text, media_author(s, s.item))
+        } else {
+            ui_text(name_x, channel_top + view_px(l, 1), name_width, view_px(l, 14), 1, l.ink.text, media_author(s, s.item))
+            Canvas.text(name_x, channel_top + view_px(l, 20), name_width, view_px(l, 12), 0, l.ink.subtle, c"Offline collection")
+        }
+    }
+
+    let facts = view_metadata(s, s.item)
+    let facts_top = video.y + video.h + view_px(l, 102)
+    let facts_height = view_px(l, 44)
+    if !facts.is_empty() && facts_top + facts_height <= l.h - view_px(l, 6) {
+        Canvas.rect(video.x, facts_top, video.w, facts_height, view_px(l, 10), l.ink.raised)
+        ui_text(video.x + view_px(l, 12), facts_top + view_px(l, 13), video.w - view_px(l, 24), view_px(l, 14), 1, l.ink.text, facts)
     }
 
     let button = l.minimize
@@ -289,6 +521,7 @@ priv fn view_queue_rank(s: Shell, item: i32) -> i32 {
 
 priv fn view_up_next(s: Shell, l: ShellLayout) needs { Canvas } {
     let heading = BoxPx {}
+    let queued_bottom: i32 = 0
     for item in 0i32..12 {
         let box = shell_card(s, l, item)
         if box.w <= 0 {
@@ -297,15 +530,38 @@ priv fn view_up_next(s: Shell, l: ShellLayout) needs { Canvas } {
         if heading.w == 0 || box.y < heading.y {
             heading = box
         }
+        if view_queue_rank(s, item) > 0 {
+            queued_bottom = std.num.max(queued_bottom, box.y + box.h)
+        }
+    }
+    let top = heading.y - view_px(l, 24)
+    let titled = heading.w > 0 && top >= l.top + view_px(l, 4)
+    // Queued rows lead the column, so one card can hold them without moving any box.
+    let carded = titled && view_wide(l) && queued_bottom > 0
+    let card_right = l.w - view_px(l, 16)
+    if carded {
+        let x = heading.x - view_px(l, 8)
+        let y = top - view_px(l, 8)
+        // Kept inside the panel, as the frame paints over anything below it.
+        let bottom = std.num.min(queued_bottom + view_px(l, 6), l.h - view_px(l, 9))
+        Canvas.rect(x, y, card_right - x, bottom - y, view_px(l, 12), l.ink.edge)
+        Canvas.rect(x + 1, y + 1, card_right - x - 2, bottom - y - 2, view_px(l, 11), l.ink.chrome)
+    }
+    for item in 0i32..12 {
+        let box = shell_card(s, l, item)
+        if box.w <= 0 {
+            continue
+        }
+        let rank = view_queue_rank(s, item)
         let text_x = box.x + box.w + view_px(l, 10)
-        let room = l.w - view_px(l, 14) - text_x
+        let room = l.w - view_px(l, if view_wide(l) { 24 } else { 14 }) - text_x
         if s.hover == item || s.hover == 60 + item {
             let pad = view_px(l, 4)
-            Canvas.rect(box.x - pad, box.y - pad, l.w - view_px(l, 10) - box.x + pad, box.h + pad * 2, view_px(l, 12), l.ink.hover)
+            let right = if carded && rank > 0 { card_right - pad } else { l.w - view_px(l, 10) }
+            Canvas.rect(box.x - pad, box.y - pad, right - box.x + pad, box.h + pad * 2, view_px(l, 12), l.ink.hover)
         }
-        view_thumb(l, item, box)
+        view_thumb(s, l, item, box)
         view_queue_button(s, l, item, box)
-        let rank = view_queue_rank(s, item)
         if rank > 0 {
             let size = view_px(l, 20)
             let x = box.x + view_px(l, 6)
@@ -314,17 +570,23 @@ priv fn view_up_next(s: Shell, l: ShellLayout) needs { Canvas } {
             let inset = view_px(l, if rank < 10 { 6 } else { 3 })
             ui_text(x + inset, y + view_px(l, 2), size - inset, view_px(l, 12), 1, l.ink.on_accent, "$rank")
         }
-        if room > 0 {
-            ui_text(text_x, box.y + view_px(l, 4), room, view_px(l, 13), 1, l.ink.text, clip_title(item))
-            ui_text(text_x, box.y + view_px(l, 23), room, view_px(l, 12), 0, l.ink.subtle, clip_author(item))
+        if room > 0 && view_wide(l) && box.h >= view_px(l, 80) {
+            let rows = view_title(text_x, box.y + view_px(l, 2), room, view_px(l, 14), view_px(l, 20), l.ink.text, media_title(s, item))
+            let under = box.y + view_px(l, 6) + rows * view_px(l, 20)
+            ui_text(text_x, under, room, view_px(l, 12), 0, l.ink.subtle, media_author(s, item))
+            ui_text(text_x, under + view_px(l, 17), room, view_px(l, 12), 0, l.ink.subtle, view_metadata(s, item))
+        } else if room > 0 {
+            ui_text(text_x, box.y + view_px(l, 4), room, view_px(l, 13), 1, l.ink.text, media_title(s, item))
+            ui_text(text_x, box.y + view_px(l, 23), room, view_px(l, 12), 0, l.ink.subtle, media_author(s, item))
         }
     }
-    let top = heading.y - view_px(l, 24)
-    if heading.w > 0 && top >= l.top + view_px(l, 4) {
+    if titled {
         let queued = view_queued_count(s)
-        let label = if queued > 0 {
+        let label = if carded {
+            "Queue · $queued"
+        } else if queued > 0 {
             "Up next · $queued queued"
-        } else if s.looping {
+        } else if s.looping && !provider_live(s) {
             "Up next · this clip loops"
         } else {
             "Up next"
@@ -332,6 +594,13 @@ priv fn view_up_next(s: Shell, l: ShellLayout) needs { Canvas } {
         ui_text(heading.x, top, l.w - heading.x - view_px(l, 14), view_px(l, 14), 1, l.ink.text, label)
     }
 }
+/// A modal darkens the page behind it; the account menu is a plain dropdown.
+pub fn shell_dimmed(s: Shell) -> bool {
+    let kind = s.panel.kind
+    let connecting = s.provider.enabled && s.provider.dialog != 0 && s.provider.dialog != 4
+    kind == .Palette || kind == .Themes || kind == .Settings || connecting
+}
+
 /// Repaints the cached root picture; false if the host could not.
 pub fn paint_shell(s: Shell, l: ShellLayout) -> bool needs { Canvas } {
     if Canvas.paint_begin(0, l.w, l.h) != 0 {
@@ -341,13 +610,13 @@ pub fn paint_shell(s: Shell, l: ShellLayout) -> bool needs { Canvas } {
         Canvas.rect(0, 0, l.w, l.h, 0, 0x000000)
         return Canvas.paint_end() == 0
     }
-    let edge = view_px(l, 6)
+    let edge = view_px(l, if view_wide(l) { 8 } else { 6 })
     Canvas.rect(0, 0, l.w, l.h, 0, l.ink.chrome)
     // A hidden sidebar still leaves the panel an edge.
     let left = std.num.max(l.rail, edge)
     let panel = BoxPx { x: left, y: l.top, w: l.w - left - edge, h: l.h - l.top - edge }
-    Canvas.rect(panel.x, panel.y, panel.w, panel.h, view_px(l, 14), l.ink.edge)
-    Canvas.rect(panel.x + 1, panel.y + 1, panel.w - 2, panel.h - 2, view_px(l, 13), l.ink.panel)
+    Canvas.rect(panel.x, panel.y, panel.w, panel.h, view_px(l, 10), l.ink.edge)
+    Canvas.rect(panel.x + 1, panel.y + 1, panel.w - 2, panel.h - 2, view_px(l, 9), l.ink.panel)
     if s.scene == .Watch {
         Canvas.rect(l.video.x, l.video.y, l.video.w, l.video.h, 0, 0x000000)
         view_details(s, l)
@@ -360,8 +629,12 @@ pub fn paint_shell(s: Shell, l: ShellLayout) -> bool needs { Canvas } {
     Canvas.rect(0, 0, l.w, l.top, 0, l.ink.chrome)
     Canvas.rect(0, l.h - edge, l.w, edge, 0, l.ink.chrome)
     paint_chrome(s, l)
-    // Last, so tooltips and toasts sit over the frame they describe.
+    view_status(s, l)
+    // After the frame, so tooltips and toasts sit over what they describe.
     paint_feedback(s, l)
+    if shell_dimmed(s) {
+        Canvas.dim()
+    }
     Canvas.paint_end() == 0
 }
 
@@ -423,17 +696,27 @@ pub fn paint_header(s: Shell, l: ShellLayout, paused: bool) -> bool needs { Canv
         text_end = std.num.min(text_end, x)
         view_header_button(l, id, s.hover, paused, x + box.w / 2, box.y - frame_top + box.h / 2)
     }
-    let size = view_px(l, 30)
+    let size = view_px(l, 28)
     let left = view_px(l, 10)
     // A very narrow header keeps only its buttons.
     if s.item >= 0 && left + size <= text_end {
-        Canvas.art(clip_avatar(s.item), left, (l.header - size) / 2, size, size, size / 2)
+        view_avatar(s, l, s.item, left, (l.header - size) / 2, size)
         let x = left + size + view_px(l, 10)
         let room = text_end - x - view_px(l, 6)
         if room >= view_px(l, 40) {
             let top = (l.header - view_px(l, 34)) / 2
-            ui_text(x, top, room, view_px(l, 13), 1, l.ink.text, clip_title(s.item))
-            ui_text(x, top + view_px(l, 18), room, view_px(l, 12), 0, l.ink.subtle, clip_author(s.item))
+            let under = top + view_px(l, 19)
+            if s.provider.enabled && media_duration(s, s.item) == "LIVE" {
+                let author = media_author(s, s.item)
+                ui_text(x, top, room, view_px(l, 14), 1, l.ink.text, "Watching $author")
+                let dot = view_px(l, 6)
+                Canvas.rect(x, under + view_px(l, 4), dot, dot, dot / 2, VIEW_LIVE)
+                Canvas.text(x + view_px(l, 12), under, room - view_px(l, 12), view_px(l, 12), 1, l.ink.text, c"LIVE")
+                ui_text(x + view_px(l, 48), under, room - view_px(l, 48), view_px(l, 12), 0, l.ink.subtle, media_title(s, s.item))
+            } else {
+                ui_text(x, top, room, view_px(l, 14), 1, l.ink.text, media_title(s, s.item))
+                ui_text(x, under, room, view_px(l, 12), 0, l.ink.subtle, media_author(s, s.item))
+            }
         }
     }
     Canvas.paint_end() == 0
@@ -529,4 +812,27 @@ test "the author line stops short of the follow button in a tiny window" {
     let large_top = large.video.y + large.video.h + view_px(large, 50)
     let large_bottom = large_top + view_px(large, 36)
     assert view_name_width(s, large, large_x, large_top, large_bottom) == view_row_width(large, large_x, large_top, large_bottom)
+}
+
+test "card titles wrap at a word, or inside one that cannot fit" {
+    let words = view_wrap("alpha beta gamma", 80, 10)
+    assert words.first == "alpha beta" && words.rest == "gamma"
+    let unbroken = view_wrap("日本語", 20, 10)
+    assert unbroken.first == "日" && unbroken.rest == "本語"
+    assert view_wrap("short", 200, 10).rest == ""
+    assert view_initial("éclair") == "é" && view_initial("") == ""
+}
+
+test "modals dim the page and the account menu does not" {
+    assert !shell_dimmed(Shell {})
+    assert shell_dimmed(Shell { panel: Panel { kind: .Palette } })
+    assert !shell_dimmed(Shell { panel: Panel { kind: .Queue } })
+    assert shell_dimmed(Shell { provider: Provider { enabled: true, dialog: 1 } })
+    assert !shell_dimmed(Shell { provider: Provider { enabled: true, dialog: 4 } })
+}
+
+test "provider status shows a fixed failure without adding a retry hint" {
+    let s = Shell { provider: Provider { enabled: true, phase: 5 } }
+    s.provider.message = "Twitch sign-in is misconfigured. Check the client ID, then restart."
+    assert view_status_text(s) == "Twitch sign-in is misconfigured. Check the client ID, then restart."
 }

@@ -1,0 +1,86 @@
+namespace player
+
+// The provider shell's native calls between events. Parsing and state live with the provider model;
+// nothing here logs what the helper sends.
+
+// The largest datagram either side sends, in bytes.
+priv const PROVIDER_PACKET_CAP: u64 = 24576
+
+/// Whether the current item arrives as a live pipe rather than a downloaded file.
+pub fn provider_live(s: Shell) -> bool {
+    s.item >= 0 && s.item.to_u64() < s.provider.slots.len() && s.provider.slots[s.item.to_u64()].key.starts_with("twitch:")
+}
+
+/// Plays what the helper prepared for the current item; false if the bridge or mpv refused it.
+pub fn provider_start_media(s: Shell) -> bool needs { Native } {
+    let live = provider_live(s)
+    let ticket = s.provider.play_ticket
+    if Native.provider_load(ticket, if live { 1 } else { 0 }) != 0 {
+        return false
+    }
+    // The helper holds a live relay as provisional until the player says it has the pipe.
+    if !live {
+        return true
+    }
+    let accepted = "K\t$ticket"
+    Native.provider_send(std.bytes.of_str(accepted)) == 0
+}
+
+/// Sends the request the last event left, if any; false once the helper cannot be reached.
+pub fn provider_send_outbox(mut s: Shell) -> bool needs { Native } {
+    if s.provider.outbox.is_empty() {
+        return true
+    }
+    let bytes = std.bytes.of_str(s.provider.outbox)
+    let sent = Native.provider_send(bytes) == 0
+    if sent {
+        s.provider.outbox = ""
+    }
+    sent
+}
+
+/// Copies an announced thumbnail into its slot; a failed copy leaves the card without a poster.
+priv fn provider_take_art(mut s: Shell) -> bool needs { Native } {
+    let slot = s.provider.art_slot
+    if slot < 0 {
+        return false
+    }
+    s.provider.art_slot = -1
+    if slot.to_u64() >= s.provider.slots.len() || Native.provider_art(slot, s.provider.search_ticket, s.provider.art_index) != 0 {
+        return false
+    }
+    s.provider.slots[slot.to_u64()].art = true
+    true
+}
+
+/// Reads one reply and applies it to the shell, asking for a repaint when a poster arrived.
+pub fn provider_take_reply(mut s: Shell) -> ShellAction needs { Native } {
+    let out = std.bytes.Bytes.zeroed(PROVIDER_PACKET_CAP)
+    let length = Native.provider_read(mut out.slice_mut(0, PROVIDER_PACKET_CAP))
+    let .Some(packet) = decode_value(out.view_of(), length) else {
+        return provider_failure(mut s, true)
+    }
+    let action = provider_receive(mut s, packet)
+    // A load or stop repaints anyway and must not be replaced.
+    if provider_take_art(mut s) && action != .Load && action != .Stop {
+        return .Paint
+    }
+    action
+}
+
+/// Publishes the provider counts when they changed.
+pub fn provider_publish_status(s: Shell, mut published: str) needs { Native, std.sys.Stdio } {
+    let status = provider_status(s)
+    if status == published {
+        return
+    }
+    provide { std.mem.Arena } {
+        let result = try { Native.provider_status(std.ffi.CStr.from_str(status)?) } catch {
+            std.Malformed { .. } => -1,
+        }
+        if result != 0 {
+            std.sys.Stdio.eprintln("could not publish the provider status; browsing continues")
+        }
+    }
+    published = status.clone()
+}

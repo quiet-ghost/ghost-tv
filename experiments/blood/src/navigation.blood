@@ -49,6 +49,8 @@ pub enum Pick {
     ResetProfile,
     Confirm,
     CancelConfirm,
+    /// Sign in, or the signed-in account's menu; only online sources have one.
+    Account,
 }
 
 priv const NAV_ITEMS: i32 = 12
@@ -462,6 +464,12 @@ priv fn nav_confirm(mut s: Shell) -> ShellAction {
 }
 
 priv fn nav_apply(mut s: Shell, pick: Pick) -> ShellAction {
+    // Online sources take the picks that would otherwise read or change the offline collection.
+    if s.provider.enabled {
+        if provider_pick(mut s, pick) is .Some(handled) {
+            return handled
+        }
+    }
     match pick {
         .Ignore => .None,
         .Redraw => {
@@ -582,6 +590,7 @@ priv fn nav_apply(mut s: Shell, pick: Pick) -> ShellAction {
             nav_answered(mut s)
             .Popup
         },
+        .Account => .None,
     }
 }
 
@@ -648,7 +657,8 @@ pub fn queue_end(mut s: Shell) -> ShellAction {
     let palette = s.panel.kind == .Palette
     let highlighted: Pick = if palette { nav_highlighted(s) } else { .Ignore }
     nav_release_rows(mut s)
-    let action = nav_finish(mut s)
+    // An online clip leaves the queue only once it is ready to play.
+    let action = if s.provider.enabled { provider_end(mut s) } else { nav_finish(mut s) }
     if palette {
         nav_rehighlight(mut s, highlighted)
     }
@@ -656,7 +666,8 @@ pub fn queue_end(mut s: Shell) -> ShellAction {
     action
 }
 
-/// The "Up next" order: queued clips, then the rest of the collection, never the one playing.
+/// The "Up next" order: queued clips, then the rest, never the one playing. Online, the rest is
+/// only the current page, as other slots are empty or hold pinned clips.
 pub fn queue_order(s: Shell) -> Vec<i32> {
     let order: Vec<i32> = []
     for item in s.queue {
@@ -664,7 +675,17 @@ pub fn queue_order(s: Shell) -> Vec<i32> {
             order.push(item)
         }
     }
-    for item in 0i32..NAV_ITEMS {
+    let rest: Vec<i32> = []
+    if s.provider.enabled {
+        for item in s.catalog.cards {
+            rest.push(item)
+        }
+    } else {
+        for item in 0i32..NAV_ITEMS {
+            rest.push(item)
+        }
+    }
+    for item in rest {
         if item != s.item && !order.contains(item) {
             order.push(item)
         }
@@ -1122,4 +1143,17 @@ test "navigation status reports state without the typed text" {
         panel: Panel { kind: .Search, text: "ab" },
     }
     assert navigation_status(s) == "yt:home:search:2:1:4:2:1:1"
+}
+
+test "navigation lists only the queue and the page up next for online sources" {
+    let s = Shell { scene: .Watch, item: 1, queue: [5], provider: Provider { enabled: true } }
+    s.catalog.cards = [0, 1, 2]
+    assert queue_order(s) == [5, 0, 2]
+}
+
+test "navigation has no account in the offline collection" {
+    let s = Shell {}
+    let ignored = navigate(mut s, .Account)
+    assert ignored is .None
+    assert s.provider.dialog == 0 && s.panel.kind == .Closed
 }

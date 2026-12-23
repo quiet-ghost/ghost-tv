@@ -53,14 +53,27 @@ pub struct MenuRow {
     pub pick: Pick
 }
 
+/// Signed-out Twitch has nothing to search.
+pub fn menu_searchable(s: Shell) -> bool {
+    !s.provider.enabled || !s.catalog.twitch || !s.provider.login.is_empty()
+}
+
 /// The rows of the open panel, in the order they are shown and highlighted.
 pub fn menu_rows(s: Shell) -> Vec<MenuRow> {
     let rows: Vec<MenuRow> = []
     let query = s.panel.text.trim()
     match s.panel.kind {
         .Closed => {}
-        .Search => menu_search(mut rows, s, query),
-        .Palette => menu_palette(mut rows, s, query),
+        .Search => if s.provider.enabled {
+            menu_provider_search(mut rows, s, query)
+        } else {
+            menu_search(mut rows, s, query)
+        },
+        .Palette => if s.provider.enabled {
+            menu_provider_palette(mut rows, s, query)
+        } else {
+            menu_palette(mut rows, s, query)
+        },
         .Queue => menu_queue(mut rows, s),
         .Settings => menu_preferences(mut rows, s, "", true),
         .Themes => menu_themes(mut rows, s, query),
@@ -141,6 +154,30 @@ priv fn menu_search(mut rows: Vec<MenuRow>, s: Shell, query: str) {
     }
 }
 
+/// Only the explicit search row: nothing is looked up while typing.
+priv fn menu_provider_search(mut rows: Vec<MenuRow>, s: Shell, query: str) {
+    if !menu_searchable(s) {
+        rows.push(MenuRow { group: "Account", label: "Sign in to search Twitch", pick: .Account })
+    } else if !query.is_empty() {
+        menu_results(mut rows, query)
+    }
+}
+
+/// Leaves out the offline library, its history and its marks.
+priv fn menu_provider_palette(mut rows: Vec<MenuRow>, s: Shell, query: str) {
+    menu_commands(mut rows, s, query)
+    if s.item >= 0 {
+        menu_playing(mut rows, s, query)
+    }
+    if !query.is_empty() {
+        menu_preferences(mut rows, s, query, false)
+        menu_places(mut rows, s, query)
+        if menu_searchable(s) {
+            menu_results(mut rows, query)
+        }
+    }
+}
+
 priv fn menu_palette(mut rows: Vec<MenuRow>, s: Shell, query: str) {
     menu_commands(mut rows, s, query)
     // Ahead of the playback commands while nothing is typed, so they are seen without scrolling.
@@ -170,12 +207,17 @@ priv fn menu_palette(mut rows: Vec<MenuRow>, s: Shell, query: str) {
 }
 
 priv fn menu_commands(mut rows: Vec<MenuRow>, s: Shell, query: str) {
-    menu_add(mut rows, query, true, "find", MenuRow {
-        group: "Commands",
-        label: "Search",
-        key: "/",
-        pick: .Search,
-    })
+    if menu_searchable(s) {
+        menu_add(mut rows, query, true, "find", MenuRow {
+            group: "Commands",
+            label: "Search",
+            key: "/",
+            pick: .Search,
+        })
+    }
+    if s.provider.enabled {
+        menu_feeds(mut rows, s, query)
+    }
     let waiting = s.queue.len()
     menu_add(mut rows, query, true, "upcoming", MenuRow {
         group: "Commands",
@@ -197,6 +239,9 @@ priv fn menu_commands(mut rows: Vec<MenuRow>, s: Shell, query: str) {
         label: if s.catalog.twitch { "Switch to YouTube" } else { "Switch to Twitch" },
         pick: .Switch,
     })
+    if s.provider.enabled {
+        menu_account(mut rows, s, query)
+    }
     menu_add(mut rows, query, true, "hide show navigation", MenuRow {
         group: "Commands",
         label: "Toggle sidebar",
@@ -210,6 +255,40 @@ priv fn menu_commands(mut rows: Vec<MenuRow>, s: Shell, query: str) {
         pick: .Settings,
     })
     menu_appearance(mut rows, s, query)
+}
+
+/// The pages the connected service can fill.
+priv fn menu_feeds(mut rows: Vec<MenuRow>, s: Shell, query: str) {
+    let pages: Vec<Page> = if !s.catalog.twitch {
+        [.Home]
+    } else if !s.provider.login.is_empty() {
+        [.Following, .Streams]
+    } else {
+        []
+    }
+    for page in pages {
+        menu_add(mut rows, query, true, page_slug(page), MenuRow {
+            group: "Commands",
+            label: page_name(page),
+            pick: .Route(page),
+        })
+    }
+}
+
+/// The label never carries the account's handle.
+priv fn menu_account(mut rows: Vec<MenuRow>, s: Shell, query: str) {
+    let label = if !s.provider.login.is_empty() {
+        "Account"
+    } else if s.catalog.twitch {
+        "Sign in to Twitch"
+    } else {
+        "Connect accounts"
+    }
+    menu_add(mut rows, query, true, "account sign in out login logout connect", MenuRow {
+        group: "Commands",
+        label,
+        pick: .Account,
+    })
 }
 
 priv fn menu_appearance(mut rows: Vec<MenuRow>, s: Shell, query: str) {
@@ -289,6 +368,10 @@ priv fn menu_playing(mut rows: Vec<MenuRow>, s: Shell, query: str) {
         pick: .ToggleMini,
     })
     menu_add(mut rows, query, true, "close", MenuRow { group: "Playing", label: "Stop playback", pick: .Stop })
+    // Library marks belong to the offline collection.
+    if s.provider.enabled {
+        return
+    }
     menu_add(mut rows, query, true, "bookmark", MenuRow {
         group: "Playing",
         label: if s.catalog.saved.contains(s.item) { "Remove from Watch later" } else { "Save to Watch later" },
@@ -337,6 +420,10 @@ priv fn menu_preferences(mut rows: Vec<MenuRow>, s: Shell, query: str, panel: bo
         detail: if s.collapsed { "On" } else { "Off" },
         pick: .Fold,
     })
+    // Live services keep no progress and no search history.
+    if s.provider.enabled {
+        return
+    }
     menu_add(mut rows, query, panel, "position continue", MenuRow {
         group: "Settings",
         label: "Resume where you left off",
@@ -355,13 +442,16 @@ priv fn menu_preferences(mut rows: Vec<MenuRow>, s: Shell, query: str, panel: bo
 }
 
 priv fn menu_places(mut rows: Vec<MenuRow>, s: Shell, query: str) {
-    if s.scene == .Watch || catalog_can(s.catalog, false) {
+    if s.scene == .Watch || (!s.provider.enabled && catalog_can(s.catalog, false)) {
         menu_add(mut rows, query, false, "previous", MenuRow {
             group: "Go to",
             label: "Back",
             key: "Alt Left",
             pick: .Back,
         })
+    }
+    if s.provider.enabled {
+        return
     }
     if (s.return_watch && s.item >= 0) || catalog_can(s.catalog, true) {
         menu_add(mut rows, query, false, "", MenuRow {
@@ -389,9 +479,10 @@ priv fn menu_queue(mut rows: Vec<MenuRow>, s: Shell) {
     for item in s.queue {
         rows.push(MenuRow {
             group: "Up next",
-            label: clip_title(item),
-            detail: clip_author(item),
-            clip: item,
+            label: media_title(s, item).clone(),
+            detail: media_author(s, item).clone(),
+            // A thumbnail still on its way must not show the slot's previous picture.
+            clip: if s.provider.enabled && !media_art(s, item) { -1 } else { item },
             pick: .Take(index),
         })
         index += 1
@@ -542,4 +633,58 @@ test "settings lists every local setting" {
     let rows = menu_sample(mut s, .Settings, "")
     assert menu_has(rows, .Loop) && menu_has(rows, .Compact) && menu_has(rows, .Hide)
     assert menu_has(rows, .Fold) && menu_has(rows, .Forget)
+}
+
+test "provider menus offer only what the session can do" {
+    let s = Shell {}
+    s.provider.enabled = true
+    s.catalog.recent.push("sintel")
+    let idle = menu_sample(mut s, .Search, "")
+    assert idle.is_empty()
+    let typed = menu_sample(mut s, .Search, "sintel")
+    assert typed.len() == 1 && typed[0].pick == .Results
+    let video = menu_sample(mut s, .Palette, "")
+    assert menu_has(video, .Search) && menu_has(video, .Account) && menu_has(video, .Route(.Home))
+    assert !menu_has(video, .Route(.Following)) && !menu_has(video, .Recent(0))
+    let data = menu_sample(mut s, .Palette, "history")
+    assert !menu_has(data, .EraseHistory) && !menu_has(data, .Route(.History)) && !menu_has(data, .Recent(0))
+
+    s.catalog.twitch = true
+    let refused = menu_sample(mut s, .Search, "orbit")
+    assert refused.len() == 1 && refused[0].pick == .Account
+    let locked = menu_sample(mut s, .Palette, "")
+    assert menu_has(locked, .Account) && !menu_has(locked, .Search)
+    assert !menu_has(locked, .Route(.Following)) && !menu_has(locked, .Route(.Streams))
+    let asked = menu_sample(mut s, .Palette, "orbit")
+    assert !menu_has(asked, .Results)
+
+    s.provider.login = "fixture"
+    let signed = menu_sample(mut s, .Palette, "")
+    assert menu_has(signed, .Search) && menu_has(signed, .Route(.Following)) && menu_has(signed, .Route(.Streams))
+    menu_leads(mut s, "sign out", .Account)
+}
+
+test "provider menus leave out library marks and saved progress" {
+    let s = Shell {}
+    s.provider.enabled = true
+    s.item = 0
+    s.scene = .Watch
+    let watching = menu_sample(mut s, .Palette, "")
+    assert menu_has(watching, .Pause) && menu_has(watching, .Stop) && menu_has(watching, .ToggleMini)
+    assert !menu_has(watching, .Save) && !menu_has(watching, .Like) && !menu_has(watching, .Follow)
+    let rows = menu_sample(mut s, .Settings, "")
+    assert menu_has(rows, .Loop) && menu_has(rows, .Compact) && menu_has(rows, .Hide) && menu_has(rows, .Fold)
+    assert !menu_has(rows, .Resume) && !menu_has(rows, .Forget)
+}
+
+test "provider queue shows a thumbnail only once it arrived" {
+    let s = Shell {}
+    s.provider.enabled = true
+    s.provider.slots = [Media { title: "Local orbit" }, Media { title: "Local forest", art: true }]
+    s.queue.push(0)
+    s.queue.push(1)
+    let rows = menu_sample(mut s, .Queue, "")
+    assert rows.len() == 2
+    assert rows[0].label == "Local orbit" && rows[0].clip == -1 && rows[0].pick == .Take(0)
+    assert rows[1].clip == 1 && rows[1].pick == .Take(1)
 }

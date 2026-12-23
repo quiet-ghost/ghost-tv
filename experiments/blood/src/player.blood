@@ -2,9 +2,10 @@ namespace player
 
 /// The native bridge: one X11 or Win32 window and one in-process libmpv, driven from the main thread.
 pub extern service Native {
-    /// 1 opens the demo shell, whose video lives in its own child window; 0 fills the window.
+    /// 1 opens the browsing shell, whose video lives in its own child window; 0 fills the window.
     fn open(demo: i32) -> i32 = "tv_open"
     fn set_option(key: std.ffi.CStr, value: std.ffi.CStr) -> i32 = "tv_option"
+    /// 0 plays the fixture, 1 idles as the offline demo, 2 idles as the provider shell.
     fn start(demo: i32) -> i32 = "tv_start"
     fn command(line: std.ffi.CStr) -> i32 = "tv_command"
     fn close() -> () = "tv_close"
@@ -49,6 +50,18 @@ pub extern service Native {
     fn access(tree: std.ffi.CStr) -> () = "tv_access"
     /// Publishes the demo's editing counts for harnesses.
     fn interaction(status: std.ffi.CStr) -> i32 = "tv_interaction"
+    /// Adopts the launcher's private helper socket; no other descriptor is accepted.
+    fn provider_open(fd: i32) -> i32 = "tv_provider_open"
+    /// One datagram, never blocking.
+    fn provider_send(bytes: [u8]) -> i32 = "tv_provider_send"
+    /// The length of the reply just received, or negative once the helper is unusable.
+    fn provider_read(mut out: [u8]) -> i32 = "tv_provider_read"
+    /// Copies a finished thumbnail into the poster cache of `slot`.
+    fn provider_art(slot: i32, ticket: i32, ordinal: i32) -> i32 = "tv_provider_art"
+    /// Plays what the helper prepared under `ticket`: a private file, or the live pipe when `live` is 1.
+    fn provider_load(ticket: i32, live: i32) -> i32 = "tv_provider_load"
+    /// Publishes the provider counts for harnesses; it names no media or account.
+    fn provider_status(status: std.ffi.CStr) -> i32 = "tv_provider_status"
 }
 
 /// The demo's saved preferences. Without GTV_BLOOD_PROFILE no file is touched.
@@ -70,7 +83,12 @@ priv const VALUE_CAP: u64 = 256
 priv const MAX_FD: u64 = 2147483647
 // A typed character arrives as this plus its ASCII value, so a text field can tell it from a command.
 priv const TEXT_BASE: i32 = 1000
-priv const USAGE: str = "usage: player [--loop] [--audio] [--no-overlay] | --measure FD [--no-overlay | --show-controls] | --demo [--loop] [--audio] | --demo --measure FD; nothing was started. Use ./run in experiments/blood."
+// The bridge raises the first two; the others are the provider shell's own reading of R and A.
+priv const PLAYER_PROVIDER_REPLY: i32 = 59
+priv const PLAYER_PROVIDER_MEDIA_ERROR: i32 = 60
+priv const PLAYER_PROVIDER_RETRY: i32 = 61
+priv const PLAYER_PROVIDER_ACCOUNT: i32 = 62
+priv const USAGE: str = "usage: player [--loop] [--audio] [--no-overlay] | --measure FD [--no-overlay | --show-controls] | --demo [--loop] [--audio] | --demo --measure FD | --providers FD [--audio] | --providers FD --measure FD; nothing was started. Use ./run in experiments/blood."
 priv const WINDOWS_USAGE: str = "usage: BloodPlayer.exe [--loop] [--audio] [--no-overlay | --show-controls] | --probe | --demo [--loop] [--audio] | --demo --probe; nothing was started. See README.md beside it."
 
 @derive(Copy, Eq)
@@ -105,6 +123,8 @@ pub struct PlayerOptions {
     pub looping: bool
     /// The offline browse, watch and mini player shell.
     pub demo: bool = false
+    /// The inherited helper socket of the provider shell, or -1. Never combined with `demo`.
+    pub provider_fd: i32 = -1
 }
 
 @derive(Copy)
@@ -114,8 +134,11 @@ pub struct Setting {
 }
 
 /// The Linux command line: the interactive flags once each, or the harness form led by `--measure FD`,
-/// either of them optionally led by `--demo`.
+/// either of them optionally led by `--demo`; or one of the two `--providers FD` forms.
 pub fn parse_options(args: Vec<str>) -> Option<PlayerOptions> {
+    if args.len() > 0 && args[0] == "--providers" {
+        return parse_providers(args)
+    }
     if args.len() > 0 && args[0] == "--demo" {
         return demo_options(parse_player_options(args.slice(1, args.len())))
     }
@@ -186,15 +209,47 @@ priv fn parse_interactive(args: Vec<str>, can_show: bool) -> Option<PlayerOption
     .Some(PlayerOptions { mode, overlay, looping })
 }
 
+priv fn parse_fd(text: str) -> Option<i32> {
+    let fd = try { std.num.parse_u64(text)? } catch {
+        std.Malformed { .. } | std.Overflow { .. } => return .None,
+    }
+    // 0 to 2 are the standard streams, never a private socket.
+    if fd < 3 || fd > MAX_FD {
+        return .None
+    }
+    .Some(fd.to_i32())
+}
+
+/// Looping, the overlay flags and the demo are refused, so no offline state reaches the providers.
+priv fn parse_providers(args: Vec<str>) -> Option<PlayerOptions> {
+    if args.len() < 2 {
+        return .None
+    }
+    let .Some(helper) = parse_fd(args[1]) else {
+        return .None
+    }
+    let mode: Mode = .Muted
+    if args.len() == 3 && args[2] == "--audio" {
+        mode = .Audible
+    } else if args.len() == 4 && args[2] == "--measure" {
+        let .Some(control) = parse_fd(args[3]) else {
+            return .None
+        }
+        if control == helper {
+            return .None
+        }
+        mode = .Measured(control)
+    } else if args.len() != 2 {
+        return .None
+    }
+    .Some(PlayerOptions { mode, overlay: .Auto, looping: false, provider_fd: helper })
+}
+
 priv fn parse_measured(args: Vec<str>) -> Option<PlayerOptions> {
     if args.len() < 2 || args.len() > 3 {
         return .None
     }
-    let fd = try { std.num.parse_u64(args[1])? } catch {
-        std.Malformed { .. } | std.Overflow { .. } => return .None,
-    }
-    // 0 to 2 are the standard streams, never a control socket.
-    if fd < 3 || fd > MAX_FD {
+    let .Some(fd) = parse_fd(args[1]) else {
         return .None
     }
     let overlay: OverlayMode = if args.len() == 2 {
@@ -206,7 +261,7 @@ priv fn parse_measured(args: Vec<str>) -> Option<PlayerOptions> {
     } else {
         return .None
     }
-    .Some(PlayerOptions { mode: .Measured(fd.to_i32()), overlay, looping: false })
+    .Some(PlayerOptions { mode: .Measured(fd), overlay, looping: false })
 }
 
 /// Options mpv needs before it initializes, apart from the control socket, whose value is dynamic.
@@ -266,6 +321,17 @@ pub fn settings(options: PlayerOptions, system: Platform) -> Vec<Setting> {
     if options.looping {
         // Looping one file seeks back without ending it, so no end-of-file quit follows.
         all.push(Setting { key: c"loop-file", value: c"inf" })
+    }
+    if options.provider_fd >= 0 {
+        // Downloaded media is untrusted: it must not pull in other files or leave traces.
+        all.push(Setting { key: c"access-references", value: c"no" })
+        all.push(Setting { key: c"audio-file-auto", value: c"no" })
+        all.push(Setting { key: c"sub-auto", value: c"no" })
+        all.push(Setting { key: c"cover-art-auto", value: c"no" })
+        all.push(Setting { key: c"load-auto-profiles", value: c"no" })
+        all.push(Setting { key: c"resume-playback", value: c"no" })
+        all.push(Setting { key: c"save-position-on-quit", value: c"no" })
+        all.push(Setting { key: c"cache-on-disk", value: c"no" })
     }
     all
 }
@@ -665,6 +731,8 @@ priv struct DemoScreen {
     edit: str
     /// The accessibility tree last handed to the bridge.
     access: str
+    /// The provider counts last published.
+    helper: str
 }
 
 /// The event the demo acts on: typed characters stay text in a text field and are shortcuts elsewhere.
@@ -697,6 +765,26 @@ pub fn demo_code(code: i32, typing: bool) -> i32 {
     }
 }
 
+/// The provider shell's R retries and A opens the account; a text field keeps both letters.
+pub fn provider_key_code(code: i32, typing: bool) -> i32 {
+    if !typing {
+        // r R
+        if code == TEXT_BASE + 114 || code == TEXT_BASE + 82 {
+            return PLAYER_PROVIDER_RETRY
+        }
+        // a A
+        if code == TEXT_BASE + 97 || code == TEXT_BASE + 65 {
+            return PLAYER_PROVIDER_ACCOUNT
+        }
+    }
+    demo_code(code, typing)
+}
+
+/// The codes only the provider shell understands.
+priv fn provider_event(code: i32) -> bool {
+    code >= PLAYER_PROVIDER_REPLY && code <= PLAYER_PROVIDER_ACCOUNT
+}
+
 /// Whether a normalized code is one the demo loop understands.
 priv fn demo_known(code: i32) -> bool {
     (code >= 0 && code <= INPUT_SHIFT_PRESS) || (code >= TEXT_BASE + 32 && code <= TEXT_BASE + 126)
@@ -710,8 +798,8 @@ pub fn demo_loops(looping: bool, queued: u64) -> bool {
 /// Whether the controls must not see this event: input a popup had is spent, including the release
 /// of the click that closed it.
 priv fn demo_swallows(code: i32, popup: bool, mut held: bool) -> bool {
-    // Playback notices are not input, and a pending seek still has to settle.
-    if code == 14 || code == 16 {
+    // Playback and helper notices are not input, and a pending seek still has to settle.
+    if code == 14 || code == 16 || code == PLAYER_PROVIDER_REPLY || code == PLAYER_PROVIDER_MEDIA_ERROR {
         return false
     }
     if code == 11 || code == INPUT_SHIFT_PRESS {
@@ -726,12 +814,12 @@ priv fn demo_swallows(code: i32, popup: bool, mut held: bool) -> bool {
 }
 
 priv fn demo_popup(shell: Shell) -> bool {
-    shell.panel.kind != .Closed || shell.feedback.menu != 0
+    shell.panel.kind != .Closed || shell.feedback.menu != 0 || shell.provider.dialog != 0
 }
 
-/// A menu counts as typing, so no printable key can quit or drive playback behind it.
+/// A menu or sign-in dialog counts as typing, so no printable key can quit or drive playback behind it.
 priv fn demo_typing(shell: Shell) -> bool {
-    shell.panel.kind == .Search || shell.panel.kind == .Palette || shell.panel.kind == .Themes || shell.feedback.menu != 0
+    shell.panel.kind == .Search || shell.panel.kind == .Palette || shell.panel.kind == .Themes || shell.feedback.menu != 0 || shell.provider.dialog != 0
 }
 
 priv fn demo_layout(shell: Shell) -> ShellLayout needs { Native } {
@@ -876,9 +964,10 @@ priv fn demo_clipboard(mut demo: DemoScreen) -> InputReply needs { Native } {
     input_copied(mut demo.shell, request, copied)
 }
 
-/// The --loop flag repeats for this run on top of the saved preference.
+/// The --loop flag repeats for this run on top of the saved preference. A live pipe cannot seek back.
 priv fn demo_repeats(shell: Shell) -> bool {
-    demo_loops(shell.looping || shell.prefs.forced_loop, shell.queue.len())
+    let live = shell.provider.enabled && provider_live(shell)
+    !live && demo_loops(shell.looping || shell.prefs.forced_loop, shell.queue.len())
 }
 
 /// Matches mpv's repeat setting to the viewer's choice and queue; runs before any following load.
@@ -911,11 +1000,16 @@ priv fn demo_size(mut demo: DemoScreen) {
     }
 }
 
+/// Provider items are slots that get reused, so their progress is never kept.
+priv fn demo_keep(mut shell: Shell, item: i32, position_ms: i32, ended: bool) {
+    if item >= 0 && !shell.provider.enabled {
+        remember_position(mut shell, item, position_ms, ended)
+    }
+}
+
 /// Keeps an item's progress in memory; it reaches the disk only when the demo closes.
 priv fn demo_remember(mut demo: DemoScreen, item: i32, position_ms: i64) {
-    if item >= 0 {
-        remember_position(mut demo.shell, item, std.num.min(position_ms, 2147483647).to_i32(), false)
-    }
+    demo_keep(mut demo.shell, item, std.num.min(position_ms, 2147483647).to_i32(), false)
 }
 
 /// Remembers where mpv is in `item`, which must still be the file it has open.
@@ -927,6 +1021,10 @@ priv fn demo_snapshot(mut demo: DemoScreen, item: i32) needs { Native } {
 
 priv fn demo_sample(mut demo: DemoScreen, now: u64) needs { Native } {
     refresh_playback(mut demo.screen, now)
+    // A pipe's reported length keeps shifting; -1 makes the controls show it as live, with no seeking.
+    if demo.shell.provider.enabled && provider_live(demo.shell) {
+        demo.screen.playback.duration_ms = -1
+    }
     demo_size(mut demo)
     // The volume keys and slider change mpv directly, so the preference follows it.
     demo.shell.prefs.volume = std.num.clamp(demo.screen.playback.volume, 0, 100)
@@ -1002,8 +1100,21 @@ priv fn demo_draw(mut demo: DemoScreen, now: u64) -> bool needs { Canvas, Native
     false
 }
 
+/// Has the helper reap a live stream and drop a pending play, even one that has stalled. It goes
+/// straight to the socket so the request waiting in the outbox survives.
+priv fn demo_halt_helper() needs { Native, std.sys.Stdio } {
+    if Native.provider_send(std.bytes.of_str("H")) != 0 {
+        std.sys.Stdio.eprintln("could not ask the provider helper to stop; restart the player if it stays busy")
+    }
+}
+
 /// Carries out a load, stop or repaint the shell asked for; false if the demo has to close.
 priv fn demo_apply(mut demo: DemoScreen, action: ShellAction, code: i32, was: Scene, now: u64) -> bool needs { Canvas, Native, std.sys.Stdio } {
+    // Sent before the outbox, so a play requested next is not dropped with the old one. A replacement
+    // already pending outlives the old media failing, so it must not be halted.
+    if action == .Stop && demo.shell.provider.enabled && !demo.shell.provider.dead && demo.shell.provider.pending < 0 {
+        demo_halt_helper()
+    }
     // At the end of a file (22) mpv is already idle.
     if action == .Stop && code != 22 && Native.load(-1, 0) != 0 {
         // Browse hides the video, so it must not keep playing there.
@@ -1011,12 +1122,22 @@ priv fn demo_apply(mut demo: DemoScreen, action: ShellAction, code: i32, was: Sc
         return false
     }
     let resume: i32 = 0
-    if action == .Load {
+    let provided = demo.shell.provider.enabled
+    if action == .Load && !provided {
         // A new choice may record progress again after a clear or reset.
         demo.shell.prefs.blocked = false
         resume = resume_position(demo.shell, demo.shell.item)
     }
-    if action == .Load && Native.load(demo.shell.item, resume) != 0 {
+    if action == .Load && provided && !provider_start_media(demo.shell) {
+        std.sys.Stdio.eprintln("could not load that video; browsing still works. Choose it again to retry.")
+        provider_failure(mut demo.shell, false)
+        toast(mut demo.shell, "Could not load that video. Choose it again to retry.")
+        demo.shell.scene = .Browse
+        demo.shell.item = -1
+        // Stops whatever was playing or partly opened, then repaints.
+        return demo_apply(mut demo, .Stop, 0, was, now)
+    }
+    if action == .Load && !provided && Native.load(demo.shell.item, resume) != 0 {
         // The previous or a partly started file may still be decoding.
         if Native.load(-1, 0) != 0 {
             std.sys.Stdio.eprintln("could not load that video or stop playback; the demo is closing so nothing plays unseen. Run the demo again.")
@@ -1092,8 +1213,35 @@ priv fn demo_reply(mut demo: DemoScreen, code: i32, x: i32, y: i32, pass: bool, 
     if reply == "quit" { "" } else { reply }
 }
 
-/// The demo's event loop. Like `play` it sleeps until input, a notice or a timer. A clean close
-/// returns the profile to save; a failure returns `.None`, so nothing is written after it.
+/// Sends what the last event asked of the helper and publishes the counts; false if the demo has to
+/// close.
+priv fn demo_exchange(mut demo: DemoScreen, now: u64) -> bool needs { Canvas, Native, std.sys.Stdio } {
+    if !demo.shell.provider.enabled {
+        return true
+    }
+    if !provider_send_outbox(mut demo.shell) {
+        std.sys.Stdio.eprintln("the provider helper stopped responding; restart the player to continue browsing")
+        let was = demo.shell.scene
+        let action = provider_failure(mut demo.shell, true)
+        // Retrying a dead socket on every pass would spin.
+        demo.shell.provider.outbox = ""
+        demo_input_mode(mut demo, false)
+        if !demo_apply(mut demo, action, 0, was, now) {
+            return false
+        }
+    }
+    provider_publish_status(demo.shell, mut demo.helper)
+    true
+}
+
+/// What a clean close hands back to be saved: nothing at all for the providers.
+priv fn demo_closing(shell: Shell) -> str {
+    if shell.provider.enabled { "" } else { encode_profile(shell) }
+}
+
+/// The demo's event loop, shared with the provider shell. Like `play` it sleeps until input, a notice
+/// or a timer. A clean close returns the profile to save; a failure returns `.None`, so nothing is
+/// written after it.
 priv fn demo_play(move shell: Shell) -> Option<str> needs { Canvas, Native, std.sys.Stdio } {
     let start = Native.now_ms()
     let layout = demo_layout(shell)
@@ -1116,6 +1264,7 @@ priv fn demo_play(move shell: Shell) -> Option<str> needs { Canvas, Native, std.
         input: InputState {},
         edit: "",
         access: "",
+        helper: "",
     }
     demo.shell.feedback.now = start
     demo.shell.feedback.reduced = Native.reduced_motion() != 0
@@ -1128,10 +1277,16 @@ priv fn demo_play(move shell: Shell) -> Option<str> needs { Canvas, Native, std.
     let report_due = start + REPORT_MS
     let motion_due = NEVER
     let clean = loop {
+        // Every path through an event comes back here before the next wait.
+        if !demo_exchange(mut demo, Native.now_ms()) {
+            break false
+        }
         let now = Native.now_ms()
         let scene = demo.shell.scene
         let visible = demo.screen.sent != ""
-        let animating = scene == .Mini || (scene == .Watch && visible)
+        // The mini player draws no progress for a live stream, so no timer has to wake it.
+        let live = demo.shell.provider.enabled && provider_live(demo.shell)
+        let animating = (scene == .Mini && !live) || (scene == .Watch && visible)
         let progress_due = if animating && demo.screen.loaded && !demo.screen.playback.paused {
             demo.screen.sampled_ms + PROGRESS_MS
         } else {
@@ -1178,12 +1333,15 @@ priv fn demo_play(move shell: Shell) -> Option<str> needs { Canvas, Native, std.
             }
             continue
         }
-        let code = demo_code(Native.event((due - now).to_i32()), demo_typing(demo.shell))
+        let provided = demo.shell.provider.enabled
+        let raw = Native.event((due - now).to_i32())
+        let typing = demo_typing(demo.shell)
+        let code = if provided { provider_key_code(raw, typing) } else { demo_code(raw, typing) }
         // mpv may already be tearing down, so nothing may read from or draw to it again.
         if code == 4 {
             break true
         }
-        if !demo_known(code) {
+        if !demo_known(code) && !(provided && provider_event(code)) {
             break false
         }
         if code == 0 {
@@ -1212,13 +1370,18 @@ priv fn demo_play(move shell: Shell) -> Option<str> needs { Canvas, Native, std.
         let liked = demo.shell.catalog.liked.len().to_i32()
         let followed = demo.shell.catalog.followed.len().to_i32()
         demo.shell.panel.hit_byte = if input_hits(demo.shell, code) { std.num.max(Native.field_hit(x), -1) } else { -1 }
+        let dimmed = shell_dimmed(demo.shell)
         // A finished file starts over next time, whatever the queue does now.
-        if code == 22 && playing >= 0 {
-            remember_position(mut demo.shell, playing, 0, true)
+        if code == 22 {
+            demo_keep(mut demo.shell, playing, 0, true)
         }
         let action: ShellAction = .None
         let failure: str = ""
-        if input_owned(code) {
+        if code == PLAYER_PROVIDER_REPLY {
+            action = provider_take_reply(mut demo.shell)
+        } else if code == PLAYER_PROVIDER_MEDIA_ERROR {
+            action = provider_failure(mut demo.shell, false)
+        } else if input_owned(code) {
             let packet: Option<str> = if code == INPUT_COMMIT || code == INPUT_PREEDIT || code == INPUT_PASTED {
                 demo_packet()
             } else {
@@ -1242,8 +1405,11 @@ priv fn demo_play(move shell: Shell) -> Option<str> needs { Canvas, Native, std.
         if demo.shell.prefs.volume != volume {
             demo_volume(mut demo)
         }
+        // The helper's replies move the queue on their own, which is no edit of the viewer's to announce.
+        let helper_reply = code == PLAYER_PROVIDER_REPLY || code == PLAYER_PROVIDER_MEDIA_ERROR
+        let queued_before = if helper_reply { demo.shell.queue.len().to_i32() } else { queued }
         // Compares against the counts from before the event, so it runs ahead of any painting.
-        let noticed = feedback_after(mut demo.shell, code, hover, queued, saved, liked, followed)
+        let noticed = feedback_after(mut demo.shell, code, hover, queued_before, saved, liked, followed)
         // Escape, a click or a closed field can drop a composition the bridge still holds.
         let dropped = composing && demo.shell.panel.preedit.is_empty() && code != INPUT_COMMIT && code != INPUT_PREEDIT && code != INPUT_CANCEL
         demo_input_mode(mut demo, dropped)
@@ -1301,8 +1467,9 @@ priv fn demo_play(move shell: Shell) -> Option<str> needs { Canvas, Native, std.
         } else if action == .Mute {
             send("cycle mute")
         }
-        // A theme preview, its cancel, a scheme change or a notice redraws the root without loading.
-        let restyled = !repaint && (noticed || warned || shell_ink(demo.shell) != demo.ink)
+        // A theme preview, its cancel, a scheme change or a notice redraws the root without loading, as
+        // does a panel that starts or stops dimming it.
+        let restyled = !repaint && (noticed || warned || shell_ink(demo.shell) != demo.ink || shell_dimmed(demo.shell) != dimmed)
         if restyled {
             demo.layout = demo_layout(demo.shell)
             demo_size(mut demo)
@@ -1360,7 +1527,7 @@ priv fn demo_play(move shell: Shell) -> Option<str> needs { Canvas, Native, std.
             break false
         }
     }
-    if clean { .Some(encode_profile(demo.shell)) } else { .None }
+    if clean { .Some(demo_closing(demo.shell)) } else { .None }
 }
 
 /// Takes in what the profile read returned and gives the storage state: 0 private, 1 writable, or
@@ -1457,34 +1624,48 @@ priv fn run(args: Vec<str>) -> u8 needs { Canvas, Native, ProfileStore, std.sys.
         std.sys.Stdio.eprintln("probe: forced WARP software rendering and software decode, silent; this is not a GPU measurement")
     }
     let shell = Shell {}
+    let provided = options.provider_fd >= 0
     // Saved preferences are read before mpv exists, so it never sees where they are.
     if options.demo {
         demo_open_profile(mut shell, options.looping)
     }
+    if provided {
+        // Only the desktop's colour scheme is asked for; no profile is opened.
+        shell.prefs.system_dark = ProfileStore.system_dark() != 0
+        provider_start(mut shell)
+    }
+    let shelled = options.demo || provided
     let saved: str = if options.demo { encode_profile(shell) } else { "" }
     // Deferred first so the lock is released after the player has closed.
     defer demo_close_profile(options.demo)
     // Registered before opening because close also has to clean up a half-built window.
     defer Native.close()
-    let demo: i32 = if options.demo { 1 } else { 0 }
-    if Native.open(demo) != 0 {
+    let slot: i32 = if shelled { 1 } else { 0 }
+    if Native.open(slot) != 0 {
         complain(system, "could not create the player; nothing was started. Check that DISPLAY reaches X11 or Xwayland.", "could not create the player; nothing was started. Check the message above and run it from a signed-in desktop session.")
         return 1
     }
-    if !configure(options) || (options.demo && !configure_volume(shell.prefs.volume)) {
+    if !configure(options) || (shelled && !configure_volume(shell.prefs.volume)) {
         std.sys.Stdio.eprintln("mpv refused a setting; playback was not started. Check the message above and the libmpv version.")
         return 1
     }
-    if Native.start(demo) != 0 {
-        if options.demo {
+    if provided && Native.provider_open(options.provider_fd) != 0 {
+        std.sys.Stdio.eprintln("the private provider socket was refused; nothing was started. Run ./run --providers --allow-network again.")
+        return 1
+    }
+    let start_mode: i32 = if provided { 2 } else if options.demo { 1 } else { 0 }
+    if Native.start(start_mode) != 0 {
+        if provided {
+            std.sys.Stdio.eprintln("could not start the provider player; the window is closing. Check the message above, then run ./run --providers --allow-network again.")
+        } else if options.demo {
             complain(system, "could not start the demo; the window is closing. Check the message above, then run ./run --demo again.", "could not start the demo; the window is closing. Check the message above, then run Play.cmd demo again.")
         } else {
             complain(system, "could not start fixture.mp4; the window is closing. Run ./run so the fixture is generated.", "could not start fixture.mp4; the window is closing. Start it with Play.cmd from the folder that holds fixture.mp4.")
         }
         return 1
     }
-    let finished = if options.demo {
-        let writable = shell.prefs.storage == 1
+    let finished = if shelled {
+        let writable = options.demo && shell.prefs.storage == 1
         if demo_play(move shell) is .Some(closing) {
             return demo_save(writable, saved, closing)
         }
@@ -1787,4 +1968,87 @@ test "Windows status fields stay single words" {
     let unknown = "status"
     push_window_state(mut unknown, 960, 540, true, -1)
     assert unknown == "status client=960x540 fullscreen=yes cpu-tenths=unavailable"
+}
+
+test "providers take one private socket and stay apart from the demo" {
+    let muted: Option<PlayerOptions> = .Some(PlayerOptions { mode: .Muted, overlay: .Auto, looping: false, provider_fd: 3 })
+    let audible: Option<PlayerOptions> = .Some(PlayerOptions { mode: .Audible, overlay: .Auto, looping: false, provider_fd: 3 })
+    let measured: Option<PlayerOptions> = .Some(PlayerOptions { mode: .Measured(4), overlay: .Auto, looping: false, provider_fd: 3 })
+    assert parse_options(["--providers", "3"]) == muted
+    assert parse_options(["--providers", "3", "--audio"]) == audible
+    assert parse_options(["--providers", "3", "--measure", "4"]) == measured
+    assert parse_options(["--providers"]).is_none()
+    assert parse_options(["--providers", "2"]).is_none()
+    assert parse_options(["--providers", "x"]).is_none()
+    assert parse_options(["--providers", "2147483648"]).is_none()
+    assert parse_options(["--providers", "3", "--measure", "3"]).is_none()
+    assert parse_options(["--providers", "3", "--measure", "2"]).is_none()
+    assert parse_options(["--providers", "3", "--measure"]).is_none()
+    assert parse_options(["--providers", "3", "--loop"]).is_none()
+    assert parse_options(["--providers", "3", "--no-overlay"]).is_none()
+    assert parse_options(["--providers", "3", "--demo"]).is_none()
+    assert parse_options(["--demo", "--providers", "3"]).is_none()
+    assert parse_options(["--audio", "--providers", "3"]).is_none()
+    assert parse_options(["--measure", "3", "--providers", "4"]).is_none()
+    assert parse_windows_options(["--providers", "3"]).is_none()
+    assert parse_windows_options(["--demo", "--providers", "3"]).is_none()
+}
+
+test "only provider playback forbids media from reaching other files" {
+    let provided = PlayerOptions { mode: .Muted, overlay: .Auto, looping: false, provider_fd: 3 }
+    let keys: Vec<str> = []
+    for setting in settings(provided, .X11) {
+        let key = setting.key.to_str() ?? "?"
+        keys.push("$key")
+    }
+    for wanted in ["access-references", "audio-file-auto", "sub-auto", "cover-art-auto", "resume-playback"] {
+        assert keys.contains(wanted)
+    }
+    assert !setting_lines(.Muted, false).contains("access-references=no")
+}
+
+test "provider playback never reaches the saved profile" {
+    let shell = Shell {}
+    provider_start(mut shell)
+    assert shell.provider.enabled
+    demo_keep(mut shell, 0, 5000, false)
+    assert shell.prefs.positions[0] == 0
+    assert demo_closing(shell) == ""
+
+    let offline = Shell {}
+    demo_keep(mut offline, 0, 5000, false)
+    assert offline.prefs.positions[0] == 5000
+    assert demo_closing(offline) == encode_profile(offline)
+}
+
+test "retry and account keys are letters in a field or behind a dialog" {
+    for key in [1114i32, 1082] {
+        assert provider_key_code(key, false) == PLAYER_PROVIDER_RETRY
+        assert provider_key_code(key, true) == key
+        assert demo_code(key, false) == 0
+    }
+    for key in [1097i32, 1065] {
+        assert provider_key_code(key, false) == PLAYER_PROVIDER_ACCOUNT
+        assert provider_key_code(key, true) == key
+    }
+    assert provider_key_code(1113, false) == 4
+    assert provider_event(PLAYER_PROVIDER_REPLY) && provider_event(PLAYER_PROVIDER_ACCOUNT)
+    assert !provider_event(58) && !provider_event(63)
+
+    let dialog = Shell { provider: Provider { enabled: true, dialog: 1 } }
+    assert demo_typing(dialog) && demo_popup(dialog)
+}
+
+test "a live stream is never repeated" {
+    let slots: Vec<Media> = [Media { key: "twitch:localone" }, Media { key: "youtube:DemoClip001" }]
+    let shell = Shell { item: 0, looping: true, provider: Provider { enabled: true, slots } }
+    assert provider_live(shell)
+    assert !demo_repeats(shell)
+    shell.item = 1
+    assert !provider_live(shell)
+    assert demo_repeats(shell)
+    shell.item = -1
+    assert !provider_live(shell)
+    shell.item = 2
+    assert !provider_live(shell)
 }

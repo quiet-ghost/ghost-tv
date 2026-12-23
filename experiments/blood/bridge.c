@@ -1,3 +1,5 @@
+// Socket checks and descriptor passing are outside plain POSIX.
+#define _DEFAULT_SOURCE
 #define _POSIX_C_SOURCE 200809L
 
 #include "player_host.h"
@@ -51,6 +53,9 @@ static uint8_t held_keys[256];
 // Rosé Pine base.
 #define DEMO_BASE 0x191724
 
+// The canvas needs to know about provider mode.
+#include "provider_io.h"
+
 #include "canvas_x11.h"
 #include "input_x11.h"
 
@@ -79,6 +84,8 @@ void tv_close(void)
 {
     // mpv draws into a child of our window, so it has to go first.
     tv_mpv_close();
+    // Hanging up is what tells the helper to stop its jobs.
+    provider_close();
     if (wake_fd >= 0) {
         close(wake_fd);
         wake_fd = -1;
@@ -249,6 +256,9 @@ static int key_code(XKeyEvent *event)
 // toggle playback or open a panel outside a text field.
 static int repeats(int code)
 {
+    // A held provider shortcut must not repeat requests.
+    if (provider_mode && !input_mode && code > TV_TEXT && strchr("rRaA", code - TV_TEXT))
+        return 0;
     if (code > TV_TEXT)
         return !strchr(" qQkKiImMfFN/+=", code - TV_TEXT);
     return code == TV_LEFT || code == TV_RIGHT || code == TV_UP || code == TV_DOWN ||
@@ -595,6 +605,9 @@ int32_t tv_event(int32_t timeout_ms)
         int code = next_x_event();
         if (code == TV_NONE)
             code = tv_mpv_event();
+        // Checked here too, so a zero timeout still sees the helper.
+        if (code == TV_NONE)
+            code = provider_event();
         if (code != TV_NONE)
             return code;
 
@@ -621,8 +634,10 @@ int32_t tv_event(int32_t timeout_ms)
         struct pollfd fds[] = {
             {.fd = ConnectionNumber(display), .events = POLLIN},
             {.fd = wake_fd, .events = POLLIN},
+            // Ignored by poll while negative.
+            {.fd = provider_fd, .events = POLLIN},
         };
-        if (poll(fds, 2, wait) < 0) {
+        if (poll(fds, 3, wait) < 0) {
             if (errno == EINTR)
                 continue;
             fprintf(stderr, "blood bridge: poll failed: %s; restart the player\n", strerror(errno));

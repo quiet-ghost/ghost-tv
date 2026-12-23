@@ -1,0 +1,283 @@
+namespace player
+
+// Validation of everything that crosses the provider helper socket. A datagram that is not exactly
+// one of the known replies is dropped whole, and a malformed result row is skipped in place.
+
+priv const WIRE_LIMIT: u64 = 24576
+priv const WIRE_ROWS: u64 = 8
+priv const WIRE_QUERY_BYTES: u64 = 1024
+priv const WIRE_QUERY_UNITS: i32 = 200
+
+/// `File` is a finished local video and `Live` a stream pipe.
+@derive(Copy, Eq)
+pub enum ReplyKind { Rows, Thumb, File, Live, Device, User, SignedOut, Failed }
+
+pub struct Reply {
+    pub kind: ReplyKind
+    pub ticket: i32
+    /// The result row a thumbnail belongs to, otherwise -1.
+    pub ordinal: i32 = -1
+    /// The key, device code, account name or error code, depending on `kind`.
+    pub text: str = ""
+    /// One per row sent, so ordinals still line up; a refused row has an empty key.
+    pub rows: Vec<Media> = []
+}
+
+/// Tickets are 1..99999999 in plain decimal; anything else is -1.
+priv fn wire_ticket(text: str) -> i32 {
+    let len = text.len()
+    if len == 0 || len > 8 || text.byte(0) == '0' {
+        return -1
+    }
+    let value: i32 = 0
+    for at in 0..len {
+        let byte = text.byte(at)
+        if byte < '0' || byte > '9' {
+            return -1
+        }
+        value = value * 10 + (byte - '0').to_u64().to_i32()
+    }
+    value
+}
+
+priv fn wire_lower(byte: u8) -> bool {
+    (byte >= 'a' && byte <= 'z') || (byte >= '0' && byte <= '9') || byte == '_'
+}
+
+priv fn wire_upper(byte: u8) -> bool { byte >= 'A' && byte <= 'Z' }
+
+/// A public account handle.
+priv fn wire_login(text: str, from: u64) -> bool {
+    let len = text.len()
+    if len <= from || len - from > 25 {
+        return false
+    }
+    for at in from..len {
+        if !wire_lower(text.byte(at)) {
+            return false
+        }
+    }
+    true
+}
+
+/// `youtube:` with an 11 character video id, or `twitch:` with a channel name.
+priv fn wire_key(key: str) -> bool {
+    if key.starts_with("twitch:") {
+        return wire_login(key, 7)
+    }
+    if !key.starts_with("youtube:") || key.len() != 19 {
+        return false
+    }
+    for at in 8u64..19 {
+        let byte = key.byte(at)
+        if !wire_lower(byte) && !wire_upper(byte) && byte != '-' {
+            return false
+        }
+    }
+    true
+}
+
+pub fn wire_live(key: str) -> bool { key.starts_with("twitch:") }
+
+/// No controls, line breaks or bidirectional overrides, which could disguise what a row says.
+priv fn wire_safe(text: str) -> bool {
+    for c in text.chars() {
+        if c < 32 || (c >= 127 && c <= 159) || (c >= 8232 && c <= 8238) || (c >= 8294 && c <= 8297) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn wire_field(text: str, limit: u64) -> bool {
+    if text.is_empty() || text.len() > limit || !wire_safe(text) {
+        return false
+    }
+    let folded = std.text.lower(text)
+    !folded.contains("://") && !folded.contains("www.")
+}
+
+/// A trimmed one-line search the helper will accept.
+pub fn wire_query(text: str) -> bool {
+    if text.is_empty() || text.len() > WIRE_QUERY_BYTES || !wire_safe(text) {
+        return false
+    }
+    let units: i32 = 0
+    for c in text.chars() {
+        units += if c >= 65536 { 2 } else { 1 }
+    }
+    units <= WIRE_QUERY_UNITS
+}
+
+priv fn wire_code(text: str) -> bool {
+    if text.len() < 4 || text.len() > 16 {
+        return false
+    }
+    for at in 0..text.len() {
+        let byte = text.byte(at)
+        if !wire_upper(byte) && !(byte >= '0' && byte <= '9') && byte != '-' {
+            return false
+        }
+    }
+    true
+}
+
+priv fn wire_fault(text: str) -> bool {
+    let codes: Vec<str> = [
+        "auth", "blocked", "invalid", "tool", "offline", "timeout",
+        "unsupported", "failed", "denied", "expired", "vault", "config",
+    ]
+    codes.contains(text)
+}
+
+priv fn wire_row(line: str) -> Media {
+    let parts = line.split("\t")
+    if parts.len() != 5 || !wire_key(parts[0]) {
+        return Media {}
+    }
+    if !wire_field(parts[1], 512) || !wire_field(parts[2], 256) || !wire_field(parts[3], 50) || !wire_field(parts[4], 300) {
+        return Media {}
+    }
+    Media {
+        key: parts[0].clone(),
+        title: parts[1].clone(),
+        author: parts[2].clone(),
+        duration: parts[3].clone(),
+        metadata: parts[4].clone(),
+    }
+}
+
+pub fn wire_parse(packet: str) -> Option<Reply> {
+    if packet.len() > WIRE_LIMIT || packet.ends_with("\n") {
+        return .None
+    }
+    let lines = packet.split("\n")
+    if lines.is_empty() {
+        return .None
+    }
+    let head = lines[0].split("\t")
+    if head.len() < 2 {
+        return .None
+    }
+    let ticket = wire_ticket(head[1])
+    if ticket < 0 {
+        return .None
+    }
+    if head[0] == "R" {
+        if head.len() != 2 || lines.len() - 1 > WIRE_ROWS {
+            return .None
+        }
+        let rows: Vec<Media> = []
+        for at in 1..lines.len() {
+            rows.push(wire_row(lines[at]))
+        }
+        return .Some(Reply { kind: .Rows, ticket, rows })
+    }
+    if lines.len() != 1 {
+        return .None
+    }
+    if head[0] == "O" && head.len() == 2 {
+        return .Some(Reply { kind: .SignedOut, ticket })
+    }
+    if head[0] == "T" && head.len() == 4 {
+        if head[2].len() != 1 || head[2].byte(0) < '0' || head[2].byte(0) > '7' || !wire_key(head[3]) {
+            return .None
+        }
+        let ordinal = (head[2].byte(0) - '0').to_u64().to_i32()
+        return .Some(Reply { kind: .Thumb, ticket, ordinal, text: head[3].clone() })
+    }
+    if head.len() != 3 {
+        return .None
+    }
+    let kind: ReplyKind = if head[0] == "V" && wire_key(head[2]) && !wire_live(head[2]) {
+        .File
+    } else if head[0] == "L" && wire_key(head[2]) && wire_live(head[2]) {
+        .Live
+    } else if head[0] == "D" && wire_code(head[2]) {
+        .Device
+    } else if head[0] == "U" && wire_login(head[2], 0) {
+        .User
+    } else if head[0] == "E" && wire_fault(head[2]) {
+        .Failed
+    } else {
+        return .None
+    }
+    .Some(Reply { kind, ticket, text: head[2].clone() })
+}
+
+test "wire accepts only exact keys and tickets" {
+    assert wire_key("youtube:DemoClip001") && wire_key("youtube:a-_B2345678")
+    assert wire_key("twitch:local_one") && wire_key("twitch:a")
+    assert !wire_key("youtube:short") && !wire_key("youtube:DemoClip0011")
+    assert !wire_key("youtube:DemoClip00/") && !wire_key("twitch:Upper")
+    assert !wire_key("twitch:") && !wire_key("twitch:abcdefghijklmnopqrstuvwxyz")
+    assert !wire_key("https://example.invalid") && !wire_key("")
+    assert wire_ticket("1") == 1 && wire_ticket("99999999") == 99999999
+    assert wire_ticket("0") == -1 && wire_ticket("01") == -1 && wire_ticket("100000000") == -1
+    assert wire_ticket("-1") == -1 && wire_ticket("") == -1
+}
+
+test "wire keeps row positions and refuses unsafe rows" {
+    let good = "youtube:DemoClip001\tLocal orbit\tLocal author\t0:15\t—"
+    let link = "youtube:DemoClip002\thttps://example.invalid\tLocal author\t0:15\t—"
+    let flipped = "twitch:localone\tLocal orbit\tLocal author\tLIVE\t—"
+    std.text.push_scalar(mut flipped, 8238)
+    let short = "youtube:DemoClip003\tLocal coast"
+    let .Some(reply) = wire_parse("R\t7\n$link\n$good\n$flipped\n$short") else {
+        assert false
+        return
+    }
+    assert reply.kind == .Rows && reply.ticket == 7 && reply.rows.len() == 4
+    assert reply.rows[0].key.is_empty() && reply.rows[2].key.is_empty() && reply.rows[3].key.is_empty()
+    assert reply.rows[1].key == "youtube:DemoClip001" && reply.rows[1].title == "Local orbit"
+    let .Some(none) = wire_parse("R\t7") else {
+        assert false
+        return
+    }
+    assert none.rows.is_empty()
+}
+
+test "wire types each reply and drops everything else" {
+    let .Some(thumb) = wire_parse("T\t3\t7\tyoutube:DemoClip001") else {
+        assert false
+        return
+    }
+    assert thumb.kind == .Thumb && thumb.ordinal == 7 && thumb.text == "youtube:DemoClip001"
+    let .Some(live) = wire_parse("L\t4\ttwitch:localone") else {
+        assert false
+        return
+    }
+    assert live.kind == .Live
+    let .Some(code) = wire_parse("D\t4\tABCD-1234") else {
+        assert false
+        return
+    }
+    assert code.kind == .Device && code.text == "ABCD-1234"
+    for packet in [
+        "",
+        "R",
+        "R\t1\n",
+        "R\t1\textra",
+        "T\t3\t8\tyoutube:DemoClip001",
+        "V\t4\ttwitch:localone",
+        "L\t4\tyoutube:DemoClip001",
+        "D\t4\tlower",
+        "U\t4\tNot Valid",
+        "O\t4\textra",
+        "E\t4\tsomething else",
+        "V\t4\tyoutube:DemoClip001\nV\t5\tyoutube:DemoClip001",
+        "X\t1\ty",
+    ] {
+        assert wire_parse(packet).is_none()
+    }
+    let extra = std.text.repeat("\nx", 9)
+    assert wire_parse("R\t1$extra").is_none()
+    assert wire_parse(std.text.repeat("R", WIRE_LIMIT + 1)).is_none()
+}
+
+test "wire bounds a query by bytes, UTF-16 units and controls" {
+    assert wire_query("local orbit") && wire_query("日本語 🚀")
+    assert !wire_query("") && !wire_query("two\nlines") && !wire_query("tab\there")
+    assert wire_query(std.text.repeat("a", 200)) && !wire_query(std.text.repeat("a", 201))
+    assert !wire_query(std.text.repeat("🚀", 101))
+}
