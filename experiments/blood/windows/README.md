@@ -62,37 +62,61 @@ its last lines say what ran. It does not test a GPU.
 Play.cmd demo
 ```
 
-It needs the same one-time `Play.cmd prepare`, then opens a collection of 12 clips you can watch,
-move into a draggable in-app mini-player and restore. It is muted, loops each clip and runs until
-you press `q` or close the window. Nothing is fetched while it runs.
+It needs the same one-time `Play.cmd prepare`, then opens a collection of 12 local clips you can
+browse, search, queue, watch, move into a draggable in-app mini-player and restore. It is muted,
+starts with single-clip loop on and runs until you quit or close the window. Nothing is fetched
+while it runs.
 
 The clips are **motion studies**: a digital camera move over one openly licensed still, with a sine
 tone. They are not excerpts from the films named beside them. Credits are in `DEMO-CREDITS.md`,
 beside this file in the download and one folder up in the source tree.
 
+The switch at the top of the sidebar changes between a YouTube side (Home, Shorts, Subscriptions, History, Watch later,
+Liked) and a Twitch side (Following, Browse, Streams, Channels), both built from the same local
+clips, with Studio and Space pages on both. Shorts is empty, as there are no vertical clips, and
+nothing is live. There are no accounts, network requests or real data; the two channels followed at
+start are synthetic samples. History, searches, Save, Like and Follow marks, the queue and settings
+are forgotten when the demo closes.
+
 | Input | Action |
 |---|---|
-| Click a card; Tab or arrows, then Enter | play a clip |
-| Mouse wheel | scroll the collection |
-| Home, Studio, Space | filter the collection |
-| `I`, Backspace, or the "Mini player" button | watch to mini-player; `I` also returns |
+| Click a card; Tab or arrows, then Enter | play a clip, or open its category or channel tile |
+| Mouse wheel | scroll the page, or a long panel such as the palette |
+| `/` | search, with suggestions |
+| Ctrl+K | command palette: commands, settings, clips, pages, recent searches and playback actions |
+| Ctrl+P | settings: single-clip loop, compact grid, hide or collapse the sidebar, clear recent searches |
+| Ctrl+B | hide or show the sidebar, as does the header's sidebar button; the hamburger collapses it (in a narrow window it hides or shows it) |
+| Alt+Left, Alt+Right | back and forward; back from watch moves the clip to mini first |
+| Card queue button, `+` or `=` | queue or unqueue a clip |
+| Shift+N | play the next queued clip, staying in watch or mini |
+| `i`, Backspace, or the "Mini player" button | watch to mini-player; `i` also returns |
 | Drag the mini header or video | move it; on release it snaps to the nearest corner |
 | Click the mini video, or its expand button | back to watch |
-| Mini pause and close buttons | pause or resume; stop and return to the collection |
-| `k`, Space, `m` | pause and mute |
-| Escape | leave fullscreen, then watch to mini, then close mini |
+| Mini pause and close buttons | pause or resume; stop and return to browsing |
+| `k`, Space | pause or resume |
+| `m` | mute or unmute |
+| Escape | close an open panel, else leave fullscreen, then watch to mini, then close mini |
 | `q`, window close | quit |
 
-In watch, the [controls](#controls) below work too. One in-process libmpv and one video child window
+While search or the palette is open, printable keys, including `q` and Space, are typed text (ASCII
+only). Up, Down and Tab move the selection and Enter runs it. A click outside a panel only closes it.
+The queue panel plays, moves up, removes (also with Delete) or clears queued clips.
+
+When a clip ends, the next queued clip plays. With an empty queue it repeats if **Loop single clip**
+is on; turn that off in settings to return to browsing instead.
+
+In watch, the [controls](#controls) below work too. While a clip plays, including in the mini-player, the
+arrow keys seek and change volume; Tab still moves through the page behind the mini-player. One in-process libmpv and one video child window
 stay alive for the whole run. Switching between watch and mini, or dragging, moves that window and
 reloads nothing, so the playing clip keeps its decoder instance; stopping or choosing another clip
 ends that decoder's work. Direct3D 11 still draws into the window directly. The interface around it
-is drawn with GDI into a cached memory bitmap, apart from the video.
+is drawn with GDI into a cached memory bitmap, apart from the video. Search, the palette, the queue
+and settings use a second child window stacked above the video, which does not take focus.
 
 With `--demo`, the player needs the generated `offline` folder in its working folder, which
 `Play.cmd demo` sets up. The automated Windows smoke test also runs the demo separately with
 `--demo --probe`, in software, so it says nothing about GPU performance. The virtual 4K demo
-benchmark is Linux only.
+benchmark and `./run nav-smoke NEW_DIR` are Linux only.
 
 ## Controls
 

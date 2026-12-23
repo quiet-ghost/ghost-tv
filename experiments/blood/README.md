@@ -65,43 +65,89 @@ shows as unavailable, not zero.
 
 ## Offline demo
 
-Browse a small collection, watch a clip, carry it into a draggable in-app mini-player and bring it
-back. It runs on Linux and [Windows](windows/README.md#offline-demo) without reaching any website.
+Browse, search and queue a small local collection, watch a clip, carry it into a draggable in-app
+mini-player and bring it back. It runs on Linux and [Windows](windows/README.md#offline-demo) without
+reaching any website.
 
 ```sh
 cd experiments/blood
-./run --demo                  # muted; stays until you press Q or close the window
-./run --demo --loop --audio   # replay each clip, with sound
-./run demo-smoke NEW_DIR      # automated check at a small size; NEW_DIR must not exist yet
+./run --demo                  # muted; stays until you quit or close the window
+./run --demo --loop --audio   # start with single-clip loop on, with sound
+./run demo-smoke NEW_DIR      # automated playback check at a small size; NEW_DIR must not exist yet
+./run nav-smoke NEW_DIR       # automated navigation check at a small size; NEW_DIR must not exist yet
 ./run demo-bench              # watch against mini on a private virtual 4K output
 ```
 
-`--demo` comes first; only `--loop` and `--audio` may follow it. Without `--loop`, the end of a clip
-returns to the collection. Unlike the runs above, an interactive demo has no time limit, and it
-holds the GPU lock until you close it.
+`--demo` comes first; only `--loop` and `--audio` may follow it. Unlike the runs above, an
+interactive demo has no time limit, and it holds the GPU lock until you close it.
 
 The posters and the 12 silent-by-default clips are generated locally from openly licensed stills.
 The clips are **motion studies**, a digital camera move over one image with a sine tone, not
 excerpts from the films named beside them. [`DEMO-CREDITS.md`](DEMO-CREDITS.md) lists every source.
 
+### Pages
+
+The header has the hamburger, back and forward, search, the queue, the command palette and settings.
+The hamburger collapses or expands the sidebar; the sidebar button beside it, or Ctrl+B, hides or
+shows it. A narrow window has no sidebar button, and the hamburger hides or shows the sidebar. The
+YouTube/Twitch switch is at the top of the sidebar. Both sides use the same 12 local clips.
+
+- **YouTube:** Home lists all 12. Subscriptions lists followed channels, History the clips you have
+  opened, and Watch later and Liked what you marked. Shorts is empty: there are no vertical clips.
+- **Twitch:** Following lists followed channels, Browse has category tiles for Studio and Space,
+  Streams is an archive of the local clips (nothing is live) and Channels has one tile per author.
+
+The sidebar on both sides also opens the Studio and Space pages. Two channels are followed at start
+as synthetic sample data, not anyone's subscriptions.
+
+Save, Like and Follow buttons below the video in watch mark the current clip or its author. Search
+matches clip titles and authors.
+
+### Queue and loop
+
+Add or remove a clip with the small button on its card; the playing clip cannot be queued, and no
+clip is queued twice. In the queue, click a row to play it (which removes it from the queue), move
+it up, remove it, play the next one or clear the list.
+
+When a clip ends, the next queued clip plays, in watch or mini as before. With an empty queue,
+**Loop single clip** (in settings, or `--loop`) repeats the current clip; otherwise the demo returns
+to browsing.
+
+### Input
+
 | Input | Action |
 |---|---|
-| Click a card | play it |
-| Tab, arrows, Enter | move through the collection and open the focused clip |
-| Mouse wheel | scroll the collection |
-| Home, Studio, Space | filter the collection |
-| `I` | switch between watch and mini |
-| Backspace | watch to mini |
-| "Mini player" button | below the video in watch |
+| Click a card | play it, or open its category or channel tile |
+| Tab, arrows, Enter; mouse wheel | move through the page and open the focused card; scroll |
+| `/` | search, with suggestions |
+| Ctrl+K | command palette: commands, settings, clips, pages and recent searches; the wheel scrolls it |
+| Ctrl+P | settings: single-clip loop, compact grid, hide or collapse the sidebar, clear recent searches |
+| Ctrl+B | hide or show the sidebar |
+| Alt+Left, Alt+Right | back and forward; back from watch moves the clip to mini first |
+| `+` or `=` | queue or unqueue the focused or hovered clip |
+| Shift+N | play the next queued clip, staying in watch or mini |
+| `i` | switch between watch and mini |
+| Backspace, or the "Mini player" button | watch to mini |
 | Drag the mini header or video | move it; on release it snaps to the nearest corner |
 | Click the mini video, or its expand button | back to watch |
-| Mini pause and close buttons | pause or resume; stop and return to the collection |
-| `k`, Space, `m` | pause and mute, in watch and mini |
-| Escape | leave fullscreen, then watch to mini, then close mini |
+| Mini pause and close buttons | pause or resume; stop and return to browsing |
+| `k`, Space | pause or resume |
+| `m` | mute or unmute |
+| Escape | close an open panel, else leave fullscreen, then watch to mini, then close mini |
 | `q`, window close | quit |
 
-Watch keeps the player controls and fullscreen described above, and while a clip plays the arrow
-keys seek and change volume as usual. A mini-player shows only its header and a thin progress line.
+While search or the palette is open, printable keys, including `q`, Space and Shift+N, are typed
+text (ASCII only). The usual editing keys work (Left, Right, Home, End, Ctrl+A, Backspace, Delete);
+Up, Down and Tab move the selection, and Enter runs it. In the queue, Delete removes the selected
+row. A click outside a panel only closes it. Watch keeps the player controls and fullscreen
+described above, and while a clip plays the arrow keys seek and change volume as usual.
+
+With a clip open, the palette can also pause, mute, minimize or expand, stop, Save, Like, Follow
+and, if clips are queued, play the next one.
+
+There are no accounts, network requests, live streams or real subscription data. History, searches, marks, the
+queue and settings live in memory and are gone when the demo closes. The demo borrows ghost-tv's
+navigation ideas; it is not the app and does not match it feature for feature.
 
 ### How the video stays put
 
@@ -109,6 +155,8 @@ keys seek and change volume as usual. A mini-player shows only its header and a 
   resize that child's native slot, so the playing clip keeps its decoder instance and is not
   reloaded. Stopping returns to browse and hides the slot; stopping or choosing another clip ends
   that decoder's work, while the handle and window remain.
+- Search, the palette, the queue and settings are drawn in a second native child window stacked
+  above the video. It does not take focus: input still arrives at the main window.
 - mpv still draws straight into its own window (direct VO). The player reads back and uploads no
   video pixels, draws nothing in the parent per frame and does not poll for events.
 - The interface around the video is drawn separately and cached: Cairo into an X11 background pixmap
@@ -119,12 +167,13 @@ keys seek and change volume as usual. A mini-player shows only its header and a 
 
 ### Automated demo runs
 
-Both run in the private Sway, muted, under the same GPU lock, and fail at once if it is held.
+These run in the private Sway, muted, under the same GPU lock, and fail at once if it is held.
 
 - `demo-smoke` drives the demo with synthetic events and saves screenshots into `NEW_DIR`, with the
   same limits as [`smoke`](#smoke). It cannot inspect the decoder object itself: for continuity it
   checks the X11 child window IDs, the playback clock, the video track and codec names with
   `hwdec-current`, and the count of files mpv actually started loading.
+- `nav-smoke` drives search, pages and the queue the same way, with synthetic events only.
 - `demo-bench` uses a 3840x2160@144 virtual output with a 2560x1440 client, and puts the generated
   1080p30 `fixture.mp4` in place of the first clip, so that watch and mini play the same video. It
   prints JSON; read it as [Reading the numbers](#reading-the-numbers) describes. Nothing is
@@ -134,6 +183,11 @@ Each second the demo prints a `shell=` line with the view, item, count of interf
 video's rectangle beside the usual status. The harness reads the same state, plus the number of
 files loaded, from the mpv property `user-data/blood-shell`:
 `view:item:paints:x:y:width:height:loads`.
+
+Navigation state is printed as `nav=` and published as `user-data/blood-nav`, with no typed text:
+`mode:page:panel:draft length:queue length:first queued:sidebar:compact:loop`. At start it is
+`yt:home:closed:0:0:-1:0:0:0`. An empty queue has first item `-1`; sidebar is `0` expanded, `1`
+collapsed or `2` hidden.
 
 ## How the controls are drawn
 
