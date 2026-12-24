@@ -77,13 +77,14 @@ fn player_surface(s: &App, k: &Kit, radius: f32, fly: bool) -> El {
             let scale = tx.scale();
             let size = [(r[2] * scale).round() as u32, (r[3] * scale).round() as u32];
             s.player_px = Some(size[1]);
-            if let Some(p) = s.playback.as_ref().and_then(Playback::player) {
+            if let Some(p) = s.playback.as_mut() {
                 p.set_size(size);
             }
             tx.live_only();
         })
         .justify_center()
         .items_center();
+    surface = crate::shell::native_video::over(surface, s, [radius; 4]);
     if let Some(msg) = notice(s, playback) {
         surface = surface.child(text(msg).font(k.ty.body_medium).color(Color::WHITE.alpha(0.82)).wrap().max_w(520.0));
     }

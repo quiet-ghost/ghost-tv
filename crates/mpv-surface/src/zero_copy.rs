@@ -14,28 +14,26 @@ use std::time::Instant;
 
 /// The GPU-only path on Rune's GPU, once it has passed [`ZeroCopy::self_test`]. `Ok(None)` while
 /// Rune has no GPU that imports dmabufs yet (no window drawn, or a driver without the
-/// extensions): frames are read back meanwhile. `Err` says why on stderr; frames are then read
-/// back for good.
-pub fn start(gl: &Gl, _surface: &NativeSurface) -> Result<Option<ZeroCopy>, ()> {
+/// extensions): frames are read back meanwhile. `Err` says why; frames are then read back for
+/// good. Either text is the caller's to print.
+pub fn start(gl: &Gl, _surface: &NativeSurface) -> Result<Option<(ZeroCopy, String)>, String> {
     let Some(target) = rune::native_surface::linux::import_target() else { return Ok(None) };
     let mut zero = ZeroCopy::new(gl, target.render_node.as_deref())
-        .map_err(|e| eprintln!("mpv-surface: the GPU-only frame path is unavailable, copying frames through the CPU instead: {e}"))?;
+        .map_err(|e| format!("the GPU-only frame path is unavailable, copying frames through the CPU instead: {e}"))?;
     let forced = crate::readback_choice() == crate::Readback::Never;
     if let Some(why) = readback_reason(zero.bridge.driver()).filter(|_| !forced) {
-        eprintln!("mpv-surface: copying frames through the CPU on this GPU: {why} (MPV_SURFACE_READBACK=0 tries the GPU-only path anyway)");
         zero.destroy(gl);
-        return Err(());
+        return Err(format!("copying frames through the CPU on this GPU: {why} (MPV_SURFACE_READBACK=0 tries the GPU-only path anyway)"));
     }
     let t0 = Instant::now();
     match zero.self_test(gl) {
         Ok(()) => {
-            eprintln!("mpv-surface: frames stay on the GPU (self-test passed in {:.0?})", t0.elapsed());
-            Ok(Some(zero))
+            let how = format!("frames stay on the GPU (self-test passed in {:.0?})", t0.elapsed());
+            Ok(Some((zero, how)))
         }
         Err(e) => {
-            eprintln!("mpv-surface: the GPU-only frame path failed its self-test, copying frames through the CPU instead: {e}");
             zero.destroy(gl);
-            Err(())
+            Err(format!("the GPU-only frame path failed its self-test, copying frames through the CPU instead: {e}"))
         }
     }
 }

@@ -347,6 +347,14 @@ or `… copying frames through the CPU instead: <why>`):
   anything but `0`. Frames read back are rendered at the video's size inside the player, never
   larger.
 
+[Native video](development.md#native-video-linux-wayland) is Linux only. Windows plays offscreen, the
+two paths above, and says nothing about it unless `GHOST_TV_VIDEO_BACKEND=native` asks, which logs
+the fallback. A Windows one has to get the video under the UI: Rune's window is composed with
+DirectComposition through `CreateTargetForHwnd(hwnd, topmost = false)`, so a child window with mpv's
+D3D11 output would cover the UI (menus and controls included) instead of sitting under it, and that
+lower slot is taken. Rune's own clips use a visual under the UI that isn't public. The bundled libmpv
+is also built without D3D11 output (`-Dd3d11=disabled`).
+
 libmpv is `libmpv-2.dll`, loaded at run time from beside the executable, from
 `MPV_SURFACE_LIBMPV`, or from the path an embedder passes to `load_libmpv`. `PATH` is never
 searched. The app will bundle a libmpv built in our CI (DEV-840). For testing,
