@@ -1273,7 +1273,10 @@ impl App {
         let page = dock == Dock::Page && self.settings_page.is_none();
         // A paused live stream falls behind the edge.
         let falls_behind = self.live.follow(st.phase == Phase::Paused);
+        let live = self.now.as_ref().is_some_and(|n| n.video.is_live());
         let every = match st.phase {
+            // Its clock isn't shown, and whatever else changes wakes the window itself.
+            Phase::Playing if live => Some(1000),
             Phase::Playing | Phase::Loading | Phase::Buffering => Some(if page { 100 } else { 250 }),
             _ => falls_behind.then_some(1000),
         };
@@ -1290,7 +1293,6 @@ impl App {
         }
         let tenths = (st.time * 10.0) as i64;
         let step = if page { crate::shell::native_video::page_step(st.duration, self.player_px) } else { mini_time_step(st.duration) };
-        let live = self.now.as_ref().is_some_and(|n| n.video.is_live());
         let next = PlayerView::of(st, tenths - tenths.rem_euclid(step), (!page).then_some(crate::ui::MINI_W), live.then(|| self.live_behind()));
         let old = std::mem::replace(&mut self.player_view, next);
         let changed = old != self.player_view;

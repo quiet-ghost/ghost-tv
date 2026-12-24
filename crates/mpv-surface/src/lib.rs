@@ -94,7 +94,8 @@ type Released = ();
 #[cfg(not(windows))]
 const START_WAIT: Duration = Duration::from_secs(8);
 
-/// Called from player threads whenever [`Status`] changes in a way the UI shows.
+/// Called from player threads whenever [`Status`] changes in a way the UI shows. Not for what moves all
+/// the time while it plays (the clock, the length, what's loaded): the UI looks at those at its own pace.
 pub type Notify = Arc<dyn Fn() + Send + Sync>;
 
 /// mpv options applied before it starts (`name`, `value`), after the embedder defaults.
@@ -625,7 +626,7 @@ fn apply_property(st: &mut Status, p: &mpv_event_property) -> bool {
         "duration" => {
             // A stream still arriving grows with every packet; the clock shows whole seconds.
             let shown = |length: Option<f64>| length.map(|s| s as i64);
-            let visible = shown(f) != shown(st.duration);
+            let visible = st.phase != Phase::Playing && shown(f) != shown(st.duration);
             st.duration = f;
             return visible;
         }
@@ -677,7 +678,7 @@ fn apply_property(st: &mut Status, p: &mpv_event_property) -> bool {
         "demuxer-cache-state" => {
             let buffered = n.map(cache::from_cache_state).unwrap_or_default();
             let shown = |b: &Buffered| b.steps(st.duration, Buffered::STEPS);
-            let visible = shown(&buffered) != shown(&st.buffered);
+            let visible = st.phase != Phase::Playing && shown(&buffered) != shown(&st.buffered);
             st.buffered = buffered;
             return visible;
         }
@@ -1269,8 +1270,9 @@ mod tests {
     use super::{Glance, paced_frame_shows};
 
     mod wakes {
-        use crate::ffi::{MPV_FORMAT_DOUBLE, MPV_FORMAT_INT64, MPV_FORMAT_NONE, mpv_event_property};
-        use crate::{Status, apply_property};
+        use crate::cache::tests::state;
+        use crate::ffi::{MPV_FORMAT_DOUBLE, MPV_FORMAT_INT64, MPV_FORMAT_NODE, MPV_FORMAT_NONE, mpv_event_property};
+        use crate::{Phase, Status, apply_property};
         use std::ffi::CStr;
 
         fn length(st: &mut Status, seconds: Option<f64>) -> bool {
@@ -1297,6 +1299,21 @@ mod tests {
             assert!(!length(&mut st, None));
         }
 
+        /// Playing, the UI looks at the clock, the length and what's loaded at its own pace.
+        #[test]
+        fn a_playing_streams_progress_never_wakes_the_ui() {
+            let mut st = Status { phase: Phase::Playing, ..Status::default() };
+            let wakes = (0..1070).filter(|n| length(&mut st, Some(20.0 + f64::from(*n) / 107.0))).count();
+            assert_eq!(wakes, 0);
+            let loaded = |st: &mut Status, to| {
+                let node = state(&[[0.0, to]]);
+                apply_property(st, &mpv_event_property { name: c"demuxer-cache-state".as_ptr(), format: MPV_FORMAT_NODE, data: std::ptr::from_ref(&node).cast_mut().cast() })
+            };
+            assert!(!loaded(&mut st, 15.0));
+            assert_eq!(st.buffered.ranges(), &[[0.0, 15.0]], "kept for when it looks");
+            st.phase = Phase::Paused;
+            assert!(loaded(&mut st, 5.0), "paused, nothing else would show it");
+        }
         #[test]
         fn counters_no_one_sees_dont_wake_the_ui() {
             let mut st = Status::default();

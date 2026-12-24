@@ -104,7 +104,7 @@ pub enum Controls {
 }
 
 /// What the watch page last showed, to redraw only when it changes.
-#[derive(Clone, PartialEq, Default)]
+#[derive(Clone, Debug, PartialEq, Default)]
 pub struct PlayerView {
     pub phase: Option<Phase>,
     pub time_tenths: i64,
