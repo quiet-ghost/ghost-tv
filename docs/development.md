@@ -45,7 +45,8 @@ What works today, in detail.
   without one. See "Black playback on llvmpipe" below.
   `MPV_SURFACE_READBACK=1` forces readback; `MPV_SURFACE_READBACK=0` tries the GPU-only path even
   on Intel. Hardware decode (NVDEC/VA-API, zero-copy into GL on both) and A/V sync are mpv's. Play/pause, seek bar, mute, full screen, keyboard shortcuts. If the embedded
-  renderer can't start, videos open in mpv's own window instead.
+  renderer can't start, videos open in mpv's own window instead. Development builds on Linux Wayland
+  can opt in to a [native video backend](#native-video-backend-opt-in-linux-wayland).
 - The seek bar shows what's loaded, as YouTube's does: a lighter fill for each range of mpv's
   demuxer cache (`demuxer-cache-state`'s `seekable-ranges`, observed: mpv sends it about four
   times a second while the cache fills, and stops once the cache is idle and playback is paused), so ranges left by seeking around
@@ -250,6 +251,61 @@ untested. To reproduce, 1,000 runs, 12 at a time, of:
 On an NVIDIA machine also set
 `__EGL_VENDOR_LIBRARY_FILENAMES=/usr/share/glvnd/egl_vendor.d/50_mesa.json`: without it glvnd
 gives EGL to NVIDIA's driver, whatever `LIBGL_ALWAYS_SOFTWARE` says.
+
+### Native video backend (opt-in, Linux Wayland)
+
+Only builds with a channel (development builds) read `GHOST_TV_VIDEO_BACKEND`. Unset or `default`
+is the renderer described above. To compare the two:
+
+    GHOST_TV_VIDEO_BACKEND=native scripts/dev --release
+    scripts/dev --release
+
+Asking for it prints `ghost-tv: video backend requested: native`, then either
+`mpv-surface: video backend in use: native (… decoder nvdec), <w>x<h>` once 30 frames have shown,
+or `video backend in use: default (native was asked for, but <why>); playback is unchanged`.
+`MPV_SURFACE_NATIVE_LOG=1` also prints each phase.
+
+libmpv's OpenGL render API draws into a Wayland subsurface under Rune's window. The window is
+see-through and Rune's frame is cleared at the player, in paint order, so the corners, menus,
+controls and gradients drawn after it stay over the video, and input stays the window's. A black
+backdrop under the video hides any mismatch. While the video's place moves (a resize, scrolling,
+the flight to the mini-player) or can't be reached (partly outside the window, inside an isolated
+layer), Rune draws the frames as usual; after 150 ms at rest the surface takes over. There is one
+mpv core throughout.
+
+It falls back to the existing renderer, said once on stderr, without restarting playback: on X11,
+with a compositor that lacks `wl_subcompositor` or `wp_viewporter`, with a GPU that can't present a
+see-through window, and when EGL fails at the start or mid-playback. It needs nothing from libmpv
+that the bundled build lacks: it uses the render API and EGL, not mpv's own Wayland or X11 output
+(so not `wid`). The host provides `libwayland-egl.so.1`.
+
+Limits:
+
+- A player partly outside the window is drawn by Rune.
+- At a scale where whole points aren't whole pixels, the surface is up to 3 points larger than the
+  hole on each side.
+- At the start of an expanding flight a black edge can show for one frame.
+- A compositor that blends translucent windows (blur, opacity rules) treats the window as one.
+  Checked under Hyprland with blur and with an opacity rule.
+
+Measured on an NVIDIA RTX 4090 desktop: a private headless Sway at 3840x2160 144 Hz, a release
+viewer build, a generated 1080p30 H.264 clip, nvdec, the median of 2 or 3 interleaved runs. GPU is
+milliseconds of GPU time per second of playback, from timestamp queries around libmpv's pass, every
+Vulkan submission of the app and the compositor's pass, summed. CPU is percent of one core, app +
+compositor.
+
+| Case                                  | GPU, default | GPU, native | CPU, default | CPU, native  |
+| ------------------------------------- | ------------ | ----------- | ------------ | ------------ |
+| Watch page, 2560x1440 window          | 12.1         | 4.2         | 6.4 + 1.4    | 4.2 + 1.6    |
+| Mini-player, 2560x1440 window         | 10.6         | 2.7         | 6.3 + 1.3    | 4.8 + 1.4    |
+| Watch page, 1280x720 window           | 5.9          | 2.5         | 4.5 + 0.9    | 2.8 + 1.4    |
+| Watch page, 3840x2160 window at 1.5x  | 23.5         | 7.7         | not measured | not measured |
+| Theater, 3840x2160 window             | 23.6         | 10.7        | not measured | not measured |
+
+The window itself then redraws about 3 times a second instead of 30. Paused, neither path uses the
+GPU. VRAM (947 against 906 MiB) and memory (PSS 406 against 399 MiB) barely differ, since most of
+both is libmpv's and the decoder's (mpv alone: 866 and 274 MiB). These numbers come from a virtual
+display on one NVIDIA machine: Intel and AMD aren't measured, nor is a real scanout.
 
 The headless checks (`examples/headless`, `examples/play --headless`) fail when every frame read
 back is black, when the frames after the first picture all are, or when fewer than half of those
