@@ -28,7 +28,9 @@ What works today, in detail.
   matched letters lit. ↑/↓ and Enter run one (Enter alone searches what's typed), Tab completes
   the field with it, Esc closes the list.
 - Watch page with **embedded playback**: libmpv renders on its own GL context at the player's
-  on-screen size and Rune draws the frames. Frames stay on the GPU: mpv renders into Vulkan memory
+  on-screen size and Rune draws the frames. On Linux Wayland mpv instead draws straight into a
+  surface under the window ([Native video](#native-video-linux-wayland)); the path described here
+  draws the frames while the video moves and wherever native can't be used. Frames stay on the GPU: mpv renders into Vulkan memory
   shared with OpenGL, Vulkan copies it into a dmabuf, and Rune copies that into its own texture
   (`crates/mpv-surface/src/vk_bridge.rs`). A self-test sends a few frames through it first. Where
   that isn't available, fails, or is known to show wrongly, frames are read back through the CPU
@@ -45,8 +47,7 @@ What works today, in detail.
   without one. See "Black playback on llvmpipe" below.
   `MPV_SURFACE_READBACK=1` forces readback; `MPV_SURFACE_READBACK=0` tries the GPU-only path even
   on Intel. Hardware decode (NVDEC/VA-API, zero-copy into GL on both) and A/V sync are mpv's. Play/pause, seek bar, mute, full screen, keyboard shortcuts. If the embedded
-  renderer can't start, videos open in mpv's own window instead. Development builds on Linux Wayland
-  can opt in to a [native video backend](#native-video-backend-opt-in-linux-wayland).
+  renderer can't start, videos open in mpv's own window instead.
 - The seek bar shows what's loaded, as YouTube's does: a lighter fill for each range of mpv's
   demuxer cache (`demuxer-cache-state`'s `seekable-ranges`, observed: mpv sends it about four
   times a second while the cache fills, and stops once the cache is idle and playback is paused), so ranges left by seeking around
@@ -252,65 +253,114 @@ On an NVIDIA machine also set
 `__EGL_VENDOR_LIBRARY_FILENAMES=/usr/share/glvnd/egl_vendor.d/50_mesa.json`: without it glvnd
 gives EGL to NVIDIA's driver, whatever `LIBGL_ALWAYS_SOFTWARE` says.
 
-### Native video backend (opt-in, Linux Wayland)
-
-Only builds with a channel (development builds) read `GHOST_TV_VIDEO_BACKEND`. Unset or `default`
-is the renderer described above. To compare the two:
-
-    GHOST_TV_VIDEO_BACKEND=native scripts/dev --release
-    scripts/dev --release
-
-Asking for it prints `ghost-tv: video backend requested: native`, then either
-`mpv-surface: video backend in use: native (… decoder nvdec), <w>x<h>` once 30 frames have shown,
-or `video backend in use: default (native was asked for, but <why>); playback is unchanged`.
-`MPV_SURFACE_NATIVE_LOG=1` also prints each phase.
-
-libmpv's OpenGL render API draws into a Wayland subsurface under Rune's window. The window is
-see-through and Rune's frame is cleared at the player, in paint order, so the corners, menus,
-controls and gradients drawn after it stay over the video, and input stays the window's. A black
-backdrop under the video hides any mismatch. While the video's place moves (a resize, scrolling,
-the flight to the mini-player) or can't be reached (partly outside the window, inside an isolated
-layer), Rune draws the frames as usual; after 150 ms at rest the surface takes over. There is one
-mpv core throughout.
-
-It falls back to the existing renderer, said once on stderr, without restarting playback: on X11,
-with a compositor that lacks `wl_subcompositor` or `wp_viewporter`, with a GPU that can't present a
-see-through window, and when EGL fails at the start or mid-playback. It needs nothing from libmpv
-that the bundled build lacks: it uses the render API and EGL, not mpv's own Wayland or X11 output
-(so not `wid`). The host provides `libwayland-egl.so.1`.
-
-Limits:
-
-- A player partly outside the window is drawn by Rune.
-- At a scale where whole points aren't whole pixels, the surface is up to 3 points larger than the
-  hole on each side.
-- At the start of an expanding flight a black edge can show for one frame.
-- A compositor that blends translucent windows (blur, opacity rules) treats the window as one.
-  Checked under Hyprland with blur and with an opacity rule.
-
-Measured on an NVIDIA RTX 4090 desktop: a private headless Sway at 3840x2160 144 Hz, a release
-viewer build, a generated 1080p30 H.264 clip, nvdec, the median of 2 or 3 interleaved runs. GPU is
-milliseconds of GPU time per second of playback, from timestamp queries around libmpv's pass, every
-Vulkan submission of the app and the compositor's pass, summed. CPU is percent of one core, app +
-compositor.
-
-| Case                                  | GPU, default | GPU, native | CPU, default | CPU, native  |
-| ------------------------------------- | ------------ | ----------- | ------------ | ------------ |
-| Watch page, 2560x1440 window          | 12.1         | 4.2         | 6.4 + 1.4    | 4.2 + 1.6    |
-| Mini-player, 2560x1440 window         | 10.6         | 2.7         | 6.3 + 1.3    | 4.8 + 1.4    |
-| Watch page, 1280x720 window           | 5.9          | 2.5         | 4.5 + 0.9    | 2.8 + 1.4    |
-| Watch page, 3840x2160 window at 1.5x  | 23.5         | 7.7         | not measured | not measured |
-| Theater, 3840x2160 window             | 23.6         | 10.7        | not measured | not measured |
-
-The window itself then redraws about 3 times a second instead of 30. Paused, neither path uses the
-GPU. VRAM (947 against 906 MiB) and memory (PSS 406 against 399 MiB) barely differ, since most of
-both is libmpv's and the decoder's (mpv alone: 866 and 274 MiB). These numbers come from a virtual
-display on one NVIDIA machine: Intel and AMD aren't measured, nor is a real scanout.
-
 The headless checks (`examples/headless`, `examples/play --headless`) fail when every frame read
 back is black, when the frames after the first picture all are, or when fewer than half of those
 differ from the frame before (`Glance::check_moving`). CI runs them on runners whose shader cache
 starts cold, so each check gets three tries.
+
+### Native video (Linux Wayland)
+
+The default on Linux Wayland, in every build: libmpv draws straight into a surface under the app's
+window. "Offscreen", where mpv renders offscreen and the window draws each frame (the path described
+above), is the fallback, what Windows uses, and a troubleshooting switch.
+
+Every build reads `GHOST_TV_VIDEO_BACKEND`. Unset or `native` is native; `offscreen` makes the window
+draw the frames, and `default` is another name for it. `offscreen` is named for what mpv does there,
+and says nothing about which of the two is the default. To run both:
+
+    scripts/dev --release
+    GHOST_TV_VIDEO_BACKEND=offscreen scripts/dev --release
+
+A shipped build prints nothing when native works. A build with a channel, or an explicit `native`,
+prints one line once 30 frames have shown:
+`mpv-surface: video backend in use: native (… decoder nvdec), <w>x<h>`. A fallback is said once:
+`video backend in use: offscreen (native isn't available: <why>); playback is unchanged`. How
+offscreen's frames travel (GPU or CPU) is said when offscreen is in use; where native is announced it
+says `while the video moves, the window draws it: …`. `MPV_SURFACE_NATIVE_LOG=1` prints each phase
+and how long each handover took.
+
+**How it works.** libmpv's OpenGL render API draws into a Wayland subsurface under Rune's window. The
+window is see-through and Rune's frame is cleared at the player, in paint order, so the corners,
+menus, controls and gradients drawn after it stay over the video, and input stays the window's. A
+black backdrop under the video hides any mismatch. While the video's place moves (a resize,
+scrolling, the flight to the mini-player) or can't be reached (partly outside the window, inside an
+isolated layer), Rune draws the frames; after 150 ms at rest the surface takes over. There is one mpv
+core throughout.
+
+- When the video starts to move, the window waits for its first drawn frame and shows it in that same
+  frame, so the picture never blinks. The wait is at most 50 ms (about 2 ms on an RTX 4090, 17 to
+  45 ms with everything drawn in software); if no frame comes, the surface follows with a black edge.
+- In a cross-fade (entering or leaving full screen) the window draws.
+- With no video on screen, the page's background is drawn opaque and the window tells the compositor
+  it is opaque, except two small squares at the bottom corners, so nothing is blended or blurred
+  behind it. A see-through page there would also make scrolling cost several times the GPU time.
+
+**Fallback.** Playback goes offscreen, without restarting, on: X11; no graphics card, or only a
+virtual machine's; a compositor without `wl_subcompositor` or `wp_viewporter`; no
+`libwayland-egl.so.1`; a GPU that can't present a see-through window; Vulkan running in software; EGL
+or mpv's renderer failing at the start or while playing; or a start that takes longer than 8 s (if the
+offscreen start then takes as long too, videos open in mpv's own window).
+
+A driver that crashes or hangs would do so at every launch, so `native-video-start` in the state
+folder counts, for each build, the runs that ended while native was starting or while the first video
+was going to the window's surface. After two in a row that build starts offscreen. While an update is
+on trial one is enough, of any build: the updater takes back a version that didn't start cleanly. Where
+Vulkan runs in software the next launch is offscreen too, as Rune then keeps the window on its CPU
+painter: drawing a see-through one with that driver takes over 20 times the CPU while scrolling.
+`GHOST_TV_VIDEO_BACKEND=native` tries again.
+
+Native needs nothing from libmpv that the bundled build lacks: it uses the render API and EGL, not
+mpv's own Wayland or X11 output (so not `wid`).
+
+**Cost of opening.** Rune paints an opaque window on the CPU before the GPU is ready, but a
+see-through one waits for Vulkan. On the RTX 4090 desktop the first frame comes after about 320 ms
+instead of 100 ms, and after about 1.2 s instead of 0.1 s when the driver's shader cache is empty (the
+first start after installing the app or a driver). Letting see-through windows open on the CPU painter
+is a change in Rune.
+
+**Limits.**
+
+- A player partly outside the window is drawn by Rune.
+- At a scale where whole points aren't whole pixels, the surface is up to 3 points larger than the
+  hole on each side.
+- A compositor that blends translucent windows (blur, opacity rules) treats the window as one.
+  Checked under Hyprland with blur and with an opacity rule.
+
+**Measured, RTX 4090 desktop:** a private headless Sway, a virtual 3840x2160 144 Hz output, a release
+viewer build, a generated 1080p30 H.264 clip, nvdec, the median of 3 interleaved runs. GPU is
+milliseconds per second from timestamp queries (mpv's pass, the app's Vulkan submissions, the
+compositor's pass); CPU is percent of one core, app + compositor.
+
+| Case                                 | GPU offscreen | GPU native | CPU offscreen | CPU native   |
+| ------------------------------------ | ------------- | ---------- | ------------- | ------------ |
+| Watch page, 2560x1440 window         | 12.8          | 4.5        | 5.9 + 1.5     | 4.6 + 1.8    |
+| Mini-player, 2560x1440 window        | 10.8          | 2.8        | 6.5 + 1.4     | 5.0 + 1.9    |
+| Watch page, 1280x720 window          | 6.1           | 2.8        | 4.7 + 1.0     | 3.0 + 1.5    |
+| Watch page, 3840x2160 window at 1.5x | 23.2          | 8.2        | not measured  | not measured |
+| Theater, 3840x2160 window            | 24.0          | 10.9       | not measured  | not measured |
+
+VRAM (947 against 938 MiB) and memory (PSS 386 against 374 MiB) barely differ.
+
+**Measured, Intel laptop** (Core Ultra 7 258V, Arc 140V, Mesa 26.3.1, power-saver profile): a private
+headless Sway at 2880x1800 120 Hz, scale 1.875, a 1536x960-point window, the same clip, VA-API, the
+bundled libmpv, the mean of 3 interleaved 10 s runs. Render engine and decoder are the app's busy time
+from the xe driver's fdinfo; clocks weren't held equal, so it is busy time, not work.
+
+| Case        | CPU offscreen | CPU native | Render offscreen | Render native | Decoder, both |
+| ----------- | ------------- | ---------- | ---------------- | ------------- | ------------- |
+| Watch page  | 28.5%         | 14.8%      | 21.9%            | 6.2%          | 9.8%          |
+| Mini-player | 19.6%         | 15.5%      | 19.5%            | 4.5%          | 9.7%          |
+
+GPU memory is 311 against 294 MiB and PSS 152 against 144 MiB on the watch page. No displayed frame
+showed the window underneath or a blank video in steady playback, scrolling or mini-player moves.
+
+**With no video** (RTX 4090, 2560x1440 window at 60 Hz, app + compositor GPU ms per second): at rest
+nothing is drawn, as offscreen. Scrolling, native against offscreen: 5.3 + 2.8 against 5.1 + 2.4 under
+Sway, 3.0 + 2.6 against 3.1 + 2.6 under Hyprland, and with blur 2.9 + 2.6 against 3.1 + 2.6, all
+within the spread between runs.
+
+Not measured: AMD, GNOME, KDE. The desktop's numbers are from a virtual display and the laptop's from
+a headless one, with one 30 fps clip each.
 
 ## Streamer tools
 
