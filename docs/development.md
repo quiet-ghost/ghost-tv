@@ -377,6 +377,7 @@ Standalone mpv plays the same stream at the video's size. Nothing dropped a fram
 | VRAM / PSS                      | 1049 / 378 MiB | 1111 / 392 MiB | 874 / 280 MiB  |
 
 About 8.5 of native's 10.5 ms is mpv scaling the picture (Lanczos), as standalone mpv does.
+
 **With no video** (RTX 4090, 2560x1440 window at 60 Hz, app + compositor GPU ms per second): at rest
 nothing is drawn, as offscreen. Scrolling, native against offscreen: 5.3 + 2.8 against 5.1 + 2.4 under
 Sway, 3.0 + 2.6 against 3.1 + 2.6 under Hyprland, and with blur 2.9 + 2.6 against 3.1 + 2.6, all
