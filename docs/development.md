@@ -313,14 +313,15 @@ Native needs nothing from libmpv that the bundled build lacks: it uses the rende
 mpv's own Wayland or X11 output (so not `wid`).
 
 **What redraws the window while a video plays.** Offscreen, the video's own frames; native, nothing
-but the seek bar and its clock, and for a live stream nothing at all. Rune draws and presents a frame
-for every call to the app's waker, whether or not anything changed, so `mpv-surface` calls it only for
-what shows (`apply_property`). mpv lengthens a stream it reads from a pipe, as Twitch's, with every
-packet, up to about 107 times a second at 60 fps. So while playing, the length and what's loaded don't
-wake the window; the player looks at them, as at the clock, 10 times a second (4 in the mini-player, 1
-for a live stream or while paused), and Rune draws only when that changed something. The player keeps one timer
-for this (`ghost_player::Tick`): Rune keeps every `wake_after` until it's due, so one asked for at each
-poll polls again 100 ms later, and the polls pile up to the display's refresh rate.
+but the seek bar and its clock, and for a live stream nothing at all. Rune draws and presents a
+frame for every call to the app's waker, whether or not anything changed, so `mpv-surface` calls it
+only for what shows (`apply_property`). mpv lengthens a stream it reads from a pipe, as Twitch's,
+with every packet, up to about 107 times a second at 60 fps. So while playing, the length and what's
+loaded don't wake the window; the player looks at them, as at the clock, 10 times a second (4 in the
+mini-player, 1 for a live stream or while paused), and Rune draws only when that changed something.
+The player keeps one timer for this (`ghost_player::Tick`): Rune keeps every `wake_after` until it's
+due, so one asked for at each poll polls again 100 ms later, and the polls pile up to the display's
+refresh rate.
 
 **Cost of opening.** Rune paints an opaque window on the CPU before the GPU is ready, but a
 see-through one waits for Vulkan. On the RTX 4090 desktop the first frame comes after about 320 ms
@@ -364,6 +365,18 @@ from the xe driver's fdinfo; clocks weren't held equal, so it is busy time, not 
 GPU memory is 311 against 294 MiB and PSS 152 against 144 MiB on the watch page. No displayed frame
 showed the window underneath or a blank video in steady playback, scrolling or mini-player moves.
 
+**A Twitch stream at 1080p60, RTX 4090 desktop:** the same setup, theater in a 3007x2022 window (the
+video at 2767x1556), the stream fed through a pipe at its own pace, medians of 3 interleaved 8 s runs.
+Standalone mpv plays the same stream at the video's size. Nothing dropped a frame.
+
+|                                 | Native         | Offscreen      | mpv (`vo=gpu`) |
+| ------------------------------- | -------------- | -------------- | -------------- |
+| Window / video commits a second | 0 / 60         | 60 / none      | 60             |
+| CPU, app + compositor           | 3.9 + 3.3%     | 7.1 + 3.2%     | 3.7 + 2.0%     |
+| GPU ms per second, everything   | 10.5           | 34.0           | 11.8           |
+| VRAM / PSS                      | 1049 / 378 MiB | 1111 / 392 MiB | 874 / 280 MiB  |
+
+About 8.5 of native's 10.5 ms is mpv scaling the picture (Lanczos), as standalone mpv does.
 **With no video** (RTX 4090, 2560x1440 window at 60 Hz, app + compositor GPU ms per second): at rest
 nothing is drawn, as offscreen. Scrolling, native against offscreen: 5.3 + 2.8 against 5.1 + 2.4 under
 Sway, 3.0 + 2.6 against 3.1 + 2.6 under Hyprland, and with blur 2.9 + 2.6 against 3.1 + 2.6, all
