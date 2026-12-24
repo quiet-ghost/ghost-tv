@@ -1371,7 +1371,7 @@ pub fn poll_images(s: &mut App) -> bool {
 pub fn poll_playback(s: &mut App, tx: &mut Tx) -> bool {
     let mut changed = false;
     if let Some(p) = &mut s.playback {
-        changed |= p.poll();
+        changed |= p.poll() && { crate::shell::native_guard::started(); true };
     }
     changed |= s.poll_player(tx);
     // Wherever it went (the corner, the page, full screen), the player draws at its rate there.

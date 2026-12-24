@@ -10,6 +10,7 @@ mod chat;
 pub use chat::chatterino;
 pub mod core;
 mod host;
+pub mod native_guard;
 pub mod native_video;
 pub mod palette;
 pub mod settings;
@@ -97,6 +98,7 @@ pub fn on_close(s: &mut Shell, tx: &mut Tx) {
         return;
     }
     vault::on_quit();
+    native_guard::closing();
     update::quit(s);
     tx.quit();
 }
@@ -106,6 +108,7 @@ pub fn on_close(s: &mut Shell, tx: &mut Tx) {
 pub fn on_quit(s: &mut Shell, _: &mut Tx) {
     s.close();
     vault::on_quit();
+    native_guard::closing();
     update::quit(s);
 }
 

@@ -5,13 +5,14 @@
 use std::cell::RefCell;
 use std::mem::discriminant;
 use std::rc::Rc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
+use rune::Runtime;
 use rune::compose::{Compositor, DeviceKey, Frame};
-use rune::render::CLIP_WGSL;
+use rune::render::{CLIP_WGSL, Instance, Kind};
 
-use super::Native;
-use super::place::{Ask, Machine, Phase, Place, Seen, Spot, follow};
+use super::{Moment, Native};
+use super::place::{Ask, Machine, Phase, Place, Seen, Spot, follow, window_points};
 use super::wayland::Wayland;
 
 /// The tag of the slot `Native::slot` makes. Its first data value is above zero when there is a picture.
@@ -33,6 +34,8 @@ struct Hole { rect: vec4f, radii: vec4f, clip: vec4f, fade: vec4<u32>, size_stop
 }
 ";
 const UNIFORM_BYTES: u64 = 80;
+/// The longest a frame waits for Rune's picture as the video leaves the surface: a hitch this long shows less than a black player.
+const HANDOVER: Duration = Duration::from_millis(50);
 
 /// The player's slot as this frame laid it out.
 #[derive(Clone, Copy)]
@@ -43,12 +46,26 @@ struct Slot {
     clip: [f32; 4],
     fade: [u32; 4],
     picture: bool,
+    /// The video can show through it: it is the only slot and outside any layer.
+    open: bool,
 }
 
-impl Slot {
-    fn new(s: rune::EffectSlot<'_>) -> Self {
-        Slot { index: s.index, rect: s.rect, radii: s.instance.radii, clip: s.instance.clip, fade: s.instance.fade, picture: s.data[0] > 0.0 }
-    }
+/// Whether the instance at `index` is inside a layer, where no hole can be cut.
+fn in_layer(instances: &[Instance], index: u32) -> bool {
+    let depth = instances.iter().take(index as usize).fold(0_i32, |depth, i| match i.kind() {
+        Some(Kind::Layer) => depth + 1,
+        Some(Kind::LayerEnd) => depth - 1,
+        _ => depth,
+    });
+    depth > 0
+}
+
+/// The player's slot, the first where there are two: pages that cross-fade each have one.
+fn player_slot<S: 'static>(rt: &Runtime<S>) -> Option<Slot> {
+    let mut slots = rt.effect_slots().filter(|s| s.mark == MARK);
+    let s = slots.next()?;
+    let open = slots.next().is_none() && !in_layer(&rt.instances, s.index);
+    Some(Slot { index: s.index, rect: s.rect, radii: s.instance.radii, clip: s.instance.clip, fade: s.instance.fade, picture: s.data[0] > 0.0, open })
 }
 
 /// Where the surface would go for `slot`. `scale` is the window's: the slot's own also has the element's animation scale, which its rect already includes.
@@ -110,8 +127,8 @@ pub(super) struct Punch {
     cut: Option<Cut>,
     /// The device whose adapter was asked whether it can present a see-through window.
     checked: Option<DeviceKey>,
-    /// The slot was inside an isolated layer the last time it was drawn, where no hole can be cut.
-    in_layer: bool,
+    /// The device whose adapter was asked whether it is a software one.
+    typed: Option<DeviceKey>,
     /// Another frame is needed to carry the phase on.
     again: bool,
     presenting: bool,
@@ -130,7 +147,7 @@ impl Punch {
             machine: Machine::default(),
             cut: None,
             checked: None,
-            in_layer: false,
+            typed: None,
             again: false,
             presenting: false,
             visible: false,
@@ -146,15 +163,13 @@ impl Punch {
     }
 
     /// Steps the phase for this frame and carries it out. True when the hole is to be cut.
-    fn advance(&mut self, slot: Option<Slot>, scale: f32, size: [u32; 2]) -> bool {
+    /// `import` has Rune take in a drawn frame that arrived after it prepared this one.
+    fn advance(&mut self, slot: Option<Slot>, scale: f32, size: [u32; 2], import: impl FnOnce()) -> bool {
         let (usable, shown, drawn) = self.native.seen();
-        let spot = slot.filter(|_| usable && !self.in_layer).and_then(|s| spot_of(s, scale, size));
+        let spot = slot.filter(|s| usable && s.open).and_then(|s| spot_of(s, scale, size));
+        let picture = slot.is_some_and(|s| s.picture);
         let before = self.machine.phase();
-        let step = self.machine.step(&Seen { picture: slot.is_some_and(|s| s.picture), spot, shown, drawn }, Instant::now());
-        let phase = self.machine.phase();
-        if self.log && discriminant(&before) != discriminant(&phase) {
-            eprintln!("mpv-surface: native video phase: {}", self.machine.name());
-        }
+        let mut step = self.machine.step(&Seen { picture, spot, shown, drawn }, Instant::now());
         // The surface has its place before its first picture, while the opaque page still covers it.
         match step.ask {
             Some(Ask::Native(place)) if !self.show(Some([place.points[0], place.points[1]]), place.points) => {
@@ -162,6 +177,27 @@ impl Punch {
             }
             Some(ask) => self.native.ask(ask),
             None => {}
+        }
+        // Taking the video back: the picture has to be in this frame, as a layer can't be cut open and a grown
+        // place would show a strip of nothing.
+        let leaving = picture && matches!(before, Phase::Native { .. }) && !matches!(self.machine.phase(), Phase::Native { .. });
+        let since = (leaving && self.log).then(Instant::now);
+        let handed = leaving && self.native.wait_drawn(drawn, HANDOVER);
+        if let Some(since) = since {
+            if handed {
+                eprintln!("mpv-surface: native video handover: the window's picture came after {:.1?}", since.elapsed());
+            } else {
+                eprintln!("mpv-surface: native video handover: no picture within {:.0?}, so the surface follows", HANDOVER);
+            }
+        }
+        if handed {
+            import();
+            let (_, shown, drawn) = self.native.seen();
+            step = self.machine.step(&Seen { picture, spot, shown, drawn }, Instant::now());
+        }
+        let phase = self.machine.phase();
+        if self.log && discriminant(&before) != discriminant(&phase) {
+            eprintln!("mpv-surface: native video phase: {}", self.machine.name());
         }
         // No hole without something under it.
         let punch = step.punch
@@ -194,8 +230,23 @@ impl Punch {
                 self.unneeded = 0;
             }
         }
-        self.again = step.again;
+        // This frame's damage was planned before a handed-over picture arrived, so one more follows.
+        self.again = step.again || handed;
         punch
+    }
+
+    /// A software driver costs far more for a see-through window than the video saves, and no surface helps.
+    fn check_software<S: 'static>(&mut self, f: &Frame<'_, S>) {
+        let key = f.device_key();
+        if self.typed == Some(key) {
+            return;
+        }
+        let Some(adapter) = f.adapter() else { return };
+        self.typed = Some(key);
+        if adapter.get_info().device_type == wgpu::DeviceType::Cpu {
+            self.native.give_up("Vulkan runs in software here");
+            self.native.tell(Moment::Software);
+        }
     }
 
     /// An adapter that can only present opaque windows would show the hole as black.
@@ -215,18 +266,32 @@ impl Punch {
 
 impl<S: 'static> Compositor<S> for Punch {
     fn render(&mut self, f: &mut Frame<'_, S>) {
+        self.check_software(f);
+        // The window is see-through for the hole alone: cleared to the page's opaque colour, an edge the page
+        // leaves (a fractional scale's last pixel) doesn't show the desktop.
+        f.rt.transparent = false;
         if let Some(window) = self.window.borrow_mut().as_mut() {
             window.dispatch();
         }
-        let slot = f.effect_slot(MARK).map(Slot::new);
+        let slot = player_slot(f.rt);
         let scale = f.rt.window_scale();
+        let size = [f.size.0, f.size.1];
+        // Before the probe surface and any ask, so the app has counted this start if the driver ends it.
+        if slot.is_some_and(|s| s.picture) {
+            self.native.tell(Moment::FirstShow);
+        }
+        if slot.is_some() {
+            self.check_adapter(f);
+        }
+        let punch = self.advance(slot, scale, size, || f.ui.prepare_surfaces(f.device, f.queue, &f.rt.surfaces, f.size));
+        // With nothing under it, the compositor needn't blend the window or blur behind it.
+        if let Some(window) = self.window.borrow_mut().as_mut() {
+            window.set_opaque(!self.visible, window_points(scale, size));
+        }
         let Some(slot) = slot else {
-            self.advance(None, scale, [f.size.0, f.size.1]);
             f.draw_ui();
             return;
         };
-        self.check_adapter(f);
-        let punch = self.advance(Some(slot), scale, [f.size.0, f.size.1]);
         let stops = f.fade_stops();
         let cut = if punch {
             let key = f.device_key();
@@ -242,12 +307,10 @@ impl<S: 'static> Compositor<S> for Punch {
         let clear = f.rt.clear_color();
         f.ui.set_fade_stops(stops);
         f.ui.prepare(f.device, f.queue, &mut f.rt.text.atlas, &f.rt.instances, f.size);
-        let mut in_layer = self.in_layer;
         f.ui.draw_with(f.encoder, f.target, clear, &mut |pass, site| {
             if site.mark != MARK || site.index != slot.index {
                 return;
             }
-            in_layer = site.in_layer;
             if let Some(cut) = cut
                 && !site.in_layer
             {
@@ -256,9 +319,6 @@ impl<S: 'static> Compositor<S> for Punch {
                 pass.draw(0..4, 0..1);
             }
         });
-        // Entering or leaving a layer changes where the video can go, which the next frame has to see.
-        self.again |= in_layer != self.in_layer;
-        self.in_layer = in_layer;
     }
 
     fn release_gpu(&mut self) {
@@ -279,25 +339,72 @@ impl<S: 'static> Compositor<S> for Punch {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rune::{Cx, El, Env, Runtime, col, el};
+    use rune::{Color, Cx, El, Env, col, el};
 
-    /// A player and its slot inside an ancestor drawn larger than laid out.
-    fn view(_: &(), _: &mut Cx<()>) -> El {
-        let slot = Native::new().map_or_else(|_| el(), |native| native.slot(true));
-        let player = el().size(200.0, 100.0).child(slot);
-        col().size(800.0, 600.0).padding(150.0).child(col().size(400.0, 300.0).scale(1.6).child(player))
+    fn player() -> El {
+        el().size(200.0, 100.0).child(Native::new(false, |_| {}).slot(true))
     }
 
-    #[test]
-    fn an_animation_scale_does_not_move_the_surface() {
+    /// A player and its slot inside an ancestor drawn larger than laid out.
+    fn scaled(_: &(), _: &mut Cx<()>) -> El {
+        col().size(800.0, 600.0).padding(150.0).child(col().size(400.0, 300.0).scale(1.6).child(player()))
+    }
+
+    fn faded(_: &(), _: &mut Cx<()>) -> El {
+        col().size(800.0, 600.0).child(col().size(400.0, 300.0).opacity(0.5).child(player()))
+    }
+
+    fn beside_faded(_: &(), _: &mut Cx<()>) -> El {
+        let block = || el().size(50.0, 50.0).fill(Color::WHITE);
+        col().size(800.0, 600.0).child(col().size(400.0, 100.0).opacity(0.5).child(block()).child(block())).child(player())
+    }
+
+    fn two(_: &(), _: &mut Cx<()>) -> El {
+        col().size(800.0, 600.0).child(player()).child(player())
+    }
+
+    fn settled(view: fn(&(), &mut Cx<()>) -> El) -> Runtime<()> {
         let mut rt = Runtime::new((), view, (800.0, 600.0), Env::new(true, 1.5));
         for _ in 0..60 {
             rt.frame(1.0 / 60.0);
         }
+        rt
+    }
+
+    fn layers(rt: &Runtime<()>) -> usize {
+        rt.instances.iter().filter(|i| i.kind() == Some(Kind::Layer)).count()
+    }
+
+    #[test]
+    fn a_slot_under_a_faded_ancestor_is_in_a_layer() {
+        let rt = settled(faded);
+        let slot = player_slot(&rt).unwrap();
+        assert!(in_layer(&rt.instances, slot.index));
+        assert!(!slot.open);
+    }
+
+    #[test]
+    fn a_layer_closed_before_the_slot_does_not_hold_it() {
+        let rt = settled(beside_faded);
+        assert!(layers(&rt) > 0, "nothing was isolated");
+        assert!(player_slot(&rt).unwrap().open);
+    }
+
+    #[test]
+    fn two_slots_leave_the_video_nowhere_to_show() {
+        let rt = settled(two);
+        let slot = player_slot(&rt).unwrap();
+        assert!(!in_layer(&rt.instances, slot.index));
+        assert!(!slot.open);
+    }
+
+    #[test]
+    fn an_animation_scale_does_not_move_the_surface() {
+        let rt = settled(scaled);
         let window = rt.window_scale();
         let found = rt.effect_slot(MARK).unwrap();
         assert!((found.scale - window).abs() > 0.5, "slot {} window {window}", found.scale);
-        let slot = Slot::new(found);
+        let slot = player_slot(&rt).unwrap();
         let place = spot_of(slot, window, [1200, 900]).unwrap().place;
         let [x, y, w, h] = slot.rect.map(|v| v / window);
         let [left, top, width, height] = place.points.map(|v| v as f32);

@@ -131,6 +131,7 @@ fn main() {
         .run();
     // A quit from the tray with the window closed passes no window hook.
     shell::vault::on_quit();
+    shell::native_guard::closing();
 }
 
 /// The streamer tools' window hooks.

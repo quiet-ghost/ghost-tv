@@ -113,6 +113,11 @@ fn close_trial() {
     TRIAL_OPEN.store(false, std::sync::atomic::Ordering::SeqCst);
 }
 
+/// An update is on trial: this version hasn't yet counted as starting cleanly.
+pub fn on_trial() -> bool {
+    TRIAL_OPEN.load(std::sync::atomic::Ordering::SeqCst)
+}
+
 /// First thing in `main`: may exit, starting the previous version instead of a failed update.
 pub fn startup() {
     let Gate::On { feed, transport } = gate() else { return };

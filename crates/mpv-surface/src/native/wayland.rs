@@ -17,6 +17,9 @@ use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle, deleg
 use wayland_protocols::wp::viewporter::client::{wp_viewport, wp_viewporter};
 
 const NOT_WAYLAND: &str = "the window isn't on Wayland";
+/// The side (points) of the squares left out of the opaque region at the window's bottom corners, which
+/// a frame the toolkit draws itself rounds.
+const CORNER: i32 = 24;
 
 /// The queue's handlers. Nothing these objects report is needed.
 struct Events;
@@ -73,6 +76,8 @@ pub(super) struct Wayland {
     backdrop_view: wp_viewport::WpViewport,
     black: wl_buffer::WlBuffer,
     roles: Option<Roles>,
+    /// The window's opaque region and the size it was made for.
+    opaque: Option<([i32; 2], wl_region::WlRegion)>,
 }
 
 impl Wayland {
@@ -119,7 +124,7 @@ impl Wayland {
 
         let video = Arc::new(Video { surface: video_surface, view: video_view, conn: conn.clone() });
         let handle = VideoSurface(video.clone());
-        Ok((Self { conn, queue, compositor, subcompositor, viewporter, parent, video, backdrop, backdrop_view, black, roles: None }, handle))
+        Ok((Self { conn, queue, compositor, subcompositor, viewporter, parent, video, backdrop, backdrop_view, black, roles: None, opaque: None }, handle))
     }
 
     /// The window was made again: later shows attach to the new one.
@@ -185,6 +190,31 @@ impl Wayland {
         }
     }
 
+    /// `whole`: nothing is under the window, so all of it but its bottom corners is opaque; else none of it is.
+    /// `size` is the window's, in points. Lands with the window's next commit. To be sent for every frame, as
+    /// winit resets the region on each resize.
+    pub(super) fn set_opaque(&mut self, whole: bool, size: [i32; 2]) {
+        if !self.parent.is_alive() {
+            return;
+        }
+        if !whole {
+            self.parent.set_opaque_region(None);
+            return;
+        }
+        if self.opaque.as_ref().is_none_or(|(made, _)| *made != size) {
+            let region = self.compositor.create_region(&self.queue.handle(), ());
+            for [x, y, width, height] in opaque_rects(size) {
+                region.add(x, y, width, height);
+            }
+            if let Some((_, old)) = self.opaque.replace((size, region)) {
+                old.destroy();
+            }
+        }
+        if let Some((_, region)) = &self.opaque {
+            self.parent.set_opaque_region(Some(region));
+        }
+    }
+
     /// Drops queued events of these surfaces without blocking or reading the socket.
     pub(super) fn dispatch(&mut self) {
         // A broken connection is the window's to report.
@@ -203,6 +233,9 @@ impl Wayland {
 impl Drop for Wayland {
     fn drop(&mut self) {
         self.hide();
+        if let Some((_, region)) = self.opaque.take() {
+            region.destroy();
+        }
         self.backdrop_view.destroy();
         self.backdrop.destroy();
         self.black.destroy();
@@ -211,6 +244,14 @@ impl Drop for Wayland {
         // A lost connection has already taken the objects with it.
         self.conn.flush().ok();
     }
+}
+
+/// All of a `size` window but the [`CORNER`] squares at its bottom corners, as x, y, width, height. None
+/// is empty: a compositor may take a negative size for a huge one.
+fn opaque_rects([width, height]: [i32; 2]) -> Vec<[i32; 4]> {
+    let above = height - CORNER;
+    let rects = [[0, 0, width, above], [CORNER, above.max(0), width - 2 * CORNER, height.min(CORNER)]];
+    rects.into_iter().filter(|&[.., w, h]| w > 0 && h > 0).collect()
 }
 
 /// The video's surface for the render thread.
@@ -280,4 +321,18 @@ fn premultiplies(conn: &Connection, probe: &wl_surface::WlSurface, instance: &wg
     // SAFETY: the display and the probe's `wl_surface` both outlive the surface, which is dropped on return.
     let Ok(made) = (unsafe { instance.create_surface_unsafe(target) }) else { return false };
     made.get_capabilities(adapter).alpha_modes.contains(&wgpu::CompositeAlphaMode::PreMultiplied)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::opaque_rects;
+
+    #[test]
+    fn the_opaque_region_leaves_out_the_bottom_corners() {
+        assert_eq!(opaque_rects([800, 600]), [[0, 0, 800, 576], [24, 576, 752, 24]]);
+        assert_eq!(opaque_rects([40, 600]), [[0, 0, 40, 576]]);
+        assert_eq!(opaque_rects([800, 10]), [[24, 0, 752, 10]]);
+        assert!(opaque_rects([10, 10]).is_empty());
+        assert!(opaque_rects([0, 0]).is_empty());
+    }
 }

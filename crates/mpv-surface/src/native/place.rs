@@ -53,7 +53,7 @@ impl Place {
 }
 
 /// The window's size in points: its buffer is that many points, scaled and rounded.
-fn window_points(scale: f32, window: [u32; 2]) -> [i32; 2] {
+pub(super) fn window_points(scale: f32, window: [u32; 2]) -> [i32; 2] {
     window.map(|v| (v as f32 / scale).round() as i32)
 }
 
@@ -69,7 +69,7 @@ pub(super) struct Spot {
 pub(super) struct Seen {
     /// The player element is on screen and has a picture to show.
     pub picture: bool,
-    /// Where it could go on the surface; None while it can't (partly outside the window, inside an isolated layer, backend unusable).
+    /// Where it could go on the surface; None while it can't (partly outside the window, inside an isolated layer, two players on screen, backend unusable).
     pub spot: Option<Spot>,
     /// What the surface shows now, as the render thread last said (reset by every ask).
     pub shown: Option<Place>,

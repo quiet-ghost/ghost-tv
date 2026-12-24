@@ -6,7 +6,7 @@ use std::ptr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use super::{Native, Place};
+use super::{Moment, Native, Place};
 use crate::ffi::*;
 use crate::gl::{Egl, WindowTarget};
 use crate::{Shared, error_string, lock, ms, next_frame_time};
@@ -54,6 +54,15 @@ impl Presenter {
     /// Lets the app ask `shared`'s render thread for frames on the window.
     pub(crate) fn connect(&self, shared: &Arc<Shared>) {
         self.native.connect(shared);
+    }
+
+    /// False once native has been given up, by either thread.
+    pub(crate) fn in_use(&self) -> bool {
+        self.native.0.usable()
+    }
+
+    pub(crate) fn announces(&self) -> bool {
+        self.native.announces()
     }
 
     pub(crate) fn shown(&self) -> Option<Place> {
@@ -107,12 +116,15 @@ impl Presenter {
         }
         self.swapped = self.swapped.saturating_add(1);
         if self.swapped == LOG_AFTER {
-            let hwdec = lock(&shared.status).hwdec.clone();
-            let decoder = match hwdec.as_str() {
-                "" | "no" => "software",
-                name => name,
-            };
-            eprintln!("mpv-surface: video backend in use: native (libmpv draws into a Wayland subsurface under the window; decoder {decoder}), {w}x{h}");
+            self.native.tell(Moment::Shown);
+            if self.native.announces() {
+                let hwdec = lock(&shared.status).hwdec.clone();
+                let decoder = match hwdec.as_str() {
+                    "" | "no" => "software",
+                    name => name,
+                };
+                eprintln!("mpv-surface: video backend in use: native (libmpv draws into a Wayland subsurface under the window; decoder {decoder}), {w}x{h}");
+            }
         }
         let moved = self.shown.replace(place) != Some(place);
         self.native.presented(place);

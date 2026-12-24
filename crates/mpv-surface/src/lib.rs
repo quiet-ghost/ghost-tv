@@ -21,9 +21,10 @@
 //! On Windows libmpv is `libmpv-2.dll`, loaded at run time from beside the executable (or where
 //! [`load_libmpv`] or `MPV_SURFACE_LIBMPV` say); on Linux it's linked.
 //!
-//! Given a [`Native`] ([`Player::with_native`]; Linux Wayland), the context is instead on a surface
-//! under the app's window: while the video holds still mpv draws straight into it, and the paths
-//! above take over whenever it moves or the window's surface can't be used.
+//! Those two paths are "offscreen". Given a [`Native`] ([`Player::with_native`]; Linux Wayland),
+//! the context is instead on a surface under the app's window ("native"): while the video holds
+//! still mpv draws straight into it, and offscreen takes over whenever it moves or the window's
+//! surface can't be used.
 //!
 //! mpv keeps doing everything else: yt-dlp resolution, demuxing, hardware decode, A/V sync,
 //! subtitles and scaling. A second thread drains mpv's events into a [`Status`] snapshot.
@@ -53,7 +54,7 @@ pub use check::play_headless;
 pub use ffi::MPV_ERROR_OPTION_NOT_FOUND;
 use ffi::*;
 use gl::{Context, Gl, Target, cstr, from_cstr};
-pub use native::Native;
+pub use native::{Moment, Native};
 #[cfg(not(windows))]
 use native::render::{Presenter, Released};
 use zero_copy::ZeroCopy;
@@ -88,6 +89,10 @@ pub type Pipe = std::os::windows::io::OwnedHandle;
 type Presenter = ();
 #[cfg(windows)]
 type Released = ();
+
+/// How long a start given a [`Native`] may take, on the window and then off it, before it's left behind.
+#[cfg(not(windows))]
+const START_WAIT: Duration = Duration::from_secs(8);
 
 /// Called from player threads whenever [`Status`] changes in a way the UI shows.
 pub type Notify = Arc<dyn Fn() + Send + Sync>;
@@ -292,8 +297,30 @@ impl Player {
     }
 
     /// [`Player::new`], drawing into the surface `native` puts under the app's window while the
-    /// app asks for it. Waits for that window; without one it plays as [`Player::new`] does.
+    /// app asks for it. Waits for that window; without one, or when starting on it hangs, it plays
+    /// as [`Player::new`] does, and fails if that start hangs after the window's did.
     pub fn with_native(surface: NativeSurface, options: &Options, notify: Notify, native: Option<Native>) -> Result<Self, String> {
+        #[cfg(not(windows))]
+        if let Some(native) = native {
+            // Opening the window doesn't count against START_WAIT.
+            native.wait_opened();
+            let (player, ready) = Self::launch(surface.clone(), options, notify.clone(), Some(native.clone()))?;
+            if let Some(started) = player.answered_in_time(ready) {
+                return started;
+            }
+            native.give_up(&format!("it didn't start within {} s", START_WAIT.as_secs()));
+            native.tell(Moment::Hung);
+            // The stuck thread may hold a driver lock that this start needs too.
+            let (player, ready) = Self::launch(surface, options, notify, None)?;
+            let hung = || Err(format!("mpv's renderer didn't start within {} s", START_WAIT.as_secs()));
+            return player.answered_in_time(ready).unwrap_or_else(hung);
+        }
+        let (player, ready) = Self::launch(surface, options, notify, native)?;
+        player.answered(ready.recv().ok())
+    }
+
+    /// Starts mpv and both threads. The receiver gets the render thread's word on whether it started.
+    fn launch(surface: NativeSurface, options: &Options, notify: Notify, native: Option<Native>) -> Result<(Self, mpsc::Receiver<Result<(), String>>), String> {
         #[cfg(windows)]
         win::libmpv::load(None)?;
         // SAFETY: mpv_create has no preconditions; a null return is handled.
@@ -353,18 +380,43 @@ impl Player {
             std::thread::Builder::new().name("mpv-render".into()).spawn(move || render_thread(&shared, ready_tx))
                 .map_err(|e| e.to_string())?
         };
-        let mut player = Self { shared, render: Some(render), events: Some(events) };
-        match ready_rx.recv() {
-            Ok(Ok(())) => Ok(player),
-            Ok(Err(e)) => {
-                player.shutdown();
-                Err(e)
+        Ok((Self { shared, render: Some(render), events: Some(events) }, ready_rx))
+    }
+
+    /// The player, if its render thread started; `None`: the thread ended without saying.
+    fn answered(mut self, answer: Option<Result<(), String>>) -> Result<Self, String> {
+        let why = match answer {
+            Some(Ok(())) => return Ok(self),
+            Some(Err(e)) => e,
+            None => "the mpv render thread stopped while starting".into(),
+        };
+        self.shutdown();
+        Err(why)
+    }
+
+    /// [`Player::answered`], within [`START_WAIT`]. `None`: the render thread said nothing in time,
+    /// and the player is abandoned.
+    #[cfg(not(windows))]
+    fn answered_in_time(self, ready: mpsc::Receiver<Result<(), String>>) -> Option<Result<Self, String>> {
+        match ready.recv_timeout(START_WAIT) {
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                self.abandon();
+                None
             }
-            Err(_) => {
-                player.shutdown();
-                Err("the mpv render thread stopped while starting".into())
-            }
+            answer => Some(self.answered(answer.ok())),
         }
+    }
+
+    /// Leaves behind a player whose render thread is stuck. That thread may never return, so
+    /// neither thread is joined and the mpv core isn't destroyed. If it does come back, `quit`
+    /// stops it before it draws.
+    #[cfg(not(windows))]
+    fn abandon(mut self) {
+        lock(&self.shared.ctl).quit = true;
+        self.shared.wake.notify_all();
+        // Detached, which also keeps Drop from shutting down.
+        self.render = None;
+        self.events = None;
     }
 
     /// Plays `url` (anything mpv opens, including YouTube watch URLs through yt-dlp).
@@ -770,6 +822,9 @@ fn render_thread(shared: &Arc<Shared>, ready: mpsc::Sender<Result<(), String>>) 
     let mut last_shown: Option<i64> = None;
     // The newest picture went to the window's surface: Rune hasn't had it.
     let mut window_only = false;
+    // What [`zero_copy::start`] said, while native is in use and isn't announced.
+    #[cfg_attr(windows, allow(unused_variables, unused_assignments))]
+    let mut unsaid: Option<String> = None;
     loop {
         let current = |zero: &Option<ZeroCopy>, target: &Option<Target>| match zero {
             Some(z) => z.size(),
@@ -811,6 +866,10 @@ fn render_thread(shared: &Arc<Shared>, ready: mpsc::Sender<Result<(), String>>) 
             }
             (std::mem::take(&mut ctl.update), ctl.size, ctl.video, ctl.max_fps)
         };
+        #[cfg(not(windows))]
+        if unsaid.is_some() && !presenter.as_ref().is_some_and(Presenter::in_use) && let Some(text) = unsaid.take() {
+            eprintln!("mpv-surface: {text}");
+        }
         if reader.ready() {
             reader.collect(&gl, shared);
         }
@@ -826,7 +885,7 @@ fn render_thread(shared: &Arc<Shared>, ready: mpsc::Sender<Result<(), String>>) 
                 // The window has the picture: Rune's path needs no buffers until it draws again.
                 Ok(()) if moved && window.shown() == Some(place) => {
                     if let Some(z) = zero.as_mut() && let Err(e) = z.resize(&gl, [0, 0]) {
-                        fall_back(&mut zero, &gl, &e);
+                        fall_back(&mut zero, &mut unsaid, &gl, &e);
                     }
                     if let Some(t) = target.take() {
                         t.delete(&gl);
@@ -853,7 +912,8 @@ fn render_thread(shared: &Arc<Shared>, ready: mpsc::Sender<Result<(), String>>) 
         // counts as a resize below.
         if gpu == GpuPath::Untried && !element.contains(&0) {
             match zero_copy::start(&gl, &shared.surface) {
-                Ok(Some(z)) => {
+                Ok(Some((z, how))) => {
+                    unsaid = say_frame_path(presenter.as_ref(), how);
                     if let Some(t) = target.take() {
                         t.delete(&gl);
                     }
@@ -862,13 +922,16 @@ fn render_thread(shared: &Arc<Shared>, ready: mpsc::Sender<Result<(), String>>) 
                     gpu = GpuPath::Tried;
                 }
                 Ok(None) => {}
-                Err(()) => gpu = GpuPath::Tried,
+                Err(why) => {
+                    unsaid = say_frame_path(presenter.as_ref(), why);
+                    gpu = GpuPath::Tried;
+                }
             }
         }
         let mut size = wanted(element, video, &zero);
         let resized = current(&zero, &target) != size;
         if resized && let Some(z) = zero.as_mut() && let Err(e) = z.resize(&gl, size) {
-            fall_back(&mut zero, &gl, &e);
+            fall_back(&mut zero, &mut unsaid, &gl, &e);
             size = wanted(element, video, &zero);
         }
         if resized && zero.is_none() {
@@ -916,7 +979,7 @@ fn render_thread(shared: &Arc<Shared>, ready: mpsc::Sender<Result<(), String>>) 
             Some(Ok(None)) => Ok(false),
             Some(Err(e)) => {
                 // This frame is lost; the next one takes the readback path.
-                fall_back(&mut zero, &gl, &e);
+                fall_back(&mut zero, &mut unsaid, &gl, &e);
                 Ok(false)
             }
             None => {
@@ -1045,7 +1108,25 @@ enum GpuPath {
     Off,
 }
 
-fn fall_back(zero: &mut Option<ZeroCopy>, gl: &Gl, why: &str) {
+/// Prints what [`zero_copy::start`] said. With native in use it's only about the frames drawn while
+/// the video moves; when native isn't announced the text comes back, to print if offscreen takes over.
+#[cfg_attr(windows, allow(unused_variables))]
+fn say_frame_path(presenter: Option<&Presenter>, text: String) -> Option<String> {
+    #[cfg(not(windows))]
+    if let Some(window) = presenter.filter(|window| window.in_use()) {
+        if !window.announces() {
+            return Some(text);
+        }
+        eprintln!("mpv-surface: while the video moves, the window draws it: {text}");
+        return None;
+    }
+    eprintln!("mpv-surface: {text}");
+    None
+}
+
+fn fall_back(zero: &mut Option<ZeroCopy>, unsaid: &mut Option<String>, gl: &Gl, why: &str) {
+    // What was kept about the GPU-only path isn't true any more.
+    *unsaid = None;
     eprintln!("mpv-surface: the GPU-only frame path failed, copying frames through the CPU from now on: {why}");
     if let Some(z) = zero.take() {
         z.destroy(gl);

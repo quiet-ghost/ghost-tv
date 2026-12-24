@@ -1,50 +1,80 @@
-//! The opt-in native video backend (`GHOST_TV_VIDEO_BACKEND=native`, builds with a channel):
-//! whether it's on, the player element's slot for it, and how often the watch page redraws
-//! while the video bypasses the window's frames.
+//! The native video backend, the default on Linux Wayland (`GHOST_TV_VIDEO_BACKEND=offscreen`
+//! turns it off): whether it's on, the player element's slot for it, and how often the watch page
+//! redraws while the video bypasses the window's frames. Where it can't be used, mpv renders
+//! offscreen and the window draws each frame.
 
 use crate::app::{App, Start};
+use crate::shell::native_guard;
 use ghost_player::{Native, Phase};
 use rune::El;
 use std::sync::OnceLock;
 
-/// The native backend, when this run asked for it and the platform has one.
+/// The native backend, unless it's switched off or this session can't have it.
 pub fn get() -> Option<&'static Native> {
     static NATIVE: OnceLock<Option<Native>> = OnceLock::new();
     NATIVE.get_or_init(start).as_ref()
 }
 
 fn start() -> Option<Native> {
-    // Headless runs and tests draw the same tree whatever the environment says; shipped builds
-    // ignore the variable.
-    if cfg!(test) || crate::app::headless() || crate::channel().is_none() {
+    // Headless runs and tests draw the same tree whatever the environment says.
+    if cfg!(test) || rune::is_headless() || crate::app::headless() {
         return None;
     }
     let value = std::env::var_os("GHOST_TV_VIDEO_BACKEND");
-    match asked(value.as_ref().map(|v| v.to_string_lossy()).as_deref()) {
-        Ok(true) => {}
-        Ok(false) => return None,
-        Err(()) => {
-            eprintln!("ghost-tv: GHOST_TV_VIDEO_BACKEND is neither \"native\" nor \"default\"; playing with the default video backend.");
+    let asked = asked(value.as_ref().map(|v| v.to_string_lossy()).as_deref()).unwrap_or_else(|()| {
+        eprintln!("ghost-tv: GHOST_TV_VIDEO_BACKEND is neither \"native\" nor \"offscreen\", so it's ignored.");
+        Asked::Unset
+    });
+    match asked {
+        Asked::Offscreen => {
+            eprintln!("ghost-tv: video backend requested: offscreen");
             return None;
         }
+        Asked::Native => eprintln!("ghost-tv: video backend requested: native"),
+        Asked::Unset => {}
     }
-    eprintln!("ghost-tv: video backend requested: native");
-    match Native::new() {
-        Ok(native) => Some(native),
+    let explicit = asked == Asked::Native;
+    match Native::for_session(announces(crate::channel(), asked), native_guard::tell) {
+        Ok(native) if native_guard::arm(explicit) => Some(native),
+        Ok(_) => {
+            offscreen("it didn't start or show cleanly here before; GHOST_TV_VIDEO_BACKEND=native tries again");
+            None
+        }
         Err(why) => {
-            eprintln!("ghost-tv: video backend in use: default (native was asked for, but {why}); playback is unchanged");
+            // Windows has no native backend, so only an ask for it is worth an answer there.
+            if explicit || !cfg!(windows) {
+                offscreen(&why);
+            }
             None
         }
     }
 }
 
-/// Whether the variable's value asks for the native backend; `Err` for a value it doesn't know.
-fn asked(value: Option<&str>) -> Result<bool, ()> {
+fn offscreen(why: &str) {
+    eprintln!("ghost-tv: video backend in use: offscreen (native isn't available: {why}); playback is unchanged");
+}
+
+/// What the variable asks for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Asked {
+    Unset,
+    Native,
+    Offscreen,
+}
+
+/// `Err` for a value it doesn't know.
+fn asked(value: Option<&str>) -> Result<Asked, ()> {
     match value {
-        None | Some("" | "default") => Ok(false),
-        Some("native") => Ok(true),
+        None | Some("") => Ok(Asked::Unset),
+        Some("native") => Ok(Asked::Native),
+        Some("offscreen" | "default") => Ok(Asked::Offscreen),
         Some(_) => Err(()),
     }
+}
+
+/// Whether to say that native video is in use: a shipped build does only when asked for it.
+fn announces(channel: Option<&str>, asked: Asked) -> bool {
+    channel.is_some() || asked == Asked::Native
 }
 
 /// The player's element, with the native video's slot over its picture when the backend is on.
@@ -75,14 +105,24 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_native_asks_for_the_native_backend() {
-        assert_eq!(asked(Some("native")), Ok(true));
-        for value in [None, Some(""), Some("default")] {
-            assert_eq!(asked(value), Ok(false), "{value:?}");
+    fn the_variable_s_values() {
+        for value in [None, Some("")] {
+            assert_eq!(asked(value), Ok(Asked::Unset), "{value:?}");
+        }
+        assert_eq!(asked(Some("native")), Ok(Asked::Native));
+        for value in ["offscreen", "default"] {
+            assert_eq!(asked(Some(value)), Ok(Asked::Offscreen), "{value}");
         }
         for value in ["Native", "native ", "1", "wayland"] {
             assert_eq!(asked(Some(value)), Err(()), "{value}");
         }
+    }
+
+    #[test]
+    fn a_shipped_build_says_native_is_in_use_only_when_asked_for_it() {
+        assert!(!announces(None, Asked::Unset));
+        assert!(announces(None, Asked::Native));
+        assert!(announces(Some("dev"), Asked::Unset));
     }
 
     #[test]
