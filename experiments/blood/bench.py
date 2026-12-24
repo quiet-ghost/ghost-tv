@@ -4,8 +4,10 @@ Callers must have replaced os.environ with that session's and made a profile hol
 fixture.mp4 the working directory.
 """
 
+import contextlib
 import fcntl
 import json
+import math
 import os
 import re
 import socket
@@ -15,6 +17,8 @@ import subprocess
 import tempfile
 import time
 from pathlib import Path
+
+from process_metrics import ProcessSampler
 
 ARMS = ("blood", "hidden", "visible", "rust", "mpv")
 SIZE = (1280, 720)
@@ -181,9 +185,10 @@ def parse_gpu(line):
     values = []
     for field in line.strip().split(","):
         try:
-            values.append(float(field))
+            value = float(field)
         except ValueError:
-            values.append(None)
+            value = math.nan
+        values.append(value if math.isfinite(value) else None)
     return values if len(values) == 3 else None
 
 
@@ -228,27 +233,41 @@ def find_xwayland(root, proc=Path("/proc")):
 
 
 def sample(pids, sleep):
-    """CPU (percent of one core) and whole-device GPU readings at 1 s cadence."""
+    """CPU (percent of one core) and whole-device GPU readings at 1 s cadence.
+
+    With a "player" in `pids`, "processes" adds per-process readings; the other GPU keys stay whole-device.
+    """
     hz = os.sysconf("SC_CLK_TCK")
-    start = last_at = time.monotonic()
-    first = last = {name: cpu_ticks(pid) for name, pid in pids.items()}
-    series = {name: [] for name in pids}
-    gpu = []
-    for second in range(1, SAMPLES + 1):
-        # Mid-interval, so a slow nvidia-smi cannot stretch the window past the last CPU reading.
-        sleep(max(0.0, start + second - 0.5 - time.monotonic()))
-        gpu.append(gpu_sample())
-        sleep(max(0.0, start + second - time.monotonic()))
-        now, ticks = time.monotonic(), {name: cpu_ticks(pid) for name, pid in pids.items()}
-        for name in pids:
-            series[name].append(round((ticks[name] - last[name]) * 100 / hz / (now - last_at), 1))
-        last, last_at = ticks, now
+    # Server-only baselines have no player to attribute anything to, so they start no monitor.
+    scope = ProcessSampler(dict(pids)) if "player" in pids else contextlib.nullcontext()
+    with scope as meter:
+        # Before the clock starts, so monitor setup is not counted in the CPU window.
+        if meter is not None:
+            meter.capture()
+        start = last_at = time.monotonic()
+        first = last = {name: cpu_ticks(pid) for name, pid in pids.items()}
+        series = {name: [] for name in pids}
+        gpu = []
+        for second in range(1, SAMPLES + 1):
+            # Mid-interval, so a slow nvidia-smi cannot stretch the window past the last CPU reading.
+            sleep(max(0.0, start + second - 0.5 - time.monotonic()))
+            gpu.append(gpu_sample())
+            sleep(max(0.0, start + second - time.monotonic()))
+            now, ticks = time.monotonic(), {name: cpu_ticks(pid) for name, pid in pids.items()}
+            for name in pids:
+                series[name].append(round((ticks[name] - last[name]) * 100 / hz / (now - last_at), 1))
+            last, last_at = ticks, now
+            if meter is not None:
+                meter.capture()
+        processes = None if meter is None else meter.summary()
     result = {f"{name}_cpu_pct": round((last[name] - first[name]) * 100 / hz / (last_at - start), 1) for name in pids}
     result["cpu_pct_samples"] = series
     for index, key in enumerate(GPU_KEYS):
         values = [reading[index] for reading in gpu if reading and reading[index] is not None]
         # A mean over fewer readings would not be comparable between phases or arms.
         result[key] = mean(values) if len(values) == SAMPLES else None
+    if processes is not None:
+        result["processes"] = processes
     return result
 
 

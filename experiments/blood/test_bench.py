@@ -42,9 +42,72 @@ class Stats(unittest.TestCase):
     def test_gpu_fields_the_driver_lacks_stay_unknown(self):
         self.assertEqual(bench.parse_gpu("12, [N/A], 45.5\n"), [12.0, None, 45.5])
         self.assertIsNone(bench.parse_gpu("No devices were found"))
+        self.assertEqual(bench.parse_gpu("-, nan, inf"), [None, None, None])
+
+
+class FakeMeter:
+    """Stands in for ProcessSampler, so no test reads a real process or starts a monitor."""
+
+    SUMMARY = {"player": {"pss_kib": {"mean": None}}}
+
+    def __init__(self, clock=lambda: 0.0):
+        self.clock, self.pids, self.captures, self.open, self.closed = clock, None, [], False, False
+
+    def __call__(self, pids):
+        self.pids = pids
+        return self
+
+    def __enter__(self):
+        self.open = True
+        return self
+
+    def __exit__(self, *_):
+        self.open, self.closed = False, True
+
+    def capture(self):
+        assert self.open
+        self.captures.append(round(self.clock(), 2))
+
+    def summary(self):
+        assert self.open
+        return self.SUMMARY
 
 
 class Sampling(unittest.TestCase):
+    def sampled(self, pids, meter, clock, **patches):
+        def sleep(seconds):
+            clock[0] += seconds
+
+        patches = {"cpu_ticks": mock.Mock(return_value=0), "gpu_sample": lambda: [10.0, 5.0, 40.0]} | patches
+        with mock.patch.object(bench.time, "monotonic", lambda: clock[0]), \
+                mock.patch.object(bench, "ProcessSampler", meter), \
+                mock.patch.multiple(bench, **patches):
+            return bench.sample(pids, sleep)
+
+    def test_a_player_is_captured_once_a_second_beside_the_board_readings(self):
+        clock = [100.0]
+        meter = FakeMeter(lambda: clock[0] - 100)
+        result = self.sampled({"player": 1, "compositor": 2}, meter, clock)
+        self.assertEqual(meter.pids, {"player": 1, "compositor": 2})
+        self.assertEqual(meter.captures, [0.0, 1.0, 2.0, 3.0, 4.0])
+        self.assertTrue(meter.closed)
+        self.assertEqual(result["processes"], FakeMeter.SUMMARY)
+        self.assertEqual([result[key] for key in bench.GPU_KEYS], [10.0, 5.0, 40.0])
+        self.assertEqual(result["player_cpu_pct"], 0.0)
+
+    def test_server_only_baselines_start_no_monitor(self):
+        meter = mock.Mock()
+        result = self.sampled({"compositor": 2}, meter, [100.0])
+        meter.assert_not_called()
+        self.assertNotIn("processes", result)
+
+    def test_the_monitor_closes_when_a_process_ends_mid_sample(self):
+        meter = FakeMeter()
+        ticks = mock.Mock(side_effect=[0, bench.BenchError("ended")])
+        with self.assertRaises(bench.BenchError):
+            self.sampled({"player": 1}, meter, [100.0], cpu_ticks=ticks)
+        self.assertTrue(meter.closed)
+
     def test_gpu_reads_stay_inside_the_window_and_gaps_are_not_averaged(self):
         clock, asked = [100.0], []
 
@@ -57,6 +120,7 @@ class Sampling(unittest.TestCase):
             return [10.0, None if len(asked) == 2 else 5.0, 40.0]
 
         with mock.patch.object(bench.time, "monotonic", lambda: clock[0]), \
+                mock.patch.object(bench, "ProcessSampler", FakeMeter()), \
                 mock.patch.object(bench, "cpu_ticks", return_value=0), \
                 mock.patch.object(bench, "gpu_sample", gpu_sample):
             result = bench.sample({"player": 1}, sleep)
