@@ -14,13 +14,21 @@ experimental native Windows prototype is offline only: see [Windows](#windows-ex
 
 Linux x86_64 on an NVIDIA desktop (X11 or Xwayland) with:
 
-- libmpv 0.42.0, libX11 and Cairo (with its Xlib surface) with headers, Blood 0.0.19,
-  `/usr/bin/python3` 3.10 or newer ([provider mode](#what-it-needs), `provider-smoke`, `handoff-smoke` and
-  `motion-smoke` need 3.11), `ffmpeg` with libx264
+- libmpv 0.42.0, libX11, libXrandr and Cairo (with its Xlib surface) with headers,
+  `/usr/bin/python3` 3.10 or newer ([provider mode](#what-it-needs), `provider-smoke`, `handoff-smoke`,
+  `motion-smoke`, `resize-smoke` and `resource-bench` need 3.11), `ffmpeg` with libx264. The libXrandr
+  headers come with `libxrandr` on Arch and `libxrandr-dev` on Debian
+- Blood: `./run` uses the `blood` on `PATH`, or else `~/.local/bin/blood`, and `package.blood` pins no
+  version. The Linux build was built and tested with 0.0.21. The Windows CI job is older:
+  [`windows/emit.sh`](windows/emit.sh) downloads 0.0.19, pinned by SHA-256. No Windows run with 0.0.21
+  is claimed
 - PangoCairo and GLib/GIO (`gio-2.0`) with headers, for text fields and accessibility. The include
   paths in `package.blood` are Arch Linux's
 - for `bench` and `smoke`: Sway, Xwayland, `/dev/dri/renderD128`
 - for the `smoke` commands: `grim`, and Pillow for `/usr/bin/python3`
+- for [`resize-smoke` and `resource-bench`](#resize-check-and-resource-measurement): Sway, Xwayland,
+  `/dev/dri/renderD128` and Pillow for `/usr/bin/python3`; `resize-smoke` also needs `grim`.
+  `resource-bench` can use `nvidia-smi` for GPU figures and `glxinfo` to identify Xwayland's GL
 - for `input-smoke`: also `xsel`, `dbus-daemon` and `gdbus`
 - for `bench`, `demo-bench` and `input-bench`: `xrandr`
 - for `bench` only: the repository's Rust toolchain and the `mpv` command; optionally `glxinfo`, to
@@ -303,20 +311,29 @@ The demo and provider mode share one layout, modelled on the desktop app's. Size
   video is neither dimmed nor read. In a desktop-size window, at least 1100x660, Settings is a page
   under the header, and the header is not darkened.
 
-This is parity of layout and style only. Controls with nothing behind them here are left out.
+This is parity of layout and style only, not of pixels. Controls with nothing behind them here are
+left out. In the interface, Linux draws text with Pango in Inter if it is installed, and otherwise in
+a fallback (Adwaita Sans, then the system sans-serif); Windows uses Segoe UI.
 
-On Linux, an interactive demo or provider run picks its scale once, at startup, from the first of
-these that applies:
+On Linux, an interactive demo or provider run chooses its scale like this:
 
 1. `GTV_BLOOD_UI_SCALE`, a whole percentage from 100 to 200, for example
-   `GTV_BLOOD_UI_SCALE=150 ./run --demo`. Any other value stops the launch with a message.
-2. On Hyprland with `xwayland:force_zero_scaling` on, the scale of the focused output.
-3. The X display's `Xft.dpi`.
-4. 100%.
+   `GTV_BLOOD_UI_SCALE=150 ./run --demo`, always wins, on every screen. Any other value stops the launch
+   with a message.
+2. On Hyprland with `xwayland:force_zero_scaling` on, the window takes the scale of the screen that
+   shows most of it, whichever screen has focus. It follows the window as it opens, moves or is
+   resized, also between screens with different scales, and keeps the current scale on an exact tie.
+3. On Hyprland with that option off, Hyprland already enlarges the window, so the player stays at 100%.
+4. Elsewhere, or if the screens cannot be read or matched, the X display's `Xft.dpi`, and otherwise
+   100%.
+
+For the second case, the launcher reads each enabled screen's connector name, position, size and
+scale once, at launch. The player matches them to XRandR's monitors and follows XRandR layout
+changes, but it does not reread the scales: after adding a screen or changing a scale or
+`force_zero_scaling`, quit and launch again.
 
 The result is held to 100 to 200%. A window too small for it draws the interface smaller, down to
-100%, to keep room for at least 640x360 design pixels. Changing the desktop's scaling takes effect at
-the next launch.
+100%, to keep room for at least 640x360 design pixels.
 
 ### Watch and theater
 
@@ -431,7 +448,7 @@ such a profile as damaged, as above: switch theater view off and quit before goi
   above the video. It does not take focus: input still arrives at the main window.
 - mpv still draws straight into its own window (direct VO). The player reads back and uploads no
   video pixels, draws nothing in the parent per frame and does not poll for events.
-- The interface around the video is drawn separately and cached: Cairo into an X11 background pixmap
+- The interface around the video is drawn separately and cached: Cairo into an off-screen X11 pixmap
   on Linux, GDI into a memory bitmap on Windows. It is repainted for changes such as view, selection,
   hover or pause, not on playback ticks or while the mini-player is dragged. The control strip is the
   exception: while a seekable clip plays, it alone is redrawn four times a second.
@@ -440,6 +457,9 @@ such a profile as damaged, as above: switch theater view off and quit before goi
 - Tooltips, messages and [animations](#reduced-motion) wake the player only while they need to.
   Apart from the control strip, nothing is redrawn periodically once they are done. This is not
   Blood's `pkg/ui`, whose Linux external texture hooks are stubs.
+- On Linux the interface windows have a solid background, and damaged areas are copied from the
+  cache. While a window is larger than its last drawing, the new area stays plain. The drawing is not
+  set as the window's background: X11 would tile it, repeating old content after a resize.
 
 ### Automated demo runs
 
@@ -602,10 +622,7 @@ playback and clears what was loaded, including the queue.
 
 ### Limits
 
-- **No YouTube sign-in**, so no subscriptions, personal Home, history or likes. The worker available
-  to this experiment has no sanctioned way to sign in. A useful one would need an integration that
-  Google approves for this use, with consent given in your own browser, support for it in the worker,
-  and official access to the data each page shows, which may not exist for all of them.
+- **No [YouTube sign-in](#youtube-sign-in)**, so no subscriptions, personal Home, history or likes.
 - **YouTube playback is narrow.** yt-dlp runs with no external JavaScript runtimes and no extractor
   retries, so some videos will not play. It needs public videos that offer one MP4 file with both
   picture and sound, often at low resolution, up to 96 MiB. No live streams or playlists. Videos that
@@ -622,6 +639,23 @@ playback and clears what was loaded, including the queue.
 
 YouTube or Twitch may refuse requests or change how they answer. Treat that as the end of the attempt:
 there is no bypass.
+
+### YouTube sign-in
+
+Sign-in is blocked: the repository has no approved, configured Google OAuth client and no adapter for
+an approved API client. YouTube search and playback stay signed out, without cookies. No credential
+setting is supported yet, and no password, cookie or client secret should be shared or committed.
+
+To unblock it, the project owner would, in a Google Cloud project:
+
+1. Enable YouTube Data API v3.
+2. Configure the OAuth consent screen for testing.
+3. Create an OAuth client of type **Desktop app**.
+4. Use the `youtube.readonly` scope for reading subscriptions.
+
+The player then still needs a separate change: a supported library integration with PKCE, a `state`
+check on a loopback redirect, and its own isolated token storage. Official API access to personal
+data is also not signed-in playback, and may not cover every page YouTube shows.
 
 ### Where your data goes
 
@@ -703,9 +737,18 @@ until you have tried it:
 
 ## How the controls are drawn
 
-Blood lays the controls out in the window's physical pixels and builds them as ASS vector events.
-The bridge hands that text to mpv's `osd-overlay` command, and mpv's VO composes it over the video
-with libass. mpv's own on-screen controller, OSD bar and input handling are off.
+Controls are drawn in one of two ways:
+
+- **On the video**, in the fixture player and in fullscreen in the demo and provider mode: Blood lays
+  them out in the window's physical pixels and builds them as ASS vector events. The bridge hands that
+  text to mpv's `osd-overlay` command, and mpv's VO composes it over the video with libass.
+- **Under the video**, on the watch page outside fullscreen: the
+  [control strip](#watch-and-theater) is not ASS. It is part of the
+  [cached interface](#how-the-video-stays-put), and only its part of that cache is redrawn when it
+  changes.
+
+mpv's own on-screen controller, OSD bar and input handling are off. The rest of this section is about
+the ASS controls.
 
 - The controls add no per-frame video upload or readback. `hwdec` still says how frames were
   decoded; software decoding uploads them as usual.
@@ -717,10 +760,11 @@ with libass. mpv's own on-screen controller, OSD bar and input handling are off.
 - libass rendering and blending happen inside mpv, so their cost is part of the player's totals.
 - If libmpv cannot take the overlay, the player stops with a message. Use `--no-overlay`.
 
-Blood 0.0.19's `pkg/ui` cannot take external video on Linux: its external texture hooks are stubs.
-Embedding the video in a `pkg/ui` interface needs those imports first; uploading pixels through the
-CPU would not test the path of interest. The [offline demo](#offline-demo) places a native video
-window inside its own interface instead.
+Blood's `pkg/ui` is not used to host the video. In 0.0.21, its external texture hook is a
+[stub on Linux](https://github.com/anomalyco/blood/blob/37743b769c9addf5c6ed0357caede6d6e8979992/pkg/ui/linux/shell_linux.c#L2254-L2263)
+and [uploads through the CPU on Windows](https://github.com/anomalyco/blood/blob/37743b769c9addf5c6ed0357caede6d6e8979992/pkg/ui/win/shell_win.c#L3376-L3396),
+which would not test the path of interest. It has no supported child-window API on either system, so
+the experiment keeps its own native windows, with mpv drawing into one.
 
 ## Safety
 
@@ -763,6 +807,77 @@ window manager handles close and fullscreen. Look at the PNGs to judge appearanc
 
 The bridge reports each overlay submission in the mpv property `user-data/blood-overlay`
 (`on:N` or `off:N`), which the harness reads over its inherited socket. Nothing listens on disk.
+
+## Resize check and resource measurement
+
+Linux only.
+
+```sh
+cd experiments/blood
+./run resize-smoke NEW_DIR   # window resize check; NEW_DIR must not exist yet
+./run resource-bench         # CPU, memory and GPU use of one short playback, as JSON
+```
+
+Both run muted in a private Sway at 1280x720, with generated media: no network, account, keyring,
+browser or clipboard. They take the [normal GPU lock](#safety) and fail at once if it is held. No
+player runs for more than 17.5 s. The whole run, not counting the build and setup, is capped at 55 s
+for `resize-smoke` and 19.5 s for `resource-bench`.
+
+`resize-smoke` checks the [offline demo](#offline-demo) only, not provider mode. It resizes two demo
+players, saves screenshots and `report.json` into `NEW_DIR`, and overwrites nothing. It says nothing
+about your own compositor or screens.
+
+`resource-bench` runs the provider interface with local stand-ins for the provider tools. It plays
+15 s of generated media through a local live pipe, loaded once, and samples while idle, playing,
+being resized, settled and paused. `idle` is sampled before sign-in, with no stream or relay. The
+other four phases, with the stream loaded, share a second meter. It measures its own private player,
+not one you have open. It reports each process separately:
+
+| Label | Process |
+|---|---|
+| `player` | the Blood player |
+| `relay` | the `ffmpeg` stand-in that feeds the live pipe |
+| `broker_harness` | the Python process that serves the player and also runs the measurement |
+| `compositor`, `xwayland` | the private Sway and its Xwayland |
+| `app` | `player`, `relay` and `broker_harness` together, never the display servers |
+
+`bench`, `demo-bench` and `input-bench` samples also gain a `processes` report for the processes
+they track.
+
+- **Memory:** `pss_kib` and `rss_kib` in KiB. RSS counts a shared page in full in every process
+  that maps it, so adding RSS counts it more than once. PSS divides it among them, which makes it the
+  better figure for a total. `rss_hwm_kib` is a process's highest RSS since it started, with no
+  combined value.
+- **CPU:** `cpu_pct`, from `/proc` ticks between samples, as a percentage of one core.
+- **GPU, per process:** `gpu_sm_pct`, `gpu_decode_pct` and `vram_mib` from `nvidia-smi pmon` on
+  GPU 0. `pmon` runs continuously while a meter samples, reporting about once a second, and each
+  reading is matched to the nearest sample. Samples without a reading stay `null`. Read `player` for
+  the player's own GPU use.
+- **Whole board:** the separate GPU utilization, decoder and power figures include all other work on
+  the GPU. Do not read them as the player's use.
+
+The memory and per-process GPU metrics each give `start`, `end`, `peak`, `delta`, `mean` and the
+`samples` in order. `null` means unavailable, for example without the driver or permission, or when
+the tool gave no value for that sample. It does not mean zero. A GPU `delta` is only ever an observed
+change between valid samples: a missing endpoint is not filled in, so check it against `samples`.
+
+The `app` total includes the measurement harness and a stand-in relay, so it is not the cost of a
+real session. It leaves out the display servers and memory the kernel or driver does not report for a
+process. An `app` GPU value also needs a reading for every process in it, and `pmon` does not list
+those without GPU work, so it is often `null`. Sampling is periodic and can miss short peaks. Live
+playback may buffer up to 96 MiB ahead and 32 MiB behind, so memory growth in a short run is not
+evidence of a leak, and a short run cannot rule one out either.
+
+No results from real hardware are recorded or claimed here. The reports hold figures under fixed
+labels, not process ids, names, command lines or raw tool output.
+
+To get numbers you can repeat:
+
+1. Quit any open demo or provider player with `q`, and stop other GPU work.
+2. Run it five times into a new file:
+   `for i in 1 2 3 4 5; do ./run resource-bench >>NEW_FILE.jsonl || break; done`
+3. Report the median with the lowest and highest, and compare only runs made on the same machine with
+   the same build settings.
 
 ## Benchmark
 
