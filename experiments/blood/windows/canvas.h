@@ -284,22 +284,177 @@ static wchar_t *canvas_wide(const char *text, int bytes, int *units)
     return wide;
 }
 
-void tv_text(int32_t x, int32_t y, int32_t max_width, int32_t size, int32_t bold, int32_t rgb,
+// The units of a label that one GDI call takes, never half of a surrogate pair.
+static int canvas_length(const wchar_t *wide, int units)
+{
+    int length = units - 1;
+    if (length <= TEXT_UNITS)
+        return length;
+    return IS_HIGH_SURROGATE(wide[TEXT_UNITS - 1]) ? TEXT_UNITS - 1 : TEXT_UNITS;
+}
+
+// 100..900 as given, with 0 and 1 meaning regular and semibold; 0 for anything else.
+static int canvas_weight(int weight)
+{
+    if (weight == 0)
+        return FW_NORMAL;
+    if (weight == 1)
+        return FW_SEMIBOLD;
+    return weight >= 100 && weight <= 900 ? weight : 0;
+}
+
+// A label ready to be measured as tv_text draws it, with or without a painting in progress.
+typedef struct {
+    HDC dc;
+    HFONT font;
+    HGDIOBJ previous;
+    wchar_t *wide;
+    int length;
+} Measure;
+
+static void measure_close(Measure *measure)
+{
+    if (measure->previous)
+        SelectObject(measure->dc, measure->previous);
+    if (measure->font)
+        DeleteObject(measure->font);
+    if (measure->dc)
+        DeleteDC(measure->dc);
+    free(measure->wide);
+    *measure = (Measure){0};
+}
+
+static int measure_open(Measure *measure, int size, int weight, const char *text)
+{
+    *measure = (Measure){0};
+    int face = canvas_weight(weight);
+    if (size > 0 && size <= CANVAS_LIMIT && face && text) {
+        int units = 0;
+        measure->wide = canvas_wide(text, -1, &units);
+        measure->dc = measure->wide ? CreateCompatibleDC(NULL) : NULL;
+        measure->font = measure->dc ? canvas_font(size, face) : NULL;
+        measure->previous = measure->font ? SelectObject(measure->dc, measure->font) : NULL;
+        if (measure->previous) {
+            measure->length = canvas_length(measure->wide, units);
+            return 1;
+        }
+    }
+    measure_close(measure);
+    fprintf(stderr, "blood bridge: cannot measure a label; check its size, weight and UTF-8\n");
+    return 0;
+}
+
+// The width DrawText gives the first `length` units, or -1.
+static int canvas_measure(HDC dc, const wchar_t *wide, int length)
+{
+    if (length <= 0)
+        return 0;
+    RECT box = {0};
+    if (!DrawTextW(dc, wide, length, &box, DT_SINGLELINE | DT_NOPREFIX | DT_CALCRECT))
+        return -1;
+    return box.right - box.left;
+}
+
+static int canvas_blank(wchar_t unit)
+{
+    return unit == L' ' || unit == L'\t' || unit == L'\r';
+}
+
+// Whether a line ending before `end` fits; the blanks left hanging by a break take no room.
+static int canvas_fits(HDC dc, const wchar_t *wide, int end, int width)
+{
+    while (end > 0 && canvas_blank(wide[end - 1]))
+        end--;
+    int measured = canvas_measure(dc, wide, end);
+    return measured >= 0 && measured <= width;
+}
+
+// The units the first line takes, including the blanks or newline that end it; -1 on failure.
+static int canvas_first_line(HDC dc, const wchar_t *wide, int length, int width)
+{
+    int stop = 0;
+    while (stop < length && wide[stop] != L'\n')
+        stop++;
+    if (canvas_fits(dc, wide, stop, width))
+        return stop < length ? stop + 1 : stop;
+
+    int fit = 0;
+    SIZE extent;
+    if (!GetTextExtentExPointW(dc, wide, stop, width, &fit, NULL, &extent))
+        return -1;
+    fit = bounded(fit, 0, stop);
+    SCRIPT_CONTROL control = {0};
+    SCRIPT_STATE state = {0};
+    SCRIPT_STRING_ANALYSIS analysis = NULL;
+    if (FAILED(ScriptStringAnalyse(dc, wide, stop, stop + stop / 2 + 16, -1,
+                                   SSA_GLYPHS | SSA_FALLBACK | SSA_LINK | SSA_BREAK, 0, &control,
+                                   &state, NULL, NULL, NULL, &analysis)))
+        return -1;
+    const SCRIPT_LOGATTR *attributes = ScriptString_pLogAttr(analysis);
+    int line = attributes ? 0 : -1;
+
+    int reach = fit;
+    while (reach < stop && canvas_blank(wide[reach]))
+        reach++;
+    // The last word break that fits, else the last whole character of a word too long for a line.
+    for (int words = 1; words >= 0 && line == 0; words--) {
+        for (int at = bounded(words ? reach : fit, 0, stop - 1); at > 0; at--) {
+            if (!attributes[at].fCharStop || IS_LOW_SURROGATE(wide[at]))
+                continue;
+            if (words && (canvas_blank(wide[at]) ||
+                          (!attributes[at].fSoftBreak && !canvas_blank(wide[at - 1]))))
+                continue;
+            if (canvas_fits(dc, wide, at, width)) {
+                line = at;
+                break;
+            }
+        }
+    }
+    ScriptStringFree(&analysis);
+    return line;
+}
+
+int32_t tv_text_width(int32_t size, int32_t weight, const char *text)
+{
+    Measure measure;
+    if (!measure_open(&measure, size, weight, text))
+        return -1;
+    int width = canvas_measure(measure.dc, measure.wide, measure.length);
+    measure_close(&measure);
+    return width;
+}
+
+int32_t tv_text_fit(int32_t width, int32_t size, int32_t weight, const char *text)
+{
+    Measure measure;
+    if (width <= 0 || !measure_open(&measure, size, weight, text))
+        return -1;
+    int bytes = 0;
+    if (measure.length) {
+        int units = canvas_first_line(measure.dc, measure.wide, measure.length, width);
+        if (units > 0) {
+            bytes = WideCharToMultiByte(CP_UTF8, 0, measure.wide, units, NULL, 0, NULL, NULL);
+            if (bytes <= 0)
+                bytes = -1;
+        } else {
+            bytes = units;
+        }
+    }
+    measure_close(&measure);
+    return bytes;
+}
+
+void tv_text(int32_t x, int32_t y, int32_t max_width, int32_t size, int32_t weight, int32_t rgb,
              const char *text)
 {
     if (!canvas.dc || max_width <= 0 || size <= 0 || !text || !text[0])
         return;
     int units = 0;
     wchar_t *wide = canvas_wide(text, -1, &units);
-    HFONT font = canvas_font(size, bold ? FW_SEMIBOLD : FW_NORMAL);
+    int face = canvas_weight(weight);
+    HFONT font = face ? canvas_font(size, face) : NULL;
     if (wide && font) {
-        int length = units - 1;
-        if (length > TEXT_UNITS) {
-            length = TEXT_UNITS;
-            // Never half of a surrogate pair.
-            if (IS_HIGH_SURROGATE(wide[length - 1]))
-                length--;
-        }
+        int length = canvas_length(wide, units);
         HGDIOBJ previous = SelectObject(canvas.dc, font);
         canvas_ink(rgb);
         // Twice the size leaves room for descenders.
@@ -309,7 +464,7 @@ void tv_text(int32_t x, int32_t y, int32_t max_width, int32_t size, int32_t bold
             canvas.failed = 1;
         SelectObject(canvas.dc, previous);
     } else {
-        fprintf(stderr, "blood bridge: cannot draw a label; check it is valid UTF-8\n");
+        fprintf(stderr, "blood bridge: cannot draw a label; check its weight and UTF-8\n");
         canvas.failed = 1;
     }
     if (font)

@@ -6,7 +6,11 @@ pub extern service Canvas {
     fn paint_end() -> i32 = "tv_paint_end"
     fn rect(x: i32, y: i32, w: i32, h: i32, radius: i32, rgb: i32) -> () = "tv_rect"
     fn line(x1: i32, y1: i32, x2: i32, y2: i32, thickness: i32, rgb: i32) -> () = "tv_line"
+    /// `bold` is 0 for regular, 1 for semibold, or a numeric font weight, here and in the measures.
     fn text(x: i32, y: i32, max_width: i32, size: i32, bold: i32, rgb: i32, text: std.ffi.CStr) -> () = "tv_text"
+    fn text_width(size: i32, weight: i32, text: std.ffi.CStr) -> i32 = "tv_text_width"
+    /// Bytes of the first line at a word or grapheme boundary: all if it fits, negative on failure.
+    fn text_fit(width: i32, size: i32, weight: i32, text: std.ffi.CStr) -> i32 = "tv_text_fit"
     fn art(index: i32, x: i32, y: i32, w: i32, h: i32, radius: i32) -> () = "tv_art"
     /// An editable line. `text` includes any preedit; caret, anchor and preedit ends are byte
     /// offsets. The client origin places the input method's candidates.
@@ -23,6 +27,10 @@ pub extern service Canvas {
 priv const VIEW_BADGE: i32 = 0x0D0C14
 priv const VIEW_BADGE_TEXT: i32 = 0xF2F0FA
 priv const VIEW_LIVE: i32 = 0xAB3B5E
+
+priv const VIEW_TITLE_WEIGHT: i32 = 600
+priv const VIEW_HEADING_WEIGHT: i32 = 650
+priv const VIEW_FACTS_WEIGHT: i32 = 440
 
 /// Design pixels at 100% to physical pixels.
 priv fn view_px(l: ShellLayout, units: i32) -> i32 {
@@ -104,14 +112,35 @@ priv fn view_wrap(text: str, width: i32, size: i32) -> ViewLines {
     ViewLines { first: text.clone(), rest: "" }
 }
 
-/// A bold title on up to two lines; returns how many it took.
-priv fn view_title(x: i32, y: i32, width: i32, size: i32, leading: i32, rgb: i32, title: str) -> i32 needs { Canvas } {
-    let lines = view_wrap(title, width, size)
-    ui_text(x, y, width, size, 1, rgb, lines.first)
+/// The two lines at the host's cut, unless it is not a place the text can be split.
+priv fn view_split(text: str, cut: i32) -> Option<ViewLines> {
+    if cut <= 0 {
+        return .None
+    }
+    let at = cut.to_u64()
+    if at > text.len() || (at < text.len() && !text.is_char_boundary(at)) {
+        return .None
+    }
+    .Some(ViewLines { first: text[0..at].trim().clone(), rest: text[at..text.len()].trim().clone() })
+}
+
+/// Wraps a title by the host's real glyphs, falling back to the estimate when it cannot measure.
+priv fn view_fit(text: str, width: i32, size: i32, weight: i32) -> ViewLines needs { Canvas } {
+    let cut: i32 = provide { std.mem.Arena } {
+        try { Canvas.text_fit(width, size, weight, std.ffi.CStr.from_str(text)?) } catch {
+            std.Malformed { .. } => -1,
+        }
+    }
+    view_split(text, cut) ?? view_wrap(text, width, size)
+}
+
+/// An already wrapped title on up to two lines; returns how many it took.
+priv fn view_title(x: i32, y: i32, width: i32, size: i32, weight: i32, leading: i32, rgb: i32, lines: ViewLines) -> i32 needs { Canvas } {
+    ui_text(x, y, width, size, weight, rgb, lines.first)
     if lines.rest.is_empty() {
         return 1
     }
-    ui_text(x, y + leading, width, size, 1, rgb, lines.rest)
+    ui_text(x, y + leading, width, size, weight, rgb, lines.rest)
     2
 }
 
@@ -234,14 +263,16 @@ priv fn view_card_words(s: Shell, l: ShellLayout, item: i32, box: BoxPx) needs {
     if !wide {
         // The narrow grid's label band holds one line each.
         ui_text(x, top, box.w - indent, view_px(l, 14), 1, l.ink.text, media_title(s, item))
-        ui_text(x, top + view_px(l, 19), box.w - indent, view_px(l, 12), 0, l.ink.subtle, media_author(s, item))
+        ui_text(x, top + view_px(l, 19), box.w - indent, view_px(l, 11), VIEW_FACTS_WEIGHT, l.ink.subtle, media_author(s, item))
         return
     }
     let room = box.w - indent - view_px(l, 8)
-    let rows = view_title(x, top, room, view_px(l, 15), view_px(l, 21), l.ink.text, media_title(s, item))
+    let size_title = view_px(l, 15)
+    let lines = view_fit(media_title(s, item), room, size_title, VIEW_TITLE_WEIGHT)
+    let rows = view_title(x, top, room, size_title, VIEW_TITLE_WEIGHT, view_px(l, 21), l.ink.text, lines)
     let under = top + rows * view_px(l, 21) + view_px(l, 4)
-    ui_text(x, under, room, view_px(l, 12), 0, l.ink.subtle, media_author(s, item))
-    ui_text(x, under + view_px(l, 19), room, view_px(l, 12), 0, l.ink.subtle, view_metadata(s, item))
+    ui_text(x, under, room, view_px(l, 11), VIEW_FACTS_WEIGHT, l.ink.subtle, media_author(s, item))
+    ui_text(x, under + view_px(l, 19), room, view_px(l, 11), VIEW_FACTS_WEIGHT, l.ink.subtle, view_metadata(s, item))
 }
 
 priv fn view_grid(s: Shell, l: ShellLayout) needs { Canvas } {
@@ -453,44 +484,49 @@ priv fn view_details(s: Shell, l: ShellLayout) needs { Canvas } {
     // A recommendation column stacked below takes over from here.
     let stacked = l.side.w > 0 && l.side.x < x + width
     let limit = if stacked { std.num.min(l.side.y, l.h - view_px(l, 8)) } else { l.h - view_px(l, 8) }
-    let title_top = under + view_px(l, 8) - l.detail_scroll
+    let scrolled = under - l.detail_scroll
     let size = view_px(l, 20)
-    let leading = view_px(l, 26)
+    let avatar = view_px(l, 40)
+    let gap = view_px(l, 12)
     let follow = chrome_follow_box(s, l)
     // A labelled action row starts at the column's left edge, so words end above it. Icons sit at
     // the right end, so words stop short of them.
     let labelled = follow.w > 0 && follow.x <= x
     let floor = if labelled { std.num.min(limit, follow.y) } else { limit }
     let title = media_title(s, s.item)
-    let title_width = if labelled { width } else { view_clear_of(follow, x, width, title_top, title_top + 2 * leading, view_px(l, 8)) }
-    let wanted: i32 = if view_wrap(title, title_width, size).rest.is_empty() { 1 } else { 2 }
+    let title_width = if labelled { width } else { view_clear_of(follow, x, width, scrolled + view_px(l, 8), scrolled + gap + 2 * view_px(l, 28), view_px(l, 8)) }
+    let lines = view_fit(title, title_width, size, VIEW_HEADING_WEIGHT)
+    let wanted: i32 = if lines.rest.is_empty() { 1 } else { 2 }
+    // The open spacing gives way where it would push the channel or a second line into what is below.
+    let roomy = scrolled + gap + wanted * view_px(l, 28) + gap + avatar <= floor
+    let title_top = scrolled + if roomy { gap } else { view_px(l, 8) }
+    let leading = view_px(l, if roomy { 28 } else { 26 })
     let rows = view_title_rows(wanted, title_top, leading, view_px(l, 24), floor)
     // Nothing scrolled up may show between the picture and its controls.
     let shown = title_width > 0 && title_top >= under
     if shown && rows == 2 {
-        view_title(x, title_top, title_width, size, leading, l.ink.text, title)
+        view_title(x, title_top, title_width, size, VIEW_HEADING_WEIGHT, leading, l.ink.text, lines)
     }
     if shown && rows == 1 {
-        ui_text(x, title_top, title_width, size, 1, l.ink.text, title)
+        ui_text(x, title_top, title_width, size, VIEW_HEADING_WEIGHT, l.ink.text, title)
     }
 
-    let channel_top = title_top + rows * leading + view_px(l, 14)
-    let avatar = view_px(l, 40)
+    let channel_top = title_top + rows * leading + gap
     if channel_top >= under && channel_top + avatar <= floor {
         view_avatar(s, l, s.item, x, channel_top, avatar)
         let name_x = x + avatar + view_px(l, 12)
         let room = view_clear_of(follow, name_x, x + width - name_x, channel_top, channel_top + avatar, view_px(l, 8))
         if room > 0 {
-            ui_text(name_x, channel_top + view_px(l, 10), room, view_px(l, 16), 1, l.ink.text, media_author(s, s.item))
+            ui_text(name_x, channel_top + view_px(l, 10), room, view_px(l, 16), VIEW_HEADING_WEIGHT, l.ink.text, media_author(s, s.item))
         }
     }
 
     let facts = view_metadata(s, s.item)
-    let facts_top = channel_top + avatar + view_px(l, 16)
+    let facts_top = channel_top + avatar + gap
     let facts_height = view_px(l, 45)
     if !facts.is_empty() && facts_top >= under && facts_top + facts_height <= limit {
         Canvas.rect(x, facts_top, width, facts_height, view_px(l, 10), l.ink.raised)
-        ui_text(x + view_px(l, 12), facts_top + view_px(l, 13), width - view_px(l, 24), view_px(l, 14), 1, l.ink.text, facts)
+        ui_text(x + view_px(l, 12), facts_top + view_px(l, 13), width - view_px(l, 24), view_px(l, 14), VIEW_HEADING_WEIGHT, l.ink.text, facts)
     }
 }
 
@@ -578,13 +614,16 @@ priv fn view_side_words(s: Shell, l: ShellLayout, item: i32, box: BoxPx, x: i32,
     if queued {
         let size = view_px(l, 13)
         let leading = view_px(l, 18)
-        let rows: i32 = if view_wrap(title, room, size).rest.is_empty() { 1 } else { 2 }
+        let lines = view_fit(title, room, size, VIEW_TITLE_WEIGHT)
+        let rows: i32 = if lines.rest.is_empty() { 1 } else { 2 }
         let top = box.y + (box.h - rows * leading - view_px(l, 18)) / 2
-        view_title(x, top, room, size, leading, l.ink.text, title)
+        view_title(x, top, room, size, VIEW_TITLE_WEIGHT, leading, l.ink.text, lines)
         ui_text(x, top + rows * leading + view_px(l, 2), room, small, 0, l.ink.subtle, author)
     } else if box.h >= view_px(l, 80) {
         let leading = view_px(l, 20)
-        let rows = view_title(x, box.y, room, view_px(l, 14), leading, l.ink.text, title)
+        let size = view_px(l, 14)
+        let lines = view_fit(title, room, size, VIEW_TITLE_WEIGHT)
+        let rows = view_title(x, box.y, room, size, VIEW_TITLE_WEIGHT, leading, l.ink.text, lines)
         let under = box.y + rows * leading + view_px(l, 4)
         ui_text(x, under, room, small, 0, l.ink.subtle, author)
         ui_text(x, under + view_px(l, 18), room, small, 0, l.ink.subtle, view_metadata(s, item))
@@ -890,6 +929,16 @@ test "card titles wrap at a word, or inside one that cannot fit" {
     assert unbroken.first == "日" && unbroken.rest == "本語"
     assert view_wrap("short", 200, 10).rest == ""
     assert view_initial("éclair") == "é" && view_initial("") == ""
+}
+
+test "a host cut splits a title only on a character boundary" {
+    let words = view_split("alpha beta", 6) ?? ViewLines { first: "", rest: "" }
+    assert words.first == "alpha" && words.rest == "beta"
+    let whole = view_split("日本", 6) ?? ViewLines { first: "", rest: "" }
+    assert whole.first == "日本" && whole.rest == ""
+    for cut in [-1i32, 0, 2, 7] {
+        assert view_split("日本", cut).is_none()
+    }
 }
 
 test "modals dim the page and the account menu does not" {

@@ -159,7 +159,9 @@ pub fn search_field(l: ShellLayout) -> BoxPx {
         return BoxPx {}
     }
     if chrome_roomy(l) {
-        let x = std.num.max(chrome_px(l, 264), l.w / 2 - chrome_px(l, 376))
+        // The watch page shows no history arrows here, so its field may start further left.
+        let inset: i32 = if l.bar.w > 0 { 224 } else { 264 }
+        let x = std.num.max(chrome_px(l, inset), l.w / 2 - chrome_px(l, 376))
         let width = std.num.min(chrome_px(l, 640), l.w - chrome_px(l, 364) - x)
         return BoxPx { x, y: chrome_px(l, 8), w: width, h: chrome_px(l, 40) }
     }
@@ -973,9 +975,15 @@ priv fn chrome_paint_top(s: Shell, l: ShellLayout) needs { Canvas } {
     if chrome_wide(l) {
         let x = chrome_px(l, if chrome_roomy(l) { 52 } else { 44 })
         let y = (l.top - chrome_px(l, 21)) / 2
-        Canvas.text(x, y, chrome_px(l, 80), chrome_px(l, 17), 1, l.ink.text, c"ghost")
-        // The host cannot measure text, so "tv" starts at the bold word's usual width.
-        Canvas.text(x + chrome_px(l, 46), y, chrome_px(l, 32), chrome_px(l, 17), 0, l.ink.accent, c"tv")
+        let size = chrome_px(l, 17)
+        // One word in two weights: "tv" follows the measured stem, and neither runs under the toggle.
+        let room = chrome_box(s, l, CHROME_SIDEBAR).x - x
+        let measured = Canvas.text_width(size, 650, c"ghost")
+        let advance = if measured > 0 { measured } else { chrome_px(l, 46) }
+        Canvas.text(x, y, std.num.min(chrome_px(l, 80), room), size, 650, l.ink.text, c"ghost")
+        if room > advance {
+            Canvas.text(x + advance, y, std.num.min(chrome_px(l, 32), room - advance), size, 400, l.ink.accent, c"tv")
+        }
     }
     chrome_paint_search(s, l)
 
@@ -1083,7 +1091,8 @@ priv fn chrome_paint_guide(s: Shell, l: ShellLayout) needs { Canvas } {
         chrome_icon(l, chrome_page_icon(page), icon_x, box.y + (box.h - size) / 2, 18, if selected { l.ink.accent } else { l.ink.text })
         if labelled {
             let x = box.x + chrome_px(l, if roomy { 49 } else { 44 })
-            ui_text(x, box.y + (box.h - chrome_px(l, 18)) / 2, box.x + box.w - x, chrome_px(l, 14), 0, chrome_unfold(l, l.ink.text), page_name(page))
+            let weight: i32 = if selected { 530 } else { 440 }
+            ui_text(x, box.y + (box.h - chrome_px(l, 17)) / 2, box.x + box.w - x, chrome_px(l, 13), weight, chrome_unfold(l, l.ink.text), page_name(page))
         }
     }
     if !labelled {
@@ -1410,6 +1419,18 @@ test "chrome keeps every control reachable in small windows" {
         let last = chrome_row(s, l, 7)
         assert last.w > 0 && last.y + last.h <= height
     }
+}
+
+test "chrome widens the roomy watch search field into the arrows' place" {
+    let browse = shell_layout(Shell {}, 1256, 1380, 100, false)
+    let field = search_field(browse)
+    assert field.x == 264 && field.w == 628
+    let watching = Shell { scene: .Watch, item: 0 }
+    let watch = shell_layout(watching, 1256, 1380, 100, false)
+    let wide = search_field(watch)
+    assert wide.x == 252 && wide.w == 640
+    let toggle = chrome_box(watching, watch, CHROME_SIDEBAR)
+    assert toggle.x + toggle.w <= wide.x
 }
 
 test "chrome puts the queue control inside the thumbnail corner" {
