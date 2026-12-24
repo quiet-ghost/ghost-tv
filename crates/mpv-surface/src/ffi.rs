@@ -1,5 +1,5 @@
 //! Minimal hand-written bindings: libmpv's client and OpenGL render API (`client.h`, `render.h`,
-//! `render_gl.h`, client API 2.x) and the handful of EGL 1.5 calls a surfaceless context needs.
+//! `render_gl.h`, client API 2.x) and the handful of EGL 1.5 calls the render thread's context needs.
 //! On Windows the functions come from `libmpv-2.dll` at run time (`crate::win::libmpv`), with the
 //! same names, and there is no EGL.
 #![allow(non_camel_case_types, dead_code)]
@@ -199,6 +199,13 @@ mod egl {
     pub type EGLAttrib = isize;
 
     pub const EGL_PLATFORM_SURFACELESS_MESA: u32 = 0x31DD;
+    pub const EGL_PLATFORM_WAYLAND_KHR: u32 = 0x31D8;
+    pub const EGL_VERSION: EGLint = 0x3054;
+    pub const EGL_WINDOW_BIT: EGLint = 0x0004;
+    pub const EGL_ALPHA_SIZE: EGLint = 0x3021;
+    pub const EGL_BLUE_SIZE: EGLint = 0x3022;
+    pub const EGL_GREEN_SIZE: EGLint = 0x3023;
+    pub const EGL_RED_SIZE: EGLint = 0x3024;
     pub const EGL_NONE: EGLint = 0x3038;
     pub const EGL_DONT_CARE: EGLint = -1;
     pub const EGL_SURFACE_TYPE: EGLint = 0x3033;
@@ -225,6 +232,12 @@ mod egl {
             size: EGLint,
             count: *mut EGLint,
         ) -> u32;
+        pub fn eglGetConfigAttrib(dpy: EGLDisplay, config: EGLConfig, attribute: EGLint, value: *mut EGLint) -> u32;
+        pub fn eglQueryString(dpy: EGLDisplay, name: EGLint) -> *const c_char;
+        pub fn eglCreatePlatformWindowSurface(dpy: EGLDisplay, config: EGLConfig, window: *mut c_void, attribs: *const EGLAttrib) -> EGLSurface;
+        pub fn eglDestroySurface(dpy: EGLDisplay, surface: EGLSurface) -> u32;
+        pub fn eglSwapInterval(dpy: EGLDisplay, interval: EGLint) -> u32;
+        pub fn eglSwapBuffers(dpy: EGLDisplay, surface: EGLSurface) -> u32;
         pub fn eglCreateContext(dpy: EGLDisplay, config: EGLConfig, share: EGLContext, attribs: *const EGLint) -> EGLContext;
         pub fn eglDestroyContext(dpy: EGLDisplay, ctx: EGLContext) -> u32;
         pub fn eglMakeCurrent(dpy: EGLDisplay, draw: EGLSurface, read: EGLSurface, ctx: EGLContext) -> u32;

@@ -21,6 +21,10 @@
 //! On Windows libmpv is `libmpv-2.dll`, loaded at run time from beside the executable (or where
 //! [`load_libmpv`] or `MPV_SURFACE_LIBMPV` say); on Linux it's linked.
 //!
+//! Given a [`Native`] ([`Player::with_native`]; Linux Wayland), the context is instead on a surface
+//! under the app's window: while the video holds still mpv draws straight into it, and the paths
+//! above take over whenever it moves or the window's surface can't be used.
+//!
 //! mpv keeps doing everything else: yt-dlp resolution, demuxing, hardware decode, A/V sync,
 //! subtitles and scaling. A second thread drains mpv's events into a [`Status`] snapshot.
 
@@ -31,6 +35,7 @@ mod cache;
 mod check;
 mod ffi;
 mod gl;
+mod native;
 mod readback;
 #[cfg(not(windows))]
 mod vk_bridge;
@@ -48,6 +53,9 @@ pub use check::play_headless;
 pub use ffi::MPV_ERROR_OPTION_NOT_FOUND;
 use ffi::*;
 use gl::{Context, Gl, Target, cstr, from_cstr};
+pub use native::Native;
+#[cfg(not(windows))]
+use native::render::{Presenter, Released};
 use zero_copy::ZeroCopy;
 
 /// Checks the GPU-only frame path on this machine without mpv, and says what it found. Linux: the
@@ -74,6 +82,12 @@ pub type Pipe = std::os::fd::OwnedFd;
 /// The read end of a pipe for [`Player::load_pipe`]: a file descriptor, on Windows a handle.
 #[cfg(windows)]
 pub type Pipe = std::os::windows::io::OwnedHandle;
+
+// Windows has no surface under the window to present to.
+#[cfg(windows)]
+type Presenter = ();
+#[cfg(windows)]
+type Released = ();
 
 /// Called from player threads whenever [`Status`] changes in a way the UI shows.
 pub type Notify = Arc<dyn Fn() + Send + Sync>;
@@ -168,11 +182,14 @@ impl Default for Status {
 pub struct Stats {
     pub frames: u64,
     pub render_ms: Vec<f32>,
-    /// Getting the rendered frame to Rune: a CPU readback, or on the GPU-only path the blit.
+    /// Getting the rendered frame to Rune: a CPU readback, or on the GPU-only path the blit;
+    /// natively, the buffer swap.
     pub readback_ms: Vec<f32>,
     pub size: [u32; 2],
-    /// Frames went to Rune without crossing the CPU.
+    /// Frames were shown without crossing the CPU.
     pub zero_copy: bool,
+    /// Frames went to the surface under the window ([`Native`]), not to Rune.
+    pub native: bool,
     /// Frames dropped because Rune still held every shared buffer.
     pub skipped: u64,
     /// Frames mpv timed but nobody drew or pushed, under [`Player::set_max_fps`].
@@ -240,6 +257,9 @@ struct Ctl {
     /// Push at most this many frames a second (`Player::set_max_fps`); `None`: every frame.
     max_fps: Option<u32>,
     quit: bool,
+    /// Where frames go on the surface under the window; `None`: to Rune.
+    #[cfg(not(windows))]
+    native: Option<native::Place>,
 }
 
 struct Shared {
@@ -250,6 +270,7 @@ struct Shared {
     status: Mutex<Status>,
     stats: Mutex<Stats>,
     notify: Notify,
+    native: Option<Native>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -267,6 +288,12 @@ impl Player {
     /// Starts mpv and its render thread. Fails when libmpv, the GL context (EGL or WGL) or the GL
     /// render context can't start; the caller can fall back to mpv's own window.
     pub fn new(surface: NativeSurface, options: &Options, notify: Notify) -> Result<Self, String> {
+        Self::with_native(surface, options, notify, None)
+    }
+
+    /// [`Player::new`], drawing into the surface `native` puts under the app's window while the
+    /// app asks for it. Waits for that window; without one it plays as [`Player::new`] does.
+    pub fn with_native(surface: NativeSurface, options: &Options, notify: Notify, native: Option<Native>) -> Result<Self, String> {
         #[cfg(windows)]
         win::libmpv::load(None)?;
         // SAFETY: mpv_create has no preconditions; a null return is handled.
@@ -313,6 +340,7 @@ impl Player {
             status: Mutex::new(Status::default()),
             stats: Mutex::new(Stats::default()),
             notify,
+            native,
         });
         let events = {
             let shared = shared.clone();
@@ -598,21 +626,66 @@ unsafe extern "C" fn on_update(ctx: *mut c_void) {
     shared.wake.notify_one();
 }
 
-fn render_thread(shared: &Arc<Shared>, ready: mpsc::Sender<Result<(), String>>) {
-    let context = match Context::surfaceless() {
-        Ok(context) => context,
-        Err(e) => {
-            ready.send(Err(e)).ok();
-            return;
-        }
+/// The render thread's context: on the app's window when it has one to give, else one nobody sees.
+#[cfg_attr(windows, allow(unused_variables))]
+fn open_context(shared: &Shared) -> Result<(Option<Released>, Context, Option<Presenter>), String> {
+    #[cfg(not(windows))]
+    if let Some((released, context, presenter)) = shared.native.as_ref().and_then(native::render::window_context) {
+        return Ok((Some(released), context, Some(presenter)));
+    }
+    Context::surfaceless().map(|context| (None, context, None))
+}
+
+/// A frame reached Rune's surface: the window's own surface no longer has the newest picture.
+fn drew(shared: &Shared) {
+    if let Some(native) = &shared.native {
+        native.drew();
+    }
+}
+
+/// With advanced control every update callback must be answered with an update call: its flags.
+fn update_flags(rctx: *mut mpv_render_context, update: bool) -> u64 {
+    // SAFETY: the render context on its own thread.
+    if update { unsafe { mpv_render_context_update(rctx) } } else { 0 }
+}
+
+/// Under a frame-rate cap, a frame due too soon after the last one shown is only timed: true when
+/// this one was. `cap` is `None` for a redraw, which is always drawn.
+fn capped(rctx: *mut mpv_render_context, shared: &Shared, cap: Option<u32>, last_shown: &mut Option<i64>) -> bool {
+    let Some(fps) = cap else {
+        *last_shown = None;
+        return false;
     };
-    let gl = match Gl::load() {
-        Ok(gl) => gl,
-        Err(e) => {
-            ready.send(Err(e)).ok();
-            return;
-        }
-    };
+    let shows_at = next_frame_time(rctx, &shared.mpv);
+    if paced_frame_shows(fps, *last_shown, shows_at) {
+        *last_shown = shows_at;
+        return false;
+    }
+    let mut skip: c_int = 1;
+    let mut params = [
+        mpv_render_param { kind: MPV_RENDER_PARAM_SKIP_RENDERING, data: (&raw mut skip).cast() },
+        mpv_render_param { kind: MPV_RENDER_PARAM_INVALID, data: ptr::null_mut() },
+    ];
+    // SAFETY: the context is current; params end with INVALID. Skipping still answers the frame,
+    // so mpv's video output doesn't wait on it.
+    unsafe { mpv_render_context_render(rctx, params.as_mut_ptr()) };
+    lock(&shared.stats).paced += 1;
+    true
+}
+
+/// What mpv keeps a pointer into: it must outlive the render context.
+#[cfg(not(windows))]
+type Va = Option<gl::VaDisplay>;
+#[cfg(windows)]
+type Va = ();
+
+/// GL's functions and mpv's render context.
+type Renderer = (Gl, *mut mpv_render_context, Va);
+
+/// mpv's renderer on `context`, which is current on this thread.
+#[cfg_attr(windows, allow(unused_variables))]
+fn create_renderer(mpv: &Handle, context: &Context) -> Result<Renderer, String> {
+    let gl = Gl::load()?;
     let mut init = mpv_opengl_init_params { get_proc_address: Some(gl::get_proc_address), get_proc_address_ctx: ptr::null_mut() };
     let mut advanced: c_int = 1;
     let mut params = vec![
@@ -620,23 +693,66 @@ fn render_thread(shared: &Arc<Shared>, ready: mpsc::Sender<Result<(), String>>) 
         mpv_render_param { kind: MPV_RENDER_PARAM_OPENGL_INIT_PARAMS, data: (&raw mut init).cast() },
         mpv_render_param { kind: MPV_RENDER_PARAM_ADVANCED_CONTROL, data: (&raw mut advanced).cast() },
     ];
-    // mpv keeps the pointer: it lives until the render context is freed below.
+    #[cfg(windows)]
+    let va: Va = ();
     #[cfg(not(windows))]
-    let mut va = gl::VaDisplay::open(&context);
+    let mut va = gl::VaDisplay::open(context);
     #[cfg(not(windows))]
     if let Some(va) = va.as_mut() {
         params.push(mpv_render_param { kind: MPV_RENDER_PARAM_DRM_DISPLAY_V2, data: (&raw mut *va.params).cast() });
     }
     params.push(mpv_render_param { kind: MPV_RENDER_PARAM_INVALID, data: ptr::null_mut() });
     let mut rctx: *mut mpv_render_context = ptr::null_mut();
-    // SAFETY: the GL context is current on this thread; params end with INVALID.
-    let rc = unsafe { mpv_render_context_create(&mut rctx, shared.mpv.0, params.as_mut_ptr()) };
+    // SAFETY: the GL context is current on this thread; params end with INVALID. The one pointer
+    // mpv keeps is into `va`'s box, which the caller holds until the render context is freed.
+    let rc = unsafe { mpv_render_context_create(&mut rctx, mpv.0, params.as_mut_ptr()) };
     if rc < 0 {
-        ready.send(Err(format!("mpv's OpenGL renderer failed to start: {}", error_string(rc)))).ok();
-        return;
+        return Err(format!("mpv's OpenGL renderer failed to start: {}", error_string(rc)));
     }
+    Ok((gl, rctx, va))
+}
+
+type Opened = (Option<Released>, Context, Option<Presenter>);
+
+/// A context with mpv's renderer in it. When that can't start on the app's window, the window is
+/// let go of and it starts on a context nobody sees.
+fn start_renderer(shared: &Shared) -> Result<(Opened, Renderer), String> {
+    let (released, context, presenter) = open_context(shared)?;
+    match create_renderer(&shared.mpv, &context) {
+        Ok(renderer) => Ok(((released, context, presenter), renderer)),
+        #[cfg(not(windows))]
+        Err(why) if presenter.is_some() => {
+            if let Some(native) = &shared.native {
+                native.give_up(&why);
+            }
+            drop(presenter);
+            drop(context);
+            drop(released);
+            let context = Context::surfaceless()?;
+            let renderer = create_renderer(&shared.mpv, &context)?;
+            Ok(((None, context, None), renderer))
+        }
+        Err(why) => Err(why),
+    }
+}
+
+fn render_thread(shared: &Arc<Shared>, ready: mpsc::Sender<Result<(), String>>) {
+    // Declared in this order so that, however the thread ends, the VA display goes first, then the
+    // window's surface, then the context, and only then does the app hear that the display is free.
+    #[cfg_attr(windows, allow(unused_variables, unused_mut))]
+    let ((_released, context, mut presenter), (gl, rctx, va)) = match start_renderer(shared) {
+        Ok(started) => started,
+        Err(e) => {
+            ready.send(Err(e)).ok();
+            return;
+        }
+    };
     // SAFETY: `shared` outlives the callback, which is cleared before this thread returns.
     unsafe { mpv_render_context_set_update_callback(rctx, Some(on_update), Arc::as_ptr(shared) as *mut c_void) };
+    #[cfg(not(windows))]
+    if let Some(window) = &presenter {
+        window.connect(shared);
+    }
     ready.send(Ok(())).ok();
 
     // Not tried now: Rune's GPU (which says whether it imports dmabufs) may not exist yet when
@@ -652,15 +768,28 @@ fn render_thread(shared: &Arc<Shared>, ready: mpsc::Sender<Result<(), String>>) 
     let mut frame_id = 0u64;
     // When the last frame drawn under a frame-rate cap shows (`mpv_get_time_us` microseconds).
     let mut last_shown: Option<i64> = None;
+    // The newest picture went to the window's surface: Rune hasn't had it.
+    let mut window_only = false;
     loop {
         let current = |zero: &Option<ZeroCopy>, target: &Option<Target>| match zero {
             Some(z) => z.size(),
             None => target.as_ref().map_or([0, 0], |t| t.size),
         };
         let wanted = |element: [u32; 2], video: [u32; 2], zero: &Option<ZeroCopy>| if zero.is_some() { element } else { readback_size(element, video) };
+        // Nothing to draw until mpv or the app says so.
+        let idle = |ctl: &Ctl| {
+            // While frames go to the window only their place matters: Rune's path has no buffers.
+            #[cfg(not(windows))]
+            if let Some(window) = &presenter && ctl.native.is_some() {
+                return ctl.native == window.shown();
+            }
+            !window_only && wanted(ctl.size, ctl.video, &zero) == current(&zero, &target)
+        };
+        #[cfg(not(windows))]
+        let place;
         let (update, element, video, max_fps) = {
             let mut ctl = lock(&shared.ctl);
-            while !ctl.update && !ctl.quit && wanted(ctl.size, ctl.video, &zero) == current(&zero, &target) {
+            while !ctl.update && !ctl.quit && idle(&ctl) {
                 if !reader.pending() {
                     ctl = shared.wake.wait(ctl).unwrap_or_else(|e| e.into_inner());
                     continue;
@@ -676,10 +805,49 @@ fn render_thread(shared: &Arc<Shared>, ready: mpsc::Sender<Result<(), String>>) 
             if ctl.quit {
                 break;
             }
+            #[cfg(not(windows))]
+            {
+                place = ctl.native;
+            }
             (std::mem::take(&mut ctl.update), ctl.size, ctl.video, ctl.max_fps)
         };
         if reader.ready() {
             reader.collect(&gl, shared);
+        }
+        #[cfg(not(windows))]
+        if let Some(place) = place && let Some(window) = presenter.as_mut() {
+            let fresh = update_flags(rctx, update) & MPV_RENDER_UPDATE_FRAME != 0;
+            let moved = window.shown() != Some(place);
+            if (!fresh && !moved) || capped(rctx, shared, max_fps.filter(|_| !moved), &mut last_shown) {
+                continue;
+            }
+            window_only = true;
+            match window.present(shared, rctx, place, fresh) {
+                // The window has the picture: Rune's path needs no buffers until it draws again.
+                Ok(()) if moved && window.shown() == Some(place) => {
+                    if let Some(z) = zero.as_mut() && let Err(e) = z.resize(&gl, [0, 0]) {
+                        fall_back(&mut zero, &gl, &e);
+                    }
+                    if let Some(t) = target.take() {
+                        t.delete(&gl);
+                    }
+                    reader.reset();
+                }
+                Ok(()) => {}
+                Err(why) => {
+                    if let Some(window) = presenter.take() && let Err(e) = window.abandon(&context, &why) {
+                        lock(&shared.status).phase = Phase::Failed(e);
+                        (shared.notify)();
+                        break;
+                    }
+                    (shared.notify)();
+                }
+            }
+            continue;
+        }
+        #[cfg(not(windows))]
+        if let Some(window) = presenter.as_mut() {
+            window.rest();
         }
         // Checked each frame until Rune's GPU answers (a lock and a read); switching paths
         // counts as a resize below.
@@ -714,35 +882,19 @@ fn render_thread(shared: &Arc<Shared>, ready: mpsc::Sender<Result<(), String>>) 
                 }
             }
         }
-        // With advanced control every update callback must be answered with an update call.
-        // SAFETY: the render context on its own thread.
-        let flags = if update { unsafe { mpv_render_context_update(rctx) } } else { 0 };
+        let flags = update_flags(rctx, update);
+        // A picture only the window had is drawn again for Rune.
+        let redraw = std::mem::take(&mut window_only);
         let fbo = match &zero {
             Some(z) => z.fbo(),
             None => target.as_ref().map(|t| t.fbo),
         };
         let Some(fbo) = fbo else { continue };
-        if flags & MPV_RENDER_UPDATE_FRAME == 0 && !resized {
+        if flags & MPV_RENDER_UPDATE_FRAME == 0 && !resized && !redraw {
             continue;
         }
-        // Under a frame-rate cap, a frame due too soon after the last one shown is only timed.
-        if let Some(fps) = max_fps.filter(|_| !resized) {
-            let shows_at = next_frame_time(rctx, &shared.mpv);
-            if !paced_frame_shows(fps, last_shown, shows_at) {
-                let mut skip: c_int = 1;
-                let mut params = [
-                    mpv_render_param { kind: MPV_RENDER_PARAM_SKIP_RENDERING, data: (&raw mut skip).cast() },
-                    mpv_render_param { kind: MPV_RENDER_PARAM_INVALID, data: ptr::null_mut() },
-                ];
-                // SAFETY: the context is current; params end with INVALID. Skipping still answers
-                // the frame, so mpv's video output doesn't wait on it.
-                unsafe { mpv_render_context_render(rctx, params.as_mut_ptr()) };
-                lock(&shared.stats).paced += 1;
-                continue;
-            }
-            last_shown = shows_at;
-        } else {
-            last_shown = None;
+        if capped(rctx, shared, max_fps.filter(|_| !resized && !redraw), &mut last_shown) {
+            continue;
         }
         let [w, h] = size;
         let t0 = Instant::now();
@@ -771,6 +923,7 @@ fn render_thread(shared: &Arc<Shared>, ready: mpsc::Sender<Result<(), String>>) 
                 {
                     let mut stats = lock(&shared.stats);
                     stats.zero_copy = false;
+                    stats.native = false;
                     stats.size = size;
                 }
                 // The pixel buffer holds one frame: the last one leaves it now, done or not. It
@@ -790,8 +943,12 @@ fn render_thread(shared: &Arc<Shared>, ready: mpsc::Sender<Result<(), String>>) 
             }
         };
         let t2 = Instant::now();
+        if matches!(pushed, Ok(true)) {
+            drew(shared);
+        }
         let mut stats = lock(&shared.stats);
         stats.zero_copy = zero.is_some();
+        stats.native = false;
         stats.size = size;
         match pushed {
             Ok(true) => {
@@ -821,6 +978,8 @@ fn render_thread(shared: &Arc<Shared>, ready: mpsc::Sender<Result<(), String>>) 
     }
     #[cfg(not(windows))]
     drop(va);
+    #[cfg(not(windows))]
+    drop(presenter);
     drop(context);
 }
 
@@ -965,6 +1124,7 @@ fn deliver(shared: &Shared, frame: rune::native_surface::ByteFrame, frame_id: u6
     let glance = readback::glance(&frame);
     match shared.surface.push_bytes(frame, frame_id) {
         Ok(()) => {
+            drew(shared);
             let mut stats = lock(&shared.stats);
             stats.frames += 1;
             stats.render_ms.push(render_ms);
