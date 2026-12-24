@@ -132,8 +132,16 @@ int32_t tv_provider_read(uint8_t *out, size_t capacity);
 int32_t tv_provider_art(int32_t slot, int32_t ticket, int32_t ordinal);
 // Hands over the pipe that came with the last live reply, or -1. The caller then owns it.
 int32_t tv_provider_pipe(void);
-// Plays media/play-<ticket>.mp4, or for `live` 1 the MPEG-TS from tv_provider_pipe.
+// Plays media/play-<ticket>.mp4, or for `live` 1 the MPEG-TS or MP4 stream from tv_provider_pipe.
 int32_t tv_provider_load(int32_t ticket, int32_t live);
+// Whether the current media has shown video: 0 none, 1 waiting for the first frame, 2 playing,
+// 3 buffering, 4 no video track, 5 timed out. Deadlines advance only when this or an event is
+// read, so ask about once a second while media is active. Always 0 outside provider mode.
+int32_t tv_provider_video(void);
+#ifndef _WIN32
+// For diagnostics only: -1 unknown, 0 video hidden, 1 mapped, 2 mismatched child, 3 under a popup.
+int32_t tv_provider_surface(void);
+#endif
 // Sets user-data/blood-provider to `status`: digits, ':' and '-' only.
 int32_t tv_provider_status(const char *status);
 

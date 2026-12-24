@@ -442,7 +442,11 @@ pub fn access_tree(s: Shell, l: ShellLayout) -> str {
         access_chrome(mut a, s, l)
         access_player(mut a, s, l)
         if s.scene != .Browse && s.item >= 0 {
-            let playing = if s.provider.enabled { "Now playing" } else { "Now playing: ${clip_title(s.item)}" }
+            let playing: str = match watch_waiting(s) {
+                1 => "Waiting for video…",
+                3 => "Buffering…",
+                _ => if s.provider.enabled { "Now playing" } else { "Now playing: ${clip_title(s.item)}" },
+            }
             access_add(mut a, "status", false, false, playing)
         }
         if s.provider.enabled {
@@ -680,9 +684,26 @@ test "access tree names provider controls and results without their data" {
 
     s.scene = .Watch
     s.item = 0
+    s.provider.video = 2
     let watch = access_sample(s)
     access_discreet(watch)
     assert watch.contains("status\t0\t0\tNow playing\n")
+}
+
+test "access tree never says a provider item plays before its picture" {
+    let s = access_provider()
+    s.scene = .Watch
+    s.item = 0
+    s.provider.video = 1
+    let waiting = access_sample(s)
+    access_discreet(waiting)
+    assert waiting.contains("status\t0\t0\tWaiting for video…\n")
+    assert !waiting.contains("Now playing")
+    s.provider.video = 3
+    let buffering = access_sample(s)
+    access_discreet(buffering)
+    assert buffering.contains("status\t0\t0\tBuffering…\n")
+    assert !buffering.contains("Now playing")
 }
 
 test "access tree lists each connect dialog and never the code" {

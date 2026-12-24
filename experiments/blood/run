@@ -27,7 +27,7 @@ DEMO_FLAGS = ("--loop", "--audio", "--no-save")
 # They name the saved demo profile and the system colour scheme. Ones inherited from outside are dropped.
 PRIVATE_ENV = ("GTV_BLOOD_PROFILE", "GTV_BLOOD_SCHEME")
 # Only the launcher or a private harness may set these, so inherited ones are dropped too.
-INPUT_ENV = ("GTV_BLOOD_A11Y_BUS", "GTV_BLOOD_SCALE", "GTV_BLOOD_OUTPUTS")
+INPUT_ENV = ("GTV_BLOOD_A11Y_BUS", "GTV_BLOOD_SCALE", "GTV_BLOOD_OUTPUTS", "GTV_BLOOD_VIDEO_DIAG")
 HYPRCTL = "/usr/bin/hyprctl"
 # The player parses the output map strictly: connector names only, and at most this many screens.
 OUTPUT_NAME = re.compile(r"[A-Za-z0-9_.:-]{1,63}")
@@ -41,9 +41,9 @@ USAGE = (
     "       ./run --demo [--loop] [--audio] [--no-save] | ./run demo-smoke NEW_DIR | ./run demo-bench\n"
     "       ./run nav-smoke NEW_DIR | ./run profile-smoke NEW_DIR\n"
     "       ./run input-smoke NEW_DIR | ./run input-bench\n"
-    "       ./run --providers --allow-network [--audio] | ./run provider-smoke NEW_DIR\n"
+    "       ./run --providers --allow-network [--audio] [--diagnose] | ./run provider-smoke NEW_DIR\n"
     "       ./run handoff-smoke | ./run motion-smoke\n"
-    "       ./run resize-smoke NEW_DIR | ./run resource-bench"
+    "       ./run resize-smoke NEW_DIR | ./run resource-bench | ./run video-smoke NEW_DIR"
 )
 SAFE_PATH = "/usr/local/bin:/usr/bin:/bin"
 # Seconds; keeps a player on screen for under 20 s even if it hangs.
@@ -53,6 +53,8 @@ SMOKE_CAP = 19.5
 RESTART_CAP = 3 * SMOKE_CAP
 # Also several players in turn.
 INPUT_CAP = 55
+# UI scale in percent, then the private screen's size.
+VIDEO_VIEWS = ((100, 1000, 1260), (150, 1500, 1890))
 # Includes the 4 s idle sample taken before the player starts.
 MEASURE_CAP = 23.5
 SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
@@ -703,6 +705,11 @@ def interactive_providers(work, flags):
     with profile(work, None) as (_base, home, env):
         env |= desktop_env("--audio" in flags)
         with gpu_lock():
+            # Only after the builds, so that only the player, session and helpers can see it.
+            if "--diagnose" in flags:
+                env["GTV_BLOOD_VIDEO_DIAG"] = "1"
+            # The player does not know the launcher's own option.
+            passed = [flag for flag in flags if flag != "--diagnose"]
             # The player's alone: helpers are never told about the desktop or its screens.
             shown = demo_input() | {"GTV_BLOOD_SCHEME": system_scheme()}
             print(f"run: providers open until Q or window close; {LOCK} stays held", file=sys.stderr)
@@ -712,7 +719,7 @@ def interactive_providers(work, flags):
                     home, tools, activate=activate, theater=theater
                 ) as channel:
                     player = subprocess.Popen(
-                        [executable, "--providers", str(channel), *flags],
+                        [executable, "--providers", str(channel), *passed],
                         cwd=home, env=env | shown, stdin=subprocess.DEVNULL, pass_fds=(channel,),
                     )
                     code = player.wait()
@@ -877,6 +884,47 @@ def run_private_smoke(work, command):
     print(json.dumps(result))
 
 
+def run_video_smoke(work, output):
+    require_python("video-smoke")
+    try:
+        from PIL import Image  # noqa: F401
+    except ImportError as error:
+        raise Fail(
+            f"video-smoke needs Pillow for {sys.executable} ({error}); install python-pillow"
+        ) from None
+    if not shutil.which("grim", path=SAFE_PATH):
+        raise Fail(f"video-smoke needs grim in {SAFE_PATH} for screenshots; install it and rerun")
+
+    import bench
+    from video_smoke import video_smoke
+
+    output = Path(output).absolute()
+    refusal = f"{output} already exists; name a new directory so nothing is overwritten"
+    if os.path.lexists(output):
+        raise Fail(refusal)
+    executable = build_blood(work)
+    fixture = make_fixture(work)
+    offline = make_offline(work)
+    try:
+        output.mkdir(mode=0o700)
+    except FileExistsError:
+        raise Fail(refusal) from None
+    for scale, width, height in VIDEO_VIEWS:
+        folder = output / str(scale)
+        folder.mkdir(mode=0o700)
+        case_name = f"video{scale}"
+        # Listed only while in use, so `bench` never offers these sizes.
+        bench.CASES[case_name] = (width, height, 60, width, height)
+        try:
+            result = isolated(
+                work, fixture, INPUT_CAP, lambda: video_smoke(executable, folder, scale), case_name,
+                offline=offline, first_scene=fixture,
+            )
+        finally:
+            del bench.CASES[case_name]
+        print(json.dumps(result), flush=True)
+
+
 def run_demo_bench(work):
     if not shutil.which("xrandr", path=SAFE_PATH):
         raise Fail(f"demo-bench needs xrandr in {SAFE_PATH} to verify Xwayland's mode; install it and rerun")
@@ -950,11 +998,15 @@ def parse(arguments):
             return lambda work: run_smoke(work, output, demo=True, providers=True)
         case ["resize-smoke", output] if output and not output.startswith("-"):
             return lambda work: run_smoke(work, output, demo=True, resize=True)
+        case ["video-smoke", output] if output and not output.startswith("-"):
+            return lambda work: run_video_smoke(work, output)
         case ["resource-bench"]:
             return run_resource_bench
         case ["handoff-smoke" | "motion-smoke" as command]:
             return lambda work: run_private_smoke(work, command)
-        case ["--providers", "--allow-network", *flags] if flags in ([], ["--audio"]):
+        case ["--providers", "--allow-network", *flags] if (
+            set(flags) <= {"--audio", "--diagnose"} and len(set(flags)) == len(flags)
+        ):
             return lambda work: interactive_providers(work, flags)
         case ["demo-bench"]:
             return run_demo_bench

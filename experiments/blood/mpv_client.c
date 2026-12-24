@@ -1,6 +1,6 @@
 #ifndef _WIN32
-// lstat is not part of strict C17.
-#define _POSIX_C_SOURCE 200809L
+// Strict C17 hides lstat, and tee and pipe2 are Linux extensions.
+#define _GNU_SOURCE
 #endif
 
 #include "player_host.h"
@@ -8,8 +8,10 @@
 #include <inttypes.h>
 #include <locale.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #ifndef _WIN32
+#include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #endif
@@ -36,6 +38,31 @@ static enum { ENTRY_NONE, ENTRY_ASKED, ENTRY_STARTED, ENTRY_PLAYING } demo_stage
 static int demo_resumed;
 static char shell_state[128];
 static uint64_t file_starts;
+
+// Provider mode: whether the current file has shown video. Numbers are shared with the Blood side.
+enum { VIDEO_NONE, VIDEO_OPENING, VIDEO_READY, VIDEO_BUFFERING, VIDEO_ABSENT, VIDEO_TIMEOUT };
+// Time the viewer spends paused counts against none of these.
+enum { VIDEO_FIRST_MS = 15000, VIDEO_ABSENT_MS = 5000, VIDEO_STALL_MS = 30000 };
+// Buffering can flap for as long as a stream plays.
+enum { VIDEO_DIAG_LINES = 32 };
+// Tags the observed properties whose changes move the video state.
+enum { VIDEO_OBSERVER = 1 };
+static struct {
+    int state;
+    // The file ended, so its last state stays.
+    int ended;
+    // Positive dimensions were seen, which only a decoded frame provides.
+    int sized;
+    int paused;
+    // Playing without any selected video track.
+    int silent;
+    int lines;
+    uint64_t sampled_ms;
+    // Waiting for the first frame, or stuck buffering after it.
+    uint64_t waited_ms;
+    uint64_t silent_ms;
+} video;
+static int video_diag;
 
 static int fail_mpv(const char *what, const char *detail, int code, const char *next)
 {
@@ -71,6 +98,8 @@ int32_t tv_mpv_open(int64_t wid, void (*wake)(void *))
     demo_resumed = 0;
     shell_state[0] = '\0';
     file_starts = 0;
+    memset(&video, 0, sizeof video);
+    video_diag = 0;
 
     mpv = mpv_create();
     if (!mpv) {
@@ -268,6 +297,177 @@ int32_t tv_provider_status(const char *status)
     return 0;
 }
 
+static int flag_property(const char *name)
+{
+    int value = 0;
+    return mpv_get_property(mpv, name, MPV_FORMAT_FLAG, &value) >= 0 && value;
+}
+
+// Bounded, and 0 when unavailable.
+static int number_property(const char *name)
+{
+    int64_t value = 0;
+    if (mpv_get_property(mpv, name, MPV_FORMAT_INT64, &value) < 0 || value < 0)
+        return 0;
+    return value > 999999 ? 999999 : (int)value;
+}
+
+// Diagnostics never repeat a reported string: only a word from `known`, "none" or "other".
+static const char *known_word(const char *property, const char *const *known)
+{
+    char *value = mpv_get_property_string(mpv, property);
+    if (!value)
+        return "none";
+    const char *word = value[0] ? "other" : "none";
+    for (; *known; known++)
+        if (strcmp(value, *known) == 0)
+            word = *known;
+    mpv_free(value);
+    return word;
+}
+
+// 1 while the opt-in log has room for this file.
+static int diag_line(void)
+{
+    if (!video_diag || video.lines >= VIDEO_DIAG_LINES)
+        return 0;
+    video.lines++;
+    return 1;
+}
+
+static const char *video_phase(int state)
+{
+    static const char *const phases[] = {"none",      "waiting",  "playing",
+                                         "buffering", "no-video", "timeout"};
+    return phases[state];
+}
+
+static const char *surface_word(void)
+{
+#ifndef _WIN32
+    static const char *const words[] = {"hidden", "mapped", "mismatched-child", "popup-overlap"};
+    int32_t surface = tv_provider_surface();
+    if (surface >= 0 && surface < (int32_t)(sizeof words / sizeof words[0]))
+        return words[surface];
+#endif
+    return "unknown";
+}
+
+// What is drawing and decoding, as whitelisted words and bounded numbers.
+static void diag_output(const char *stage)
+{
+    static const char *const outputs[] = {"gpu",   "gpu-next", "libmpv", "x11",  "xv", "vdpau",
+                                          "vaapi", "drm",      "sdl",    "null", NULL};
+    static const char *const contexts[] = {"x11egl",    "x11",   "x11vk", "wayland", "waylandvk",
+                                           "displayvk", "d3d11", "drm",   NULL};
+    static const char *const decoders[] = {
+        "no",     "nvdec",       "nvdec-copy", "vaapi",     "vaapi-copy", "vdpau",    "vdpau-copy",
+        "vulkan", "vulkan-copy", "cuda",       "cuda-copy", "drm",        "drm-copy", NULL};
+    static const char *const audio[] = {"null",   "pipewire", "pulse", "alsa", "jack",
+                                        "openal", "sdl",      "oss",   NULL};
+    static const char *const codecs[] = {"h264",  "hevc",       "av1",   "vp8", "vp9",
+                                         "mpeg4", "mpeg2video", "mjpeg", NULL};
+    if (!diag_line())
+        return;
+    fprintf(stderr,
+            "blood-video stage=%s vo=%s context=%s hwdec=%s codec=%s ao=%s video=%dx%d "
+            "output=%dx%d surface=%s drops=%d decoder-drops=%d\n",
+            stage, known_word("current-vo", outputs), known_word("current-gpu-context", contexts),
+            known_word("hwdec-current", decoders), known_word("video-format", codecs),
+            known_word("current-ao", audio), number_property("video-params/w"),
+            number_property("video-params/h"), number_property("osd-width"),
+            number_property("osd-height"), surface_word(), number_property("frame-drop-count"),
+            number_property("decoder-frame-drop-count"));
+}
+
+// Publishes a change of state for harnesses and, when asked for, the diagnostic log.
+static void set_video(int state)
+{
+    if (video.state == state)
+        return;
+    video.state = state;
+    state_changed = 1;
+    char text[2] = {(char)('0' + state), '\0'};
+    mpv_node node = string_node(text);
+    int status = mpv_set_property(mpv, "user-data/blood-video", MPV_FORMAT_NODE, &node);
+    if (status < 0)
+        fail_mpv("publishing the video status", "", status,
+                 "playback continues; check the libmpv version");
+    if (diag_line())
+        fprintf(stderr, "blood-video phase=%s\n", video_phase(state));
+}
+
+static void reset_video(int state)
+{
+    memset(&video, 0, sizeof video);
+    // Differs from any state, so the first one is always published.
+    video.state = -1;
+    video.sampled_ms = tv_now_ms();
+    set_video(state);
+}
+
+// Advances the current file's state from mpv's properties; 4 and 5 last until it is replaced.
+static void sample_video(void)
+{
+    if (video.ended || video.state < VIDEO_OPENING || video.state > VIDEO_BUFFERING)
+        return;
+    uint64_t now = tv_now_ms();
+    uint64_t elapsed = video.paused ? 0 : now - video.sampled_ms;
+    video.sampled_ms = now;
+    video.paused = flag_property("pause");
+
+    // Until mpv starts this entry, its properties may describe the one before it.
+    int sized = demo_stage >= ENTRY_STARTED && number_property("video-params/w") > 0 &&
+                number_property("video-params/h") > 0;
+    video.sized |= sized;
+    int stalled = flag_property("paused-for-cache");
+
+    if (video.state == VIDEO_OPENING) {
+        if (video.silent)
+            video.silent_ms += elapsed;
+        video.waited_ms += elapsed;
+        // Only a frame held by the video output has this; some decoders report no picture type.
+        int frame = 0;
+        if (demo_stage == ENTRY_PLAYING && sized &&
+            mpv_get_property(mpv, "video-frame-info/interlaced", MPV_FORMAT_FLAG, &frame) >= 0) {
+            video.waited_ms = 0;
+            set_video(stalled ? VIDEO_BUFFERING : VIDEO_READY);
+            // Decoded, which does not prove that it is on screen.
+            diag_output("first-decoded-frame");
+            return;
+        }
+        video.silent =
+            demo_stage == ENTRY_PLAYING && number_property("current-tracks/video/id") == 0;
+        if (!video.silent)
+            video.silent_ms = 0;
+        if (video.silent_ms >= VIDEO_ABSENT_MS) {
+            set_video(VIDEO_ABSENT);
+            diag_output("no-video");
+        } else if (video.waited_ms >= VIDEO_FIRST_MS) {
+            set_video(VIDEO_TIMEOUT);
+            diag_output("timeout");
+        }
+        return;
+    }
+
+    if (!stalled) {
+        video.waited_ms = 0;
+        set_video(VIDEO_READY);
+        return;
+    }
+    if (video.state == VIDEO_BUFFERING)
+        video.waited_ms += elapsed;
+    set_video(video.waited_ms >= VIDEO_STALL_MS ? VIDEO_TIMEOUT : VIDEO_BUFFERING);
+}
+
+int32_t tv_provider_video(void)
+{
+    if (!mpv || !provider_mode)
+        return VIDEO_NONE;
+    sample_video();
+    return video.state < 0 ? VIDEO_NONE : video.state;
+}
+
 // Replaces the file and follows its playlist entry; `options` may be NULL. Returns 0, -1 if mpv
 // refused the file, or -2 if it took the file but cannot be relied on to play it.
 static int load_entry(const char *path, mpv_node_list *options, int resumed)
@@ -323,6 +523,38 @@ static int ready_file(const char *path)
 #endif
 }
 
+// Whether the pipe opens with an ISO BMFF file type box, as fragmented MP4 does. tee copies the
+// bytes, so mpv still reads all of them; anything else, or too little to tell, is left as MPEG-TS.
+static int starts_as_mp4(int fd)
+{
+#ifdef _WIN32
+    (void)fd;
+    return 0;
+#else
+    int copy[2];
+    if (pipe2(copy, O_CLOEXEC | O_NONBLOCK) != 0)
+        return 0;
+    uint8_t head[16];
+    int complete = tee(fd, copy[1], sizeof head, SPLICE_F_NONBLOCK) == (ssize_t)sizeof head &&
+                   read(copy[0], head, sizeof head) == (ssize_t)sizeof head;
+    close(copy[0]);
+    close(copy[1]);
+    if (!complete || memcmp(head + 4, "ftyp", 4) != 0)
+        return 0;
+    // The box holds two words and then four-byte brands, and is never large.
+    uint32_t size = (uint32_t)head[0] << 24 | (uint32_t)head[1] << 16 | (uint32_t)head[2] << 8 |
+                    (uint32_t)head[3];
+    if (size < sizeof head || size > 4096 || size % 4 != 0)
+        return 0;
+    static const char brands[][5] = {"isom", "iso2", "iso3", "iso4", "iso5", "iso6",
+                                     "mp41", "mp42", "avc1", "dash", "cmfc", "msdh"};
+    for (size_t i = 0; i < sizeof brands / sizeof brands[0]; i++)
+        if (memcmp(head + 8, brands[i], 4) == 0)
+            return 1;
+    return 0;
+#endif
+}
+
 // A pipe mpv did not accept is still ours to close.
 static void drop_pipe(int fd)
 {
@@ -364,13 +596,14 @@ int32_t tv_provider_load(int32_t ticket, int32_t live)
     }
 
     // Naming the container stops the content from selecting a playlist or another demuxer.
+    const char *container = live && !starts_as_mp4(pipe_fd) ? "mpegts" : "mov";
     char *file_keys[] = {"demuxer-lavf-format"};
     mpv_node file_values[] = {string_node("mov")};
     // A pipe seeks only within what mpv has kept, so that buffer is bounded.
     char *live_keys[] = {"demuxer-lavf-format", "cache",
                          "force-seekable",      "hr-seek",
                          "demuxer-max-bytes",   "demuxer-max-back-bytes"};
-    mpv_node live_values[] = {string_node("mpegts"), string_node("yes"),
+    mpv_node live_values[] = {string_node(container), string_node("yes"),
                               string_node("yes"),    string_node("yes"),
                               string_node("96MiB"),  string_node("32MiB")};
     mpv_node_list options = {.num = live ? 6 : 1,
@@ -383,6 +616,12 @@ int32_t tv_provider_load(int32_t ticket, int32_t live)
         tv_command("stop");
         demo_entry = 0;
         demo_stage = ENTRY_NONE;
+        reset_video(VIDEO_NONE);
+    } else {
+        reset_video(VIDEO_OPENING);
+        if (diag_line())
+            fprintf(stderr, "blood-video stage=load kind=%s container=%s\n",
+                    live ? "live" : "file", container);
     }
     return loaded < 0 ? -1 : 0;
 }
@@ -403,6 +642,11 @@ int32_t tv_load(int32_t item, int32_t resume_ms)
             return -1;
         demo_entry = 0;
         demo_stage = ENTRY_NONE;
+        if (provider_mode && video.state != VIDEO_NONE) {
+            if (diag_line())
+                fprintf(stderr, "blood-video stage=end reason=stop\n");
+            reset_video(VIDEO_NONE);
+        }
         return 0;
     }
     if (provider_mode) {
@@ -489,6 +733,25 @@ int32_t tv_start(int32_t demo)
         if (status < 0)
             return fail_mpv("observing", observed[i].name, status, "check the libmpv version");
     }
+    // Each prompts the player to ask for the video state; none changes per frame.
+    static const struct {
+        const char *name;
+        mpv_format format;
+    } video_observed[] = {
+        {"pause", MPV_FORMAT_FLAG},
+        {"paused-for-cache", MPV_FORMAT_FLAG},
+        {"video-params/w", MPV_FORMAT_INT64},
+        {"video-params/h", MPV_FORMAT_INT64},
+    };
+    for (size_t i = 0; provider_mode && i < sizeof video_observed / sizeof video_observed[0]; i++) {
+        status = mpv_observe_property(mpv, VIDEO_OBSERVER, video_observed[i].name,
+                                      video_observed[i].format);
+        if (status < 0)
+            return fail_mpv("observing", video_observed[i].name, status,
+                            "check the libmpv version");
+    }
+    const char *diag = provider_mode ? getenv("GTV_BLOOD_VIDEO_DIAG") : NULL;
+    video_diag = diag && strcmp(diag, "1") == 0;
     if (publish_overlay(0) < 0)
         return -1;
     tv_show_window();
@@ -535,11 +798,16 @@ int32_t tv_mpv_event(void)
             return TV_NONE;
         case MPV_EVENT_PROPERTY_CHANGE:
             state_changed = 1;
+            // A pause or stall is timed from when it changes, not from the next report.
+            if (event->reply_userdata == VIDEO_OBSERVER)
+                sample_video();
             break;
         case MPV_EVENT_PLAYBACK_RESTART:
             playback_restarted = 1;
             if (demo_stage == ENTRY_STARTED) {
                 demo_stage = ENTRY_PLAYING;
+                if (diag_line())
+                    fprintf(stderr, "blood-video stage=restart\n");
                 if (demo_resumed) {
                     demo_resumed = 0;
                     // Repeating the file would otherwise return to the resume point, not the start.
@@ -549,6 +817,8 @@ int32_t tv_mpv_event(void)
                                  "repeat may restart partway; choose the video again");
                 }
             }
+            if (provider_mode)
+                sample_video();
             break;
         case MPV_EVENT_SHUTDOWN:
             return TV_CLOSE;
@@ -572,12 +842,26 @@ int32_t tv_mpv_event(void)
             // A replaced or stopped file reports late and must not end the current choice.
             if (demo_mode && end->playlist_entry_id != demo_entry)
                 break;
-            if (end->reason == MPV_END_FILE_REASON_ERROR && provider_mode) {
+            // A file that ends before showing video has failed, however cleanly it ended.
+            int unseen = 0;
+            if (provider_mode && (end->reason == MPV_END_FILE_REASON_EOF ||
+                                  end->reason == MPV_END_FILE_REASON_ERROR)) {
+                // A very short file can end between two samples.
+                unseen = video.state != VIDEO_READY && video.state != VIDEO_BUFFERING &&
+                         !(video.sized && demo_stage == ENTRY_PLAYING);
+                video.ended = 1;
+                if (diag_line())
+                    fprintf(stderr, "blood-video stage=end reason=%s video-seen=%d error=%d\n",
+                            end->reason == MPV_END_FILE_REASON_EOF ? "eof" : "error", !unseen,
+                            end->reason == MPV_END_FILE_REASON_ERROR ? end->error : 0);
+            }
+            if (provider_mode && (end->reason == MPV_END_FILE_REASON_ERROR || unseen)) {
                 demo_entry = 0;
                 demo_stage = ENTRY_NONE;
                 // mpv's error text names the failure, never the source.
                 fprintf(stderr, "blood bridge: provider playback failed: %s; choose it again\n",
-                        mpv_error_string(end->error));
+                        end->reason == MPV_END_FILE_REASON_ERROR ? mpv_error_string(end->error)
+                                                                 : "it ended without video");
                 code = TV_MEDIA_ERROR;
                 break;
             }

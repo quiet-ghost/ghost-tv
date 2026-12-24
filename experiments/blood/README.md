@@ -16,7 +16,7 @@ Linux x86_64 on an NVIDIA desktop (X11 or Xwayland) with:
 
 - libmpv 0.42.0, libX11, libXrandr and Cairo (with its Xlib surface) with headers,
   `/usr/bin/python3` 3.10 or newer ([provider mode](#what-it-needs), `provider-smoke`, `handoff-smoke`,
-  `motion-smoke`, `resize-smoke` and `resource-bench` need 3.11), `ffmpeg` with libx264. The libXrandr
+  `motion-smoke`, `resize-smoke`, `resource-bench` and `video-smoke` need 3.11), `ffmpeg` with libx264. The libXrandr
   headers come with `libxrandr` on Arch and `libxrandr-dev` on Debian
 - Blood: `./run` uses the `blood` on `PATH`, or else `~/.local/bin/blood`, and `package.blood` pins no
   version. The Linux build was built and tested with 0.0.21. The Windows CI job is older:
@@ -528,20 +528,24 @@ The demo's interface over two real services: anonymous YouTube search and playba
 a device code sign-in. It is an experiment beside the app, not a replacement for it, and it shares no
 sign-in, profile or settings with the app or the demo.
 
-**Against the real services, only Twitch sign-in has been checked, by hand, and not with the current
-sign-in dialogs.** Opening the activation page, **Copy code** and **Open again** have not been
-verified there. Treat everything else as unverified too. See
-[what is and is not tested](#tested-and-deferred).
+**Against the real services, the owner has checked only Twitch sign-in and an earlier stream, by
+hand.** A later live stream showed black, and why is not yet known. The sign-in check predates the
+current dialogs: opening the activation page, **Copy code** and **Open again** have not been verified
+there. Treat everything else as unverified, including the
+[playback handling](#when-video-does-not-appear), for which there is only evidence from local
+generated media. See [what is and is not tested](#tested-and-deferred).
 
 ```sh
 cd experiments/blood
 cargo build --manifest-path twitch/Cargo.toml --locked   # once, for Twitch
 ./run --providers --allow-network                        # muted
 ./run --providers --allow-network --audio                # with sound
+./run --providers --allow-network --diagnose             # also print video diagnostics
 ```
 
-`--allow-network` is required, and `--audio` is the only other flag: it cannot be combined with
-`--demo`, a benchmark or a smoke run. Starting it contacts neither service and reads no keyring;
+`--allow-network` is required. Only `--audio` and [`--diagnose`](#diagnostics) may follow it, each
+once and in either order; neither can be combined with `--demo`, a benchmark or a smoke run. Starting
+provider mode contacts neither service and reads no keyring;
 requests follow from what you do. Like the demo, it holds the GPU lock while open.
 [`GTV_BLOOD_UI_SCALE`](#layout) enlarges its interface too.
 
@@ -619,6 +623,39 @@ may also disconnect other apps using the same client id, including ghost-tv.
 `a` and `r` type normally in a text field. The queue works as in the demo; the playing video
 continues until the next one is ready. Switching between YouTube and Twitch, or signing out, stops
 playback and clears what was loaded, including the queue.
+
+### When video does not appear
+
+Watch and the mini-player show **Waiting for video…** (**Loading…** where space is narrow) until the
+player has decoded a first video frame, and **Buffering…** if playback later stops to fill its cache.
+Neither a running clock nor sound counts as video.
+
+A slow start recovers by itself if a frame is decoded in time. These limits end playback, each with
+a message that ends "Press R to retry, or choose something else"; time you spend paused does not count:
+
+- 15 s from when the player is handed the stream or file, with no decoded video frame ("No video
+  arrived in time"). For Twitch, the relay first has up to 20 s of its own to deliver the start of
+  the stream;
+- 5 s of playing with no video track, as with audio only ("No video in this stream");
+- 30 s stuck buffering after the first frame ("Buffering timed out").
+
+A stream or file that ends before any video fails too, with a "Playback failed" message. Press `r`
+to try again; nothing retries by itself, and a retry may fail the same way.
+
+The player reads the live pipe as MPEG-TS, or as MP4 when the stream is clearly recognised as
+fragmented MP4. No other container is tried, and how the relay is asked for the stream is unchanged.
+
+### Diagnostics
+
+With `--diagnose`, the player and the launcher also print lines starting with `blood-video ` to
+standard error: playback stages, the relay's progress, the container, the video output, GPU context,
+decoder and audio output, sizes, buffering and how playback ended. They are built from fixed words and
+bounded numbers, with no account or channel name, title, address, code or file path. Nothing extra is
+printed without the flag.
+
+To report a problem, share only those lines: no screenshot, no full terminal log and no
+credentials. A decoded frame or a named video output does not prove that a picture reached your
+screen, so also say what you saw.
 
 ### Limits
 
@@ -704,6 +741,7 @@ local files and a local live pipe.
 cd experiments/blood
 ./run provider-smoke NEW_DIR                              # NEW_DIR must not exist yet
 ./run handoff-smoke                                       # no other arguments
+./run video-smoke NEW_DIR                                 # NEW_DIR must not exist yet
 /usr/bin/python3 -B -m unittest discover
 cargo test --manifest-path twitch/Cargo.toml --locked
 ```
@@ -712,6 +750,20 @@ cargo test --manifest-path twitch/Cargo.toml --locked
 every provider tool with a local stand-in: no worker, helper build, account, keyring, browser or
 clipboard. Its screenshots
 hold made-up data only. Passing says nothing about the real services.
+
+`video-smoke` needs what `provider-smoke` does. In the private Sway, at 100% and 150% scale, it
+plays generated media through a stand-in relay (MPEG-TS) and as a guest MP4 clip, and checks that the
+moving test picture is really drawn inside the player's window, not just reported as playing. It also
+checks this across layout changes, the mini-player, replacing the video and resizing. At 100% only,
+the stand-in relay also simulates an empty stream, one truncated before any picture, one delayed before
+its first frame (with the waiting note checked in fullscreen too), and audio with no video followed
+by a manual retry that gets fragmented MP4; these runs also check for expected markers in what
+`--diagnose` prints. At 150% only, one stream runs dry after video has started and must show
+buffering, then recover. The 15 s and 30 s limits are not part of `video-smoke`. Audio, when
+unmuted, goes only to mpv's `null` output. It takes the [normal GPU lock](#safety), saves
+screenshots into `NEW_DIR` and overwrites nothing; each player runs at most 17.5 s and each size at
+most 55 s. It uses no network, account, keyring, browser or clipboard, and says nothing about a real
+service, your compositor or your screen.
 
 `handoff-smoke` checks the sign-in dialogs' hand-off to the browser and clipboard on Linux, with
 Python 3.11 or newer. It runs in the private Sway with a stand-in account helper, and only counts what

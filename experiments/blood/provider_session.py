@@ -15,7 +15,7 @@ from pathlib import Path
 
 from provider_adapter import resolve, search, thumbnail
 from provider_tools import ProviderError, Tools
-from provider_twitch import open_live, stop_live, twitch_feed
+from provider_twitch import RelayEnded, open_live, stop_live, twitch_feed
 
 PACKET = 24576
 ROWS = 8
@@ -88,6 +88,9 @@ class Session:
         self.offered: tuple[int, asyncio.subprocess.Process] | None = None
         self.stopping: set[asyncio.Task] = set()
         self.plays: list[Path] = []
+        # Read once: only an explicit opt-in adds status lines or watches a relay.
+        self.diagnose = os.environ.get("GTV_BLOOD_VIDEO_DIAG") == "1"
+        self.watchers: set[asyncio.Task] = set()
 
     async def serve(self, closing: threading.Event):
         loop = asyncio.get_running_loop()
@@ -141,6 +144,10 @@ class Session:
             return
         if packet == b"C":
             await self.cancel("catalog", "media")
+            return
+        if packet == b"H\tactive":
+            # A replacement is pending: awaiting anything here would hold up its requests.
+            self.stop_active()
             return
         if packet == b"H":
             # Playback stopped: an idle relay would otherwise never notice.
@@ -242,11 +249,15 @@ class Session:
     def accept(self, ticket: int):
         """The player has loaded this stream, so the one before it can end."""
         if self.offered and self.offered[0] == ticket:
+            if self.relay is not None:
+                self.report("replaced")
             self.retire(self.relay)
             self.relay, self.offered = self.offered[1], None
+            self.report("accepted")
 
     def discard_offer(self):
         if self.offered:
+            self.report("dropped")
             self.retire(self.offered[1])
             self.offered = None
 
@@ -256,6 +267,29 @@ class Session:
             task = asyncio.create_task(stop_live(process))
             self.stopping.add(task)
             task.add_done_callback(self.stopping.discard)
+
+    def report(self, status: str):
+        """A status line for the owner to share: fixed words only, never request or helper text."""
+        if self.diagnose:
+            with contextlib.suppress(OSError, ValueError):
+                sys.stderr.write(f"blood-video relay={status}\n")
+                sys.stderr.flush()
+
+    def watch(self, process):
+        task = asyncio.create_task(self.watch_exit(process))
+        self.watchers.add(task)
+        task.add_done_callback(self.watchers.discard)
+
+    async def watch_exit(self, process):
+        status = await process.wait()
+        # A relay retired on purpose is in neither place by the time it exits.
+        if self.offered and self.offered[1] is process:
+            phase = "exit-before-accept"
+        elif self.relay is process:
+            phase = "exit-active"
+        else:
+            return
+        self.report(f"{phase} result={'error' if status else 'clean'}")
 
     async def reset(self, *lanes):
         """Forget the account: its jobs, relays, playable keys and files."""
@@ -270,10 +304,16 @@ class Session:
                 path.unlink(missing_ok=True)
             await self.stop_relays()
 
-    async def stop_relays(self):
-        self.discard_offer()
+    def stop_active(self):
+        """End only the accepted stream; one still pending or offered is left alone."""
+        if self.relay is not None:
+            self.report("stopped")
         self.retire(self.relay)
         self.relay = None
+
+    async def stop_relays(self):
+        self.discard_offer()
+        self.stop_active()
         await self.settle()
 
     async def job(self, ticket, work, *arguments):
@@ -391,9 +431,24 @@ class Session:
             self.send("V", ticket, key)
             await self.stop_relays()
         else:
-            process, descriptor = await open_live(self.tools, key)
+            self.report("starting")
+            try:
+                process, descriptor = await open_live(self.tools, key)
+            except asyncio.CancelledError:
+                self.report("cancelled")
+                raise
+            except RelayEnded:
+                self.report("no-payload")
+                raise
+            except Exception as error:
+                timed_out = isinstance(error, ProviderError) and error.code == "timeout"
+                self.report("timeout" if timed_out else "failed")
+                raise
             # The current stream stays until the player says it has switched.
             self.offered = ticket, process
+            self.report("data")
+            if self.diagnose:
+                self.watch(process)
             try:
                 self.send("L", ticket, key, descriptor=descriptor)
             finally:

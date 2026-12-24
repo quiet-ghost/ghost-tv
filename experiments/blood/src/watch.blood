@@ -32,6 +32,8 @@ priv struct WatchDrawn {
     // Whole seconds; `total` is 0 while there is no clock to show.
     at: i64 = 0
     total: i64 = 0
+    // `watch_waiting`; anything but 0 takes the place of LIVE and the clock.
+    wait: i32 = 0
     focus: i32 = -1
     mini_back: i32 = 0
     theater_back: i32 = 0
@@ -252,6 +254,29 @@ pub fn watch_command(mut bar: WatchBar, l: ShellLayout, p: Playback, code: i32, 
     "seek ${ms / 1000}.${ms % 1000 / 100}${ms % 100 / 10}${ms % 10} absolute+exact"
 }
 
+/// 1 while the current provider item has no picture yet, 3 while it rebuffers, otherwise 0.
+pub fn watch_waiting(s: Shell) -> i32 {
+    if !s.provider.enabled || s.item < 0 || s.provider.video == 2 {
+        0
+    } else if s.provider.video == 3 {
+        3
+    } else {
+        1
+    }
+}
+
+/// The words for a `watch_waiting` state, using the short form where the long one would not fit.
+pub fn watch_wait_words(wait: i32, width: i32, font: i32) -> str {
+    let long = "Waiting for video…"
+    if wait == 3 {
+        "Buffering…"
+    } else if long.len().to_i32() * font * 55 / 100 <= width {
+        long
+    } else {
+        "Loading…"
+    }
+}
+
 priv fn watch_sample(bar: WatchBar, s: Shell, l: ShellLayout, p: Playback) -> WatchDrawn {
     let live = l.live || p.duration_ms < 0
     let seeking = bar.press == 43
@@ -263,7 +288,9 @@ priv fn watch_sample(bar: WatchBar, s: Shell, l: ShellLayout, p: Playback) -> Wa
         p.position_ms
     }
     let known = !live && p.duration_ms > 0
-    let shown = if known { std.num.clamp(position, 0, p.duration_ms) } else { 0 }
+    let wait = watch_waiting(s)
+    // Audio alone advances the position, so the track stays still until there is a picture.
+    let shown = if known && (wait != 1 || seeking) { std.num.clamp(position, 0, p.duration_ms) } else { 0 }
     let level = if bar.press == 39 { bar.drag.to_i32() } else { std.num.clamp(p.volume, 0, 100) }
     let base = l.ink.raised
     let hot = l.ink.pressable
@@ -277,8 +304,9 @@ priv fn watch_sample(bar: WatchBar, s: Shell, l: ShellLayout, p: Playback) -> Wa
         level,
         played: if known { (l.bar.w.to_i64() * shown / p.duration_ms).to_i32() } else { -1 },
         handle: known && (seeking || s.hover == 43),
-        at: shown / 1000,
-        total: if known { p.duration_ms / 1000 } else { 0 },
+        at: if wait == 0 { shown / 1000 } else { 0 },
+        total: if known && wait == 0 { p.duration_ms / 1000 } else { 0 },
+        wait,
         focus: s.key_focus,
         mini_back: motion_hover(s, 30, base, hot),
         theater_back: motion_hover(s, 34, base, hot),
@@ -444,7 +472,11 @@ priv fn watch_time_draw(l: ShellLayout, box: BoxPx, d: WatchDrawn) needs { Canva
         return
     }
     let font = watch_px(l, 12)
-    if d.live {
+    if d.wait != 0 {
+        if box.w >= watch_px(l, 44) {
+            ui_text(box.x, box.y, box.w, font, 1, l.ink.text, watch_wait_words(d.wait, box.w, font))
+        }
+    } else if d.live {
         if box.w >= watch_px(l, 44) {
             let dot = watch_px(l, 8)
             Canvas.rect(box.x, box.y + (box.h - dot) / 2, dot, dot, dot / 2, WATCH_LIVE)
@@ -636,6 +668,26 @@ test "watch volume sends each new level once and cancel drops the press" {
 
     let elsewhere = watch_command(mut bar, l, p, 11, 269, 438)
     assert elsewhere == "" && bar.press == -1
+}
+
+test "watch strip shows no clock until a provider picture is ready" {
+    let l = watch_fixture()
+    let p = watch_playback()
+    let bar = WatchBar {}
+    let s = Shell { scene: .Watch, item: 0, provider: Provider { enabled: true, video: 1 } }
+    let waiting = watch_sample(bar, s, l, p)
+    assert waiting.wait == 1 && waiting.total == 0 && waiting.played == 0
+    assert watch_sample(bar, s, l, Playback { position_ms: 9000, ..p }) == waiting
+    s.provider.video = 3
+    let buffering = watch_sample(bar, s, l, p)
+    assert buffering.wait == 3 && buffering.total == 0 && buffering.played > 0
+    s.provider.video = 2
+    let ready = watch_sample(bar, s, l, p)
+    assert ready.wait == 0 && ready.at == 3 && ready.total == 15
+    assert watch_waiting(Shell { scene: .Watch, item: 0 }) == 0
+    assert watch_wait_words(1, 302, 12) == "Waiting for video…"
+    assert watch_wait_words(1, 80, 12) == "Loading…"
+    assert watch_wait_words(3, 80, 12) == "Buffering…"
 }
 
 test "watch strip names its controls" {

@@ -18,6 +18,7 @@ LAB = Path(__file__).resolve().parent
 INHERITED = {"GTV_BLOOD_PROFILE": "inherited", "GTV_BLOOD_SCHEME": "inherited"}
 INHERITED_INPUT = {
     "GTV_BLOOD_A11Y_BUS": "inherited", "GTV_BLOOD_SCALE": "200", "GTV_BLOOD_OUTPUTS": "inherited",
+    "GTV_BLOOD_VIDEO_DIAG": "1",
 }
 # Desktop variables that no player may inherit.
 DESKTOP = {
@@ -517,7 +518,9 @@ class Providers(unittest.TestCase):
     def test_provider_mode_needs_both_flags_and_mixes_with_nothing(self):
         launch = mock.Mock()
         with mock.patch.dict(self.run_globals, {"interactive_providers": launch}):
-            for flags in ([], ["--audio"]):
+            for flags in (
+                [], ["--audio"], ["--diagnose"], ["--audio", "--diagnose"], ["--diagnose", "--audio"],
+            ):
                 self.run_globals["parse"](["--providers", "--allow-network", *flags])("work")
                 launch.assert_called_with("work", flags)
         for arguments in (
@@ -526,12 +529,16 @@ class Providers(unittest.TestCase):
             ["--providers", "--allow-network", "--demo"], ["--providers", "--allow-network", "--loop"],
             ["--providers", "--allow-network", "--no-save"], ["--providers", "--allow-network", "--no-overlay"],
             ["--providers", "--allow-network", "--audio", "--audio"], ["--providers", "3"],
+            ["--providers", "--allow-network", "--diagnose", "--diagnose"],
+            ["--providers", "--allow-network", "--audio", "--diagnose", "--audio"],
+            ["--providers", "--diagnose", "--allow-network"], ["--diagnose", "--providers", "--allow-network"],
+            ["--diagnose"], ["--demo", "--diagnose"], ["--loop", "--diagnose"],
             ["provider-smoke"], ["provider-smoke", ""], ["provider-smoke", "--allow-network"],
         ):
             with self.subTest(arguments=arguments):
                 self.assertIsNone(self.run_globals["parse"](arguments))
 
-    def launch(self, environment):
+    def launch(self, environment, flags=()):
         """Provider mode with every outside part faked: the session's arguments, Popen and the portal."""
         seen = {}
 
@@ -565,7 +572,7 @@ class Providers(unittest.TestCase):
                 mock.patch.object(subprocess, "Popen") as popen, \
                 contextlib.redirect_stderr(io.StringIO()):
             popen.return_value.wait.return_value = 0
-            self.run_globals["parse"](["--providers", "--allow-network"])(self.root)
+            self.run_globals["parse"](["--providers", "--allow-network", *flags])(self.root)
         return seen, popen, portal
 
     def test_provider_player_and_session_start_from_a_private_environment(self):
@@ -586,7 +593,7 @@ class Providers(unittest.TestCase):
         self.assertEqual(Path.cwd(), before)
         private = self.HOSTILE.keys() | {
             "DBUS_SESSION_BUS_ADDRESS", "TWITCH_CLIENT_ID", "GTV_BLOOD_PROFILE", "GTV_BLOOD_SCALE",
-            "GTV_BLOOD_OUTPUTS", "GTV_BLOOD_A11Y_BUS",
+            "GTV_BLOOD_OUTPUTS", "GTV_BLOOD_A11Y_BUS", "GTV_BLOOD_VIDEO_DIAG",
         }
         for env in (seen["env"], popen.call_args.kwargs["env"]):
             self.assertFalse(private & env.keys())
@@ -599,6 +606,115 @@ class Providers(unittest.TestCase):
             (tools.resolver, tools.fetcher, tools.streamlink),
             (("/usr/bin/yt-dlp",), ("/usr/bin/curl",), ("/usr/bin/streamlink",)),
         )
+
+    def test_diagnostics_are_opt_in_for_the_provider_player_and_session(self):
+        self.helper()
+        inherited = {"GTV_BLOOD_VIDEO_DIAG": "1"}
+        for flags, passed, expected in (
+            ((), [], None),
+            (("--diagnose",), [], "1"),
+            (("--diagnose", "--audio"), ["--audio"], "1"),
+            (("--audio", "--diagnose"), ["--audio"], "1"),
+        ):
+            with self.subTest(flags=flags):
+                seen, popen, _portal = self.launch(inherited, flags)
+                self.assertEqual(popen.call_args.args[0], ["player", "--providers", "7", *passed])
+                for env in (seen["env"], popen.call_args.kwargs["env"]):
+                    self.assertEqual(env.get("GTV_BLOOD_VIDEO_DIAG"), expected)
+
+    def test_inherited_diagnostics_never_reach_an_action(self):
+        seen = []
+        fakes = {
+            "parse": lambda _arguments: lambda _work: seen.append(os.environ.get("GTV_BLOOD_VIDEO_DIAG")),
+            "shared_directory": lambda: self.root,
+        }
+        with mock.patch.dict(os.environ, {"GTV_BLOOD_VIDEO_DIAG": "1"}), \
+                mock.patch.dict(self.run_globals, fakes), \
+                mock.patch.object(self.run_globals["signal"], "signal"):
+            self.assertEqual(self.run_globals["main"]([]), 0)
+        self.assertEqual(seen, [None])
+
+    def video_check(self, check, isolated):
+        """`video-smoke` into a new folder with every outside part faked."""
+        shots = self.root / "shots"
+        cases = {"small": (1, 1, 60, 1, 1)}
+        modules = {
+            "PIL": types.SimpleNamespace(Image=None),
+            "bench": types.SimpleNamespace(CASES=cases),
+            "video_smoke": types.SimpleNamespace(video_smoke=check),
+        }
+        builds = {
+            name: mock.Mock(return_value=result)
+            for name, result in (
+                ("build_blood", "player"), ("make_fixture", "fixture"), ("make_offline", "offline"),
+            )
+        }
+        with mock.patch.dict(sys.modules, modules), \
+                mock.patch.dict(self.run_globals, builds | {"isolated": isolated}), \
+                mock.patch.object(sys, "version_info", (3, 11, 0)), \
+                mock.patch.object(self.run_globals["shutil"], "which", return_value="tool"):
+            try:
+                self.run_globals["parse"](["video-smoke", str(shots)])(self.root)
+            finally:
+                for build in builds.values():
+                    build.assert_called_once()
+                self.assertEqual(cases, {"small": (1, 1, 60, 1, 1)})
+        return shots
+
+    def test_video_check_runs_both_scales_in_their_own_private_screens(self):
+        calls = []
+
+        def isolated(work, fixture, cap, call, case_name, **media):
+            # The screen size is listed only while its session runs.
+            cases = sys.modules["bench"].CASES
+            calls.append((work, fixture, cap, case_name, media, cases[case_name], len(cases)))
+            return call()
+
+        def check(_executable, output, scale):
+            self.assertEqual(list(output.iterdir()), [])
+            return {"scale": scale}
+
+        check = mock.Mock(side_effect=check)
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            shots = self.video_check(check, isolated)
+        media = {"offline": "offline", "first_scene": "fixture"}
+        self.assertEqual(calls, [
+            (self.root, "fixture", 55, "video100", media, (1000, 1260, 60, 1000, 1260), 2),
+            (self.root, "fixture", 55, "video150", media, (1500, 1890, 60, 1500, 1890), 2),
+        ])
+        self.assertEqual(
+            check.call_args_list,
+            [mock.call("player", shots / "100", 100), mock.call("player", shots / "150", 150)],
+        )
+        self.assertEqual(
+            [json.loads(line) for line in output.getvalue().splitlines()],
+            [{"scale": 100}, {"scale": 150}],
+        )
+
+    def test_a_failed_video_check_leaves_no_extra_screen_size(self):
+        isolated = mock.Mock(side_effect=self.run_globals["Fail"]("stopped"))
+        with self.assertRaisesRegex(self.run_globals["Fail"], "stopped"):
+            self.video_check(mock.Mock(), isolated)
+        isolated.assert_called_once()
+
+    def test_video_check_never_overwrites_a_folder(self):
+        build = mock.Mock()
+        modules = {
+            "PIL": types.SimpleNamespace(Image=None),
+            "bench": types.SimpleNamespace(CASES={}),
+            "video_smoke": types.SimpleNamespace(video_smoke=mock.Mock()),
+        }
+        with mock.patch.dict(sys.modules, modules), \
+                mock.patch.dict(self.run_globals, {"build_blood": build}), \
+                mock.patch.object(sys, "version_info", (3, 11, 0)), \
+                mock.patch.object(self.run_globals["shutil"], "which", return_value="tool"), \
+                self.assertRaisesRegex(self.run_globals["Fail"], "already exists"):
+            self.run_globals["parse"](["video-smoke", str(self.root)])(self.root)
+        build.assert_not_called()
+        for arguments in (["video-smoke"], ["video-smoke", ""], ["video-smoke", "--audio"]):
+            with self.subTest(arguments=arguments):
+                self.assertIsNone(self.run_globals["parse"](arguments))
 
     def test_without_a_local_bus_no_page_can_be_opened(self):
         self.helper()

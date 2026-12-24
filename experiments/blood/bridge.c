@@ -702,6 +702,45 @@ int32_t tv_popup(int32_t x, int32_t y, int32_t w, int32_t h)
     return 0;
 }
 
+int32_t tv_provider_surface(void)
+{
+    if (!display || !demo_mode || !window || !frame || !slot)
+        return -1;
+    if (!frame_mapped)
+        return 0;
+
+    // Another client may have destroyed the window before its event is read.
+    XSync(display, False);
+    previous_error_handler = XSetErrorHandler(ignore_requestor_error);
+    XWindowAttributes parent;
+    XWindowAttributes outer;
+    XWindowAttributes inner;
+    int known = XGetWindowAttributes(display, window, &parent) &&
+                XGetWindowAttributes(display, frame, &outer) &&
+                XGetWindowAttributes(display, slot, &inner);
+    XSetErrorHandler(previous_error_handler);
+    if (!known)
+        return -1;
+    if (parent.map_state != IsViewable || outer.map_state != IsViewable ||
+        inner.map_state != IsViewable)
+        return 0;
+
+    int height = video_height + video_top;
+    if (video_width <= 0 || video_height <= 0 || outer.x != frame_x || outer.y != frame_y ||
+        outer.width != video_width || outer.height != height || inner.x != 0 ||
+        inner.y != video_top || inner.width != video_width || inner.height != video_height ||
+        frame_x < 0 || frame_y < 0 || frame_x + video_width > parent.width ||
+        frame_y + height > parent.height)
+        return 2;
+
+    // Only the picture counts; a menu over the header hides no video.
+    int top = frame_y + video_top;
+    if (popup && popup_x < frame_x + video_width && popup_x + popup_width > frame_x &&
+        popup_y + popup_dy < top + video_height && popup_y + popup_dy + popup_height > top)
+        return 3;
+    return 1;
+}
+
 int32_t tv_event(int32_t timeout_ms)
 {
     if (!display) {

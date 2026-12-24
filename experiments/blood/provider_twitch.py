@@ -9,6 +9,7 @@ import fcntl
 import json
 import os
 import re
+import select
 import signal
 import struct
 import termios
@@ -35,6 +36,15 @@ _REQUEST_SECONDS = 60.0
 _APPROVAL_SECONDS = 1860.0
 _LIVE_START_SECONDS = 20.0
 _STOP_SECONDS = 1.0
+# The player tells the container from these first bytes, so they must all be there.
+_PREAMBLE_BYTES = 16
+
+
+class RelayEnded(ProviderError):
+    """The relay closed its pipe before sending a usable start of stream."""
+
+    def __init__(self):
+        super().__init__("failed")
 
 
 async def twitch_feed(tools: Tools, verb: str, query: str, device) -> tuple[str, list[Item]]:
@@ -279,22 +289,32 @@ def _item(video) -> Item | None:
 
 
 async def _first_data(read_fd: int) -> None:
-    """Waits for stream bytes without consuming any: the player reads them all."""
+    """Waits for the start of the stream without consuming it: the player reads it all."""
     loop = asyncio.get_running_loop()
-    readable = loop.create_future()
+    changed = asyncio.Event()
+    closed = False
+    with select.epoll() as watcher:
+        # Edge-triggered, or the bytes left unread would wake this continuously.
+        watcher.register(read_fd, select.EPOLLIN | select.EPOLLET)
 
-    def wake() -> None:
-        if not readable.done():
-            readable.set_result(None)
+        def wake() -> None:
+            nonlocal closed
+            for _descriptor, events in watcher.poll(0):
+                closed = closed or bool(events & (select.EPOLLHUP | select.EPOLLERR))
+            changed.set()
 
-    loop.add_reader(read_fd, wake)
-    try:
-        async with asyncio.timeout(_LIVE_START_SECONDS):
-            await readable
-    except TimeoutError:
-        raise ProviderError("timeout") from None
-    finally:
-        loop.remove_reader(read_fd)
-    # A closed pipe is readable too; only buffered bytes mean the stream started.
-    if not struct.unpack("i", fcntl.ioctl(read_fd, termios.FIONREAD, bytes(4)))[0]:
-        raise ProviderError("failed")
+        loop.add_reader(watcher.fileno(), wake)
+        try:
+            async with asyncio.timeout(_LIVE_START_SECONDS):
+                while True:
+                    await changed.wait()
+                    changed.clear()
+                    buffered = struct.unpack("i", fcntl.ioctl(read_fd, termios.FIONREAD, bytes(4)))[0]
+                    if buffered >= _PREAMBLE_BYTES:
+                        return
+                    if closed:
+                        raise RelayEnded
+        except TimeoutError:
+            raise ProviderError("timeout") from None
+        finally:
+            loop.remove_reader(watcher.fileno())

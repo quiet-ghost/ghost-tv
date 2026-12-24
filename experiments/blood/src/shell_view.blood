@@ -815,7 +815,12 @@ pub fn paint_header(s: Shell, l: ShellLayout, paused: bool) -> bool needs { Canv
         if room >= view_px(l, 40) {
             let top = (l.header - view_px(l, 34)) / 2
             let under = top + view_px(l, 19)
-            if s.provider.enabled && media_duration(s, s.item) == "LIVE" {
+            let wait = watch_waiting(s)
+            if wait != 0 {
+                let font = view_px(l, 12)
+                ui_text(x, top, room, view_px(l, 14), 1, l.ink.text, media_title(s, s.item))
+                ui_text(x, under, room, font, 1, l.ink.text, watch_wait_words(wait, room, font))
+            } else if s.provider.enabled && media_duration(s, s.item) == "LIVE" {
                 let author = media_author(s, s.item)
                 ui_text(x, top, room, view_px(l, 14), 1, l.ink.text, "Watching $author")
                 let dot = view_px(l, 6)

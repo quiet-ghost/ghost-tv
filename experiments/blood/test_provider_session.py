@@ -5,6 +5,7 @@ import contextlib
 import dataclasses
 import fcntl
 import os
+import signal
 import socket
 import stat
 import threading
@@ -398,6 +399,47 @@ class Broker(BrokerCase):
             self.assertFalse(gone(current, 0), "cancel stopped the current stream")
             self.assertEqual(player.quiet(), [])
 
+    def test_retiring_the_current_stream_leaves_the_pending_one_until_cancelled(self):
+        with self.session() as player:
+            self.sign_in(player)
+            current = self.live(player, 2, "localone")
+            pending = self.pending_live(player, 3, "localtwo")
+            player.send("H\tactive")
+            self.assert_dead([current])
+            for pid in pending:
+                self.assertFalse(gone(pid, 0), "the replacement was stopped too")
+            player.send("C")
+            self.assert_dead(pending)
+            self.assertEqual(player.quiet(), [])
+
+    def test_a_failed_replacement_does_not_leave_the_retired_stream_running(self):
+        with self.session() as player:
+            self.sign_in(player)
+            current = self.live(player, 2, "localone")
+            pending = self.pending_live(player, 3, "localtwo")
+            player.send("H\tactive")
+            os.kill(pending[0], signal.SIGKILL)
+            packet, _none, earlier = player.until("E")
+            self.assertEqual(earlier, [])
+            self.assert_error(packet, 3)
+            self.assert_dead([current, *pending])
+
+    def test_an_offered_stream_survives_retiring_the_current_one(self):
+        with self.session() as player:
+            self.sign_in(player)
+            current = self.live(player, 2, "localone")
+            offered = self.live(player, 3, "localtwo", accept=False)
+            player.send("H\tactive")
+            self.assert_dead([current])
+            self.assertFalse(gone(offered, 0), "the offered stream was stopped")
+            player.send("K\t3")
+            # Cancel discards an offer, so surviving it shows the acknowledgement took.
+            player.send("C")
+            self.assertEqual(player.quiet(), [])
+            self.assertFalse(gone(offered, 0), "the offered stream was not accepted")
+            player.send("H")
+            self.assert_dead([offered])
+
     def test_cancelling_a_delivered_but_unaccepted_stream_keeps_the_current_one(self):
         with self.session() as player:
             self.sign_in(player)
@@ -522,6 +564,98 @@ class Broker(BrokerCase):
         for entry in self.calls():
             self.assertNotIn(query, " ".join(entry["argv"]))
             self.assert_private(entry, vault=entry["role"] == "twitch")
+
+
+class Diagnostics(BrokerCase):
+    LINE = r"blood-video relay=[a-z-]+( result=(clean|error))?"
+    sign_in, live, thumbnails = Broker.sign_in, Broker.live, Broker.thumbnails
+
+    def statuses(self, output):
+        lines = [line for line in output.decode().splitlines() if line.startswith("blood-video ")]
+        for line in lines:
+            self.assertRegex(line, f"^{self.LINE}$")
+        for secret in (CANARY, "ABCD-EFGH", "fixture", "localone", "localtwo", "://"):
+            self.assertNotIn(secret.encode(), output)
+        return [line.partition("relay=")[2] for line in lines]
+
+    def opted_in(self):
+        return mock.patch.dict(os.environ, {"GTV_BLOOD_VIDEO_DIAG": "1"})
+
+    def settle(self, player, ticket):
+        """Returns once every earlier packet has been handled."""
+        player.send(f"P\t{ticket}\tyoutube:NeverShown1")
+        player.until("E")
+
+    def test_a_relay_is_followed_from_start_to_stop(self):
+        with captured_output() as output, self.opted_in(), self.session() as player:
+            self.sign_in(player)
+            first = self.live(player, 2, "localone")
+            second = self.live(player, 3, "localtwo")
+            self.wait_until(lambda: gone(first, 0))
+            player.send("H")
+            self.wait_until(lambda: gone(second, 0))
+            self.assertEqual(player.quiet(), [])
+        self.assertEqual(self.statuses(output[0]), [
+            "starting", "data", "accepted", "starting", "data", "replaced", "accepted", "stopped",
+        ])
+        for entry in self.calls():
+            self.assertNotIn("GTV_BLOOD_VIDEO_DIAG", entry["env"])
+
+    def test_retiring_the_current_stream_reports_only_a_real_stop(self):
+        with captured_output() as output, self.opted_in(), self.session() as player:
+            self.sign_in(player)
+            player.send("H\tactive")
+            first = self.live(player, 2, "localone")
+            second = self.live(player, 3, "localtwo", accept=False)
+            player.send("H\tactive")
+            player.send("H\tactive")
+            self.wait_until(lambda: gone(first, 0))
+            player.send("K\t3")
+            player.send("H")
+            self.wait_until(lambda: gone(second, 0))
+            self.assertEqual(player.quiet(), [])
+        self.assertEqual(self.statuses(output[0]), [
+            "starting", "data", "accepted", "starting", "data", "stopped", "accepted", "stopped",
+        ])
+
+    def test_an_exit_is_told_apart_before_and_after_acceptance(self):
+        for accept, phase in ((False, "exit-before-accept"), (True, "exit-active")):
+            with self.subTest(phase=phase):
+                with captured_output() as output, self.opted_in(), self.session() as player:
+                    self.sign_in(player)
+                    relay = self.live(player, 2, "localone", accept=accept)
+                    self.settle(player, 3)
+                    os.kill(relay, signal.SIGKILL)
+                    player.quiet()
+                statuses = self.statuses(output[0])
+                self.assertEqual(statuses.count(f"{phase} result=error"), 1)
+                self.assertEqual(sum(status.startswith("exit-") for status in statuses), 1)
+
+    def test_a_relay_without_payload_or_cancelled_is_reported(self):
+        with captured_output() as output, self.opted_in(), self.session() as player:
+            self.sign_in(player)
+            self.control("streamlink", "exit", b"1")
+            self.control("streamlink", "stderr", CANARY.encode())
+            player.send("P\t2\ttwitch:localone")
+            player.until("E")
+            self.release("streamlink", "exit")
+            self.control("streamlink", "hang")
+            player.send("P\t3\ttwitch:localtwo")
+            self.wait_until(self.grandchildren)
+            player.send("C")
+            self.settle(player, 4)
+        self.assertEqual(self.statuses(output[0]), ["starting", "no-payload", "starting", "cancelled"])
+
+    def test_nothing_is_reported_without_the_exact_opt_in(self):
+        for value in (None, "", "0", "true"):
+            environment = {} if value is None else {"GTV_BLOOD_VIDEO_DIAG": value}
+            with self.subTest(value=value), mock.patch.dict(os.environ, environment):
+                with captured_output() as output, self.session() as player:
+                    self.sign_in(player)
+                    self.live(player, 2, "localone")
+                    player.send("H")
+                    self.assertEqual(player.quiet(), [])
+                self.assertNotIn(b"blood-video", output[0])
 
 
 class CodeCall:

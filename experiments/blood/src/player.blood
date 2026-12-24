@@ -62,6 +62,8 @@ pub extern service Native {
     fn provider_art(slot: i32, ticket: i32, ordinal: i32) -> i32 = "tv_provider_art"
     /// Plays what the helper prepared under `ticket`: a private file, or the live pipe when `live` is 1.
     fn provider_load(ticket: i32, live: i32) -> i32 = "tv_provider_load"
+    /// The open provider media's picture, numbered as `provider_video_state` takes it.
+    fn provider_video() -> i32 = "tv_provider_video"
     /// Publishes the provider counts for harnesses; it names no media or account.
     fn provider_status(status: std.ffi.CStr) -> i32 = "tv_provider_status"
 }
@@ -1072,6 +1074,10 @@ priv fn demo_sample(mut demo: DemoScreen, now: u64) needs { Native } {
     if demo.shell.provider.enabled && provider_live(demo.shell) {
         demo.screen.playback.duration_ms = -1
     }
+    // Audio alone moves the position, which must not pass for playback.
+    if watch_waiting(demo.shell) == 1 {
+        demo.screen.loaded = false
+    }
     demo_size(mut demo)
     // The volume keys and slider change mpv directly, so the preference follows it.
     demo.shell.prefs.volume = std.num.clamp(demo.screen.playback.volume, 0, 100)
@@ -1147,6 +1153,23 @@ priv fn demo_repaint(mut demo: DemoScreen) -> bool needs { Canvas, Native, std.s
     true
 }
 
+/// All a full screen shows without a moving picture, since the controls would claim playback.
+priv fn demo_wait_note(p: Playback, wait: i32) -> str {
+    let out = ""
+    if p.width <= 0 || p.height <= 0 {
+        return out
+    }
+    let size = std.num.clamp(p.height / 30, 18, 48)
+    out.push(r"{\an5\pos(")
+    out.push("${p.width / 2},${p.height / 2}")
+    // The outline keeps the words readable over a held frame.
+    out.push(r")\bord2\shad0\q2\fnNoto Sans\fs")
+    out.push("$size")
+    out.push(r"\1c&HFFFFFF&\3c&H000000&}")
+    out.push(watch_wait_words(wait, p.width, size))
+    out
+}
+
 /// Brings what follows playback up to date: the mini header's pause button, the watch page's
 /// control strip and the ASS overlay.
 priv fn demo_draw(mut demo: DemoScreen, now: u64) -> bool needs { Canvas, Native, std.sys.Stdio } {
@@ -1162,11 +1185,14 @@ priv fn demo_draw(mut demo: DemoScreen, now: u64) -> bool needs { Canvas, Native
         return false
     }
     // The overlay is sized for where the video lands, so a frame in flight carries none.
+    let wait = watch_waiting(demo.shell)
     let ass = if demo.shell.motion.flying {
         ""
     } else {
         match demo.shell.scene {
-            .Watch => if demo.layout.full && demo.screen.loaded && controls_visible(demo.screen.controls, playback, now) {
+            .Watch => if demo.layout.full && wait != 0 {
+                demo_wait_note(playback, wait)
+            } else if demo.layout.full && demo.screen.loaded && controls_visible(demo.screen.controls, playback, now) {
                 styled_controls(demo.screen.controls, playback, demo.layout.ink)
             } else {
                 ""
@@ -1214,20 +1240,21 @@ priv fn demo_frame(mut demo: DemoScreen, now: u64) -> bool needs { Canvas, Nativ
     !(tick.root || tick.place) || demo_draw(mut demo, now)
 }
 
-/// Has the helper reap a live stream and drop a pending play, even one that has stalled. It goes
-/// straight to the socket so the request waiting in the outbox survives.
-priv fn demo_halt_helper() needs { Native, std.sys.Stdio } {
-    if Native.provider_send(std.bytes.of_str("H")) != 0 {
+/// Has the helper reap a live stream, even one that has stalled. `active_only` leaves a pending
+/// play running. It goes straight to the socket so the request waiting in the outbox survives.
+priv fn demo_halt_helper(active_only: bool) needs { Native, std.sys.Stdio } {
+    let command = if active_only { "H\tactive" } else { "H" }
+    if Native.provider_send(std.bytes.of_str(command)) != 0 {
         std.sys.Stdio.eprintln("could not ask the provider helper to stop; restart the player if it stays busy")
     }
 }
 
 /// Carries out a load, stop or repaint the shell asked for; false if the demo has to close.
 priv fn demo_apply(mut demo: DemoScreen, action: ShellAction, code: i32, was: Scene, now: u64) -> bool needs { Canvas, Native, std.sys.Stdio } {
-    // Sent before the outbox, so a play requested next is not dropped with the old one. A replacement
-    // already pending outlives the old media failing, so it must not be halted.
-    if action == .Stop && demo.shell.provider.enabled && !demo.shell.provider.dead && demo.shell.provider.pending < 0 {
-        demo_halt_helper()
+    // Sent before the outbox, so a play requested next is not dropped with the old one. A pending
+    // replacement may never arrive, so the old relay is still reaped, but only that one.
+    if action == .Stop && demo.shell.provider.enabled && !demo.shell.provider.dead {
+        demo_halt_helper(demo.shell.provider.pending >= 0)
     }
     // At the end of a file (22) mpv is already idle.
     if action == .Stop && code != 22 && Native.load(-1, 0) != 0 {
@@ -1319,6 +1346,11 @@ priv fn demo_reply(mut demo: DemoScreen, code: i32, x: i32, y: i32, pass: bool, 
         if scene != .Watch || !demo.layout.full {
             return ""
         }
+        // Only the waiting note is drawn then, so there is nothing to press.
+        if watch_waiting(demo.shell) != 0 {
+            demo_reflow_controls(mut demo.screen.controls, playback, now)
+            return ""
+        }
         let video = demo_video(demo.layout)
         let left = x - video.x
         let top = y - video.y
@@ -1337,6 +1369,37 @@ priv fn demo_reply(mut demo: DemoScreen, code: i32, x: i32, y: i32, pass: bool, 
     let reply = control_event(mut demo.screen.controls, playback, code, -1, -1, now)
     // Only the shell decides when to quit.
     if reply == "quit" { "" } else { reply }
+}
+
+/// Takes in the bridge's view of the open provider item's picture; `.Stop` once none is coming.
+priv fn demo_picture(mut shell: Shell) -> ShellAction needs { Native } {
+    if !shell.provider.enabled || shell.item < 0 || shell.scene == .Browse {
+        return .None
+    }
+    let state = Native.provider_video()
+    provider_video_state(mut shell, state)
+}
+
+/// Asks between events too, since a stalled or pictureless stream may raise none; false if the demo
+/// has to close.
+priv fn demo_follow_picture(mut demo: DemoScreen, now: u64) -> bool needs { Canvas, Native, std.sys.Stdio } {
+    let was = demo.shell.scene
+    let mark = motion_mark(demo.shell, demo.layout)
+    let action = demo_picture(mut demo.shell)
+    if action == .None {
+        return true
+    }
+    let snap = action == .Stop || demo.shell.feedback.reduced
+    motion_retarget(mut demo.shell, mark, now, snap)
+    demo_fx(mut demo)
+    demo_loop(mut demo)
+    if !demo_apply(mut demo, action, 0, was, now) {
+        return false
+    }
+    if demo.shell.scene != .Browse {
+        demo_sample(mut demo, now)
+    }
+    demo_draw(mut demo, now)
 }
 
 /// Sends what the last event asked of the helper and publishes the counts; false if the demo has to
@@ -1432,7 +1495,8 @@ priv fn demo_play(move shell: Shell) -> Option<str> needs { Canvas, Native, std.
         } else {
             NEVER
         }
-        let hide_due = if scene == .Watch && visible {
+        // The waiting note never hides, so a lapsed deadline must not keep waking the loop.
+        let hide_due = if scene == .Watch && visible && watch_waiting(demo.shell) == 0 {
             hide_deadline(demo.screen.controls, demo.screen.playback)
         } else {
             NEVER
@@ -1464,6 +1528,9 @@ priv fn demo_play(move shell: Shell) -> Option<str> needs { Canvas, Native, std.
                 report_due = now + REPORT_MS
                 if scene != .Browse && !demo.screen.loaded {
                     demo.screen.stale = true
+                }
+                if !demo_follow_picture(mut demo, now) {
+                    break false
                 }
             }
             if now >= progress_due {
@@ -1569,6 +1636,13 @@ priv fn demo_play(move shell: Shell) -> Option<str> needs { Canvas, Native, std.
         } else {
             let popup_y = if was_open { y - popup_dy } else { y }
             action = shell_event(mut demo.shell, demo.layout, code, x, popup_y)
+        }
+        // Only playback notices can carry news of the picture.
+        if code == 14 || code == 16 {
+            let picture = demo_picture(mut demo.shell)
+            if picture != .None {
+                action = picture
+            }
         }
         if action == .Quit {
             break true
@@ -2325,4 +2399,21 @@ test "a live stream is never repeated" {
     assert !provider_live(shell)
     shell.item = 2
     assert !provider_live(shell)
+}
+
+test "a full screen without a picture shows only the waiting words" {
+    let p = Playback {
+        width: 1280,
+        height: 720,
+        position_ms: 9000,
+        duration_ms: -1,
+        paused: false,
+        muted: true,
+        volume: 100,
+        fullscreen: true,
+    }
+    let waiting = demo_wait_note(p, 1)
+    assert waiting.contains(r"\pos(640,360)") && waiting.ends_with("}Waiting for video…")
+    assert demo_wait_note(p, 3).ends_with("}Buffering…")
+    assert demo_wait_note(Playback { width: 0, ..p }, 1) == ""
 }

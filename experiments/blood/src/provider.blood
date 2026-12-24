@@ -27,6 +27,8 @@ pub struct Provider {
     pub slots: Vec<Media> = []
     /// The slot waiting to play, or -1.
     pub pending: i32 = -1
+    /// The current item's picture: 0 none, 1 waiting for the first frame, 2 ready, 3 buffering.
+    pub video: i32 = 0
     pub play_ticket: i32 = 0
     pub search_ticket: i32 = 0
     /// At most one datagram, for the runtime to send and clear after each event.
@@ -192,6 +194,7 @@ priv fn provider_teardown(mut s: Shell) -> bool {
     s.provider.art_index = -1
     s.provider.opening = false
     s.provider.ended = false
+    s.provider.video = 0
     s.catalog.term = ""
     s.panel.selected = 0
     s.panel.offset = 0
@@ -230,6 +233,7 @@ priv fn provider_close(mut s: Shell) -> ShellAction {
 priv fn provider_halt(mut s: Shell) -> ShellAction {
     s.item = -1
     s.provider.ended = false
+    s.provider.video = 0
     s.return_watch = false
     shell_show(mut s, .Browse)
     .Stop
@@ -656,6 +660,7 @@ pub fn provider_end(mut s: Shell) -> ShellAction {
         return .None
     }
     s.provider.ended = true
+    s.provider.video = 0
     if s.provider.pending >= 0 {
         return .Paint
     }
@@ -864,6 +869,7 @@ priv fn provider_receive_ready(mut s: Shell, key: str) -> ShellAction {
     }
     s.provider.pending = -1
     s.provider.ended = false
+    s.provider.video = 1
     s.provider.retry = ""
     s.provider.retry_key = ""
     s.provider.message = ""
@@ -981,6 +987,32 @@ pub fn provider_failure(mut s: Shell, disconnected: bool) -> ShellAction {
         s.provider.phase = 5
     }
     provider_halt(mut s)
+}
+
+/// Applies the native video state: 1 to 3 as in `Provider.video`, 4 no video, 5 timed out.
+pub fn provider_video_state(mut s: Shell, state: i32) -> ShellAction {
+    // A finished item may still be reported while its successor resolves.
+    if !s.provider.enabled || s.provider.ended || !provider_filled(s, s.item) {
+        return .None
+    }
+    if state == 4 || state == 5 {
+        // Read first: stopping resets the video state.
+        let buffering = s.provider.video == 3
+        let action = provider_failure(mut s, false)
+        s.provider.message = if state == 4 {
+            "No video in this stream. Press R to retry, or choose something else."
+        } else if buffering {
+            "Buffering timed out. Press R to retry, or choose something else."
+        } else {
+            "No video arrived in time. Press R to retry, or choose something else."
+        }
+        return action
+    }
+    if state < 1 || state > 3 || state == s.provider.video {
+        return .None
+    }
+    s.provider.video = state
+    .Paint
 }
 
 /// `phase:cards:art:pending:search:play:dialog:signed`, numbers only.
@@ -1573,4 +1605,174 @@ test "provider restores theater only before anything is requested" {
     let late = provider_receive(mut used, "W\t1")
     assert late is .None
     assert !used.theater
+}
+
+test "provider waits for video from each load and repaints only on change" {
+    let s = provider_sample()
+    provider_videos(mut s, "local")
+    let first = s.catalog.cards[0]
+    provider_pick(mut s, .Play(first))
+    let resolving = provider_video_state(mut s, 2)
+    assert resolving is .None
+    assert s.provider.video == 0
+    provider_ready(mut s)
+    assert s.provider.video == 1
+    let status = provider_status(s)
+
+    let opening = provider_video_state(mut s, 1)
+    let shown = provider_video_state(mut s, 2)
+    let repeated = provider_video_state(mut s, 2)
+    let unknown = provider_video_state(mut s, 0)
+    let beyond = provider_video_state(mut s, 6)
+    assert opening is .None
+    assert shown is .Paint
+    assert repeated is .None
+    assert unknown is .None
+    assert beyond is .None
+    assert s.provider.video == 2
+    let stalled = provider_video_state(mut s, 3)
+    assert stalled is .Paint
+    let resumed = provider_video_state(mut s, 2)
+    assert resumed is .Paint
+    assert provider_status(s) == status
+
+    // Browsing elsewhere leaves the running picture alone.
+    s.panel = Panel { kind: .Search, text: "coast" }
+    provider_pick(mut s, .Results)
+    assert s.item == first && s.provider.video == 2
+    provider_pick(mut s, .Stop)
+    assert s.item == -1 && s.provider.video == 0
+    let stale = provider_video_state(mut s, 2)
+    let late = provider_video_state(mut s, 5)
+    assert stale is .None
+    assert late is .None
+    assert s.provider.video == 0
+}
+
+test "provider stops media with no video and retries only on request" {
+    for state in [4i32, 5] {
+        let s = provider_sample()
+        provider_videos(mut s, "local")
+        let first = s.catalog.cards[0]
+        let second = s.catalog.cards[1]
+        provider_pick(mut s, .Play(first))
+        provider_ready(mut s)
+        provider_sent(mut s)
+        s.queue.push(second)
+
+        let failed = provider_video_state(mut s, state)
+        assert failed is .Stop
+        assert s.item == -1 && s.provider.video == 0 && s.provider.phase == 5
+        assert s.provider.message.starts_with("No video") && s.provider.message.contains("Press R")
+        assert s.provider.outbox.is_empty() && s.queue.len() == 1
+        let again = provider_video_state(mut s, state)
+        assert again is .None
+
+        provider_key(mut s, 61)
+        assert provider_sent(mut s) == "P\t3\tyoutube:DemoClip001"
+        let next = provider_ready(mut s)
+        assert next is .Load
+        assert s.item == first && s.provider.video == 1
+    }
+}
+
+test "provider keeps a pending replacement when the current video fails" {
+    let s = provider_sample()
+    provider_videos(mut s, "local")
+    let first = s.catalog.cards[0]
+    let second = s.catalog.cards[1]
+    provider_pick(mut s, .Play(first))
+    provider_ready(mut s)
+    provider_pick(mut s, .Play(second))
+    provider_sent(mut s)
+
+    let failed = provider_video_state(mut s, 5)
+    assert failed is .Stop
+    assert s.item == -1 && s.provider.pending == second && s.provider.phase == 4
+    assert s.provider.outbox.is_empty()
+    let next = provider_ready(mut s)
+    assert next is .Load
+    assert s.item == second && s.provider.video == 1 && s.provider.message.is_empty()
+}
+
+test "provider drops an unfulfilled replacement after the current video fails" {
+    for escape in [false, true] {
+        let s = provider_sample()
+        provider_videos(mut s, "local")
+        let first = s.catalog.cards[0]
+        let second = s.catalog.cards[1]
+        provider_pick(mut s, .Play(first))
+        provider_ready(mut s)
+        provider_pick(mut s, .Play(second))
+        provider_sent(mut s)
+        let failed = provider_video_state(mut s, 4)
+        assert failed is .Stop
+        assert s.provider.pending == second
+
+        if escape {
+            let canceled = provider_key(mut s, 5)
+            assert canceled is .Some(.Paint)
+            assert provider_sent(mut s) == "C"
+        } else {
+            let refused = provider_receive(mut s, "E\t3\toffline")
+            assert refused is .Paint
+        }
+        assert s.item == -1 && s.provider.pending == -1 && s.provider.video == 0
+
+        let stale = provider_video_state(mut s, 5)
+        let late = provider_receive(mut s, "V\t3\tyoutube:DemoClip002")
+        assert stale is .None
+        assert late is .None
+        assert s.item == -1 && s.provider.outbox.is_empty()
+
+        provider_key(mut s, 61)
+        assert provider_sent(mut s) == "P\t4\tyoutube:DemoClip002"
+        let next = provider_ready(mut s)
+        assert next is .Load
+        assert s.item == second && s.provider.video == 1
+    }
+}
+
+test "provider says buffering timed out once video had started" {
+    let s = provider_sample()
+    provider_videos(mut s, "local")
+    let first = s.catalog.cards[0]
+    provider_pick(mut s, .Play(first))
+    provider_ready(mut s)
+    provider_video_state(mut s, 2)
+    provider_video_state(mut s, 3)
+    let failed = provider_video_state(mut s, 5)
+    assert failed is .Stop
+    assert s.item == -1 && s.provider.video == 0 && s.provider.phase == 5
+    assert s.provider.message.starts_with("Buffering timed out") && s.provider.message.contains("Press R")
+}
+
+test "provider forgets the video state when playback or the account ends" {
+    let s = provider_sample()
+    provider_videos(mut s, "local")
+    let first = s.catalog.cards[0]
+    let second = s.catalog.cards[1]
+    provider_pick(mut s, .Play(first))
+    provider_ready(mut s)
+    provider_video_state(mut s, 2)
+    s.queue.push(second)
+    provider_end(mut s)
+    assert s.provider.video == 0
+    let finished = provider_video_state(mut s, 5)
+    assert finished is .None
+    assert s.item == first && s.provider.pending == second
+    provider_ready(mut s)
+    assert s.item == second && s.provider.video == 1
+    provider_end(mut s)
+    assert s.item == -1 && s.provider.video == 0
+
+    let account = provider_signed_in()
+    let card = account.catalog.cards[0]
+    provider_pick(mut account, .Play(card))
+    provider_ready(mut account)
+    provider_video_state(mut account, 2)
+    provider_account(mut account, "O")
+    assert account.provider.video == 0
+    let gone = provider_video_state(mut account, 2)
+    assert gone is .None
 }

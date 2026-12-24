@@ -877,6 +877,61 @@ class Twitch(AsyncCase):
         self.assertNotIn(CANARY.encode(), output[0])
 
 
+class FirstData(AsyncCase):
+    """The wait for a relay's first bytes, against a bare pipe."""
+
+    def pipe(self):
+        read_fd, write_fd = os.pipe()
+        self.addCleanup(os.close, read_fd)
+        writer = open(write_fd, "wb", buffering=0)
+        self.addCleanup(writer.close)
+        return read_fd, writer
+
+    async def test_a_split_preamble_is_awaited_and_left_unread(self):
+        read_fd, writer = self.pipe()
+        task = asyncio.ensure_future(provider_twitch._first_data(read_fd))
+        for part in (MP4[:1], MP4[1:8], MP4[8:15]):
+            writer.write(part)
+            await asyncio.sleep(0.05)
+            self.assertFalse(task.done(), "handed over without a whole preamble")
+        writer.write(MP4[15:16])
+        await asyncio.wait_for(task, 5)
+        self.assertEqual(os.read(read_fd, 64), MP4[:16])
+
+    async def test_a_preamble_followed_by_a_close_is_still_delivered(self):
+        read_fd, writer = self.pipe()
+        writer.write(MP4[:16])
+        writer.close()
+        await asyncio.wait_for(provider_twitch._first_data(read_fd), 5)
+
+    async def test_an_empty_or_truncated_stream_fails_at_once(self):
+        for length in (0, 1, 15):
+            with self.subTest(length=length):
+                read_fd, writer = self.pipe()
+                task = asyncio.ensure_future(provider_twitch._first_data(read_fd))
+                await asyncio.sleep(0.05)
+                writer.write(MP4[:length])
+                writer.close()
+                with self.assertRaises(provider_twitch.RelayEnded):
+                    await asyncio.wait_for(task, 5)
+
+    async def test_a_stalled_preamble_times_out_without_spinning(self):
+        read_fd, writer = self.pipe()
+        writer.write(MP4[:8])
+        with mock.patch.object(provider_twitch, "_LIVE_START_SECONDS", 0.5):
+            started = time.process_time()
+            await self.refused(provider_twitch._first_data(read_fd), {"timeout"})
+        self.assertLess(time.process_time() - started, 0.25)
+
+    async def test_a_relay_is_reaped_when_cancelled_or_cut_short(self):
+        self.control("streamlink", "reply", b"G" * 15)
+        await self.refused(provider_twitch.open_live(self.tools, "twitch:localone"), {"failed"})
+        self.release("streamlink", "reply")
+        self.control("streamlink", "hang")
+        self.control("streamlink", "head", b"G" * 8)
+        await self.cancelled_group(provider_twitch.open_live(self.tools, "twitch:localtwo"))
+
+
 class FakeTools(AsyncCase):
     """The stand-ins that the automated smoke run uses."""
 
