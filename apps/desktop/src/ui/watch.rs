@@ -77,7 +77,7 @@ fn player_surface(s: &App, k: &Kit, radius: f32, fly: bool) -> El {
             let scale = tx.scale();
             let size = [(r[2] * scale).round() as u32, (r[3] * scale).round() as u32];
             s.player_px = Some(size[1]);
-            if let Some(p) = s.playback.as_ref().and_then(Playback::player) {
+            if let Some(p) = s.playback.as_mut() {
                 p.set_size(size);
             }
             tx.live_only();

@@ -84,6 +84,7 @@ pub struct Playback {
     options: Options,
     volume: f64,
     muted: bool,
+    size: [u32; 2],
 }
 
 /// The mpv options ghost-tv plays with, after mpv-surface's defaults. Public so the packaged
@@ -115,7 +116,7 @@ impl Playback {
             tx.send(player).ok();
             waker();
         });
-        Self { surface, engine: Engine::Starting { rx, queued: None }, options, volume, muted }
+        Self { surface, engine: Engine::Starting { rx, queued: None }, options, volume, muted, size: [0, 0] }
     }
 
     /// Moves a finished start into place. True when that changed what's shown.
@@ -137,6 +138,8 @@ impl Playback {
             }
         };
         self.set_volume(self.volume, self.muted);
+        // Layout may not change again to ask for it.
+        self.set_size(self.size);
         match queued {
             Some(Queued::Stream(stream, start)) => self.play(&stream, start),
             Some(Queued::Pipe(pipe)) => self.play_pipe(pipe),
@@ -225,6 +228,14 @@ impl Playback {
         if let Engine::Embedded(player) = &self.engine {
             player.set_property("volume", &format!("{:.0}", self.volume)).ok();
             player.set_property("mute", if muted { "yes" } else { "no" }).ok();
+        }
+    }
+
+    /// The size in device pixels to render at, for this player or the one still starting.
+    pub fn set_size(&mut self, size: [u32; 2]) {
+        self.size = size;
+        if let Engine::Embedded(player) = &self.engine {
+            player.set_size(size);
         }
     }
 
