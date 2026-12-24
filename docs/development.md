@@ -318,9 +318,10 @@ for every call to the app's waker, whether or not anything changed, so `mpv-surf
 what shows (`apply_property`). mpv lengthens a stream it reads from a pipe, as Twitch's, with every
 packet, up to about 107 times a second at 60 fps. So while playing, the length and what's loaded don't
 wake the window; the player looks at them, as at the clock, 10 times a second (4 in the mini-player, 1
-for a live stream), and Rune draws only when that changed something. The player keeps one timer
+for a live stream or while paused), and Rune draws only when that changed something. The player keeps one timer
 for this (`ghost_player::Tick`): Rune keeps every `wake_after` until it's due, so one asked for at each
 poll polls again 100 ms later, and the polls pile up to the display's refresh rate.
+
 **Cost of opening.** Rune paints an opaque window on the CPU before the GPU is ready, but a
 see-through one waits for Vulkan. On the RTX 4090 desktop the first frame comes after about 320 ms
 instead of 100 ms, and after about 1.2 s instead of 0.1 s when the driver's shader cache is empty (the

@@ -1271,16 +1271,9 @@ impl App {
         // In the corner only the thin progress bar shows time: the page under it redraws when
         // that moves a point, not ten times a second.
         let page = dock == Dock::Page && self.settings_page.is_none();
-        // A paused live stream falls behind the edge.
-        let falls_behind = self.live.follow(st.phase == Phase::Paused);
         let live = self.now.as_ref().is_some_and(|n| n.video.is_live());
-        let every = match st.phase {
-            // Its clock isn't shown, and whatever else changes wakes the window itself.
-            Phase::Playing if live => Some(1000),
-            Phase::Playing | Phase::Loading | Phase::Buffering => Some(if page { 100 } else { 250 }),
-            _ => falls_behind.then_some(1000),
-        };
-        if let Some(wait) = every.and_then(|ms| self.tick.next(tx.clock(), Duration::from_millis(ms))) {
+        self.live.follow(st.phase == Phase::Paused);
+        if let Some(wait) = ghost_player::look_again(&st.phase, live, page).and_then(|every| self.tick.next(tx.clock(), every)) {
             tx.wake_after(wait);
         }
         let ended_now = st.phase == Phase::Ended

@@ -134,6 +134,20 @@ impl PlayerView {
     }
 }
 
+/// How soon the player's state needs another look by itself, on the watch `page` or in the corner.
+/// `None`: whatever changes next wakes the window.
+pub fn look_again(phase: &Phase, live: bool, page: bool) -> Option<Duration> {
+    let ms = match phase {
+        // Playing, it shows no clock.
+        Phase::Playing if live => 1000,
+        // A live stream falls further behind its edge, and a seek moves a video's clock.
+        Phase::Paused => 1000,
+        Phase::Playing | Phase::Loading | Phase::Buffering if page => 100,
+        Phase::Playing | Phase::Loading | Phase::Buffering => 250,
+        _ => return None,
+    };
+    Some(Duration::from_millis(ms))
+}
 /// The player's repeating timer. Rune keeps every `Tx::wake_after` as a timer of its own, so asking
 /// at each poll would leave one behind per frame, each polling (and asking) again when it's due.
 #[derive(Debug, Default)]
@@ -238,6 +252,24 @@ mod tests {
         assert_eq!((shows(20.0, None).time_tenths, shows(20.0, None).duration), (200, Some(29.7)));
     }
 
+    #[test]
+    fn a_live_stream_paused_as_its_timer_comes_due_keeps_a_timer() {
+        let mut tick = Tick::default();
+        let mut poll = |clock, phase: Phase| look_again(&phase, true, true).and_then(|every| tick.next(clock, every));
+        assert_eq!(poll(0.0, Phase::Playing), Some(Duration::from_secs(1)));
+        assert_eq!(poll(1.0, Phase::Paused), Some(Duration::from_secs(1)), "the pause and the timer in one poll");
+        assert_eq!(poll(1.5, Phase::Paused), None, "one is on its way");
+        assert_eq!(poll(2.0, Phase::Paused), Some(Duration::from_secs(1)), "still falling behind");
+    }
+
+    #[test]
+    fn the_player_is_looked_at_only_as_often_as_something_shows() {
+        let ms = |phase, live, page| look_again(&phase, live, page).map(|every| every.as_millis());
+        assert_eq!((ms(Phase::Playing, false, true), ms(Phase::Playing, false, false)), (Some(100), Some(250)), "a video's clock and bar");
+        assert_eq!((ms(Phase::Loading, true, true), ms(Phase::Buffering, true, true)), (Some(100), Some(100)));
+        assert_eq!((ms(Phase::Paused, true, true), ms(Phase::Paused, false, false)), (Some(1000), Some(1000)));
+        assert_eq!((ms(Phase::Ended, true, true), ms(Phase::Idle, false, true)), (None, None));
+    }
     #[test]
     fn polling_every_frame_keeps_one_timer() {
         let tenth = Duration::from_millis(100);
