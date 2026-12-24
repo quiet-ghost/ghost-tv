@@ -94,7 +94,8 @@ type Released = ();
 #[cfg(not(windows))]
 const START_WAIT: Duration = Duration::from_secs(8);
 
-/// Called from player threads whenever [`Status`] changes in a way the UI shows.
+/// Called from player threads whenever [`Status`] changes in a way the UI shows. Not for what moves all
+/// the time while it plays (the clock, the length, what's loaded): the UI looks at those at its own pace.
 pub type Notify = Arc<dyn Fn() + Send + Sync>;
 
 /// mpv options applied before it starts (`name`, `value`), after the embedder defaults.
@@ -622,7 +623,13 @@ fn apply_property(st: &mut Status, p: &mpv_event_property) -> bool {
             st.time = f.unwrap_or(0.0);
             return false;
         }
-        "duration" => st.duration = f,
+        "duration" => {
+            // A stream still arriving grows with every packet; the clock shows whole seconds.
+            let shown = |length: Option<f64>| length.map(|s| s as i64);
+            let visible = st.phase != Phase::Playing && shown(f) != shown(st.duration);
+            st.duration = f;
+            return visible;
+        }
         "pause" => {
             let paused = b.unwrap_or(false);
             st.phase = match (&st.phase, paused) {
@@ -638,7 +645,10 @@ fn apply_property(st: &mut Status, p: &mpv_event_property) -> bool {
                 (other, _) => other.clone(),
             };
         }
-        "hwdec-current" => st.hwdec = s.unwrap_or_default(),
+        "hwdec-current" => {
+            st.hwdec = s.unwrap_or_default();
+            return false;
+        }
         "width" | "height" => {
             let v = i.unwrap_or(0).max(0) as u32;
             let mut size = st.video_size.unwrap_or([0, 0]);
@@ -652,8 +662,14 @@ fn apply_property(st: &mut Status, p: &mpv_event_property) -> bool {
             st.display_size = (size != [0, 0]).then_some(size);
             return false;
         }
-        "frame-drop-count" => st.dropped_frames = i.unwrap_or(0),
-        "decoder-frame-drop-count" => st.decoder_dropped_frames = i.unwrap_or(0),
+        "frame-drop-count" => {
+            st.dropped_frames = i.unwrap_or(0);
+            return false;
+        }
+        "decoder-frame-drop-count" => {
+            st.decoder_dropped_frames = i.unwrap_or(0);
+            return false;
+        }
         "eof-reached" => {
             if b == Some(true) {
                 st.phase = Phase::Ended;
@@ -662,7 +678,7 @@ fn apply_property(st: &mut Status, p: &mpv_event_property) -> bool {
         "demuxer-cache-state" => {
             let buffered = n.map(cache::from_cache_state).unwrap_or_default();
             let shown = |b: &Buffered| b.steps(st.duration, Buffered::STEPS);
-            let visible = shown(&buffered) != shown(&st.buffered);
+            let visible = st.phase != Phase::Playing && shown(&buffered) != shown(&st.buffered);
             st.buffered = buffered;
             return visible;
         }
@@ -1252,6 +1268,61 @@ mod tests {
     }
 
     use super::{Glance, paced_frame_shows};
+
+    mod wakes {
+        use crate::cache::tests::state;
+        use crate::ffi::{MPV_FORMAT_DOUBLE, MPV_FORMAT_INT64, MPV_FORMAT_NODE, MPV_FORMAT_NONE, mpv_event_property};
+        use crate::{Phase, Status, apply_property};
+        use std::ffi::CStr;
+
+        fn length(st: &mut Status, seconds: Option<f64>) -> bool {
+            let mut value = seconds.unwrap_or_default();
+            let (format, data) = if seconds.is_some() { (MPV_FORMAT_DOUBLE, (&raw mut value).cast()) } else { (MPV_FORMAT_NONE, std::ptr::null_mut()) };
+            apply_property(st, &mpv_event_property { name: c"duration".as_ptr(), format, data })
+        }
+
+        fn count(st: &mut Status, name: &CStr, mut value: i64) -> bool {
+            apply_property(st, &mpv_event_property { name: name.as_ptr(), format: MPV_FORMAT_INT64, data: (&raw mut value).cast() })
+        }
+
+        /// mpv lengthens a stream relayed through a pipe with every packet it reads.
+        #[test]
+        fn a_growing_stream_wakes_the_ui_once_a_second_not_once_a_packet() {
+            let mut st = Status::default();
+            assert!(length(&mut st, Some(20.0)), "the length appears");
+            // 60 video and 47 audio packets a second, for ten seconds.
+            let packets = 1..=1070;
+            let wakes = packets.filter(|n| length(&mut st, Some(20.0 + f64::from(*n) / 107.0))).count();
+            assert_eq!(wakes, 10, "the clock shows whole seconds");
+            assert_eq!(st.duration, Some(30.0), "every length is still kept");
+            assert!(length(&mut st, None), "the length goes");
+            assert!(!length(&mut st, None));
+        }
+
+        /// Playing, the UI looks at the clock, the length and what's loaded at its own pace.
+        #[test]
+        fn a_playing_streams_progress_never_wakes_the_ui() {
+            let mut st = Status { phase: Phase::Playing, ..Status::default() };
+            let wakes = (0..1070).filter(|n| length(&mut st, Some(20.0 + f64::from(*n) / 107.0))).count();
+            assert_eq!(wakes, 0);
+            let loaded = |st: &mut Status, to| {
+                let node = state(&[[0.0, to]]);
+                apply_property(st, &mpv_event_property { name: c"demuxer-cache-state".as_ptr(), format: MPV_FORMAT_NODE, data: std::ptr::from_ref(&node).cast_mut().cast() })
+            };
+            assert!(!loaded(&mut st, 15.0));
+            assert_eq!(st.buffered.ranges(), &[[0.0, 15.0]], "kept for when it looks");
+            st.phase = Phase::Paused;
+            assert!(loaded(&mut st, 5.0), "paused, nothing else would show it");
+        }
+        #[test]
+        fn counters_no_one_sees_dont_wake_the_ui() {
+            let mut st = Status::default();
+            assert!(!count(&mut st, c"frame-drop-count", 3));
+            assert!(!count(&mut st, c"decoder-frame-drop-count", 2));
+            assert_eq!((st.dropped_frames, st.decoder_dropped_frames), (3, 2));
+            assert!(count(&mut st, c"height", 1080), "the quality menu shows it");
+        }
+    }
 
     mod cache_state {
         use crate::cache::tests::state;

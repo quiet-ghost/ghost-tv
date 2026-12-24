@@ -19,21 +19,15 @@ impl LiveClock {
         self.behind + self.paused_since.map_or(0.0, |at| at.elapsed().as_secs_f64())
     }
 
-    /// Follows mpv pausing and resuming. `true` while paused (the clock moves on its own: check
-    /// again in a second).
-    pub fn follow(&mut self, paused: bool) -> bool {
+    /// Follows mpv pausing and resuming.
+    pub fn follow(&mut self, paused: bool) {
         match (paused, self.paused_since) {
-            (true, None) => {
-                self.paused_since = Some(Instant::now());
-                false
-            }
-            (true, Some(_)) => true,
+            (true, None) => self.paused_since = Some(Instant::now()),
             (false, Some(at)) => {
                 self.behind += at.elapsed().as_secs_f64();
                 self.paused_since = None;
-                false
             }
-            (false, None) => false,
+            _ => {}
         }
     }
 }
@@ -87,10 +81,13 @@ mod tests {
     #[test]
     fn a_paused_live_stream_falls_behind_its_edge() {
         let mut clock = LiveClock { behind: 12.0, paused_since: None };
-        assert!(!clock.follow(true), "pausing starts the clock");
-        assert!(clock.follow(true), "still paused: look again");
+        clock.follow(true);
+        let since = clock.paused_since;
+        assert!(since.is_some(), "pausing starts the clock");
+        clock.follow(true);
+        assert_eq!(clock.paused_since, since, "still paused: it runs on");
         assert!(clock.behind() >= 12.0);
-        assert!(!clock.follow(false));
+        clock.follow(false);
         assert!(clock.paused_since.is_none() && clock.behind >= 12.0);
     }
 }

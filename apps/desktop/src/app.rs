@@ -8,7 +8,7 @@ use ghost_module_youtube::{Account, ChannelPage, Remote, WatchDetails, YouTube};
 use crate::settings::{Appearance, Settings, Store};
 use browser_signin::{Check, Due, ReadFrom, ReadSession, SessionAnswer, SessionRead, SignIn};
 use ghost_images::Images;
-use ghost_player::{Controls, Dock, LiveClock, Playback, PlayerView};
+use ghost_player::{Controls, Dock, LiveClock, Playback, PlayerView, Tick};
 use media_core::{Paging, Platform, Quality, Queue};
 use crate::shell::vault;
 use ghost_module_youtube::worker::{Reply, Worker};
@@ -144,6 +144,7 @@ pub struct App {
     pub suggest: crate::suggest::Suggest,
     pub player_view: PlayerView,
     pub live: LiveClock,
+    tick: Tick,
     /// The player's height in device pixels, for Auto quality.
     pub player_px: Option<u32>,
     pub settings: Settings,
@@ -197,6 +198,7 @@ impl App {
             suggest: crate::suggest::Suggest::default(),
             player_view: PlayerView::default(),
             live: LiveClock::default(),
+            tick: Tick::default(),
             player_px: None,
             settings: Settings::default(),
             queue: Queue::default(),
@@ -1269,12 +1271,10 @@ impl App {
         // In the corner only the thin progress bar shows time: the page under it redraws when
         // that moves a point, not ten times a second.
         let page = dock == Dock::Page && self.settings_page.is_none();
-        if matches!(st.phase, Phase::Playing | Phase::Loading | Phase::Buffering) {
-            tx.wake_after(Duration::from_millis(if page { 100 } else { 250 }));
-        }
-        // A paused live stream falls behind the edge.
-        if self.live.follow(st.phase == Phase::Paused) {
-            tx.wake_after(Duration::from_secs(1));
+        let live = self.now.as_ref().is_some_and(|n| n.video.is_live());
+        self.live.follow(st.phase == Phase::Paused);
+        if let Some(wait) = ghost_player::look_again(&st.phase, live, page).and_then(|every| self.tick.next(tx.clock(), every)) {
+            tx.wake_after(wait);
         }
         let ended_now = st.phase == Phase::Ended
             && self.player_view.phase != Some(Phase::Ended)
@@ -1286,15 +1286,7 @@ impl App {
         }
         let tenths = (st.time * 10.0) as i64;
         let step = if page { crate::shell::native_video::page_step(st.duration, self.player_px) } else { mini_time_step(st.duration) };
-        let live = self.now.as_ref().is_some_and(|n| n.video.is_live());
-        let next = PlayerView {
-            phase: Some(st.phase),
-            time_tenths: tenths - tenths.rem_euclid(step),
-            duration: st.duration,
-            video_height: st.video_size.map(|[_, h]| h),
-            live_behind_s: self.live_behind() as i64,
-            buffered: ghost_player::buffered_bar(&st.buffered, st.duration, (!page).then_some(crate::ui::MINI_W), live),
-        };
+        let next = PlayerView::of(st, tenths - tenths.rem_euclid(step), (!page).then_some(crate::ui::MINI_W), live.then(|| self.live_behind()));
         let old = std::mem::replace(&mut self.player_view, next);
         let changed = old != self.player_view;
         if ended_now && self.play_next() {
