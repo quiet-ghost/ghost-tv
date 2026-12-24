@@ -163,6 +163,7 @@ fn picture(s: &App, video: &media_core::Video, k: &'static Kit) -> El {
                 }
                 tx.live_only();
             });
+        pic = crate::shell::native_video::over(pic, s, [0.0, 0.0, r, r]);
         if let Some(msg) = watch::notice(s, playback) {
             pic = pic.child(
                 row()

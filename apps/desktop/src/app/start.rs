@@ -34,7 +34,8 @@ pub fn setup(s: &mut App, waker: Waker) {
         s.notice = Some(e);
     }
     s.waker = Some(waker.clone());
-    s.playback = Some(Playback::start(waker.clone(), s.settings.volume, s.settings.muted));
+    let native = crate::shell::native_video::get().cloned();
+    s.playback = Some(Playback::start(waker.clone(), s.settings.volume, s.settings.muted, native));
     vault::wake_on_failure(waker.clone());
     s.youtube.account = Account::Restoring { vault: vault::load(waker.clone()) };
     s.twitch = ghost_module_twitch::Twitch::start(waker, ghost_module_twitch::Secrets { vault: &vault::Keyring, tokens: vault::TWITCH, web: vault::TWITCH_WEB });

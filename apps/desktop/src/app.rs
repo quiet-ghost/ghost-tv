@@ -1285,7 +1285,7 @@ impl App {
             crate::telemetry::error("player", "Playback failed", Some(why));
         }
         let tenths = (st.time * 10.0) as i64;
-        let step = if page { 1 } else { mini_time_step(st.duration) };
+        let step = if page { crate::shell::native_video::page_step(st.duration, self.player_px) } else { mini_time_step(st.duration) };
         let live = self.now.as_ref().is_some_and(|n| n.video.is_live());
         let next = PlayerView {
             phase: Some(st.phase),

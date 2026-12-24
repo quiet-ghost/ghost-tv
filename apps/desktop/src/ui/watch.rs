@@ -84,6 +84,7 @@ fn player_surface(s: &App, k: &Kit, radius: f32, fly: bool) -> El {
         })
         .justify_center()
         .items_center();
+    surface = crate::shell::native_video::over(surface, s, [radius; 4]);
     if let Some(msg) = notice(s, playback) {
         surface = surface.child(text(msg).font(k.ty.body_medium).color(Color::WHITE.alpha(0.82)).wrap().max_w(520.0));
     }

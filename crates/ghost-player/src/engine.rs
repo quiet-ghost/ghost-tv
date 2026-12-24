@@ -4,7 +4,7 @@
 //! resolved [`Stream`] or a relayed pipe; mpv's own yt-dlp hook is off.
 
 use crate::{Pipe, Stream};
-use mpv_surface::{Options, Player};
+use mpv_surface::{Native, Options, Player};
 use rune::{NativeSurface, Waker};
 use std::process::{Command, Stdio};
 use std::sync::{OnceLock, mpsc};
@@ -103,14 +103,15 @@ pub fn mpv_options() -> Options {
 }
 
 impl Playback {
-    pub fn start(waker: Waker, volume: f64, muted: bool) -> Self {
+    /// `native`: the window's video surface to present on, when that backend is on.
+    pub fn start(waker: Waker, volume: f64, muted: bool, native: Option<Native>) -> Self {
         let surface = NativeSurface::new();
         surface.set_waker(waker.clone());
         let options = mpv_options();
         let (tx, rx) = mpsc::channel();
         let (thread_surface, thread_options) = (surface.clone(), options.clone());
         std::thread::spawn(move || {
-            let player = Player::new(thread_surface, &thread_options, waker.clone());
+            let player = Player::with_native(thread_surface, &thread_options, waker.clone(), native);
             tx.send(player).ok();
             waker();
         });

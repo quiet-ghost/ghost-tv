@@ -10,6 +10,7 @@ mod chat;
 pub use chat::chatterino;
 pub mod core;
 mod host;
+pub mod native_video;
 pub mod palette;
 pub mod settings;
 pub mod tools;
