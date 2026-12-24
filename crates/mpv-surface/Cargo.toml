@@ -12,6 +12,11 @@ rune = { workspace = true }
 [target.'cfg(not(windows))'.dependencies]
 ash = "0.38"
 libc = "0.2"
+wayland-backend = { version = "0.3", features = ["client_system", "dlopen"] }
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client"] }
+wayland-sys = { version = "0.31", features = ["client", "egl", "dlopen"] }
+wgpu = { version = "30", default-features = false, features = ["std", "wgsl"] }
 
 # Windows: libmpv-2.dll loaded at run time, WGL with WGL_NV_DX_interop2, and D3D11 shared textures.
 [target.'cfg(windows)'.dependencies]

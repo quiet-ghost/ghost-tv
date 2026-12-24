@@ -158,11 +158,12 @@ fn picture(s: &App, video: &media_core::Video, k: &'static Kit) -> El {
             .on_layout_tx(|s: &mut Shell, r: [f32; 4], tx| {
                 let s = s.app_mut();
                 let scale = tx.scale();
-                if let Some(p) = s.playback.as_ref().and_then(ghost_player::Playback::player) {
+                if let Some(p) = s.playback.as_mut() {
                     p.set_size([(r[2] * scale).round() as u32, (r[3] * scale).round() as u32]);
                 }
                 tx.live_only();
             });
+        pic = crate::shell::native_video::over(pic, s, [0.0, 0.0, r, r]);
         if let Some(msg) = watch::notice(s, playback) {
             pic = pic.child(
                 row()

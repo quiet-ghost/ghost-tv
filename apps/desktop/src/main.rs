@@ -117,6 +117,10 @@ fn main() {
     });
     #[cfg(feature = "streamer-tools")]
     let app = streamer_tools(app);
+    let app = match shell::native_video::get() {
+        Some(native) => native.install(app),
+        None => app,
+    };
     app.on_close(shell::on_close)
         .on_quit(shell::on_quit)
         // Closing the window quits unless the tray shows (`shell::on_close`).
@@ -127,6 +131,7 @@ fn main() {
         .run();
     // A quit from the tray with the window closed passes no window hook.
     shell::vault::on_quit();
+    shell::native_guard::closing();
 }
 
 /// The streamer tools' window hooks.

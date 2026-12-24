@@ -39,22 +39,17 @@ const COPY_TIMEOUT_MS: u32 = 1000;
 static PLAYERS: AtomicU64 = AtomicU64::new(0);
 
 /// The GPU-only path on Rune's adapter. `Ok(None)` while Rune hasn't drawn a window with D3D12
-/// yet: frames are read back meanwhile. Logs which path frames take once that's known.
-pub fn start(_gl: &Gl, surface: &NativeSurface) -> Result<Option<ZeroCopy>, ()> {
+/// yet: frames are read back meanwhile. Once known, also returns which path frames take, for the
+/// caller to print.
+pub fn start(_gl: &Gl, surface: &NativeSurface) -> Result<Option<(ZeroCopy, String)>, String> {
     let started = match gpu_start(adapter_luid(), &wgl::extensions()) {
         GpuStart::Wait => return Ok(None),
         GpuStart::Unavailable(why) => Err(why),
         GpuStart::Try { luid } => ZeroCopy::new(luid, surface.clone()),
     };
     match started {
-        Ok(z) => {
-            eprintln!("mpv-surface: frames stay on the GPU ({DX_INTEROP} into D3D11 textures shared with Rune's D3D12 device)");
-            Ok(Some(z))
-        }
-        Err(e) => {
-            eprintln!("mpv-surface: the GPU-only frame path is unavailable, copying frames through the CPU instead: {e}");
-            Err(())
-        }
+        Ok(z) => Ok(Some((z, format!("frames stay on the GPU ({DX_INTEROP} into D3D11 textures shared with Rune's D3D12 device)")))),
+        Err(e) => Err(format!("the GPU-only frame path is unavailable, copying frames through the CPU instead: {e}")),
     }
 }
 

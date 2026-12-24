@@ -4,7 +4,7 @@
 //! resolved [`Stream`] or a relayed pipe; mpv's own yt-dlp hook is off.
 
 use crate::{Pipe, Stream};
-use mpv_surface::{Options, Player};
+use mpv_surface::{Native, Options, Player};
 use rune::{NativeSurface, Waker};
 use std::process::{Command, Stdio};
 use std::sync::{OnceLock, mpsc};
@@ -84,6 +84,7 @@ pub struct Playback {
     options: Options,
     volume: f64,
     muted: bool,
+    size: [u32; 2],
 }
 
 /// The mpv options ghost-tv plays with, after mpv-surface's defaults. Public so the packaged
@@ -103,18 +104,19 @@ pub fn mpv_options() -> Options {
 }
 
 impl Playback {
-    pub fn start(waker: Waker, volume: f64, muted: bool) -> Self {
+    /// `native`: the window's video surface to present on, when that backend is on.
+    pub fn start(waker: Waker, volume: f64, muted: bool, native: Option<Native>) -> Self {
         let surface = NativeSurface::new();
         surface.set_waker(waker.clone());
         let options = mpv_options();
         let (tx, rx) = mpsc::channel();
         let (thread_surface, thread_options) = (surface.clone(), options.clone());
         std::thread::spawn(move || {
-            let player = Player::new(thread_surface, &thread_options, waker.clone());
+            let player = Player::with_native(thread_surface, &thread_options, waker.clone(), native);
             tx.send(player).ok();
             waker();
         });
-        Self { surface, engine: Engine::Starting { rx, queued: None }, options, volume, muted }
+        Self { surface, engine: Engine::Starting { rx, queued: None }, options, volume, muted, size: [0, 0] }
     }
 
     /// Moves a finished start into place. True when that changed what's shown.
@@ -136,6 +138,8 @@ impl Playback {
             }
         };
         self.set_volume(self.volume, self.muted);
+        // Layout may not change again to ask for it.
+        self.set_size(self.size);
         match queued {
             Some(Queued::Stream(stream, start)) => self.play(&stream, start),
             Some(Queued::Pipe(pipe)) => self.play_pipe(pipe),
@@ -224,6 +228,14 @@ impl Playback {
         if let Engine::Embedded(player) = &self.engine {
             player.set_property("volume", &format!("{:.0}", self.volume)).ok();
             player.set_property("mute", if muted { "yes" } else { "no" }).ok();
+        }
+    }
+
+    /// The size in device pixels to render at, for this player or the one still starting.
+    pub fn set_size(&mut self, size: [u32; 2]) {
+        self.size = size;
+        if let Engine::Embedded(player) = &self.engine {
+            player.set_size(size);
         }
     }
 

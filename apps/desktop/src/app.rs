@@ -1289,7 +1289,7 @@ impl App {
             crate::telemetry::error("player", "Playback failed", Some(why));
         }
         let tenths = (st.time * 10.0) as i64;
-        let step = if page { 1 } else { mini_time_step(st.duration) };
+        let step = if page { crate::shell::native_video::page_step(st.duration, self.player_px) } else { mini_time_step(st.duration) };
         let live = self.now.as_ref().is_some_and(|n| n.video.is_live());
         let next = PlayerView::of(st, tenths - tenths.rem_euclid(step), (!page).then_some(crate::ui::MINI_W), live.then(|| self.live_behind()));
         let old = std::mem::replace(&mut self.player_view, next);
@@ -1368,7 +1368,7 @@ pub fn poll_images(s: &mut App) -> bool {
 pub fn poll_playback(s: &mut App, tx: &mut Tx) -> bool {
     let mut changed = false;
     if let Some(p) = &mut s.playback {
-        changed |= p.poll();
+        changed |= p.poll() && { crate::shell::native_guard::started(); true };
     }
     changed |= s.poll_player(tx);
     // Wherever it went (the corner, the page, full screen), the player draws at its rate there.

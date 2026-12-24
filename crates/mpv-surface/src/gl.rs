@@ -1,11 +1,16 @@
-//! A desktop-GL context nobody sees for libmpv's render API (surfaceless EGL; on Windows a hidden
-//! WGL one, `crate::win::wgl`), and the few GL calls the render thread makes itself (an FBO to
-//! render into and a readback; `crate::readback` adds a pixel buffer and a fence).
+//! A desktop-GL context for libmpv's render API (surfaceless EGL, or EGL on a Wayland surface of
+//! the window's; on Windows a hidden WGL one, `crate::win::wgl`), and the few GL calls the render
+//! thread makes itself (an FBO to render into and a readback; `crate::readback` adds a pixel
+//! buffer and a fence).
 
 #[cfg(not(windows))]
 use crate::ffi::*;
+#[cfg(not(windows))]
+use crate::native::{Place, wayland::VideoSurface};
 use std::ffi::{CStr, c_char, c_void};
 use std::ptr;
+#[cfg(not(windows))]
+use wayland_sys::{client::wl_proxy, egl::{WaylandEgl, wayland_egl_option, wl_egl_window}};
 
 /// Resolves GL entry points with the context current: EGL's loader, or WGL's with opengl32's.
 #[cfg(not(windows))]
@@ -221,11 +226,91 @@ impl GlInterop {
     }
 }
 
-/// A desktop GL 3.3 core context on EGL's surfaceless platform: no window, no display server.
+/// A desktop GL 3.3 core context on EGL: surfaceless (no window, no display server), or on a
+/// Wayland surface.
 #[cfg(not(windows))]
 pub struct Egl {
     display: EGLDisplay,
     context: EGLContext,
+    /// False when the display was initialised before this context: terminating it would end the other user's too.
+    owns_display: bool,
+}
+
+/// Initialises `display` and binds desktop OpenGL on this thread.
+///
+/// # Safety
+/// `display` came from `eglGetPlatformDisplay`.
+#[cfg(not(windows))]
+unsafe fn initialize(display: EGLDisplay) -> Result<(), String> {
+    let (mut major, mut minor) = (0, 0);
+    // SAFETY: the caller's display, and out-pointers to locals.
+    unsafe {
+        if eglInitialize(display, &mut major, &mut minor) == 0 {
+            return Err(format!("eglInitialize failed (error {:#x})", eglGetError()));
+        }
+        if eglBindAPI(EGL_OPENGL_API) == 0 {
+            return Err(format!("EGL can't bind desktop OpenGL (error {:#x})", eglGetError()));
+        }
+    }
+    Ok(())
+}
+
+/// A 3.3 core context, not yet current.
+///
+/// # Safety
+/// `display` is initialised and `config` is one of its configs.
+#[cfg(not(windows))]
+unsafe fn core_context(display: EGLDisplay, config: EGLConfig) -> Result<EGLContext, String> {
+    let attribs = [
+        EGL_CONTEXT_MAJOR_VERSION, 3,
+        EGL_CONTEXT_MINOR_VERSION, 3,
+        EGL_CONTEXT_OPENGL_PROFILE_MASK, EGL_CONTEXT_OPENGL_CORE_PROFILE_BIT,
+        EGL_NONE,
+    ];
+    // SAFETY: the caller's display and config, and an EGL_NONE-terminated list.
+    let context = unsafe { eglCreateContext(display, config, ptr::null_mut(), attribs.as_ptr()) };
+    if context.is_null() {
+        // SAFETY: reads this thread's error.
+        return Err(format!("eglCreateContext failed (error {:#x})", unsafe { eglGetError() }));
+    }
+    Ok(context)
+}
+
+/// An 8-bit RGB window config for desktop GL, without alpha when there is one: compositors can skip
+/// what is under an opaque buffer.
+///
+/// # Safety
+/// `display` is initialised.
+#[cfg(not(windows))]
+unsafe fn window_config(display: EGLDisplay) -> Result<EGLConfig, String> {
+    let attribs = [
+        EGL_RENDERABLE_TYPE, EGL_OPENGL_BIT,
+        EGL_SURFACE_TYPE, EGL_WINDOW_BIT,
+        EGL_RED_SIZE, 8,
+        EGL_GREEN_SIZE, 8,
+        EGL_BLUE_SIZE, 8,
+        EGL_NONE,
+    ];
+    // SAFETY: an EGL_NONE-terminated list; the array holds the `count` configs EGL is told it has
+    // room for, and every config queried is one EGL wrote there.
+    unsafe {
+        let mut count = 0;
+        if eglChooseConfig(display, attribs.as_ptr(), ptr::null_mut(), 0, &mut count) == 0 || count < 1 {
+            return Err(format!("EGL has no desktop-GL window config (error {:#x})", eglGetError()));
+        }
+        let mut configs: Vec<EGLConfig> = vec![ptr::null_mut(); count as usize];
+        if eglChooseConfig(display, attribs.as_ptr(), configs.as_mut_ptr(), count, &mut count) == 0 {
+            return Err(format!("eglChooseConfig failed (error {:#x})", eglGetError()));
+        }
+        configs.truncate(count.max(0) as usize);
+        // The size attributes are minimums and deeper configs sort first, so each one is checked.
+        let has = |config: EGLConfig, attribute: EGLint, want: EGLint| {
+            let mut value = -1;
+            eglGetConfigAttrib(display, config, attribute, &mut value) != 0 && value == want
+        };
+        let rgb8: Vec<EGLConfig> = configs.into_iter().filter(|&c| [EGL_RED_SIZE, EGL_GREEN_SIZE, EGL_BLUE_SIZE].into_iter().all(|a| has(c, a, 8))).collect();
+        rgb8.iter().copied().find(|&c| has(c, EGL_ALPHA_SIZE, 0)).or_else(|| rgb8.first().copied()).ok_or_else(|| "EGL has no 8-bit RGB window config".to_string())
+    }
 }
 
 #[cfg(not(windows))]
@@ -238,35 +323,70 @@ impl Egl {
             if display.is_null() {
                 return Err(format!("EGL has no surfaceless display (error {:#x})", eglGetError()));
             }
-            let (mut major, mut minor) = (0, 0);
-            if eglInitialize(display, &mut major, &mut minor) == 0 {
-                return Err(format!("eglInitialize failed (error {:#x})", eglGetError()));
-            }
-            if eglBindAPI(EGL_OPENGL_API) == 0 {
-                return Err(format!("EGL can't bind desktop OpenGL (error {:#x})", eglGetError()));
-            }
+            initialize(display)?;
             let attribs = [EGL_RENDERABLE_TYPE, EGL_OPENGL_BIT, EGL_SURFACE_TYPE, EGL_DONT_CARE, EGL_NONE];
             let mut config: EGLConfig = ptr::null_mut();
             let mut count = 0;
             if eglChooseConfig(display, attribs.as_ptr(), &mut config, 1, &mut count) == 0 || count < 1 {
                 return Err(format!("EGL has no desktop-GL config (error {:#x})", eglGetError()));
             }
-            let ctx_attribs = [
-                EGL_CONTEXT_MAJOR_VERSION, 3,
-                EGL_CONTEXT_MINOR_VERSION, 3,
-                EGL_CONTEXT_OPENGL_PROFILE_MASK, EGL_CONTEXT_OPENGL_CORE_PROFILE_BIT,
-                EGL_NONE,
-            ];
-            let context = eglCreateContext(display, config, ptr::null_mut(), ctx_attribs.as_ptr());
-            if context.is_null() {
-                return Err(format!("eglCreateContext failed (error {:#x})", eglGetError()));
-            }
+            let context = core_context(display, config)?;
             if eglMakeCurrent(display, ptr::null_mut(), ptr::null_mut(), context) == 0 {
                 eglDestroyContext(display, context);
                 return Err(format!("eglMakeCurrent (surfaceless) failed (error {:#x})", eglGetError()));
             }
-            Ok(Self { display, context })
+            Ok(Self { display, context, owns_display: true })
         }
+    }
+
+    /// A desktop-GL 3.3 core context on the window's own Wayland display, current on its video surface.
+    pub(crate) fn wayland(video: VideoSurface) -> Result<(Self, WindowTarget), String> {
+        let lib = wayland_egl_option().ok_or("libwayland-egl could not be loaded")?;
+        // SAFETY: `video` holds a live wl_display and wl_surface; attribute lists are
+        // EGL_NONE-terminated; each handle is checked before use, and `egl` and `target` free what
+        // was made on every early return (the target first, as locals drop in reverse).
+        unsafe {
+            let display = eglGetPlatformDisplay(EGL_PLATFORM_WAYLAND_KHR, video.display(), ptr::null());
+            if display.is_null() {
+                return Err(format!("EGL has no Wayland display (error {:#x})", eglGetError()));
+            }
+            // EGL hands out one display per wl_display, so the window's renderer may already use this one.
+            let owns_display = eglQueryString(display, EGL_VERSION).is_null();
+            let mut egl = Self { display, context: ptr::null_mut(), owns_display };
+            initialize(display)?;
+            let config = window_config(display)?;
+            egl.context = core_context(display, config)?;
+            let window = (lib.wl_egl_window_create)(video.surface().cast::<wl_proxy>(), 1, 1);
+            if window.is_null() {
+                return Err("wl_egl_window_create failed".into());
+            }
+            let surface = eglCreatePlatformWindowSurface(display, config, window.cast(), ptr::null());
+            if surface.is_null() {
+                let error = eglGetError();
+                (lib.wl_egl_window_destroy)(window);
+                return Err(format!("eglCreatePlatformWindowSurface failed (error {error:#x})"));
+            }
+            let target = WindowTarget { lib, display, surface, window, video, size: None };
+            if eglMakeCurrent(display, surface, surface, egl.context) == 0 {
+                return Err(format!("eglMakeCurrent on the video surface failed (error {:#x})", eglGetError()));
+            }
+            // Any other interval makes a swap wait for a frame callback, which a hidden window never gets.
+            if eglSwapInterval(display, 0) == 0 {
+                return Err(format!("eglSwapInterval failed (error {:#x})", eglGetError()));
+            }
+            Ok((egl, target))
+        }
+    }
+
+    /// Current without a surface, for when the window's can't be used any more.
+    pub(crate) fn surfaceless_current(&self) -> Result<(), String> {
+        // SAFETY: the live display and context this value created.
+        unsafe {
+            if eglMakeCurrent(self.display, ptr::null_mut(), ptr::null_mut(), self.context) == 0 {
+                return Err(format!("eglMakeCurrent (surfaceless) failed (error {:#x})", eglGetError()));
+            }
+        }
+        Ok(())
     }
 
     /// The render node of the GPU this context runs on (`/dev/dri/renderD128`), when EGL says
@@ -326,8 +446,65 @@ impl Drop for Egl {
         // SAFETY: the display and context this value created, released once.
         unsafe {
             eglMakeCurrent(self.display, ptr::null_mut(), ptr::null_mut(), ptr::null_mut());
-            eglDestroyContext(self.display, self.context);
-            eglTerminate(self.display);
+            if !self.context.is_null() {
+                eglDestroyContext(self.display, self.context);
+            }
+            if self.owns_display {
+                eglTerminate(self.display);
+            }
+        }
+    }
+}
+
+/// The video surface as GL's default framebuffer (0), row 0 at the bottom (mpv renders with FLIP_Y = 1).
+/// Stays on the render thread, and is dropped before the [`Egl`] it came from.
+#[cfg(not(windows))]
+pub(crate) struct WindowTarget {
+    lib: &'static WaylandEgl,
+    display: EGLDisplay,
+    surface: EGLSurface,
+    window: *mut wl_egl_window,
+    video: VideoSurface,
+    /// Buffer pixels and shown points, once set.
+    size: Option<([u32; 2], [i32; 2])>,
+}
+
+#[cfg(not(windows))]
+impl WindowTarget {
+    /// Sizes the buffers and what they show at to `place`, from the next swap.
+    pub(crate) fn fit(&mut self, place: Place) {
+        let [_, _, width, height] = place.points;
+        let size = (place.pixels, [width, height]);
+        if self.size == Some(size) {
+            return;
+        }
+        // SAFETY: the live window this value owns.
+        unsafe { (self.lib.wl_egl_window_resize)(self.window, place.pixels[0] as i32, place.pixels[1] as i32, 0, 0) };
+        self.video.fit([width, height]);
+        self.size = Some(size);
+    }
+
+    /// Shows what was rendered. Never waits for the compositor.
+    pub(crate) fn swap(&self) -> Result<(), String> {
+        // SAFETY: the live display and surface; the context is current on it on this thread.
+        unsafe {
+            if eglSwapBuffers(self.display, self.surface) == 0 {
+                return Err(format!("eglSwapBuffers failed (error {:#x})", eglGetError()));
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(not(windows))]
+impl Drop for WindowTarget {
+    fn drop(&mut self) {
+        // SAFETY: the surface and window this value owns, released once and in that order; the
+        // surface is not current when destroyed.
+        unsafe {
+            eglMakeCurrent(self.display, ptr::null_mut(), ptr::null_mut(), ptr::null_mut());
+            eglDestroySurface(self.display, self.surface);
+            (self.lib.wl_egl_window_destroy)(self.window);
         }
     }
 }

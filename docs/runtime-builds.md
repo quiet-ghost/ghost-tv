@@ -69,6 +69,7 @@ mpv (`lib.sh`, `mpv`), both platforms:
 - Linux adds `-Degl -Dwayland -Degl-wayland -Ddrm -Dgbm -Degl-drm -Dvaapi -Dvaapi-drm
   -Dvaapi-wayland -Dpipewire -Dpulse -Dalsa -Diconv` (all `=enabled`) and `-Dx11=disabled`.
   It links with `-Wl,--exclude-libs,ALL` (libmpv exports only `mpv_*`) and `-Wl,-z,defs`.
+  Native video uses the same render API and EGL, so `-Dx11=disabled` stays.
 - Windows adds `-Dgl-win32 -Dgl-dxinterop -Dd3d-hwaccel -Dd3d9-hwaccel -Dgl-dxinterop-d3d9
   -Dwasapi -Dwin32-threads` (all `=enabled`) and `-Dd3d11=disabled -Degl-angle=disabled
   -Diconv=disabled`.
