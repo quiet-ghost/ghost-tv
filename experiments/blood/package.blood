@@ -16,7 +16,7 @@ Package {
                 "-I/usr/lib/glib-2.0/include",
                 "-I/usr/lib/x86_64-linux-gnu/glib-2.0/include",
             ]
-            libs: ["X11", "mpv", "cairo", "pangocairo-1.0", "pango-1.0", "gobject-2.0", "glib-2.0", "gio-2.0", "pthread"]
+            libs: ["X11", "Xrandr", "mpv", "cairo", "pangocairo-1.0", "pango-1.0", "gobject-2.0", "glib-2.0", "gio-2.0", "pthread"]
         }
         windows: Link {
             c_sources: ["windows/host.c", "mpv_client.c", "profile.c"]

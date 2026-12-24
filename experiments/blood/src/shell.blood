@@ -995,6 +995,20 @@ priv fn shell_provider_key(mut s: Shell, l: ShellLayout, code: i32) -> Option<Sh
     provider_key(mut s, code)
 }
 
+/// A new size or scale moves controls under a still pointer, so no held press or hover may act on
+/// what is there now. A drag in flight stays: it follows the pointer and only snaps to a corner.
+priv fn shell_reflow(mut s: Shell) {
+    if !s.dragging {
+        s.press = -1
+    }
+    s.hover = -1
+    s.inside = false
+    s.panel.press = -1
+    s.panel.hover = -1
+    s.feedback.press = -1
+    s.provider.held = -1
+}
+
 /// Applies one bridge event. Pointer coordinates are client pixels; `l` is the layout on screen.
 pub fn shell_event(mut s: Shell, l: ShellLayout, code: i32, x: i32, y: i32) -> ShellAction {
     let action = shell_route(mut s, l, code, x, y)
@@ -1014,6 +1028,7 @@ priv fn shell_route(mut s: Shell, l: ShellLayout, code: i32, x: i32, y: i32) -> 
         return .Quit
     }
     if code == 13 {
+        shell_reflow(mut s)
         return .Paint
     }
     if code == 22 {
@@ -1734,6 +1749,63 @@ test "shell repairs focus when a resize removes or replaces its control" {
     let screen = shell_layout(full, 1280, 720, 100, true)
     shell_event(mut full, screen, 13, 0, 0)
     assert full.key_focus == 112
+}
+
+test "shell drops held presses and hover when the size or scale changes" {
+    let s = Shell {}
+    let before = shell_sample(s)
+    let after = shell_layout(s, 1920, 1080, 150, false)
+    let old = shell_card(s, before, 0)
+    let new = shell_card(s, after, 0)
+    shell_event(mut s, before, 10, old.x + old.w / 2, old.y + old.h / 2)
+    shell_event(mut s, before, 11, old.x + old.w / 2, old.y + old.h / 2)
+    assert s.press == 0 && s.hover == 0
+    let resized = shell_event(mut s, after, 13, 0, 0)
+    assert resized is .Paint
+    assert s.press == -1 && s.hover == -1
+    let released = shell_event(mut s, after, 12, new.x + new.w / 2, new.y + new.h / 2)
+    assert released is .None
+    assert s.item == -1 && s.scene == .Browse
+}
+
+test "shell drops popup, menu and dialog presses on a resize" {
+    let s = Shell { panel: Panel { press: 1, hover: 1 }, provider: Provider { enabled: true, dialog: 2, held: 200 } }
+    s.feedback.press = 0
+    shell_send(mut s, 13, 0, 0)
+    assert s.panel.press == -1 && s.panel.hover == -1
+    assert s.feedback.press == -1 && s.provider.held == -1
+    assert s.provider.dialog == 2
+}
+
+test "shell frees the keyboard when a resize ends a held slider" {
+    let s = Shell { scene: .Watch, item: 0 }
+    let l = shell_sample(s)
+    let volume = shell_button(l, SHELL_VOLUME)
+    shell_event(mut s, l, 11, volume.x + volume.w / 2, volume.y + volume.h / 2)
+    assert s.press == SHELL_VOLUME
+    shell_send(mut s, 13, 0, 0)
+    assert s.press == -1
+    let tabbed = shell_send(mut s, 19, 0, 0)
+    assert tabbed is .Paint
+    assert s.key_focus >= 0
+}
+
+test "shell keeps a mini player drag through a resize but not a pending click" {
+    let clicked = Shell { scene: .Mini, item: 0 }
+    shell_send(mut clicked, 11, 1000, 600)
+    shell_send(mut clicked, 13, 0, 0)
+    let released = shell_send(mut clicked, 12, 1000, 600)
+    assert released is .None
+    assert clicked.scene == .Mini
+
+    let dragged = Shell { scene: .Mini, item: 0 }
+    shell_send(mut dragged, 11, 1000, 600)
+    shell_send(mut dragged, 10, 20, 20)
+    shell_send(mut dragged, 13, 0, 0)
+    assert dragged.dragging
+    let dropped = shell_send(mut dragged, 12, 20, 20)
+    assert dropped is .Move
+    assert dragged.corner == 0 && !dragged.dragging
 }
 
 test "shell activates and focuses nothing during a drag" {

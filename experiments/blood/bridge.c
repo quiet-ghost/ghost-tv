@@ -28,7 +28,7 @@ static Atom net_wm_state_fullscreen;
 static int wake_fd = -1;
 
 // The demo draws its own shell around the video: `frame` holds the mini player's header and
-// `slot`, which mpv fills. Neither selects input, so their events reach `window`
+// `slot`, which mpv fills. Neither selects input, so their input events reach `window`
 // in its coordinates.
 static int32_t demo_mode;
 static Window frame;
@@ -36,10 +36,14 @@ static Window slot;
 // The demo's menus and palette: a sibling above the frame that exists only while one is open.
 static Window popup;
 static int frame_mapped;
+static int32_t frame_x;
+static int32_t frame_y;
 // Where the popup was asked to be, before the offset that animates it.
 static int32_t popup_x;
 static int32_t popup_y;
 static int32_t popup_dy;
+static int32_t popup_width;
+static int32_t popup_height;
 // While an exit animation holds the popup, a request to close it waits.
 static int popup_held;
 static int popup_closing;
@@ -72,6 +76,8 @@ static void popup_reset(void)
     popup_x = 0;
     popup_y = 0;
     popup_dy = 0;
+    popup_width = 0;
+    popup_height = 0;
     popup_held = 0;
     popup_closing = 0;
 }
@@ -79,6 +85,8 @@ static void popup_reset(void)
 #define WINDOW_EVENTS                                                                              \
     (KeyPressMask | KeyReleaseMask | FocusChangeMask | PointerMotionMask | ButtonPressMask |       \
      ButtonReleaseMask | LeaveWindowMask | StructureNotifyMask | PropertyChangeMask)
+// The demo also repaints damage from its cache.
+#define DEMO_EVENTS (WINDOW_EVENTS | ExposureMask)
 
 // Runs on mpv's threads, where calling back into mpv is not allowed.
 static void wake(void *unused)
@@ -108,8 +116,10 @@ void tv_close(void)
         wake_fd = -1;
     }
     if (display) {
-        if (demo_mode)
+        if (demo_mode) {
             tv_access_close();
+            ui_scale_close();
+        }
         input_close();
         canvas_close();
         // Destroying the window takes the demo's children with it.
@@ -158,6 +168,8 @@ static void create_video_slot(unsigned long black)
     // Any starting size will do; tv_place sets the real one before the frame is shown.
     frame = XCreateSimpleWindow(display, window, 0, 0, 640, 360, 0, black, black);
     slot = XCreateSimpleWindow(display, frame, 0, 0, 640, 360, 0, black, black);
+    XSelectInput(display, frame, ExposureMask);
+    keep_drawn(frame);
     XMapWindow(display, slot);
 }
 
@@ -195,8 +207,6 @@ int32_t tv_open(int32_t demo)
     video_top = 0;
     button_down = 0;
     popup_reset();
-    if (demo_mode)
-        demo_scale = scale_from_desktop();
 
     int screen = DefaultScreen(display);
     unsigned long black = BlackPixel(display, screen);
@@ -204,7 +214,7 @@ int32_t tv_open(int32_t demo)
                                  (unsigned)window_width, (unsigned)window_height, 0, black,
                                  demo_mode ? DEMO_BASE : black);
     // Keys and pointer events reach this window because mpv's child does not select them.
-    XSelectInput(display, window, WINDOW_EVENTS);
+    XSelectInput(display, window, demo_mode ? DEMO_EVENTS : WINDOW_EVENTS);
     // Otherwise a held key arrives as release and press pairs, indistinguishable from tapping.
     Bool detectable = False;
     XkbSetDetectableAutoRepeat(display, True, &detectable);
@@ -213,8 +223,11 @@ int32_t tv_open(int32_t demo)
                         "holding a toggle key will repeat it\n");
     name_window();
     if (demo_mode) {
+        keep_drawn(window);
         create_video_slot(black);
-        ime_open(WINDOW_EVENTS);
+        ime_open(DEMO_EVENTS);
+        // Needs the window, and has to be settled before the first layout.
+        ui_scale_start();
     }
     // mpv uses a separate connection, so the window must already exist server-side.
     XSync(display, False);
@@ -316,11 +329,17 @@ static int lose_button(void)
 }
 
 // Skips to the newest of a run of like events; stopping at any other type keeps releases in order.
+// Damage is repaired on the way, so that it cannot split a run.
 static void latest(XEvent *event)
 {
-    while (XEventsQueued(display, QueuedAlready) > 0) {
+    while (XEventsQueued(display, QueuedAfterReading) > 0) {
         XEvent next;
         XPeekEvent(display, &next);
+        if (next.type == Expose) {
+            XNextEvent(display, &next);
+            canvas_expose(&next.xexpose);
+            continue;
+        }
         if (next.type != event->type || next.xany.window != event->xany.window)
             return;
         XNextEvent(display, event);
@@ -368,7 +387,7 @@ static int next_x_event(void)
 {
     // The server that was composing has gone. Reopening reads events, so it comes first.
     if (xim_lost && window)
-        ime_open(WINDOW_EVENTS);
+        ime_open(DEMO_EVENTS);
     // XPending also flushes and reads the socket, so nothing is left queued before poll.
     while (!packet_count && XPending(display)) {
         XEvent event;
@@ -443,9 +462,19 @@ static int next_x_event(void)
             if (event.xunmap.window == window)
                 code = lose_button();
             break;
+        case Expose:
+            canvas_expose(&event.xexpose);
+            break;
+        case MapNotify:
+            if (demo_mode && ui_scale_event(&event))
+                code = TV_RESIZE;
+            break;
         case ConfigureNotify:
             latest(&event);
             code = resize_code(&event.xconfigure);
+            // Asked even at the same size: a move to another monitor changes only the scale.
+            if (demo_mode && ui_scale_event(&event))
+                code = TV_RESIZE;
             break;
         case PropertyNotify:
             if (event.xproperty.window == window && event.xproperty.atom == net_wm_state)
@@ -476,6 +505,11 @@ static int next_x_event(void)
                 popup_reset();
                 code = TV_CLOSE;
             }
+            break;
+        default:
+            // Monitor layout changes arrive as extension events.
+            if (demo_mode && event.type >= LASTEvent && ui_scale_event(&event))
+                code = TV_RESIZE;
             break;
         }
         if (code != TV_NONE)
@@ -544,6 +578,7 @@ int32_t tv_place(int32_t x, int32_t y, int32_t w, int32_t h, int32_t header)
         if (frame_mapped) {
             XUnmapWindow(display, frame);
             frame_mapped = 0;
+            repair(frame_x, frame_y, video_width, video_height + video_top);
             XFlush(display);
         }
         return 0;
@@ -556,6 +591,8 @@ int32_t tv_place(int32_t x, int32_t y, int32_t w, int32_t h, int32_t header)
                 (int)w, (int)h, (int)header);
         return -1;
     }
+    int32_t was_width = video_width;
+    int32_t was_height = video_height + video_top;
     // A drag only moves the frame, which leaves mpv's window and its size untouched.
     if (w != video_width || h != video_height || header != video_top) {
         XMoveResizeWindow(display, frame, x, y, (unsigned)w, (unsigned)(h + header));
@@ -570,9 +607,16 @@ int32_t tv_place(int32_t x, int32_t y, int32_t w, int32_t h, int32_t header)
         XMapRaised(display, frame);
         frame_mapped = 1;
         // Raising the video must not cover an open popup.
-        if (popup)
+        if (popup) {
             XRaiseWindow(display, popup);
+            present_all(POPUP_LAYER);
+        }
+        present_all(1);
+    } else {
+        repair(frame_x, frame_y, was_width, was_height);
     }
+    frame_x = x;
+    frame_y = y;
     XFlush(display);
     return 0;
 }
@@ -582,6 +626,7 @@ static void destroy_popup(void)
     if (popup) {
         XDestroyWindow(display, popup);
         popup = 0;
+        repair(popup_x, popup_y + popup_dy, popup_width, popup_height);
         XFlush(display);
     }
     popup_closing = 0;
@@ -592,13 +637,17 @@ void tv_fx(int32_t dy, int32_t shade, int32_t hold)
     if (!demo_mode || !display || !window)
         return;
     dy = dy < -LARGEST_SIDE ? -LARGEST_SIDE : dy > LARGEST_SIDE ? LARGEST_SIDE : dy;
-    int moved = dy != popup_dy;
-    popup_dy = dy;
     popup_held = hold != 0;
-    if (popup_closing && !popup_held)
+    // popup_dy still says where the window is until it has been moved or repaired.
+    if (popup_closing && !popup_held) {
         destroy_popup();
-    else if (popup && moved)
-        XMoveWindow(display, popup, popup_x, popup_y + popup_dy);
+    } else if (popup && dy != popup_dy) {
+        XMoveWindow(display, popup, popup_x, popup_y + dy);
+        repair(popup_x, popup_y + popup_dy, popup_width, popup_height);
+        // Part of it may just have come in from past the window's edge.
+        present_all(POPUP_LAYER);
+    }
+    popup_dy = dy;
     set_root_shade(shade);
     XFlush(display);
 }
@@ -624,18 +673,31 @@ int32_t tv_popup(int32_t x, int32_t y, int32_t w, int32_t h)
                 (int)w, (int)h, POPUP_LAYER);
         return -1;
     }
+    int shown = popup != 0;
+    int32_t was_x = popup_x;
+    int32_t was_y = popup_y + popup_dy;
+    int32_t was_width = popup_width;
+    int32_t was_height = popup_height;
     popup_x = x;
     popup_y = y;
+    popup_width = w;
+    popup_height = h;
     popup_closing = 0;
-    // It selects no events, so keys and the pointer keep reaching the player window.
-    if (!popup)
+    unsigned long colour = (unsigned long)backdrop[POPUP_LAYER];
+    // It selects only damage, so keys and the pointer keep reaching the player window.
+    if (!popup) {
         popup = XCreateSimpleWindow(display, window, x, y + popup_dy, (unsigned)w, (unsigned)h, 0,
-                                    0, DEMO_BASE);
-    else
+                                    0, colour);
+        XSelectInput(display, popup, ExposureMask);
+        keep_drawn(popup);
+    } else {
+        XSetWindowBackground(display, popup, colour);
         XMoveResizeWindow(display, popup, x, y + popup_dy, (unsigned)w, (unsigned)h);
-    XSetWindowBackgroundPixmap(display, popup, backing[POPUP_LAYER]);
+    }
     XMapRaised(display, popup);
-    XClearWindow(display, popup);
+    present_all(POPUP_LAYER);
+    if (shown)
+        repair(was_x, was_y, was_width, was_height);
     XFlush(display);
     return 0;
 }

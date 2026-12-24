@@ -220,9 +220,17 @@ int32_t tv_paint_begin(int32_t layer, int32_t w, int32_t h);
 // Colors are 0xRRGGBB.
 void tv_rect(int32_t x, int32_t y, int32_t w, int32_t h, int32_t radius, int32_t rgb);
 void tv_line(int32_t x1, int32_t y1, int32_t x2, int32_t y2, int32_t thickness, int32_t rgb);
-// One line of UTF-8 with its top-left at (x, y), cut with an ellipsis at `max_width`.
-void tv_text(int32_t x, int32_t y, int32_t max_width, int32_t size, int32_t bold, int32_t rgb,
+// One line of UTF-8 with its top-left at (x, y), cut with an ellipsis at `max_width`. `weight` is 0
+// for regular (400), 1 for semibold (600), or a numeric weight clamped to 100..900.
+void tv_text(int32_t x, int32_t y, int32_t max_width, int32_t size, int32_t weight, int32_t rgb,
              const char *text);
+// Text measurement, only during a paint; both return -1 when invalid and shape no more than
+// tv_text draws. The width in pixels of `text` on one line, uncut.
+int32_t tv_text_width(int32_t size, int32_t weight, const char *text);
+// The bytes of `text` on the first line when word-wrapped to `width`, breaking between graphemes
+// inside a word too long for it: the full length if all fits, 0 if not even one grapheme does.
+// Spaces or a newline that end the line are counted but take no room; trim them before drawing.
+int32_t tv_text_fit(int32_t width, int32_t size, int32_t weight, const char *text);
 // An editable line with its top-left at (x, y) in popup coordinates, scrolled to show the caret.
 // `text` includes any composition; `caret`, `anchor`, `pre_start` and `pre_end` are byte offsets,
 // and equal pre offsets mean no composition. `client_x` and `client_y` are the field's origin in

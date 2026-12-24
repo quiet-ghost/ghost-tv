@@ -1,7 +1,8 @@
-// The demo's static drawing: each layer is painted once into a pixmap that the X server keeps as
-// a window's background, so damage and moves need no redraw. A patch updates part of the cached
-// root, and a scrim darkens it on the server without touching it. Included by bridge.c only,
-// which owns `display`, `window`, `frame`, `demo_mode` and `provider_mode`.
+// The demo's static drawing: each layer is painted once into a pixmap and copied to its window,
+// again on damage, so damage and moves need no redraw. A patch updates part of the cached root,
+// and a scrim darkens it on the server without touching it. Window backgrounds stay solid: a
+// background pixmap would tile as soon as its window outgrew the picture. Included by bridge.c
+// only, which owns `display`, `window`, `frame`, `popup`, `demo_mode` and `provider_mode`.
 #ifndef TV_CANVAS_X11_H
 #define TV_CANVAS_X11_H
 
@@ -21,7 +22,7 @@
 #define LABEL_BYTES 1024
 #define FIELD_BYTES 8192
 // Enough for every size and weight drawn at one scale.
-#define FACES 16
+#define FACES 32
 #define SHADE_FULL 1000
 // How dark the scrim is at full shade.
 #define SCRIM_ALPHA 0.55
@@ -29,6 +30,11 @@
 // Layer 0 is the player window, layer 1 the frame that carries the mini player's header, and layer
 // 2 the popup, whose window may not exist while it is painted.
 static Pixmap backing[LAYERS];
+static int32_t backing_width[LAYERS];
+static int32_t backing_height[LAYERS];
+// The colour under each picture, shown where a window has outgrown it.
+static int32_t backdrop[LAYERS] = {DEMO_BASE, DEMO_BASE, DEMO_BASE};
+static int32_t draft_backdrop;
 static cairo_surface_t *posters[POSTERS];
 // The paint in progress: a whole layer, or a patch of the root at (draft_x, draft_y).
 static Pixmap draft;
@@ -40,9 +46,6 @@ static int32_t draft_y;
 static int32_t draft_width;
 static int32_t draft_height;
 static int draft_incomplete;
-// The size of the cached root picture.
-static int32_t root_width;
-static int32_t root_height;
 // A darkened copy of the root, held only while a scrim shows.
 static Pixmap scrim;
 static int32_t root_shade;
@@ -51,7 +54,7 @@ static GC copier;
 typedef struct {
     PangoFontDescription *description;
     int size;
-    int bold;
+    int weight;
     int ascent;
     int height;
 } TextFace;
@@ -97,11 +100,24 @@ static void text_close(void)
     field_scroll = 0;
 }
 
-// Metrics come from the primary face, so fallback glyphs never move a baseline.
-static const TextFace *text_face(int size, int bold)
+// 0 is regular and 1 semibold; anything else is a numeric weight.
+static int font_weight(int32_t weight)
 {
+    if (weight == 0)
+        return PANGO_WEIGHT_NORMAL;
+    if (weight == 1)
+        return PANGO_WEIGHT_SEMIBOLD;
+    return weight < PANGO_WEIGHT_THIN    ? PANGO_WEIGHT_THIN
+           : weight > PANGO_WEIGHT_HEAVY ? PANGO_WEIGHT_HEAVY
+                                         : weight;
+}
+
+// Metrics come from the primary face, so fallback glyphs never move a baseline.
+static const TextFace *text_face(int size, int32_t requested)
+{
+    int weight = font_weight(requested);
     for (int i = 0; i < FACES; i++) {
-        if (faces[i].description && faces[i].size == size && faces[i].bold == bold)
+        if (faces[i].description && faces[i].size == size && faces[i].weight == weight)
             return &faces[i];
     }
     TextFace *face = &faces[next_face];
@@ -111,11 +127,10 @@ static const TextFace *text_face(int size, int bold)
     face->description = pango_font_description_new();
     // The desktop app's Inter, else Adwaita Sans, which is drawn from it.
     pango_font_description_set_family_static(face->description, "Inter,Adwaita Sans,sans-serif");
-    pango_font_description_set_weight(face->description,
-                                      bold ? PANGO_WEIGHT_SEMIBOLD : PANGO_WEIGHT_NORMAL);
+    pango_font_description_set_weight(face->description, (PangoWeight)weight);
     pango_font_description_set_absolute_size(face->description, (double)size * PANGO_SCALE);
     face->size = size;
-    face->bold = bold;
+    face->weight = weight;
     PangoFontMetrics *metrics = pango_context_get_metrics(text_context, face->description, NULL);
     face->ascent = PANGO_PIXELS(pango_font_metrics_get_ascent(metrics));
     face->height = face->ascent + PANGO_PIXELS(pango_font_metrics_get_descent(metrics));
@@ -157,7 +172,7 @@ static void darken_scrim(int x, int y, int w, int h)
 {
     int screen = DefaultScreen(display);
     cairo_surface_t *surface = cairo_xlib_surface_create(
-        display, scrim, DefaultVisual(display, screen), root_width, root_height);
+        display, scrim, DefaultVisual(display, screen), backing_width[0], backing_height[0]);
     cairo_t *shader = cairo_create(surface);
     cairo_set_source_rgba(shader, 0, 0, 0, SCRIM_ALPHA * root_shade / SHADE_FULL);
     cairo_rectangle(shader, x, y, w, h);
@@ -167,35 +182,81 @@ static void darken_scrim(int x, int y, int w, int h)
     cairo_surface_destroy(surface);
 }
 
-// Puts a box of the cached root on screen, under the current scrim. The box lies inside the root.
+static Window layer_window(int32_t layer)
+{
+    return layer == 0 ? window : layer == 1 ? frame : popup;
+}
+
+// Copies a layer's picture over a box of its window, stopping at the picture's edge. Child windows,
+// so the video, are clipped out.
+static void present(int32_t layer, int x, int y, int w, int h)
+{
+    Window target = layer_window(layer);
+    Pixmap picture = layer == 0 && scrim ? scrim : backing[layer];
+    if (!target || !picture)
+        return;
+    int right = x + w < backing_width[layer] ? x + w : backing_width[layer];
+    int bottom = y + h < backing_height[layer] ? y + h : backing_height[layer];
+    x = x > 0 ? x : 0;
+    y = y > 0 ? y : 0;
+    if (x < right && y < bottom)
+        XCopyArea(display, picture, target, copy_context(), x, y, (unsigned)(right - x),
+                  (unsigned)(bottom - y), x, y);
+}
+
+static void present_all(int32_t layer)
+{
+    present(layer, 0, 0, backing_width[layer], backing_height[layer]);
+}
+
+// Refills what a child has just left, in the same batch as the move, so the bare background does
+// not show while the damage event waits.
+static void repair(int x, int y, int w, int h)
+{
+    present(0, x, y, w, h);
+    present_all(1);
+}
+
+static void canvas_expose(const XExposeEvent *event)
+{
+    for (int32_t layer = 0; layer < LAYERS; layer++) {
+        if (event->window == layer_window(layer))
+            present(layer, event->x, event->y, event->width, event->height);
+    }
+    // Only after the last of a run, and then at once: nothing else may flush for a while.
+    if (!event->count)
+        XFlush(display);
+}
+
+// Keeps what is drawn anchored at the top left through a resize, instead of blanking it all first.
+static void keep_drawn(Window target)
+{
+    XSetWindowAttributes kept = {.bit_gravity = NorthWestGravity};
+    XChangeWindowAttributes(display, target, CWBitGravity, &kept);
+}
+
+// Brings a box of the root up to date under the current scrim. The box lies inside the picture.
 static void show_root(int x, int y, int w, int h)
 {
     if (!window || !backing[0] || w <= 0 || h <= 0)
         return;
-    Pixmap shown = backing[0];
     if (root_shade > 0) {
         if (!scrim) {
-            scrim = XCreatePixmap(display, window, (unsigned)root_width, (unsigned)root_height,
+            scrim = XCreatePixmap(display, window, (unsigned)backing_width[0],
+                                  (unsigned)backing_height[0],
                                   (unsigned)DefaultDepth(display, DefaultScreen(display)));
             x = 0;
             y = 0;
-            w = root_width;
-            h = root_height;
+            w = backing_width[0];
+            h = backing_height[0];
         }
         // Always from the undarkened picture, so shading never compounds.
         XCopyArea(display, backing[0], scrim, copy_context(), x, y, (unsigned)w, (unsigned)h, x, y);
         darken_scrim(x, y, w, h);
-        shown = scrim;
     } else {
         scrim_free();
     }
-    // The server may keep its own copy, so a picture changed in place is handed over again.
-    XSetWindowBackgroundPixmap(display, window, shown);
-    // Clearing repaints from the background and leaves child windows, so the video, alone.
-    if (w == root_width && h == root_height)
-        XClearWindow(display, window);
-    else
-        XClearArea(display, window, x, y, (unsigned)w, (unsigned)h, False);
+    present(0, x, y, w, h);
 }
 
 static void set_root_shade(int32_t shade)
@@ -204,7 +265,7 @@ static void set_root_shade(int32_t shade)
     if (shade == root_shade)
         return;
     root_shade = shade;
-    show_root(0, 0, root_width, root_height);
+    show_root(0, 0, backing_width[0], backing_height[0]);
 }
 
 static void canvas_close(void)
@@ -216,14 +277,15 @@ static void canvas_close(void)
         XFreeGC(display, copier);
         copier = NULL;
     }
-    root_width = 0;
-    root_height = 0;
     root_shade = 0;
     for (int i = 0; i < LAYERS; i++) {
         if (backing[i]) {
             XFreePixmap(display, backing[i]);
             backing[i] = None;
         }
+        backing_width[i] = 0;
+        backing_height[i] = 0;
+        backdrop[i] = DEMO_BASE;
     }
     for (int i = 0; i < POSTERS; i++) {
         if (posters[i]) {
@@ -359,6 +421,7 @@ static void draft_open(Window target, int32_t layer, int32_t w, int32_t h)
     draft_width = w;
     draft_height = h;
     draft_incomplete = 0;
+    draft_backdrop = DEMO_BASE;
     text_open();
     pango_cairo_update_context(pen, text_context);
     // A fresh pixmap holds garbage until something covers it.
@@ -409,8 +472,9 @@ static void commit_patch(void)
 {
     int left = draft_x > 0 ? draft_x : 0;
     int top = draft_y > 0 ? draft_y : 0;
-    int right = draft_x + draft_width < root_width ? draft_x + draft_width : root_width;
-    int bottom = draft_y + draft_height < root_height ? draft_y + draft_height : root_height;
+    int right = draft_x + draft_width < backing_width[0] ? draft_x + draft_width : backing_width[0];
+    int bottom =
+        draft_y + draft_height < backing_height[0] ? draft_y + draft_height : backing_height[0];
     if (left < right && top < bottom) {
         XCopyArea(display, draft, backing[0], copy_context(), left - draft_x, top - draft_y,
                   (unsigned)(right - left), (unsigned)(bottom - top), left, top);
@@ -424,6 +488,9 @@ void tv_rect(int32_t x, int32_t y, int32_t w, int32_t h, int32_t radius, int32_t
 {
     if (!pen || w <= 0 || h <= 0)
         return;
+    // A square box under the whole layer is also the colour to show beyond it.
+    if (x <= 0 && y <= 0 && radius <= 0 && x + w >= draft_width && y + h >= draft_height)
+        draft_backdrop = rgb;
     paint_colour(rgb);
     rounded_path(x, y, w, h, radius);
     cairo_fill(pen);
@@ -452,40 +519,129 @@ static size_t utf8_boundary(const char *text, size_t length)
     return length;
 }
 
-void tv_text(int32_t x, int32_t y, int32_t max_width, int32_t size, int32_t bold, int32_t rgb,
+static const char ellipsis[] = "\xe2\x80\xa6";
+
+// What tv_text draws of `text`: itself, or a cut copy in `label` ending in an ellipsis. NULL for
+// bad UTF-8.
+static const char *label_of(const char *text, char label[LABEL_BYTES + sizeof ellipsis],
+                            size_t *length)
+{
+    *length = strnlen(text, LABEL_BYTES + 1);
+    if (*length > LABEL_BYTES) {
+        *length = utf8_boundary(text, LABEL_BYTES);
+        memcpy(label, text, *length);
+        memcpy(label + *length, ellipsis, sizeof ellipsis);
+        *length += sizeof ellipsis - 1;
+        text = label;
+    }
+    return g_utf8_validate(text, (gssize)*length, NULL) ? text : NULL;
+}
+
+// The width of the label layout's first line, in Pango units.
+static int first_line_width(void)
+{
+    PangoRectangle logical;
+    pango_layout_line_get_extents(pango_layout_get_line_readonly(label_layout, 0), NULL, &logical);
+    return logical.width;
+}
+
+void tv_text(int32_t x, int32_t y, int32_t max_width, int32_t size, int32_t weight, int32_t rgb,
              const char *text)
 {
-    static const char ellipsis[] = "\xe2\x80\xa6";
     if (!pen || max_width <= 0 || size <= 0 || !text || !text[0])
         return;
 
     char label[LABEL_BYTES + sizeof ellipsis];
-    size_t length = strnlen(text, LABEL_BYTES + 1);
-    if (length > LABEL_BYTES) {
-        length = utf8_boundary(text, LABEL_BYTES);
-        memcpy(label, text, length);
-        memcpy(label + length, ellipsis, sizeof ellipsis);
-        length += sizeof ellipsis - 1;
-        text = label;
-    }
-    if (!g_utf8_validate(text, (gssize)length, NULL))
+    size_t length;
+    text = label_of(text, label, &length);
+    if (!text)
         return;
 
-    const TextFace *face = text_face(size, bold != 0);
+    const TextFace *face = text_face(size, weight);
     int limit = (max_width < LARGEST_SIDE ? max_width : LARGEST_SIDE) * PANGO_SCALE;
     pango_layout_set_font_description(label_layout, face->description);
     pango_layout_set_width(label_layout, limit);
     pango_layout_set_text(label_layout, text, (int)length);
-    PangoLayoutLine *line = pango_layout_get_line_readonly(label_layout, 0);
-    PangoRectangle logical;
-    pango_layout_line_get_extents(line, NULL, &logical);
     // Too narrow even for the ellipsis.
-    if (logical.width > limit)
+    if (first_line_width() > limit)
         return;
     paint_colour(rgb);
     // Drawing the line, not the layout, keeps right-to-left labels at x.
     cairo_move_to(pen, x, y + face->ascent);
-    pango_cairo_show_layout_line(pen, line);
+    pango_cairo_show_layout_line(pen, pango_layout_get_line_readonly(label_layout, 0));
+}
+
+int32_t tv_text_width(int32_t size, int32_t weight, const char *text)
+{
+    if (!pen || size <= 0 || size > LARGEST_SIDE || !text)
+        return -1;
+    char label[LABEL_BYTES + sizeof ellipsis];
+    size_t length;
+    text = label_of(text, label, &length);
+    if (!text)
+        return -1;
+
+    pango_layout_set_font_description(label_layout, text_face(size, weight)->description);
+    pango_layout_set_width(label_layout, -1);
+    pango_layout_set_text(label_layout, text, (int)length);
+    // Rounded up, so passing it back to tv_text as the limit never elides.
+    int width = PANGO_PIXELS_CEIL(first_line_width());
+    pango_layout_set_text(label_layout, "", 0);
+    return width;
+}
+
+int32_t tv_text_fit(int32_t width, int32_t size, int32_t weight, const char *text)
+{
+    if (!pen || width <= 0 || size <= 0 || size > LARGEST_SIDE || !text)
+        return -1;
+    size_t length = strnlen(text, LABEL_BYTES + 1);
+    if (length > LABEL_BYTES)
+        length = utf8_boundary(text, LABEL_BYTES);
+    if (!g_utf8_validate(text, (gssize)length, NULL))
+        return -1;
+
+    int limit = (width < LARGEST_SIDE ? width : LARGEST_SIDE) * PANGO_SCALE;
+    // tv_text adds no hyphen, so none may take room here.
+    PangoAttrList *plain = pango_attr_list_new();
+    pango_attr_list_insert(plain, pango_attr_insert_hyphens_new(FALSE));
+    pango_layout_set_attributes(label_layout, plain);
+    pango_attr_list_unref(plain);
+    pango_layout_set_font_description(label_layout, text_face(size, weight)->description);
+    pango_layout_set_ellipsize(label_layout, PANGO_ELLIPSIZE_NONE);
+    pango_layout_set_wrap(label_layout, PANGO_WRAP_WORD_CHAR);
+    // A newline ends the line here, though tv_text draws it as a glyph.
+    pango_layout_set_single_paragraph_mode(label_layout, FALSE);
+    pango_layout_set_width(label_layout, limit);
+    pango_layout_set_text(label_layout, text, (int)length);
+
+    // Up to the next line's start, so the spaces or newline that end this one are counted.
+    int fit = pango_layout_get_line_count(label_layout) > 1
+                  ? pango_layout_get_line_readonly(label_layout, 1)->start_index
+                  : (int)length;
+    int count = 0;
+    const PangoLogAttr *attributes = pango_layout_get_log_attrs_readonly(label_layout, &count);
+    glong characters = g_utf8_pointer_to_offset(text, text + fit);
+    while (characters > 0 && characters < count && !attributes[characters].is_cursor_position)
+        characters--;
+    fit = (int)(g_utf8_offset_to_pointer(text, characters) - text);
+
+    int end = pango_layout_get_line_readonly(label_layout, 0)->length;
+    while (end > 0 && (text[end - 1] == ' ' || text[end - 1] == '\t'))
+        end--;
+    glong shown = g_utf8_pointer_to_offset(text, text + end);
+    glong first = 1;
+    while (first < shown && !attributes[first].is_cursor_position)
+        first++;
+    // Pango keeps one grapheme on a line however narrow; that one does not fit.
+    if (shown > 0 && first >= shown && first_line_width() > limit)
+        fit = 0;
+
+    pango_layout_set_text(label_layout, "", 0);
+    pango_layout_set_attributes(label_layout, NULL);
+    pango_layout_set_single_paragraph_mode(label_layout, TRUE);
+    pango_layout_set_wrap(label_layout, PANGO_WRAP_WORD);
+    pango_layout_set_ellipsize(label_layout, PANGO_ELLIPSIZE_END);
+    return fit;
 }
 
 static int field_index(const char *text, size_t length, int32_t byte)
@@ -659,22 +815,23 @@ int32_t tv_paint_end(void)
         XFlush(display);
         return 0;
     }
-    // The popup takes its picture in tv_popup, together with its size.
-    if (draft_layer == 1) {
-        XSetWindowBackgroundPixmap(display, target, draft);
-        XClearWindow(display, target);
-    }
     if (backing[draft_layer])
         XFreePixmap(display, backing[draft_layer]);
+    if (draft_layer == 0 && (draft_width != backing_width[0] || draft_height != backing_height[0]))
+        scrim_free();
     backing[draft_layer] = draft;
     draft = None;
-    if (draft_layer == 0) {
-        if (draft_width != root_width || draft_height != root_height)
-            scrim_free();
-        root_width = draft_width;
-        root_height = draft_height;
+    backing_width[draft_layer] = draft_width;
+    backing_height[draft_layer] = draft_height;
+    backdrop[draft_layer] = draft_backdrop;
+    // The popup takes its picture in tv_popup, together with its size.
+    if (draft_layer != POPUP_LAYER) {
+        XSetWindowBackground(display, target, (unsigned long)draft_backdrop);
         // A scrim already showing covers the new picture too.
-        show_root(0, 0, root_width, root_height);
+        if (draft_layer == 0)
+            show_root(0, 0, draft_width, draft_height);
+        else
+            present_all(draft_layer);
     }
     XFlush(display);
     return 0;

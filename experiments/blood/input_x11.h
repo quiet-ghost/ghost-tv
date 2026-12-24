@@ -1,10 +1,9 @@
 // The demo's text input: XIM composition, a typed Unicode fallback, the clipboard and the demo's
-// key map, all delivered in order as event codes, and the desktop's scale. Included by bridge.c
-// only, which owns `display`, `window`, `demo_mode` and `provider_mode`.
+// key map, all delivered in order as event codes, and the desktop's scale, kept in display_scale.h.
+// Included by bridge.c only, which owns `display`, `window`, `demo_mode` and `provider_mode`.
 #ifndef TV_INPUT_X11_H
 #define TV_INPUT_X11_H
 
-#include <X11/Xresource.h>
 #include <langinfo.h>
 #include <locale.h>
 #include <stdlib.h>
@@ -411,41 +410,7 @@ static void input_locale(void)
         setlocale(LC_CTYPE, "C.UTF-8");
 }
 
-// The display's Xft.dpi as a percentage of 96, held to 100..200; 100 where none is set.
-static int32_t scale_from_resources(void)
-{
-    const char *resources = XResourceManagerString(display);
-    if (!resources)
-        return 100;
-    XrmInitialize();
-    XrmDatabase database = XrmGetStringDatabase(resources);
-    if (!database)
-        return 100;
-    double dpi = 96;
-    char *type = NULL;
-    XrmValue value = {0};
-    if (XrmGetResource(database, "Xft.dpi", "Xft.Dpi", &type, &value) && value.addr) {
-        char *end = NULL;
-        double set = strtod(value.addr, &end);
-        // A value that is not a number fails the comparison too.
-        if (end != value.addr && !*end && set > 96)
-            dpi = set < 192 ? set : 192;
-    }
-    XrmDestroyDatabase(database);
-    return (int32_t)(dpi * 100 / 96 + 0.5);
-}
-
-// GTV_BLOOD_SCALE, when set, overrides the display, so a run can pin its geometry.
-static int32_t scale_from_desktop(void)
-{
-    const char *value = getenv("GTV_BLOOD_SCALE");
-    if (!value)
-        return scale_from_resources();
-    if (strlen(value) != 3 || strspn(value, "0123456789") != 3)
-        return 100;
-    long percent = strtol(value, NULL, 10);
-    return percent >= 100 && percent <= 200 ? (int32_t)percent : 100;
-}
+#include "display_scale.h"
 
 int32_t tv_scale(void)
 {

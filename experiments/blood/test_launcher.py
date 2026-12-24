@@ -16,7 +16,9 @@ import viewer_preferences
 
 LAB = Path(__file__).resolve().parent
 INHERITED = {"GTV_BLOOD_PROFILE": "inherited", "GTV_BLOOD_SCHEME": "inherited"}
-INHERITED_INPUT = {"GTV_BLOOD_A11Y_BUS": "inherited", "GTV_BLOOD_SCALE": "200"}
+INHERITED_INPUT = {
+    "GTV_BLOOD_A11Y_BUS": "inherited", "GTV_BLOOD_SCALE": "200", "GTV_BLOOD_OUTPUTS": "inherited",
+}
 # Desktop variables that no player may inherit.
 DESKTOP = {
     "DBUS_SESSION_BUS_ADDRESS": "unix:path=/nonexistent/bus",
@@ -27,6 +29,10 @@ DESKTOP = {
     "GDK_SCALE": "2",
 }
 A11Y = "unix:path=/nonexistent/at-spi/bus_0,guid=" + "0" * 32
+# Synthetic screens: a 100% one left of a focused 150% one.
+LEFT = {"name": "DP-1", "x": -2560, "y": 0, "width": 2560, "height": 1440, "scale": 1.0, "focused": False}
+RIGHT = {"name": "DP-2", "x": 0, "y": 0, "width": 3840, "height": 2160, "scale": 1.5, "focused": True}
+OUTPUTS = "DP-1,-2560,0,2560,1440,100;DP-2,0,0,3840,2160,150"
 
 
 class Launch(unittest.TestCase):
@@ -97,7 +103,7 @@ class Launch(unittest.TestCase):
         self.assertEqual(env["XMODIFIERS"], "@im=test")
         self.assertEqual(env["GTV_BLOOD_REDUCED_MOTION"], "1")
         self.assertEqual(env["GTV_BLOOD_A11Y_BUS"], A11Y)
-        self.assertFalse((DESKTOP.keys() | {"GTV_BLOOD_SCALE"}) & env.keys())
+        self.assertFalse((DESKTOP.keys() | {"GTV_BLOOD_SCALE", "GTV_BLOOD_OUTPUTS"}) & env.keys())
 
     def test_demo_without_an_accessibility_bus_still_starts(self):
         command, env, _scheme = self.play(["--demo", "--no-save"])
@@ -111,17 +117,19 @@ class Launch(unittest.TestCase):
         self.session_call.assert_not_called()
 
     def test_owner_scale_reaches_only_an_interactive_demo(self):
-        detect = mock.Mock(return_value=125)
-        with mock.patch.dict(self.run_globals, {"hyprland_scale": detect}):
+        detect = mock.Mock(return_value={"GTV_BLOOD_OUTPUTS": OUTPUTS})
+        scaling = {"GTV_BLOOD_SCALE", "GTV_BLOOD_OUTPUTS", "GTV_BLOOD_UI_SCALE"}
+        with mock.patch.dict(self.run_globals, {"hyprland_display": detect}):
             _command, env, _scheme = self.play(["--demo", "--no-save"], extra={"GTV_BLOOD_UI_SCALE": "150"})
             self.assertEqual(env["GTV_BLOOD_SCALE"], "150")
-            self.assertNotIn("GTV_BLOOD_UI_SCALE", env)
+            self.assertEqual(scaling & env.keys(), {"GTV_BLOOD_SCALE"})
             detect.assert_not_called()
             _command, env, _scheme = self.play(["--demo", "--no-save"])
-            self.assertEqual(env["GTV_BLOOD_SCALE"], "125")
+            self.assertEqual(env["GTV_BLOOD_OUTPUTS"], OUTPUTS)
+            self.assertEqual(scaling & env.keys(), {"GTV_BLOOD_OUTPUTS"})
             detect.reset_mock()
             _command, env, _scheme = self.play([], extra={"GTV_BLOOD_UI_SCALE": "150"})
-            self.assertFalse({"GTV_BLOOD_SCALE", "GTV_BLOOD_UI_SCALE"} & env.keys())
+            self.assertFalse(scaling & env.keys())
             detect.assert_not_called()
 
     def test_a_malformed_owner_scale_is_refused_before_building(self):
@@ -135,7 +143,7 @@ class Launch(unittest.TestCase):
         build.assert_not_called()
 
     def hyprland(self, option, monitors, environment=None):
-        """hyprland_scale's result and its calls, with hyprctl replaced by these replies."""
+        """hyprland_display's result and its calls, with hyprctl replaced by these replies."""
         def reply(command, **_options):
             answer = option if command[2] == "getoption" else monitors
             if isinstance(answer, Exception):
@@ -151,16 +159,15 @@ class Launch(unittest.TestCase):
         with mock.patch.dict(os.environ, environment, clear=True), \
                 mock.patch.object(subprocess, "run", side_effect=reply) as run, \
                 contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
-            scale = self.run_globals["hyprland_scale"]()
+            found = self.run_globals["hyprland_display"]()
         self.assertEqual(output.getvalue(), "")
-        return scale, run.call_args_list
+        return found, run.call_args_list
 
-    def test_unscaled_xwayland_takes_the_focused_screen_scale(self):
-        screens = [{"focused": False, "scale": 2.0}, {"focused": True, "scale": 1.5}]
+    def test_unscaled_xwayland_is_given_every_screen_whatever_has_focus(self):
         for option in ({"int": 1}, {"bool": True}):
             with self.subTest(option=option):
-                scale, calls = self.hyprland(option, screens)
-                self.assertEqual(scale, 150)
+                found, calls = self.hyprland(option, [LEFT, RIGHT])
+                self.assertEqual(found, {"GTV_BLOOD_OUTPUTS": OUTPUTS})
                 self.assertEqual(
                     [call.args[0] for call in calls],
                     [
@@ -174,28 +181,82 @@ class Launch(unittest.TestCase):
                     self.assertEqual(
                         call.kwargs["env"].keys(), {"HYPRLAND_INSTANCE_SIGNATURE", "XDG_RUNTIME_DIR"}
                     )
-        for factor, expected in ((0.75, 100), (1, 100), (1.25, 125), (3.0, 200)):
-            with self.subTest(factor=factor):
-                self.assertEqual(self.hyprland({"int": 1}, [{"focused": True, "scale": factor}])[0], expected)
+        moved = [LEFT | {"focused": True}, RIGHT | {"focused": False}]
+        self.assertEqual(self.hyprland({"int": 1}, moved)[0], {"GTV_BLOOD_OUTPUTS": OUTPUTS})
 
-    def test_scaled_xwayland_and_unusable_answers_are_left_to_the_player(self):
-        screens = [{"focused": True, "scale": 2.0}]
-        for option in ({"int": 0}, {"bool": False}, {}, [], b"not json"):
+    def test_screen_records_round_scales_turn_sizes_and_skip_inactive_outputs(self):
+        output_map = self.run_globals["output_map"]
+        for factor, expected in ((0.75, 100), (1, 100), (1.25, 125), (1.666667, 167), (3.0, 200)):
+            with self.subTest(factor=factor):
+                self.assertEqual(output_map([LEFT | {"scale": factor}]), f"DP-1,-2560,0,2560,1440,{expected}")
+        for turn in range(8):
+            size = "1440,2560" if turn % 2 else "2560,1440"
+            with self.subTest(turn=turn):
+                self.assertEqual(
+                    output_map([LEFT | {"transform": turn, "y": -1440}]), f"DP-1,-2560,-1440,{size},100"
+                )
+        inactive = [
+            RIGHT | {"name": "DP-3", "disabled": True}, RIGHT | {"name": "DP-4", "mirrorOf": "DP-1"},
+        ]
+        active = LEFT | {"disabled": False, "mirrorOf": "none", "description": "never passed on"}
+        self.assertEqual(output_map([active, *inactive]), "DP-1,-2560,0,2560,1440,100")
+        for unmirrored in (None, ""):
+            with self.subTest(mirror=unmirrored):
+                self.assertEqual(output_map([LEFT | {"mirrorOf": unmirrored}]), "DP-1,-2560,0,2560,1440,100")
+        many = [LEFT | {"name": f"DP-{number}"} for number in range(32)]
+        self.assertEqual(output_map(many).count(";"), 31)
+        self.assertIsNone(output_map([*many, RIGHT | {"name": "HDMI-A-1"}]))
+
+    def test_one_untrusted_screen_drops_the_whole_map(self):
+        output_map = self.run_globals["output_map"]
+        for change in (
+            {"name": ""}, {"name": "DP 2"}, {"name": "DP-2;x"}, {"name": "a,b"}, {"name": "D" * 64},
+            {"name": "DP-2\n"}, {"name": None}, {"name": "DP-1"}, {"x": 1.0}, {"x": True}, {"y": "0"},
+            {"x": 1_000_001}, {"y": -1_000_001}, {"width": 0}, {"height": 65536}, {"width": None},
+            {"scale": 0}, {"scale": 10}, {"scale": "2"}, {"scale": True}, {"scale": float("nan")},
+            {"transform": 8}, {"transform": -1}, {"transform": "1"},
+        ):
+            with self.subTest(change=change):
+                self.assertIsNone(output_map([LEFT, RIGHT | change]))
+        for monitors in (None, {}, [], [None], [LEFT, "DP-2"], [LEFT | {"disabled": True}]):
+            with self.subTest(monitors=monitors):
+                self.assertIsNone(output_map(monitors))
+
+    def test_bench_warnings_leave_out_per_process_readings(self):
+        processes = {"app": {"rss_hwm_kib": None, "pss_kib": {"peak": None, "samples": [None]}}}
+        result = {
+            "idle": {"gpu_util_pct": None, "processes": processes},
+            "playing": {"vo_drops": 3, "processes": processes},
+            "processes": processes,
+            "hwdec": None,
+        }
+        self.assertEqual(
+            list(self.run_globals["gaps"](result)),
+            ["idle.gpu_util_pct unavailable", "playing.vo_drops=3", "hwdec unavailable"],
+        )
+
+    def test_scaled_xwayland_is_not_scaled_again(self):
+        for option in ({"int": 0}, {"bool": False}):
             with self.subTest(option=option):
-                scale, calls = self.hyprland(option, screens)
-                self.assertIsNone(scale)
+                found, calls = self.hyprland(option, [LEFT, RIGHT])
+                self.assertEqual(found, {"GTV_BLOOD_SCALE": "100"})
+                self.assertEqual(len(calls), 1)
+
+    def test_unusable_answers_are_left_to_the_player(self):
+        for option in ({}, [], {"int": 2}, b"not json", OSError()):
+            with self.subTest(option=option):
+                found, calls = self.hyprland(option, [LEFT])
+                self.assertEqual(found, {})
                 self.assertEqual(len(calls), 1)
         for monitors in (
-            [], {}, b"\xff", [{"focused": False, "scale": 2.0}], [{"focused": True}],
-            [{"focused": True, "scale": "2"}], [{"focused": True, "scale": True}],
-            b'[{"focused": true, "scale": NaN}]', OSError(), subprocess.TimeoutExpired("hyprctl", 1),
+            [], {}, b"\xff", [{"focused": True}], OSError(), subprocess.TimeoutExpired("hyprctl", 1),
             subprocess.CalledProcessError(1, "hyprctl"),
         ):
             with self.subTest(monitors=monitors):
-                self.assertIsNone(self.hyprland({"int": 1}, monitors)[0])
+                self.assertEqual(self.hyprland({"int": 1}, monitors)[0], {})
         for environment in ({}, {"XDG_RUNTIME_DIR": str(self.root)}):
             with self.subTest(environment=environment):
-                self.assertEqual(self.hyprland({"int": 1}, screens, environment), (None, []))
+                self.assertEqual(self.hyprland({"int": 1}, [LEFT], environment), ({}, []))
 
     def test_automation_environment_inherits_nothing_from_the_desktop(self):
         outside = DESKTOP | INHERITED | INHERITED_INPUT | {
@@ -261,7 +322,7 @@ class Launch(unittest.TestCase):
             "make_fixture": lambda _work: "fixture",
             "make_offline": lambda _work: "offline",
             "isolated": isolated,
-            "hyprland_scale": inspect,
+            "hyprland_display": inspect,
             "scale_override": inspect,
             "session_call": inspect,
         }
@@ -345,6 +406,71 @@ class Launch(unittest.TestCase):
                 self.assertEqual(json.loads(output.getvalue()), {"check": name})
                 outside.assert_not_called()
         self.assertEqual(list(self.root.iterdir()), [])
+
+    def test_resize_check_and_resource_bench_are_routed(self):
+        smoke = mock.Mock()
+        with mock.patch.dict(self.run_globals, {"run_smoke": smoke}):
+            self.run_globals["parse"](["resize-smoke", "shots"])("work")
+        smoke.assert_called_once_with("work", "shots", demo=True, resize=True)
+        self.assertIs(self.run_globals["parse"](["resource-bench"]), self.run_globals["run_resource_bench"])
+        for arguments in (
+            ["resize-smoke"], ["resize-smoke", ""], ["resize-smoke", "--loop"],
+            ["resize-smoke", "shots", "--audio"], ["resource-bench", "small"],
+            ["resource-bench", "--audio"], ["--demo", "resource-bench"],
+        ):
+            with self.subTest(arguments=arguments):
+                self.assertIsNone(self.run_globals["parse"](arguments))
+
+    def test_resize_check_and_resource_bench_run_isolated_without_the_desktop(self):
+        shots = self.root / "shots"
+        for arguments, name, cap, passed, case in (
+            (["resize-smoke", str(shots)], "resize_smoke", 55, ("player", shots), ()),
+            (["resource-bench"], "resource_bench", 19.5, ("player",), ("small",)),
+        ):
+            check = mock.Mock(return_value={"check": name})
+            modules = {
+                "PIL": types.SimpleNamespace(Image=None, ImageChops=None, ImageStat=None),
+                name: types.SimpleNamespace(**{name: check}),
+            }
+            isolated = mock.Mock(side_effect=lambda _work, _fixture, _cap, call, *_case, **_media: call())
+            outside = mock.Mock()
+            fakes = {
+                "build_blood": lambda _work: "player",
+                "make_fixture": lambda _work: "fixture",
+                "make_offline": lambda _work: "offline",
+                "isolated": isolated,
+                "build_worker": outside,
+                "twitch_access": outside,
+                "demo_input": outside,
+                "hyprland_display": outside,
+                "scale_override": outside,
+                "session_call": outside,
+            }
+            output = io.StringIO()
+            with self.subTest(name=name), mock.patch.dict(sys.modules, modules), \
+                    mock.patch.dict(self.run_globals, fakes), \
+                    mock.patch.object(sys, "version_info", (3, 11, 0)), \
+                    mock.patch.object(self.run_globals["shutil"], "which", return_value="tool"), \
+                    contextlib.redirect_stdout(output):
+                self.run_globals["parse"](arguments)(self.root)
+                check.assert_called_once_with(*passed)
+                self.assertEqual(isolated.call_args.args[:3], (self.root, "fixture", cap))
+                self.assertEqual(isolated.call_args.args[4:], case)
+                self.assertEqual(isolated.call_args.kwargs, {"offline": "offline"})
+                self.assertEqual(json.loads(output.getvalue()), {"check": name})
+                outside.assert_not_called()
+
+    def test_resize_check_never_overwrites_a_folder(self):
+        build = mock.Mock()
+        modules = {"PIL": types.SimpleNamespace(Image=None, ImageChops=None, ImageStat=None),
+                   "resize_smoke": types.SimpleNamespace(resize_smoke=mock.Mock())}
+        with mock.patch.dict(sys.modules, modules), \
+                mock.patch.dict(self.run_globals, {"build_blood": build}), \
+                mock.patch.object(sys, "version_info", (3, 11, 0)), \
+                mock.patch.object(self.run_globals["shutil"], "which", return_value="tool"), \
+                self.assertRaisesRegex(self.run_globals["Fail"], "already exists"):
+            self.run_globals["parse"](["resize-smoke", str(self.root)])(self.root)
+        build.assert_not_called()
 
     def test_scheme_follows_the_portal_then_the_theme_hint(self):
         for reply, theme, expected in (
@@ -460,7 +586,7 @@ class Providers(unittest.TestCase):
         self.assertEqual(Path.cwd(), before)
         private = self.HOSTILE.keys() | {
             "DBUS_SESSION_BUS_ADDRESS", "TWITCH_CLIENT_ID", "GTV_BLOOD_PROFILE", "GTV_BLOOD_SCALE",
-            "GTV_BLOOD_A11Y_BUS",
+            "GTV_BLOOD_OUTPUTS", "GTV_BLOOD_A11Y_BUS",
         }
         for env in (seen["env"], popen.call_args.kwargs["env"]):
             self.assertFalse(private & env.keys())
@@ -481,10 +607,21 @@ class Providers(unittest.TestCase):
         self.assertIsNone(seen["options"]["activate"])
 
     def test_provider_player_takes_the_owner_scale(self):
-        _seen, popen, _portal = self.launch({"GTV_BLOOD_UI_SCALE": "150"})
+        detect = mock.Mock()
+        with mock.patch.dict(self.run_globals, {"hyprland_display": detect}):
+            seen, popen, _portal = self.launch({"GTV_BLOOD_UI_SCALE": "150"})
+        detect.assert_not_called()
         env = popen.call_args.kwargs["env"]
         self.assertEqual(env["GTV_BLOOD_SCALE"], "150")
         self.assertNotIn("GTV_BLOOD_UI_SCALE", env)
+        self.assertNotIn("GTV_BLOOD_SCALE", seen["env"])
+
+    def test_only_the_provider_player_is_told_about_the_screens(self):
+        detect = mock.Mock(return_value={"GTV_BLOOD_OUTPUTS": OUTPUTS})
+        with mock.patch.dict(self.run_globals, {"hyprland_display": detect}):
+            seen, popen, _portal = self.launch({})
+        self.assertEqual(popen.call_args.kwargs["env"]["GTV_BLOOD_OUTPUTS"], OUTPUTS)
+        self.assertNotIn("GTV_BLOOD_OUTPUTS", seen["env"])
 
     def test_an_old_python_is_refused_with_what_to_do(self):
         build = mock.Mock()

@@ -1298,6 +1298,12 @@ priv fn demo_apply(mut demo: DemoScreen, action: ShellAction, code: i32, was: Sc
     demo_repaint(mut demo)
 }
 
+/// The overlay's buttons moved, so a held one must not fire and the old hover point means nothing.
+priv fn demo_reflow_controls(mut c: Controls, p: Playback, now: u64) {
+    c.press = .Idle
+    let _ = control_event(mut c, p, 15, -1, -1, now)
+}
+
 /// Gives the player controls their share of an event, in video coordinates, and returns their reply.
 /// The pointer reaches them only over the watch video, and other views pass only playback keys.
 priv fn demo_reply(mut demo: DemoScreen, code: i32, x: i32, y: i32, pass: bool, now: u64) -> str needs { Native } {
@@ -1516,11 +1522,10 @@ priv fn demo_play(move shell: Shell) -> Option<str> needs { Canvas, Native, std.
             let was_full = demo.layout.full
             demo.layout = demo_layout(demo.shell)
             demo_size(mut demo)
-            if !demo.layout.full {
-                demo.screen.controls.press = .Idle
-            } else if !was_full {
+            let playback = demo.screen.playback
+            demo_reflow_controls(mut demo.screen.controls, playback, at)
+            if demo.layout.full && !was_full {
                 // The control strip is gone, so the overlay introduces itself.
-                let playback = demo.screen.playback
                 control_event(mut demo.screen.controls, playback, 10, -1, -1, at)
             }
         }
@@ -2007,6 +2012,26 @@ test "a click on the picture pauses once and a press from full screen pauses not
     assert covered is .Pass
     assert left is .Pass
     assert s.press == -1
+}
+
+test "a resize keeps a held overlay button from firing" {
+    let p = Playback {
+        width: 1280,
+        height: 720,
+        position_ms: 3000,
+        duration_ms: 15000,
+        paused: false,
+        muted: false,
+        volume: 50,
+        fullscreen: true,
+    }
+    let c = Controls {}
+    control_event(mut c, p, 10, 1236, 688, 100)
+    control_event(mut c, p, 11, 1236, 688, 110)
+    demo_reflow_controls(mut c, p, 120)
+    assert c.press == .Idle && c.pointer_x == -1
+    let released = control_event(mut c, p, 12, 1236, 688, 130)
+    assert released == ""
 }
 
 test "the control strip sees slider drags and every release" {
