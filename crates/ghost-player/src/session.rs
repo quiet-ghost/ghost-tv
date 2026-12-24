@@ -2,7 +2,7 @@
 
 use crate::{Opened, PlayError, Playback, Source, Stream};
 use media_core::Video;
-use mpv_surface::{Buffered, Phase};
+use mpv_surface::{Buffered, Phase, Status};
 use std::convert::Infallible;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -116,6 +116,44 @@ pub struct PlayerView {
     pub buffered: Vec<[f32; 2]>,
 }
 
+impl PlayerView {
+    /// What shows of `status` with its clock at `time_tenths`, beside a progress bar `bar` points
+    /// wide (`None`: the page's). `behind` is how far behind its edge a live stream plays, `None`
+    /// for a video. A live stream's clock and length show nowhere, and mpv lengthens a relayed
+    /// one with every packet, so they're left out.
+    pub fn of(status: Status, time_tenths: i64, bar: Option<f32>, behind: Option<f64>) -> Self {
+        let live = behind.is_some();
+        Self {
+            phase: Some(status.phase),
+            time_tenths: if live { 0 } else { time_tenths },
+            duration: status.duration.filter(|_| !live),
+            video_height: status.video_size.map(|[_, h]| h),
+            live_behind_s: behind.unwrap_or_default() as i64,
+            buffered: buffered_bar(&status.buffered, status.duration, bar, live),
+        }
+    }
+}
+
+/// The player's repeating timer. Rune keeps every `Tx::wake_after` as a timer of its own, so asking
+/// at each poll would leave one behind per frame, each polling (and asking) again when it's due.
+#[derive(Debug, Default)]
+pub struct Tick {
+    due: f64,
+}
+
+impl Tick {
+    /// At a poll at `clock` (seconds), for a next one within `every`: how long to ask for, or
+    /// `None` when the timer on its way comes soon enough.
+    pub fn next(&mut self, clock: f64, every: Duration) -> Option<Duration> {
+        let due = clock + every.as_secs_f64();
+        if self.due > clock && self.due <= due {
+            return None;
+        }
+        self.due = due;
+        Some(every)
+    }
+}
+
 /// The buffered ranges as fractions of a seek bar `width` points wide (`None`: as fine as
 /// [`Buffered::STEPS`]), each end rounded to a point, so they change only when the bar would.
 /// Empty for a live stream: its bar spans the rewind window, not what's loaded.
@@ -188,6 +226,29 @@ mod tests {
             buffered_bar(&Buffered::new([[0.0, 45.1]]), Some(180.0), Some(360.0), false),
             "under a point: unchanged, so no redraw"
         );
+    }
+
+    #[test]
+    fn a_live_streams_growing_length_and_clock_dont_change_what_shows() {
+        let at = |time: f64| Status { phase: Phase::Playing, time, duration: Some(time + 9.7), buffered: Buffered::new([[0.0, time + 9.7]]), ..Status::default() };
+        let shows = |time: f64, behind| PlayerView::of(at(time), (time * 10.0) as i64, None, behind);
+        assert_eq!(shows(20.0, Some(0.0)), shows(21.4, Some(0.4)), "live: nothing on the page moves");
+        assert_ne!(shows(20.0, Some(0.0)), shows(21.4, Some(1.4)), "a second further behind the edge does");
+        assert_ne!(shows(20.0, None), shows(21.4, None), "a video's clock and length do");
+        assert_eq!((shows(20.0, None).time_tenths, shows(20.0, None).duration), (200, Some(29.7)));
+    }
+
+    #[test]
+    fn polling_every_frame_keeps_one_timer() {
+        let tenth = Duration::from_millis(100);
+        let mut tick = Tick::default();
+        // Ten seconds of 60 fps polls.
+        let asked = (0..600).filter(|n| tick.next(f64::from(*n) / 60.0, tenth).is_some()).count();
+        assert!((80..=100).contains(&asked), "about ten a second, not sixty: {asked}");
+        assert_eq!(tick.next(100.0, Duration::from_secs(1)), Some(Duration::from_secs(1)));
+        assert_eq!(tick.next(100.5, Duration::from_secs(1)), None, "one is on its way");
+        assert_eq!(tick.next(100.5, tenth), Some(tenth), "sooner than the one on its way");
+        assert_eq!(tick.next(100.7, tenth), Some(tenth), "it came: the next one");
     }
 
     #[test]
