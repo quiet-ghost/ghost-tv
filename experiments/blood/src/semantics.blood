@@ -372,7 +372,7 @@ priv fn access_connect(mut a: Access, s: Shell) {
     match s.provider.dialog {
         1 => {
             access_add(mut a, "status", false, false, "Connect")
-            access_choice(mut a, s, 0, "button", "YouTube")
+            access_choice(mut a, s, 0, "button", "YouTube, sign-in not configured")
             access_choice(mut a, s, 1, "button", "Twitch")
         },
         2 => {
@@ -392,7 +392,8 @@ priv fn access_connect(mut a: Access, s: Shell) {
             return
         },
         _ => {
-            access_add(mut a, "status", false, false, "YouTube sign-in is not supported")
+            access_add(mut a, "status", false, false, CONNECT_YOUTUBE_STATUS)
+            access_add(mut a, "status", false, false, CONNECT_YOUTUBE_NEEDS)
             access_choice(mut a, s, 0, "button", "Search YouTube")
         },
     }
@@ -701,6 +702,19 @@ test "access tree lists each connect dialog and never the code" {
     account.provider.dialog = 4
     account.provider.choice = 3
     assert access_sample(account).contains("menuitem\t1\t1\tSign out\n")
+}
+
+test "access tree explains missing YouTube sign-in and offers only a search" {
+    let s = access_provider()
+    s.provider.dialog = 1
+    assert access_sample(s).contains("\tYouTube, sign-in not configured\n")
+    s.provider.dialog = 5
+    let tree = access_sample(s)
+    access_discreet(tree)
+    assert tree.contains("status\t0\t0\t$CONNECT_YOUTUBE_STATUS\n")
+    assert tree.contains("status\t0\t0\t$CONNECT_YOUTUBE_NEEDS\n")
+    assert tree.contains("button\t1\t1\tSearch YouTube\n")
+    assert !tree.contains("Sign in") && !tree.contains("cookie")
 }
 
 test "access tree offers Back after a failed sign-in" {

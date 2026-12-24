@@ -310,7 +310,7 @@ priv fn view_status_text(s: Shell) -> str {
             6 => "Not signed in to Twitch. Press A to connect an account.",
             7 => "Waiting for Twitch sign-in…",
             _ => if !s.catalog.twitch {
-                "Search works without an account. YouTube sign-in isn't available here."
+                "$CONNECT_YOUTUBE_STATUS Public search works without an account."
             } else if s.provider.login.is_empty() {
                 "Not signed in to Twitch. Press A to connect an account."
             } else {
@@ -898,6 +898,11 @@ test "modals dim the page and the account menu does not" {
     assert !shell_dimmed(Shell { panel: Panel { kind: .Queue } })
     assert shell_dimmed(Shell { provider: Provider { enabled: true, dialog: 1 } })
     assert !shell_dimmed(Shell { provider: Provider { enabled: true, dialog: 4 } })
+}
+
+test "signed-out YouTube status says sign-in is not configured" {
+    let s = Shell { provider: Provider { enabled: true } }
+    assert view_status_text(s) == "YouTube sign-in is not configured. Public search works without an account."
 }
 
 test "provider status shows a fixed failure without adding a retry hint" {

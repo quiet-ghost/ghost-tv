@@ -11,6 +11,10 @@ priv const CONNECT_BACK: i32 = 91
 /// The service's crumb, back to its ways in.
 priv const CONNECT_SERVICE: i32 = 92
 
+// Shared with the status line and the access tree. Two sentences, so neither access name is cut.
+pub const CONNECT_YOUTUBE_STATUS: str = "YouTube sign-in is not configured."
+pub const CONNECT_YOUTUBE_NEEDS: str = "It needs an approved Google desktop client and account API support. You can still search public videos."
+
 /// Where each part sits, relative to the popup's own corner except `area`.
 priv struct ConnectFrame {
     area: BoxPx
@@ -244,7 +248,10 @@ priv fn connect_frame(s: Shell, l: ShellLayout) -> ConnectFrame {
             height = connect_px(l, 192)
         },
         5 => {
-            lead = connect_wrap("YouTube sign-in isn't part of this build: it needs cookies from your browser, and nothing here reads them. Search and playback work without an account.", room, size)
+            lead = connect_wrap(CONNECT_YOUTUBE_STATUS, room, size)
+            for text in connect_wrap(CONNECT_YOUTUBE_NEEDS, room, size) {
+                lead.push(text.clone())
+            }
             let y = lead_y + lead.len().to_i32() * line + connect_px(l, if tight { 10 } else { 20 })
             let button = connect_px(l, 140)
             rows.push(BoxPx { x: width - inset - button, y, w: button, h: connect_px(l, 32) })
@@ -624,8 +631,8 @@ priv fn connect_paint_picker(s: Shell, l: ShellLayout, f: ConnectFrame) needs { 
         connect_badge(l, if index == 0 { .YouTube } else { .Twitch }, row.x + connect_px(l, 8), row.y + connect_px(l, 7), 30)
         ui_text(row.x + connect_px(l, 50), row.y + connect_px(l, 13), connect_px(l, 120), connect_px(l, 14), 1, l.ink.text, if index == 0 { "YouTube" } else { "Twitch" })
         if index == 0 {
-            let width = connect_px(l, 78)
-            ui_text(row.x + row.w - width - connect_px(l, 8), row.y + connect_px(l, 14), width, connect_px(l, 12), 0, l.ink.subtle, "Search only")
+            let width = connect_px(l, 96)
+            ui_text(row.x + row.w - width - connect_px(l, 8), row.y + connect_px(l, 14), width, connect_px(l, 12), 0, l.ink.subtle, "Not configured")
         }
     }
 }
@@ -892,6 +899,16 @@ test "connect keys walk the steps and Escape closes" {
     let closed = connect_key(mut s, 5)
     assert closed is .Paint
     assert s.provider.dialog == 0 && s.provider.outbox == ""
+}
+
+test "connect says YouTube sign-in is not configured and offers only a search" {
+    let s = connect_started()
+    s.provider.dialog = 5
+    let f = connect_frame(s, connect_sample(s))
+    assert std.text.join(f.lead, " ") == "$CONNECT_YOUTUBE_STATUS $CONNECT_YOUTUBE_NEEDS"
+    assert f.rows.len() == 1
+    connect_key(mut s, 18)
+    assert s.provider.dialog == 0 && s.panel.kind == .Search && s.provider.outbox == ""
 }
 
 test "connect asks for a code once and only a deliberate dismissal cancels it" {
