@@ -297,7 +297,9 @@ pub(crate) mod tests {
         let feed = serde_json::to_vec(&crate::feed::tests::json("0.2.0", 100, false)).unwrap();
         assert!(parse(&feed, Transport::HttpsOnly).is_err(), "a signed stable.json can't be passed off as a tools list");
         let list = serde_json::to_vec(&json(1, "2026.12.01")).unwrap();
-        assert!(crate::feed::parse(&list, Transport::HttpsOnly).is_err(), "nor the other way round");
+        for channel in [crate::Channel::Stable, crate::Channel::Dev] {
+            assert!(crate::feed::parse(&list, Transport::HttpsOnly, channel).is_err(), "nor the other way round");
+        }
     }
 
     #[test]

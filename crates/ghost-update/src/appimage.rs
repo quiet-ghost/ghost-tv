@@ -3,11 +3,20 @@
 //! until the new version confirms its start.
 
 use std::ffi::OsString;
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
+use std::process::{Command, ExitStatus, Stdio};
+use std::time::{Duration, Instant};
 
 use crate::error::UpdateError;
 use crate::marker::{self, Marker, Note, Stage, Start, Verdict};
-use crate::version::Version;
+use crate::version::{self, Version};
+
+/// How long a downloaded AppImage gets to answer `--version`: it mounts itself first, which a cold
+/// or scanned disk makes slow.
+const PROBE_WAIT: Duration = Duration::from_secs(60);
+/// The answer is one short line.
+const MAX_ANSWER_BYTES: u64 = 4 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AppImage {
@@ -84,11 +93,7 @@ impl AppImage {
     fn install_from(&self, staging: &Path, from: &Version, to: &Version, fetch: impl FnOnce(&Path) -> Result<(), UpdateError>) -> Result<(), UpdateError> {
         let new = staging.join(self.name());
         fetch(&new)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            std::fs::set_permissions(&new, std::fs::Permissions::from_mode(0o755)).map_err(|e| UpdateError::io("make executable", &new, &e))?;
-        }
+        make_executable(&new)?;
         let previous = self.previous();
         marker::remove(&previous)?;
         if std::fs::hard_link(&self.path, &previous).is_err() {
@@ -157,6 +162,80 @@ impl AppImage {
     pub fn confirm(&self) -> Result<(), UpdateError> {
         marker::remove(&self.previous())?;
         marker::remove(&self.marker())
+    }
+}
+
+fn make_executable(path: &Path) -> Result<(), UpdateError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).map_err(|e| UpdateError::io("make executable", path, &e))?;
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
+}
+
+/// Whether the downloaded `image` starts on this system and is `version`: it's run with
+/// `--version`, as a relaunch would start it. One that can't start at all (a missing library, a
+/// broken file) has to be caught before it replaces the app: rolling back is the new version's own
+/// code, which would never run.
+pub fn answers(image: &Path, version: &Version) -> Result<(), UpdateError> {
+    answers_within(image, version, PROBE_WAIT)
+}
+
+fn answers_within(image: &Path, version: &Version, wait: Duration) -> Result<(), UpdateError> {
+    make_executable(image)?;
+    // A file, not a pipe: nothing fills up, and a process it leaves behind can't hold the read open.
+    let mut name = image.file_name().unwrap_or_default().to_owned();
+    name.push(".answer");
+    let answer = image.with_file_name(name);
+    let result = run_for_version(image, &answer, wait).and_then(|status| {
+        let mut said = Vec::new();
+        std::fs::File::open(&answer).and_then(|f| f.take(MAX_ANSWER_BYTES).read_to_end(&mut said)).map_err(|e| UpdateError::io("read", &answer, &e))?;
+        let checked = if status.success() { version::answers(&String::from_utf8_lossy(&said), version) } else { Err(format!("--version failed ({status})")) };
+        checked.map_err(|detail| UpdateError::NotStarting { detail })
+    });
+    std::fs::remove_file(&answer).ok();
+    result
+}
+
+fn run_for_version(image: &Path, answer: &Path, wait: Duration) -> Result<ExitStatus, UpdateError> {
+    let failed = |detail: String| UpdateError::NotStarting { detail };
+    let out = std::fs::File::create(answer).map_err(|e| UpdateError::io("create", answer, &e))?;
+    let mut command = Command::new(image);
+    command.arg("--version").stdin(Stdio::null()).stdout(out).stderr(Stdio::null());
+    let (env, env_remove) = relaunch_env(std::env::vars_os());
+    for name in env_remove {
+        command.env_remove(name);
+    }
+    command.envs(env);
+    let started = Instant::now();
+    let mut child = loop {
+        match command.spawn() {
+            Ok(child) => break child,
+            // Another thread's fork can hold the download open for writing for a moment.
+            Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy && started.elapsed() < Duration::from_secs(2) => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(e) => return Err(failed(format!("it couldn't be started ({e})"))),
+        }
+    };
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Ok(status),
+            Ok(None) if started.elapsed() < wait => std::thread::sleep(Duration::from_millis(20)),
+            result => {
+                // The child alone: the runtime's mount process ends by itself once the app is gone,
+                // and killing it would leave the mount behind.
+                child.kill().ok();
+                child.wait().ok();
+                return Err(failed(match result {
+                    Err(e) => format!("it couldn't be watched ({e})"),
+                    Ok(_) => format!("it didn't answer --version within {} s", wait.as_secs()),
+                }));
+            }
+        }
     }
 }
 
@@ -298,6 +377,41 @@ mod tests {
         // Someone put 0.1.0 back by hand:
         assert_eq!(a.start(&v("0.1.0")), Start::Normal);
         assert!(!a.marker().exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_download_must_answer_for_its_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let image = dir.path().join("new.AppImage");
+        let version = Version::dev(33);
+        let probe = |script: &str, wait: Duration| {
+            std::fs::write(&image, script).unwrap();
+            answers_within(&image, &version, wait).map_err(|e| e.to_string())
+        };
+        let long = Duration::from_secs(30);
+        assert_eq!(probe("#!/bin/sh\n[ \"$1\" = --version ] && echo 'ghost-tv 0.0.0-dev-33'\n", long), Ok(()));
+        for (script, why) in [
+            ("#!/bin/sh\necho 'ghost-tv 0.0.0-dev-33'\nexit 1\n", "--version failed"),
+            ("#!/bin/sh\necho 'ghost-tv 0.0.0-dev-32'\n", "printed \"ghost-tv 0.0.0-dev-32\""),
+            ("#!/bin/sh\n", "printed \"\""),
+            // Refused by the kernel, or handed to sh, which fails on it: either way it didn't start.
+            ("\u{7f}ELF, and nothing a program has after it", ""),
+        ] {
+            let error = probe(script, long).unwrap_err();
+            assert!(error.starts_with("the new version didn't start here (") && error.contains(why), "{script:?}: {error}");
+        }
+        // `exec`, so ending the child leaves nothing running.
+        let started = Instant::now();
+        let hung = probe("#!/bin/sh\nexec sleep 30\n", Duration::from_millis(300)).unwrap_err();
+        assert!(hung.contains("didn't answer --version within"), "{hung}");
+        assert!(started.elapsed() < Duration::from_secs(20), "ended at the limit");
+        // Something it started still holding its output doesn't hold up the answer.
+        let started = Instant::now();
+        assert_eq!(probe("#!/bin/sh\necho 'ghost-tv 0.0.0-dev-33'\nsleep 5 &\n", long), Ok(()));
+        assert!(started.elapsed() < Duration::from_secs(4));
+        let names: Vec<_> = std::fs::read_dir(dir.path()).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(names.len(), 1, "the answer's file is gone: {names:?}");
     }
 
     #[cfg(unix)]

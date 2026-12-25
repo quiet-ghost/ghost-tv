@@ -2,6 +2,7 @@
 
 use std::time::SystemTime;
 
+use crate::channel::THIS_BUILD;
 use crate::decide::{Decision, Next};
 use crate::marker::Start;
 use crate::service::Event;
@@ -51,9 +52,11 @@ impl Status {
         match start {
             Start::RolledBack { bad } => self.show(Notice::RolledBack { bad: bad.clone() }),
             Start::ApplyFailed { version, message } => {
+                let (version, running) = (version.short(), running.short());
                 self.show(Notice::Failed { message: format!("Couldn't put ghost-tv {version} in place: {message}. ghost-tv {running} still works.") });
             }
             Start::NoAnswer { version } => {
+                let (version, running) = (version.short(), running.short());
                 self.show(Notice::Failed {
                     message: format!("ghost-tv {version} didn't start in time after the update (a virus scan of its new files can do that), so ghost-tv {running} came back. The next check offers {version} again."),
                 });
@@ -75,7 +78,7 @@ impl Status {
                 match next {
                     Next::Notify(o) => self.show(Notice::Available { version: o.version.clone(), link: None }),
                     Next::Link(o) => {
-                        let link = o.notes_url.clone().unwrap_or_else(|| crate::RELEASES_URL.to_owned());
+                        let link = o.notes_url.clone().unwrap_or_else(|| THIS_BUILD.releases_url().to_owned());
                         self.show(Notice::Available { version: o.version.clone(), link: Some(link) });
                     }
                     Next::Fetch(o) => self.show(Notice::Downloading { version: o.version.clone(), percent: 0 }),
@@ -88,10 +91,11 @@ impl Status {
                 if !*manual || *next != Next::Nothing {
                     return None;
                 }
+                let running = running.short();
                 Some(match decision {
                     Decision::UpToDate | Decision::Update(_) => format!("ghost-tv {running} is up to date."),
-                    Decision::Deferred { version } => format!("ghost-tv {version} is rolling out; it reaches this computer within a few days."),
-                    Decision::NoBuild { version } => format!("ghost-tv {version} is out, but not yet for this system."),
+                    Decision::Deferred { version } => format!("ghost-tv {} is rolling out; it reaches this computer within a few days.", version.short()),
+                    Decision::NoBuild { version } => format!("ghost-tv {} is out, but not yet for this system.", version.short()),
                 })
             }
             Event::CheckFailed { manual, error } => {
@@ -108,6 +112,7 @@ impl Status {
                 None
             }
             Event::Failed { version, error } => {
+                let (version, running) = (version.short(), running.short());
                 self.show(Notice::Failed { message: format!("Couldn't update to ghost-tv {version}: {error}. ghost-tv {running} still works.") });
                 None
             }
@@ -162,7 +167,7 @@ mod tests {
     fn an_install_that_cannot_replace_itself_links_the_download() {
         let mut s = Status::new(None);
         s.on(&checked(false, Decision::Update(offer()), Next::Link(offer())), &v("0.1.0"));
-        assert_eq!(s.shown(), Some(&Notice::Available { version: v("0.2.0"), link: Some(crate::RELEASES_URL.into()) }));
+        assert_eq!(s.shown(), Some(&Notice::Available { version: v("0.2.0"), link: Some(THIS_BUILD.releases_url().into()) }));
     }
 
     #[test]
@@ -179,6 +184,22 @@ mod tests {
         assert_eq!(s.on(&failed, &running).as_deref(), Some("Couldn't check for updates: the update feed couldn't be downloaded (HTTP 404)."));
         assert_eq!(s.on(&Event::CheckFailed { manual: false, error: UpdateError::Hash }, &running), None, "a timed check that fails stays quiet");
         assert_eq!(s.on(&checked(true, Decision::Update(offer()), Next::Notify(offer())), &running), None, "the notice says it");
+    }
+
+    #[test]
+    fn dev_builds_are_said_short() {
+        let running = v("0.0.0-dev-33");
+        let mut s = Status::new(None);
+        let asked = s.on(&checked(true, Decision::UpToDate, Next::Nothing), &running);
+        assert_eq!(asked.as_deref(), Some("ghost-tv dev-33 is up to date."));
+        s.on(&Event::Failed { version: v("0.0.0-dev-34"), error: UpdateError::NotStarting { detail: "--version failed".into() } }, &running);
+        assert_eq!(
+            s.shown(),
+            Some(&Notice::Failed { message: "Couldn't update to ghost-tv dev-34: the new version didn't start here (--version failed), so it wasn't installed. ghost-tv dev-33 still works.".into() })
+        );
+        let mismatch = UpdateError::Mismatch { pointed: 35, signed: v("0.0.0-dev-34") };
+        let failed = s.on(&Event::CheckFailed { manual: true, error: mismatch }, &running);
+        assert_eq!(failed.as_deref(), Some("Couldn't check for updates: the dev channel points at dev-35, but the signed feed there is for dev-34, so it was ignored."));
     }
 
     #[test]

@@ -3,120 +3,20 @@
 // allow-unwrap-in-tests covers only #[test] functions; the helpers here are test code too.
 #![allow(clippy::unwrap_used)]
 
-use std::collections::HashMap;
-use std::io::{BufRead as _, BufReader, Write as _};
-use std::net::TcpListener;
+mod common;
+
 use std::path::Path;
 use std::sync::mpsc;
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use common::{Server, Setup, TARGET, pair, sign, until, v};
 use ghost_update::appimage::AppImage;
 use ghost_update::http::{Client, Sha256};
 use ghost_update::service::check;
 use ghost_update::state::Store;
-use ghost_update::{Bucket, Command, Config, Decision, Event, Fetch, Install, Keys, Next, Policy, Service, SignatureError, Transport, UpdateError, Version};
+use ghost_update::{Bucket, Channel, Command, Decision, Event, Fetch, Keys, Next, Policy, Service, SignatureError, Source, Transport, UpdateError};
 
-const TARGET: &str = "linux-x86_64";
-
-type Files = Arc<Mutex<HashMap<String, Vec<u8>>>>;
-
-/// Serves each path's bytes, with an `ETag` from their hash and 304 on a match.
-struct Server {
-    base: String,
-    files: Files,
-    hits: Arc<Mutex<HashMap<String, u32>>>,
-}
-
-impl Server {
-    fn start() -> Self {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let base = format!("http://{}", listener.local_addr().unwrap());
-        let files: Files = Arc::default();
-        let hits: Arc<Mutex<HashMap<String, u32>>> = Arc::default();
-        let (f, h) = (files.clone(), hits.clone());
-        std::thread::spawn(move || {
-            for stream in listener.incoming().flatten() {
-                let (f, h) = (f.clone(), h.clone());
-                std::thread::spawn(move || serve(stream, &f, &h));
-            }
-        });
-        Self { base, files, hits }
-    }
-
-    fn put(&self, path: &str, bytes: impl Into<Vec<u8>>) {
-        self.files.lock().unwrap().insert(path.to_owned(), bytes.into());
-    }
-
-    fn remove(&self, path: &str) {
-        self.files.lock().unwrap().remove(path);
-    }
-
-    fn hits(&self, path: &str) -> u32 {
-        self.hits.lock().unwrap().get(path).copied().unwrap_or(0)
-    }
-
-    fn url(&self, path: &str) -> String {
-        format!("{}{path}", self.base)
-    }
-}
-
-fn serve(stream: std::net::TcpStream, files: &Files, hits: &Mutex<HashMap<String, u32>>) {
-    let mut reader = BufReader::new(stream.try_clone().unwrap());
-    let mut line = String::new();
-    reader.read_line(&mut line).ok();
-    let path = line.split_whitespace().nth(1).unwrap_or("/").to_owned();
-    let mut if_none_match = None;
-    loop {
-        let mut header = String::new();
-        if reader.read_line(&mut header).unwrap_or(0) == 0 || header.trim().is_empty() {
-            break;
-        }
-        if let Some((name, value)) = header.split_once(':')
-            && name.eq_ignore_ascii_case("if-none-match")
-        {
-            if_none_match = Some(value.trim().to_owned());
-        }
-    }
-    *hits.lock().unwrap().entry(path.clone()).or_default() += 1;
-    let body = files.lock().unwrap().get(&path).cloned();
-    let mut out = stream;
-    let response = match body {
-        None => b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
-        Some(body) => {
-            let etag = format!("\"{}\"", Sha256::of(&body));
-            if if_none_match.as_deref() == Some(etag.as_str()) {
-                format!("HTTP/1.1 304 Not Modified\r\nETag: {etag}\r\nConnection: close\r\n\r\n").into_bytes()
-            } else {
-                let mut r = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nETag: {etag}\r\nConnection: close\r\n\r\n", body.len()).into_bytes();
-                r.extend_from_slice(&body);
-                r
-            }
-        }
-    };
-    out.write_all(&response).ok();
-}
-
-struct Pair {
-    public: String,
-    pk: minisign::PublicKey,
-    sk: minisign::SecretKey,
-}
-
-fn pair() -> Pair {
-    let kp = minisign::KeyPair::generate_unencrypted_keypair().unwrap();
-    Pair { public: kp.pk.to_base64(), pk: kp.pk, sk: kp.sk }
-}
-
-fn sign(p: &Pair, data: &[u8]) -> String {
-    minisign::sign(Some(&p.pk), &p.sk, std::io::Cursor::new(data), None, None).unwrap().into_string()
-}
-
-fn v(s: &str) -> Version {
-    Version::parse(s).unwrap()
-}
-
-fn publish(server: &Server, key: &Pair, version: &str, artifact: &[u8], edit: impl FnOnce(&mut serde_json::Value)) {
+fn publish(server: &Server, key: &common::Pair, version: &str, artifact: &[u8], edit: impl FnOnce(&mut serde_json::Value)) {
     let mut feed = serde_json::json!({
         "schema": 1,
         "app": "ghost-tv",
@@ -135,21 +35,25 @@ fn publish(server: &Server, key: &Pair, version: &str, artifact: &[u8], edit: im
 
 struct World {
     server: Server,
-    current: Pair,
-    spare: Pair,
+    current: common::Pair,
+    spare: common::Pair,
     keys: Keys,
     client: Client,
 }
 
 fn world() -> World {
     let (current, spare) = (pair(), pair());
-    let keys = Keys::from_text(&current.public, &spare.public).unwrap();
+    let keys = Keys::from_text(Channel::Stable, &current.public, &spare.public).unwrap();
     World { server: Server::start(), current, spare, keys, client: Client::new(Transport::AllowLoopback, &v("0.1.0")) }
 }
 
 impl World {
     fn check(&self) -> Result<Decision, UpdateError> {
-        check(&self.client, &self.keys, &self.server.url("/stable.json"), Transport::AllowLoopback, &v("0.1.0"), TARGET, Bucket::new(0).unwrap())
+        check(&self.client, &self.keys, &self.source(), Transport::AllowLoopback, &v("0.1.0"), TARGET, Bucket::new(0).unwrap())
+    }
+
+    fn source(&self) -> Source {
+        Channel::Stable.test_source(&self.server.url("/stable.json"))
     }
 }
 
@@ -166,7 +70,7 @@ fn checks_a_signed_feed_and_refuses_the_rest() {
     assert_eq!(w.check(), Err(UpdateError::Signature(SignatureError::UnknownKey)), "a stranger's key");
 
     publish(&w.server, &w.current, "0.2.3", b"new", |_| {});
-    let tampered = String::from_utf8(w.server.files.lock().unwrap()["/stable.json"].clone()).unwrap().replace("0.2.3", "9.9.9");
+    let tampered = String::from_utf8(w.server.get("/stable.json")).unwrap().replace("0.2.3", "9.9.9");
     w.server.put("/stable.json", tampered);
     assert_eq!(w.check(), Err(UpdateError::Signature(SignatureError::Invalid)), "a feed changed after signing");
 
@@ -214,42 +118,13 @@ fn downloads_are_checked_against_the_signed_feed() {
 }
 
 fn service(w: &World, dir: &Path, auto: bool) -> (Service, mpsc::Receiver<()>, AppImage) {
-    let image = AppImage::new(dir.join("ghost-tv.AppImage"));
-    std::fs::write(image.path(), b"old").unwrap();
-    let config = Config {
-        feed_url: w.server.url("/stable.json"),
-        transport: Transport::AllowLoopback,
-        keys: w.keys.clone(),
-        running: v("0.1.0"),
-        target: TARGET.into(),
-        install: Install::AppImage(image.clone()),
-        store: Store::new(dir.join("state").join("update.json")),
-        policy: Policy { check: true, auto },
-        first_check: Duration::from_secs(3600),
-        interval: Duration::from_secs(3600),
-    };
-    let (wake, woken) = mpsc::channel();
-    let service = Service::start(config, move || {
-        wake.send(()).ok();
-    });
-    (service, woken, image)
+    common::start(Setup { source: w.source(), keys: w.keys.clone(), running: v("0.1.0"), probe: common::accepts, auto }, dir)
 }
 
 /// [`service`] with automatic updates on, after `saved` changed what the store holds.
 fn service_with_store(w: &World, dir: &Path, saved: impl FnOnce(&mut ghost_update::state::Saved)) -> (Service, mpsc::Receiver<()>, AppImage) {
     Store::new(dir.join("state").join("update.json")).update(saved);
     service(w, dir, true)
-}
-
-fn until(service: &Service, woken: &mpsc::Receiver<()>, done: impl Fn(&Event) -> bool) -> Vec<Event> {
-    let mut all = Vec::new();
-    while woken.recv_timeout(Duration::from_secs(20)).is_ok() {
-        all.extend(service.events());
-        if all.iter().any(&done) {
-            return all;
-        }
-    }
-    panic!("timed out; events so far: {all:?}");
 }
 
 #[test]

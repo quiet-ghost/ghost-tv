@@ -1,12 +1,12 @@
-//! The tools list pointer: the current list's sequence as decimal text and a newline, read
-//! before the list ([`super::POINTER_URL`]). It isn't signed, so it is read strictly and only ever
-//! names which signed list to fetch.
+//! A pointer: a number as decimal text and a newline, read before the signed file it leads to (the
+//! current tools list's sequence at [`super::POINTER_URL`], the dev channel's newest build
+//! number). It isn't signed, so it is read strictly and only ever names which signed file to fetch.
 
 use std::fmt;
 
 use super::list::MAX_SEQUENCE;
 
-/// Read at most this much: a sequence is at most 12 digits.
+/// Read at most this much: a number is at most 12 digits.
 pub const MAX_BYTES: u64 = 32;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -31,7 +31,7 @@ impl fmt::Display for PointerError {
 
 impl std::error::Error for PointerError {}
 
-/// The sequence `body` names: 1 to [`MAX_SEQUENCE`], decimal, no leading zero, optionally
+/// The number `body` names: 1 to [`MAX_SEQUENCE`], decimal, no leading zero, optionally
 /// followed by `\n`; nothing else.
 pub fn parse(body: &[u8]) -> Result<u64, PointerError> {
     let digits = body.strip_suffix(b"\n").unwrap_or(body);

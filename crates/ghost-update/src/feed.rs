@@ -1,5 +1,6 @@
 //! The release feed, schema 1 (format in docs/releasing.md). Unknown fields are ignored so later
-//! feeds can add some; another schema is refused.
+//! feeds can add some; another schema is refused. A feed names its channel inside what's signed,
+//! and only versions that channel offers.
 //!
 //! Adapted from opencode-rune's `features/updater` (MIT, see `LICENSE.opencode-rune`).
 
@@ -8,6 +9,7 @@ use std::fmt;
 
 use serde::Deserialize;
 
+use crate::channel::Channel;
 use crate::version::Version;
 
 /// Far above the AppImage's ~100 MB, so only a broken feed reaches it.
@@ -74,8 +76,11 @@ pub enum FeedError {
     Json(String),
     Schema(Option<u64>),
     WrongApp(String),
-    WrongChannel(String),
+    WrongChannel { found: String, expected: Channel },
     Version(String),
+    /// A version of another kind than the channel's: a dev build in the stable feed, a release or a
+    /// test build in the dev feed.
+    WrongVersion { version: Version, channel: Channel },
     Target { name: String, problem: String },
     InsecureUrl(String),
 }
@@ -87,8 +92,9 @@ impl fmt::Display for FeedError {
             FeedError::Schema(Some(n)) => write!(f, "schema {n}, and this version reads schema 1; a newer ghost-tv may read it"),
             FeedError::Schema(None) => write!(f, "no schema number"),
             FeedError::WrongApp(app) => write!(f, "it's for {app:?}, not ghost-tv"),
-            FeedError::WrongChannel(channel) => write!(f, "it's the {channel:?} channel, not stable"),
+            FeedError::WrongChannel { found, expected } => write!(f, "it's the {found:?} channel, not {}", expected.name()),
             FeedError::Version(e) => write!(f, "its version: {e}"),
+            FeedError::WrongVersion { version, channel } => write!(f, "it names {version}, which the {} channel doesn't offer", channel.name()),
             FeedError::Target { name, problem } => write!(f, "target {name}: {problem}"),
             FeedError::InsecureUrl(url) => write!(f, "{url} isn't HTTPS"),
         }
@@ -118,8 +124,8 @@ struct RawTarget {
     required: bool,
 }
 
-/// Only call with bytes whose signature checked out.
-pub fn parse(bytes: &[u8], transport: Transport) -> Result<Feed, FeedError> {
+/// Only call with bytes whose signature checked out, with `channel` the signing keys' channel.
+pub fn parse(bytes: &[u8], transport: Transport, channel: Channel) -> Result<Feed, FeedError> {
     let value: serde_json::Value = serde_json::from_slice(bytes).map_err(|e| FeedError::Json(e.to_string()))?;
     match value.get("schema").and_then(serde_json::Value::as_u64) {
         Some(1) => {}
@@ -129,10 +135,13 @@ pub fn parse(bytes: &[u8], transport: Transport) -> Result<Feed, FeedError> {
     if raw.app != crate::APP {
         return Err(FeedError::WrongApp(raw.app));
     }
-    if raw.channel != crate::CHANNEL {
-        return Err(FeedError::WrongChannel(raw.channel));
+    if raw.channel != channel.name() {
+        return Err(FeedError::WrongChannel { found: raw.channel, expected: channel });
     }
     let version = Version::parse(&raw.version).map_err(|e| FeedError::Version(e.to_string()))?;
+    if !channel.offers(&version) {
+        return Err(FeedError::WrongVersion { version, channel });
+    }
     let notes_url = raw.notes_url.filter(|u| !u.is_empty());
     if let Some(url) = &notes_url
         && !transport.allows(url)
@@ -177,7 +186,32 @@ pub(crate) mod tests {
     }
 
     fn parse_json(value: &serde_json::Value) -> Result<Feed, FeedError> {
-        parse(&serde_json::to_vec(value).unwrap(), Transport::HttpsOnly)
+        parse(&serde_json::to_vec(value).unwrap(), Transport::HttpsOnly, Channel::Stable)
+    }
+
+    #[test]
+    fn each_channel_reads_only_its_own_feed() {
+        let dev = |channel: &str, version: &str| {
+            let mut v = json(version, 100, false);
+            v["channel"] = channel.into();
+            parse(&serde_json::to_vec(&v).unwrap(), Transport::HttpsOnly, Channel::Dev)
+        };
+        assert_eq!(dev("dev", "0.0.0-dev-40").unwrap().version, Version::dev(40));
+        let stable_feed = dev("stable", "0.0.0-dev-40").unwrap_err();
+        assert_eq!(stable_feed, FeedError::WrongChannel { found: "stable".into(), expected: Channel::Dev });
+        assert_eq!(stable_feed.to_string(), "it's the \"stable\" channel, not dev");
+        let mut v = json("0.0.0-dev-40", 100, false);
+        v["channel"] = "dev".into();
+        assert_eq!(parse_json(&v).unwrap_err().to_string(), "it's the \"dev\" channel, not stable");
+        for version in ["0.1.0", "0.0.0-dev-40-test"] {
+            let error = dev("dev", version).unwrap_err();
+            assert_eq!(error, FeedError::WrongVersion { version: Version::parse(version).unwrap(), channel: Channel::Dev });
+        }
+        for version in ["0.0.0-dev-40", "0.0.0-dev-40-test"] {
+            let error = parse_json(&json(version, 100, false)).unwrap_err();
+            assert_eq!(error.to_string(), format!("it names {version}, which the stable channel doesn't offer"));
+        }
+        assert!(matches!(dev("dev", "0.0.0-dev-040"), Err(FeedError::Version(_))));
     }
 
     #[test]
@@ -221,14 +255,14 @@ pub(crate) mod tests {
             edit(&mut v);
             assert!(parse_json(&v).is_err(), "{name} should be refused");
         }
-        assert!(matches!(parse(b"{", Transport::HttpsOnly), Err(FeedError::Json(_))));
+        assert!(matches!(parse(b"{", Transport::HttpsOnly, Channel::Stable), Err(FeedError::Json(_))));
     }
 
     #[test]
     fn loopback_only_for_tests() {
         let mut v = json("0.2.0", 100, false);
         v["targets"]["linux-x86_64"]["url"] = "http://127.0.0.1:8080/a".into();
-        assert!(parse(&serde_json::to_vec(&v).unwrap(), Transport::AllowLoopback).is_ok());
+        assert!(parse(&serde_json::to_vec(&v).unwrap(), Transport::AllowLoopback, Channel::Stable).is_ok());
         for url in ["http://127.0.0.1/x", "http://localhost:1/x", "http://[::1]:9/x"] {
             assert!(loopback(url), "{url}");
         }

@@ -12,7 +12,7 @@ use crate::error::UpdateError;
 use crate::install::Relaunch;
 use crate::install_mark;
 use crate::marker::{self, Marker, Note, Stage};
-use crate::version::Version;
+use crate::version::{Version, answers};
 
 /// How long the closing app gets to exit before the update gives up.
 const EXIT_WAIT: Duration = Duration::from_secs(60);
@@ -175,16 +175,6 @@ pub trait Effects {
 pub struct System {
     pub tries: Tries,
     pub probe_wait: Duration,
-}
-
-/// Whether `said`, what `--version` printed, is `ghost-tv <version>` (a channel may follow).
-fn answers(said: &str, version: &Version) -> Result<(), String> {
-    let line = said.trim();
-    let named = line.strip_prefix("ghost-tv ").and_then(|rest| rest.split_whitespace().next()).and_then(|v| Version::parse(v).ok());
-    match named {
-        Some(v) if v.precedence(version) == std::cmp::Ordering::Equal => Ok(()),
-        _ => Err(format!("--version printed {line:?}, not ghost-tv {version}")),
-    }
 }
 
 impl Effects for System {

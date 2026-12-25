@@ -3,11 +3,16 @@
 use std::fmt;
 use std::path::PathBuf;
 
+use crate::channel::THIS_BUILD;
 use crate::feed::FeedError;
 use crate::keys::{KeyError, SignatureError};
+use crate::tools::pointer::PointerError;
+use crate::version::Version;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Fetch {
+    /// The dev channel's.
+    Pointer,
     Feed,
     Signature,
     Download,
@@ -21,6 +26,7 @@ pub enum Fetch {
 impl Fetch {
     fn what(self) -> &'static str {
         match self {
+            Fetch::Pointer => "the dev channel's pointer",
             Fetch::Feed => "the update feed",
             Fetch::Signature => "the update feed's signature",
             Fetch::Download => "the update",
@@ -39,6 +45,13 @@ pub enum UpdateError {
     TooLarge { fetch: Fetch, limit: u64 },
     InsecureUrl { url: String },
     Feed(FeedError),
+    /// The dev channel's pointer isn't a build number.
+    Pointer(PointerError),
+    /// The feed the pointer leads to is another build's: an old one put up again, or a broken
+    /// publish.
+    Mismatch { pointed: u64, signed: Version },
+    /// The downloaded AppImage didn't answer `--version` (`appimage::answers`).
+    NotStarting { detail: String },
     Signature(SignatureError),
     Keys(KeyError),
     Size { expected: u64, actual: u64 },
@@ -72,6 +85,11 @@ impl fmt::Display for UpdateError {
             UpdateError::TooLarge { fetch, limit } => write!(f, "{} is larger than expected (over {limit} bytes)", fetch.what()),
             UpdateError::InsecureUrl { url } => write!(f, "{url} isn't an HTTPS address, so ghost-tv won't download from it"),
             UpdateError::Feed(e) => write!(f, "the update feed isn't valid ({e})"),
+            UpdateError::Pointer(e) => write!(f, "the dev channel's pointer isn't a build number ({e})"),
+            UpdateError::Mismatch { pointed, signed } => {
+                write!(f, "the dev channel points at dev-{pointed}, but the signed feed there is for {}, so it was ignored", signed.short())
+            }
+            UpdateError::NotStarting { detail } => write!(f, "the new version didn't start here ({detail}), so it wasn't installed"),
             UpdateError::Signature(e) => write!(f, "{e}"),
             UpdateError::Keys(e) => write!(f, "{e}"),
             UpdateError::Size { expected, actual } => {
@@ -86,14 +104,14 @@ impl fmt::Display for UpdateError {
                 "{} wasn't installed by ghost-tv's setup (it has no {}), so it can't update itself; install the new version with the setup from {}",
                 folder.display(),
                 crate::install_mark::MARKER,
-                crate::RELEASES_URL
+                THIS_BUILD.releases_url()
             ),
             UpdateError::Foreign { folder, names } => write!(
                 f,
                 "{} holds files ghost-tv didn't install ({}), and an update replaces the whole folder; move them out, or install the new version with the setup from {}",
                 folder.display(),
                 crate::install_mark::some_of(names),
-                crate::RELEASES_URL
+                THIS_BUILD.releases_url()
             ),
             UpdateError::Space { folder, needed, available } => write!(
                 f,

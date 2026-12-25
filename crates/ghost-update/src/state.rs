@@ -1,4 +1,4 @@
-//! Kept between launches: the rollout bucket, the last check, a rolled-back version.
+//! Kept between launches: the rollout bucket, the last check, a refused version.
 
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
