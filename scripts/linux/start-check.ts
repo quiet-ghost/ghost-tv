@@ -36,18 +36,16 @@ const CASES: readonly Case[] = [
 ];
 
 const [ANSWER_MS, SOFTWARE_ANSWER_MS, GIVE_UP_MS] = [1_000, 2_500, 10_000] as const;
-const [SHOW_MS, EXIT_MS, LETTER_EVERY_MS] = [20_000, 10_000, 400] as const;
+const [SHOW_MS, EXIT_MS, KEY_EVERY_MS] = [20_000, 10_000, 400] as const;
 /** From the app's start, for the window to move to the GPU and answer there. */
 const [HAND_OVER_MS, SOFTWARE_HAND_OVER_MS] = [30_000, 60_000] as const;
-const LETTERS_AFTER_HAND_OVER = 5;
+const KEYS_AFTER_HAND_OVER = 5;
 /**
- * A held driver is released once this many letters were answered. Fewer pass when the hold's cap ends it
+ * A held driver is released once this many keys were answered. Fewer pass when the hold's cap ends it
  * first, as on a slow machine whose window shows late.
  */
-const [LETTERS_TO_RELEASE, LEAST_WHILE_HELD] = [5, 3] as const;
-/** The field is cleared after this many, while what's typed still fits in `TEXT`. */
-const LETTERS_IN_FIELD = 20;
-/** The blinking caret alone changes no more columns than this; a typed letter, which moves it too, changes more. */
+const [KEYS_TO_RELEASE, LEAST_WHILE_HELD] = [5, 3] as const;
+/** The blinking caret alone changes no more columns than this; a typed or erased letter, which moves it too, changes more. */
 const CARET_COLUMNS = 4;
 
 const HOLDING = "slow-driver: mpv-render holds the driver";
@@ -220,23 +218,18 @@ function changedColumns(a: Picture, b: Picture): number {
   return last - first + 1;
 }
 
-/** Milliseconds from `send` until `shown` says so; null when it never does. */
-async function timed(send: () => void, shown: () => boolean): Promise<number | null> {
+/** Milliseconds from `send` until `region` changes in more than `beyond` columns; null when it never does. */
+async function answer(env: NodeJS.ProcessEnv, region: Region, beyond: number, send: () => void): Promise<number | null> {
+  const before = picture(env, region);
   const sent = performance.now();
   send();
   for (;;) {
-    const done = shown();
+    const done = changedColumns(before, picture(env, region)) > beyond;
     const took = performance.now() - sent;
     if (done) return Math.round(took);
     if (took > GIVE_UP_MS) return null;
     await delay(20);
   }
-}
-
-/** Milliseconds from `send` until `region` changes in more than `beyond` columns; null when it never does. */
-function answer(env: NodeJS.ProcessEnv, region: Region, beyond: number, send: () => void): Promise<number | null> {
-  const before = picture(env, region);
-  return timed(send, () => changedColumns(before, picture(env, region)) > beyond);
 }
 
 interface Driver {
@@ -289,7 +282,7 @@ async function startDesktop(root: string, options: Options, log: number, owned: 
   if (display === undefined || display === "" || socket === undefined || socket === "") fail(CHECK, "the headless Sway didn't say where it listens");
   const inside: NodeJS.ProcessEnv = { ...env, WAYLAND_DISPLAY: display, SWAYSOCK: socket };
   unplug.push(await plugPointer(join(root, "run", display)));
-  // Holds a keyboard on the seat: with only each letter's own, the app would still be binding it when the key is sent.
+  // Holds a keyboard on the seat: with only each key's own, the app would still be binding it when the key is sent.
   owned.push(new Owned("wtype", ["-s", "600000", "-k", "F15"], inside, "ignore"));
   await delay(200);
   return inside;
@@ -299,7 +292,7 @@ async function startDesktop(root: string, options: Options, log: number, owned: 
 interface Outcome {
   click: number | null;
   slowestKey: number | null;
-  letters: number;
+  keys: number;
   duringDelay: number;
   readonly problems: string[];
 }
@@ -328,44 +321,39 @@ async function operate(test: Case, env: NodeJS.ProcessEnv, app: Owned, empty: Pi
   if (outcome.click === null || outcome.click > limit) outcome.problems.push(`the click took ${outcome.click ?? `over ${GIVE_UP_MS}`} ms`);
   if (outcome.click === null) return;
 
-  // The empty field with the caret in it, which clearing has to bring back.
+  // What the click changes has to settle before a key's picture is taken.
   await delay(300);
-  const blank = picture(env, TEXT);
   const delaying = (): boolean => {
     const said = log();
     return (said.includes(HOLDING) || said.includes(DEVICE_HELD)) && !said.includes(RELEASED);
   };
   let afterHandOver = 0;
-  while (afterHandOver < LETTERS_AFTER_HAND_OVER) {
+  while (afterHandOver < KEYS_AFTER_HAND_OVER) {
     const handedOver = log().includes(SWAPCHAIN);
     if (performance.now() - started > handOverMs) {
-      const missing = handedOver ? `only ${afterHandOver} letters were answered after the window moved to the GPU` : "the window hadn't moved to the GPU through the layer";
+      const missing = handedOver ? `only ${afterHandOver} keys were answered after the window moved to the GPU` : "the window hadn't moved to the GPU through the layer";
       outcome.problems.push(`${missing} ${handOverMs / 1000} s after the start`);
       return;
     }
-    const inField = outcome.letters % LETTERS_IN_FIELD;
-    if (inField === 0 && outcome.letters > 0) {
-      const cleared = await timed(() => press(env, "-M", "ctrl", "a", "-m", "ctrl", "-k", "BackSpace"), () => changedColumns(blank, picture(env, TEXT)) <= CARET_COLUMNS);
-      if (cleared === null || cleared > limit) outcome.problems.push(`clearing the field took ${cleared ?? `over ${GIVE_UP_MS}`} ms`);
-      if (cleared === null) return;
-    }
     const sent = performance.now();
     const during = delaying();
-    // Wide letters first: the second has to reach into `TEXT`.
-    const took = await answer(env, TEXT, CARET_COLUMNS, () => press(env, inField < 2 ? "m" : "c"));
-    outcome.letters++;
+    // Two wide letters first: the second has to reach into `TEXT`. Then a letter and BackSpace take turns,
+    // so the text never grows out of it.
+    const key = outcome.keys < 2 ? ["m"] : outcome.keys % 2 === 0 ? ["c"] : ["-k", "BackSpace"];
+    const took = await answer(env, TEXT, CARET_COLUMNS, () => press(env, ...key));
+    outcome.keys++;
     if (took === null) {
-      outcome.problems.push(`letter ${outcome.letters} never showed`);
+      outcome.problems.push(`key ${outcome.keys} never showed`);
       return;
     }
     if (handedOver) afterHandOver++;
     if (during && delaying()) {
       outcome.duringDelay++;
-      if (outcome.duringDelay === LETTERS_TO_RELEASE) writeFileSync(release, "");
+      if (outcome.duringDelay === KEYS_TO_RELEASE) writeFileSync(release, "");
     }
     outcome.slowestKey = Math.max(outcome.slowestKey ?? 0, took);
-    if (took > limit) outcome.problems.push(`letter ${outcome.letters} took ${took} ms`);
-    await delay(Math.max(0, LETTER_EVERY_MS - (performance.now() - sent)));
+    if (took > limit) outcome.problems.push(`key ${outcome.keys} took ${took} ms`);
+    await delay(Math.max(0, KEY_EVERY_MS - (performance.now() - sent)));
   }
 }
 
@@ -375,7 +363,7 @@ async function runCase(test: Case, name: string, options: Options, driver: Drive
   const [swayOut, appOut] = [openSync(join(options.out, `${name}.sway.log`), "w"), openSync(appLog, "w")];
   const owned: Owned[] = [];
   const unplug: (() => void)[] = [];
-  const outcome: Outcome = { click: null, slowestKey: null, letters: 0, duringDelay: 0, problems: [] };
+  const outcome: Outcome = { click: null, slowestKey: null, keys: 0, duringDelay: 0, problems: [] };
   try {
     const env = await startDesktop(root, options, swayOut, owned, unplug);
     const settings = join(root, "config", "ghost-tv");
@@ -411,7 +399,7 @@ async function runCase(test: Case, name: string, options: Options, driver: Drive
     }
     if ((test.eglMs > 0 || test.vulkanMs > 0) && outcome.duringDelay < LEAST_WHILE_HELD) {
       const when = said.includes(AT_CAP) ? "before the hold ran to its cap" : "while the driver was held";
-      outcome.problems.push(`only ${outcome.duringDelay} letters were answered ${when}, expected ${LEAST_WHILE_HELD}`);
+      outcome.problems.push(`only ${outcome.duringDelay} keys were answered ${when}, expected ${LEAST_WHILE_HELD}`);
     }
     if (outcome.problems.length > 0) console.log(said.split("\n").slice(-40).join("\n"));
     return outcome;
@@ -475,7 +463,7 @@ await runCheck(async () => {
         step(`${test.name}: run ${round} of ${options.runs}`);
         const outcome = await runCase(test, `${test.name}-${round}`, options, driver);
         outcomes.push(outcome);
-        console.log(`click ${outcome.click ?? "-"} ms, slowest of ${outcome.letters} letters ${outcome.slowestKey ?? "-"} ms${outcome.problems.length === 0 ? "" : `; ${outcome.problems.join("; ")}`}`);
+        console.log(`click ${outcome.click ?? "-"} ms, slowest of ${outcome.keys} keys ${outcome.slowestKey ?? "-"} ms${outcome.problems.length === 0 ? "" : `; ${outcome.problems.join("; ")}`}`);
       }
       const slowest = (of: (outcome: Outcome) => number | null): string => {
         const all = outcomes.map(of).filter((ms) => ms !== null);
@@ -490,7 +478,7 @@ await runCheck(async () => {
   } finally {
     rmSync(build, { recursive: true, force: true });
   }
-  const table = ["| Start-up case | Result | Runs passed | Slowest click (ms) | Slowest key (ms) | Letters while held | Why |", "| --- | --- | --- | --- | --- | --- | --- |", ...rows].join("\n");
+  const table = ["| Start-up case | Result | Runs passed | Slowest click (ms) | Slowest key (ms) | Keys while held | Why |", "| --- | --- | --- | --- | --- | --- | --- |", ...rows].join("\n");
   console.log(`\n${table}`);
   summary(table);
   if (failed.length > 0) fail(CHECK, `failed: ${failed.join(", ")}`);
