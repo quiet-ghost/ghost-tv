@@ -77,6 +77,8 @@ pub use win::libmpv::loaded as libmpv_loaded_from;
 use rune::NativeSurface;
 use std::ffi::{c_char, c_int, c_void};
 use std::ptr;
+#[cfg(windows)]
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, mpsc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -282,6 +284,10 @@ struct Shared {
     stats: Mutex<Stats>,
     notify: Notify,
     native: Option<Native>,
+    /// OpenGL is taking over from Direct3D, with no video track until it has: a file without audio then
+    /// reads as at its end.
+    #[cfg(windows)]
+    swapping: AtomicBool,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -373,6 +379,8 @@ impl Player {
             stats: Mutex::new(Stats::default()),
             notify,
             native,
+            #[cfg(windows)]
+            swapping: AtomicBool::new(false),
         });
         let events = {
             let shared = shared.clone();
@@ -558,6 +566,8 @@ fn event_loop(shared: &Shared) {
                     st.buffered = Buffered::default();
                 }
                 MPV_EVENT_FILE_LOADED | MPV_EVENT_PLAYBACK_RESTART => {
+                    #[cfg(windows)]
+                    shared.swapping.store(false, Ordering::Release);
                     if matches!(st.phase, Phase::Loading | Phase::Buffering) {
                         st.phase = Phase::Playing;
                     }
@@ -575,6 +585,10 @@ fn event_loop(shared: &Shared) {
                     // SAFETY: PROPERTY_CHANGE carries an mpv_event_property.
                     let p = unsafe { &*(ev.data as *const mpv_event_property) };
                     let shown = st.display_size;
+                    #[cfg(windows)]
+                    if shared.swapping.load(Ordering::Acquire) && from_cstr(p.name) == "eof-reached" {
+                        continue;
+                    }
                     visible = apply_property(&mut st, p);
                     if st.display_size != shown {
                         let mut ctl = lock(&shared.ctl);

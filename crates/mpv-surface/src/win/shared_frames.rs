@@ -18,6 +18,9 @@ use windows::core::{HSTRING, Interface};
 /// into. A frame replaced before it's drawn is freed by the next one Rune reads.
 const SLOTS: usize = 3;
 
+/// Textures of earlier sizes kept for Rune at most: more pile up only while it draws nothing.
+const OUTGROWN: usize = 6;
+
 /// Numbers each [`SharedFrames`] in the process, for the names its shared objects get.
 static PLAYERS: AtomicU64 = AtomicU64::new(0);
 
@@ -51,9 +54,9 @@ pub(crate) struct SharedFrames {
     surface: NativeSurface,
     size: [u32; 2],
     slots: Vec<Slot>,
-    /// The last frame pushed before [`SharedFrames::rest`]: Rune may not have opened it yet, and opens it
-    /// again on a new GPU device.
-    kept: Option<Slot>,
+    /// Textures of earlier sizes that Rune may still open by name: it does so when it next draws, which can
+    /// be after a resize.
+    outgrown: Vec<Slot>,
 }
 
 impl SharedFrames {
@@ -81,7 +84,7 @@ impl SharedFrames {
             surface,
             size: [0, 0],
             slots: Vec::new(),
-            kept: None,
+            outgrown: Vec::new(),
         })
     }
 
@@ -90,11 +93,12 @@ impl SharedFrames {
         self.size
     }
 
-    /// Reallocates for `size`, under new names; zero frees everything, as does a failure.
-    /// Textures Rune still reads stay alive through its own references to them.
+    /// Reallocates for `size`, under new names; zero frees everything, as does a failure, but for what
+    /// Rune may still open.
     pub fn resize(&mut self, d3d: &D3d, size: [u32; 2]) -> Result<(), String> {
         self.size = [0, 0];
-        self.slots.clear();
+        self.outgrown.append(&mut self.slots);
+        self.let_go();
         if size.contains(&0) {
             return Ok(());
         }
@@ -104,13 +108,15 @@ impl SharedFrames {
         Ok(())
     }
 
-    /// Frees everything but the last frame pushed, which Rune goes on drawing from. The next frame
-    /// finished frees that one.
-    pub fn rest(&mut self) {
-        self.size = [0, 0];
-        if let Some(last) = self.slots.drain(..).filter(|s| s.pushed.is_some()).max_by_key(|s| s.pushed) {
-            self.kept = Some(last);
-        }
+    /// Frees the textures of earlier sizes Rune is done with. The last frame pushed stays: Rune draws from
+    /// it until the next one, and opens it again on a new GPU device.
+    fn let_go(&mut self) {
+        // SAFETY: a plain query on a live fence.
+        let read = unsafe { self.release.GetCompletedValue() };
+        let last = self.value;
+        self.outgrown.retain(|s| s.pushed.is_some_and(|value| value > read || value == last));
+        let extra = self.outgrown.len().saturating_sub(OUTGROWN);
+        self.outgrown.drain(..extra);
     }
 
     fn slot(&self, d3d: &D3d, size: [u32; 2], i: usize) -> Result<Slot, String> {
@@ -157,8 +163,9 @@ impl SharedFrames {
         wait(&self.copied, self.copied_value, &self.event)?;
         self.value += 1;
         slot.pushed = Some(self.value);
-        self.kept = None;
-        Ok(SharedTexture::named(&slot.name, w, h).release_fence(&self.release_name, self.value))
+        let frame = SharedTexture::named(&slot.name, w, h).release_fence(&self.release_name, self.value);
+        self.let_go();
+        Ok(frame)
     }
 }
 
@@ -186,13 +193,7 @@ mod tests {
         assert_eq!(frames.size(), [64, 32]);
         assert_eq!([0; 3].map(|_| push(&mut frames, &d3d)), [0, 1, 2]);
         assert_eq!(frames.free().unwrap(), None);
-        // As Rune does once it has read the first frame.
-        // SAFETY: signals a live fence of this device.
-        unsafe {
-            d3d.context.Signal(&frames.release, 1).unwrap();
-            d3d.context.Flush();
-        }
-        wait(&frames.release, 1, &frames.event).unwrap();
+        read(&frames, &d3d, 1);
         assert_eq!(frames.free().unwrap(), Some(0));
 
         let before = names(&frames);
@@ -206,22 +207,46 @@ mod tests {
         assert!(frames.texture(0).is_none());
     }
 
+    fn outgrown(frames: &SharedFrames) -> Vec<Option<u64>> {
+        frames.outgrown.iter().map(|s| s.pushed).collect()
+    }
+
+    /// As Rune does once it has read the frame of `value`.
+    fn read(frames: &SharedFrames, d3d: &D3d, value: u64) {
+        // SAFETY: signals a live fence of this device.
+        unsafe {
+            d3d.context.Signal(&frames.release, value).unwrap();
+            d3d.context.Flush();
+        }
+        wait(&frames.release, value, &frames.event).unwrap();
+    }
+
     #[test]
-    fn at_rest_only_the_last_frame_pushed_stays_openable() {
+    fn a_resize_keeps_the_frames_rune_has_yet_to_open() {
         let d3d = D3d::new(None, false).unwrap();
         let mut frames = SharedFrames::new(&d3d, NativeSurface::new()).unwrap();
         frames.resize(&d3d, [64, 32]).unwrap();
         push(&mut frames, &d3d);
         push(&mut frames, &d3d);
-        let last = names(&frames)[1].clone();
-        frames.rest();
-        assert_eq!((frames.size(), frames.free().unwrap()), ([0, 0], None));
-        assert_eq!(frames.kept.as_ref().map(|s| s.name.clone()), Some(last.clone()));
-        frames.rest();
-        assert_eq!(frames.kept.as_ref().map(|s| s.name.clone()), Some(last), "resting twice keeps it");
+        frames.resize(&d3d, [32, 16]).unwrap();
+        assert_eq!(outgrown(&frames), [Some(1), Some(2)], "the slot never pushed goes");
+        read(&frames, &d3d, 2);
+        frames.resize(&d3d, [0, 0]).unwrap();
+        assert_eq!(outgrown(&frames), [Some(2)], "Rune draws the last one until there's another");
         frames.resize(&d3d, [64, 32]).unwrap();
-        assert!(frames.kept.is_some(), "until another frame is ready");
         push(&mut frames, &d3d);
-        assert!(frames.kept.is_none());
+        assert_eq!(outgrown(&frames), [], "read, and no longer the last");
+    }
+
+    #[test]
+    fn resizing_while_rune_draws_nothing_keeps_a_few() {
+        let d3d = D3d::new(None, false).unwrap();
+        let mut frames = SharedFrames::new(&d3d, NativeSurface::new()).unwrap();
+        for side in 1..=10 {
+            frames.resize(&d3d, [side * 8, 32]).unwrap();
+            push(&mut frames, &d3d);
+        }
+        frames.resize(&d3d, [0, 0]).unwrap();
+        assert_eq!(outgrown(&frames), [5, 6, 7, 8, 9, 10].map(Some));
     }
 }

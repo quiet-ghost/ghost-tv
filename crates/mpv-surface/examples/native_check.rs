@@ -728,15 +728,20 @@ mod check {
         }
 
         let until = Instant::now() + Duration::from_secs(run.args.secs);
-        let (mut last_frame, mut longest) = (Instant::now(), Duration::ZERO);
+        let (mut last_frame, mut longest, mut since, mut skipped) = (Instant::now(), Duration::ZERO, Duration::ZERO, 0);
         while Instant::now() < until {
-            std::thread::sleep(Duration::from_millis(250));
-            if player.take_stats().frames > 0 {
+            std::thread::sleep(Duration::from_millis(50));
+            let stats = player.take_stats();
+            skipped += stats.skipped;
+            if stats.frames > 0 {
                 last_frame = Instant::now();
             }
-            longest = longest.max(last_frame.elapsed());
+            if last_frame.elapsed() > longest {
+                (longest, since) = (last_frame.elapsed(), last_frame - started);
+            }
         }
-        report.check("frames never stopped for long", longest < Duration::from_secs(5), format!("{:.1} s at most", longest.as_secs_f32()));
+        let detail = format!("{:.1} s at most, {:.1} s in; {skipped} skipped as the window hadn't read the ones before", longest.as_secs_f32(), since.as_secs_f32());
+        report.check("frames never stopped for long", longest < Duration::from_secs(5), detail);
 
         let at = watch.time();
         player.take_stats();

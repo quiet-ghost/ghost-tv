@@ -4,6 +4,7 @@
 
 use std::ffi::{CStr, c_int, c_void};
 use std::ptr;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
@@ -409,12 +410,14 @@ impl<'a> Renderer<'a> {
         self.plain_size = [0, 0];
     }
 
-    /// Frees what frames for Rune are rendered into, but for the last one, which it still draws from.
+    /// Frees what frames for Rune are rendered into.
     fn free_drawn(&mut self) {
         self.plain = None;
         self.plain_size = [0, 0];
-        if let Path::Shared(frames) = &mut self.path {
-            frames.rest();
+        if let Path::Shared(frames) = &mut self.path
+            && let Err(e) = frames.resize(&self.d3d, [0, 0])
+        {
+            self.copy_instead(&e);
         }
     }
 
@@ -554,6 +557,7 @@ impl<'a> Renderer<'a> {
         unsafe { mpv_render_context_set_update_callback(self.rctx, None, ptr::null_mut()) };
         // With no video track selected, freeing the renderer can't end a file that has no audio.
         if lost {
+            self.shared.swapping.store(true, Ordering::Release);
             set_video(&self.shared.mpv, c"no");
         }
         // SAFETY: freed once, before the mpv handle is destroyed (render.h).
