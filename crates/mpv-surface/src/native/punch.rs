@@ -136,6 +136,8 @@ pub(super) struct Punch {
     visible: bool,
     /// Frames since one last needed them.
     unneeded: u8,
+    /// GPU frames of the window begun, up to two.
+    begun: u8,
     log: bool,
 }
 
@@ -152,8 +154,16 @@ impl Punch {
             presenting: false,
             visible: false,
             unneeded: 0,
+            begun: 0,
             log: std::env::var_os("MPV_SURFACE_NATIVE_LOG").is_some(),
         }
+    }
+
+    /// Counts a frame begun. True on the second: the first has been presented by then.
+    fn begin(&mut self) -> bool {
+        let second = self.begun == 1;
+        self.begun = (self.begun + 1).min(2);
+        second
     }
 
     /// True when the backdrop is under the window, so a hole has something to show.
@@ -266,6 +276,9 @@ impl Punch {
 
 impl<S: 'static> Compositor<S> for Punch {
     fn render(&mut self, f: &mut Frame<'_, S>) {
+        if self.begin() {
+            self.native.tell(Moment::Drew);
+        }
         self.check_software(f);
         // The window is see-through for the hole alone: cleared to the page's opaque colour, an edge the page
         // leaves (a fractional scale's last pixel) doesn't show the desktop.
@@ -324,15 +337,25 @@ impl<S: 'static> Compositor<S> for Punch {
     fn release_gpu(&mut self) {
         self.cut = None;
         self.checked = None;
+        // A first frame on a lost device proves nothing about the next one.
+        if self.begun < 2 {
+            self.begun = 0;
+        }
     }
 
     fn animating(&self) -> bool {
-        self.again || (self.visible && self.unneeded > 0)
+        // An idle window may draw only once, and `Drew` needs a second frame.
+        self.begun == 1 || self.again || (self.visible && self.unneeded > 0)
     }
 
     fn draws_own(&self) -> bool {
         // The hole follows from the frame's instances and the phase, and `animating` asks for any frame the phase needs, so the window may rest.
         false
+    }
+
+    fn opens_opaque(&self) -> bool {
+        // The page covers the window, and only the hole this cuts lets anything through.
+        !self.visible
     }
 }
 
@@ -373,6 +396,26 @@ mod tests {
 
     fn layers(rt: &Runtime<()>) -> usize {
         rt.instances.iter().filter(|i| i.kind() == Some(Kind::Layer)).count()
+    }
+
+    #[test]
+    fn the_window_opens_opaque_until_the_surfaces_are_on_it() {
+        let mut punch = Punch::new(Native::new(false, |_| {}), Rc::default());
+        assert!(Compositor::<()>::opens_opaque(&punch));
+        punch.visible = true;
+        assert!(!Compositor::<()>::opens_opaque(&punch));
+    }
+
+    #[test]
+    fn only_the_second_frame_says_the_window_drew() {
+        let mut punch = Punch::new(Native::new(false, |_| {}), Rc::default());
+        assert!(!punch.begin());
+        assert!(Compositor::<()>::animating(&punch), "the second frame is asked for");
+        Compositor::<()>::release_gpu(&mut punch);
+        assert!(!punch.begin(), "a new device starts over");
+        assert!(punch.begin());
+        assert!(!Compositor::<()>::animating(&punch));
+        assert!(!punch.begin());
     }
 
     #[test]

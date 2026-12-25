@@ -451,7 +451,7 @@ The unsafe allowlist lives in `scripts/unsafe-allowlist.txt` and is checked agai
    - `home_dashboard.rs` 1,906; `chat/emotes.rs` 1,872; `hunts/mod.rs` 1,778; ghost-tv `app.rs` 1,748; `calls.rs` 1,713;
    - `chat/settings.rs` 1,576; `chat/logs.rs` 1,554.
 7. No `use crate::*` in `apps/`.
-8. One `anomalyco/rune` rev across every dependency **and** all 8 patches.
+8. One Rune source and rev across every dependency **and** all 8 patches.
 9. Each `modules/<id>` package is named `ghost-module-<id>`, every `Cargo.toml` is a workspace member, and every module is listed in `MODULES`.
 10. **Tests stay.** opencode's no-automated-tests rule (its Rule 7) is deliberately not copied: these projects rely on 469 Rust tests plus their TS suites.
 
