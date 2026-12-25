@@ -6,6 +6,7 @@
 use crate::{Pipe, Stream};
 use mpv_surface::{Native, Options, Player};
 use rune::{NativeSurface, Waker};
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{OnceLock, mpsc};
 
@@ -103,15 +104,32 @@ pub fn mpv_options() -> Options {
     Options { options }
 }
 
+/// Keeps mpv's compiled shaders in `dir`. With `config=no` mpv has no folder of its own, so its
+/// Direct3D renderer would compile them again at every start.
+fn cache_shaders(options: &mut Options, dir: &Path) {
+    // mpv makes only the last folder of a path with backslashes.
+    if let Err(e) = std::fs::create_dir_all(dir) {
+        eprintln!("ghost-tv: couldn't make {} for the video renderer's shaders ({e}); playback works, starting it takes longer.", dir.display());
+        return;
+    }
+    if let Some(dir) = dir.to_str() {
+        options.options.push(("gpu-shader-cache-dir".to_owned(), dir.to_owned()));
+    }
+}
+
 impl Playback {
     /// `native`: the window's video surface to present on, when that backend is on.
-    pub fn start(waker: Waker, volume: f64, muted: bool, native: Option<Native>) -> Self {
+    /// `shader_cache`: a folder for the renderer's compiled shaders, where compiling them is slow.
+    pub fn start(waker: Waker, volume: f64, muted: bool, native: Option<Native>, shader_cache: Option<PathBuf>) -> Self {
         let surface = NativeSurface::new();
         surface.set_waker(waker.clone());
         let options = mpv_options();
         let (tx, rx) = mpsc::channel();
-        let (thread_surface, thread_options) = (surface.clone(), options.clone());
+        let (thread_surface, mut thread_options) = (surface.clone(), options.clone());
         std::thread::spawn(move || {
+            if let Some(dir) = shader_cache {
+                cache_shaders(&mut thread_options, &dir);
+            }
             let player = Player::with_native(thread_surface, &thread_options, waker.clone(), native);
             tx.send(player).ok();
             waker();

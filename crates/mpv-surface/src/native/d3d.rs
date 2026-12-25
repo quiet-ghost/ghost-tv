@@ -1,0 +1,604 @@
+//! The render thread on Windows with [`Native`]: libmpv's Direct3D 11 renderer, drawing into a layer under the
+//! window while the window asks for one, and otherwise into textures Rune draws. The device, the layer, the
+//! textures and mpv's render context are made, used and dropped on this thread.
+
+use std::ffi::{CStr, c_int, c_void};
+use std::ptr;
+use std::sync::{Arc, mpsc};
+use std::time::{Duration, Instant};
+
+use rune::native_surface::windows::adapter_luid;
+use rune::native_surface::{ByteFrame, ColorInfo, Format};
+use windows::Win32::Graphics::Direct3D11::{ID3D11DeviceContext4, ID3D11Texture2D};
+use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_REMOTESESSION};
+use windows::core::Interface;
+
+use super::present::{Presenter, Target};
+use super::{Native, Place};
+use crate::ffi::*;
+use crate::win::d3d::{D3d, Kind};
+use crate::win::layer::Layer;
+use crate::win::shared_frames::SharedFrames;
+use crate::{Ctl, Handle, Phase, Readback, Shared, capped, deliver, drew, error_string, fault, lock, ms, on_update, readback_choice, readback_size, update_flags};
+
+/// How long to wait for Rune to say which adapter it draws with.
+const ADAPTER_WAIT: Duration = Duration::from_secs(2);
+const ADAPTER_POLL: Duration = Duration::from_millis(20);
+/// How long a layer that failed stays up while the window hasn't taken the video back.
+const RETIRE_WAIT: Duration = Duration::from_secs(1);
+
+/// How the renderer ended.
+pub(crate) enum Ended {
+    /// The player quits.
+    Quit,
+    /// Direct3D didn't start and native is given up: nothing was drawn.
+    Unused,
+    /// Direct3D stopped while playing: something else has to draw from here on.
+    Lost,
+}
+
+/// Draws with Direct3D until the player quits or Direct3D stops. `ready` hears that it started; when it
+/// doesn't start, `ready` is left for what starts instead.
+pub(crate) fn run(shared: &Arc<Shared>, ready: &mpsc::Sender<Result<(), String>>) -> Ended {
+    let Some(native) = shared.native.clone().filter(|native| native.0.usable()) else { return Ended::Unused };
+    if fault::hit("hang") {
+        loop {
+            std::thread::park();
+        }
+    }
+    let luid = rune_adapter(shared);
+    if lock(&shared.ctl).quit {
+        return Ended::Quit;
+    }
+    let (d3d, rctx) = match start(&shared.mpv, native.asked(), luid) {
+        Ok(started) => started,
+        Err(why) => {
+            native.give_up(&why);
+            return Ended::Unused;
+        }
+    };
+    // SAFETY: `shared` outlives the callback, which is cleared before this function returns.
+    unsafe { mpv_render_context_set_update_callback(rctx, Some(on_update), Arc::as_ptr(shared) as *mut c_void) };
+    native.connect(shared);
+    shared.surface.set_app_layer(Some(Arc::new(native.clone())));
+    ready.send(Ok(())).ok();
+
+    let mut renderer = Renderer::new(shared, native, d3d, rctx);
+    let ended = renderer.draw();
+    if let Err(why) = &ended {
+        renderer.native.give_up(why);
+    }
+    renderer.close(ended.is_err());
+    match ended {
+        Ok(()) => Ended::Quit,
+        Err(_) => Ended::Lost,
+    }
+}
+
+/// Rune's adapter, once it has made a window on one. Worth a short wait: moving to it later means starting over.
+fn rune_adapter(shared: &Shared) -> Option<(i32, u32)> {
+    let until = Instant::now() + ADAPTER_WAIT;
+    loop {
+        if let Some(luid) = adapter_luid() {
+            return Some(luid);
+        }
+        let ctl = lock(&shared.ctl);
+        if ctl.quit || Instant::now() >= until {
+            return None;
+        }
+        drop(shared.wake.wait_timeout(ctl, ADAPTER_POLL));
+    }
+}
+
+/// The device and mpv's renderer on it. `asked`: native was asked for by name.
+fn start(mpv: &Handle, asked: bool, luid: Option<(i32, u32)>) -> Result<(D3d, *mut mpv_render_context), String> {
+    if fault::hit("device") {
+        return Err("making the Direct3D device failed (MPV_SURFACE_FAULT)".into());
+    }
+    let d3d = D3d::new(luid, true)?;
+    if !asked {
+        // Both work, but cost more than drawing through OpenGL.
+        if d3d.software {
+            return Err("there's only a software graphics adapter here".into());
+        }
+        // SAFETY: a plain query with no preconditions.
+        if unsafe { GetSystemMetrics(SM_REMOTESESSION) } != 0 {
+            return Err("this is a Remote Desktop session".into());
+        }
+    }
+    if fault::hit("renderer") {
+        return Err("mpv's Direct3D renderer failed to start (MPV_SURFACE_FAULT)".into());
+    }
+    let mut init = mpv_d3d11_init_params { device: d3d.device.as_raw() };
+    let mut advanced: c_int = 1;
+    let mut params = [
+        mpv_render_param { kind: MPV_RENDER_PARAM_API_TYPE, data: MPV_RENDER_API_TYPE_D3D11.as_ptr() as *mut c_void },
+        mpv_render_param { kind: MPV_RENDER_PARAM_D3D11_INIT_PARAMS, data: (&raw mut init).cast() },
+        mpv_render_param { kind: MPV_RENDER_PARAM_ADVANCED_CONTROL, data: (&raw mut advanced).cast() },
+        mpv_render_param { kind: MPV_RENDER_PARAM_INVALID, data: ptr::null_mut() },
+    ];
+    let mut rctx: *mut mpv_render_context = ptr::null_mut();
+    // SAFETY: a live handle and device; params end with INVALID. mpv takes its own reference to the device.
+    let rc = unsafe { mpv_render_context_create(&mut rctx, mpv.0, params.as_mut_ptr()) };
+    match rc {
+        MPV_ERROR_NOT_IMPLEMENTED => Err("this libmpv has no Direct3D 11 renderer".into()),
+        rc if rc < 0 => Err(format!("mpv's Direct3D renderer failed to start: {}", error_string(rc))),
+        _ => Ok((d3d, rctx)),
+    }
+}
+
+/// mpv draws its frame into `texture`, the first row the top. `block`: mpv waits for the frame's time.
+fn render(rctx: *mut mpv_render_context, texture: &ID3D11Texture2D, block: bool) -> Result<(), String> {
+    let mut fbo = mpv_d3d11_fbo { tex: texture.as_raw() };
+    let mut flip: c_int = 0;
+    let mut block = c_int::from(block);
+    let mut params = [
+        mpv_render_param { kind: MPV_RENDER_PARAM_D3D11_FBO, data: (&raw mut fbo).cast() },
+        mpv_render_param { kind: MPV_RENDER_PARAM_FLIP_Y, data: (&raw mut flip).cast() },
+        mpv_render_param { kind: MPV_RENDER_PARAM_BLOCK_FOR_TARGET_TIME, data: (&raw mut block).cast() },
+        mpv_render_param { kind: MPV_RENDER_PARAM_INVALID, data: ptr::null_mut() },
+    ];
+    // SAFETY: the render context on its own thread; the texture is a render target of its device, alive for
+    // the call, and the params end with INVALID.
+    let rc = unsafe { mpv_render_context_render(rctx, params.as_mut_ptr()) };
+    if rc < 0 { Err(format!("mpv couldn't draw the video with Direct3D: {}", error_string(rc))) } else { Ok(()) }
+}
+
+/// Answers the frame mpv has without drawing it, so its video output doesn't wait on it.
+fn skip(rctx: *mut mpv_render_context) {
+    let mut skip: c_int = 1;
+    let mut params = [
+        mpv_render_param { kind: MPV_RENDER_PARAM_SKIP_RENDERING, data: (&raw mut skip).cast() },
+        mpv_render_param { kind: MPV_RENDER_PARAM_INVALID, data: ptr::null_mut() },
+    ];
+    // SAFETY: the render context on its own thread; params end with INVALID.
+    unsafe { mpv_render_context_render(rctx, params.as_mut_ptr()) };
+}
+
+/// The layer as a [`Presenter`]'s target.
+struct LayerTarget {
+    layer: Layer,
+    context: ID3D11DeviceContext4,
+    size: [u32; 2],
+    presents: u32,
+    /// mpv failed to render, which is the renderer's failure and not the layer's.
+    render_failed: bool,
+}
+
+impl LayerTarget {
+    fn new(d3d: &D3d, size: [u32; 2]) -> Result<Self, String> {
+        if fault::hit("layer") {
+            return Err("making the video layer failed (MPV_SURFACE_FAULT)".into());
+        }
+        Ok(Self { layer: Layer::new(d3d, size)?, context: d3d.context.clone(), size, presents: 0, render_failed: false })
+    }
+}
+
+impl Target for LayerTarget {
+    const SURFACE: &'static str = "a DirectComposition layer under the window";
+
+    fn fit(&mut self, place: Place) -> Result<(), String> {
+        if place.pixels == self.size {
+            return Ok(());
+        }
+        // mpv leaves its last buffer bound, and DXGI can't resize while it is.
+        // SAFETY: the render thread's own context; nothing relies on what is bound.
+        unsafe {
+            self.context.ClearState();
+            self.context.Flush();
+        }
+        self.layer.fit(place.pixels)?;
+        self.size = place.pixels;
+        Ok(())
+    }
+
+    fn render(&mut self, rctx: *mut mpv_render_context, _place: Place) -> Result<(), String> {
+        let buffer = self.layer.buffer()?;
+        render(rctx, &buffer, false).inspect_err(|_| self.render_failed = true)
+    }
+
+    fn swap(&mut self) -> Result<(), String> {
+        self.presents = self.presents.saturating_add(1);
+        if self.presents == 40 && fault::hit("present") {
+            return Err("presenting the video layer failed (MPV_SURFACE_FAULT)".into());
+        }
+        self.layer.present()
+    }
+}
+
+/// Where frames Rune draws are rendered.
+enum Path {
+    /// Read back until Rune says which adapter it draws with.
+    Untried,
+    Shared(SharedFrames),
+    /// Read back: `MPV_SURFACE_READBACK` asked, or sharing failed.
+    Copied,
+}
+
+/// The size to render a frame for Rune at.
+fn wanted(shared_textures: bool, element: [u32; 2], video: [u32; 2]) -> [u32; 2] {
+    if shared_textures { element } else { readback_size(element, video) }
+}
+
+struct Renderer<'a> {
+    shared: &'a Shared,
+    native: Native,
+    d3d: D3d,
+    rctx: *mut mpv_render_context,
+    presenter: Option<Presenter<LayerTarget>>,
+    /// A layer that failed, still up until the window has the video back.
+    retiring: Option<(Layer, Instant)>,
+    path: Path,
+    /// The texture read back from, when not shared, and the size it was last asked at.
+    plain: Option<ID3D11Texture2D>,
+    plain_size: [u32; 2],
+    /// The newest picture went to the layer: Rune hasn't had it.
+    window_only: bool,
+    /// When the last frame drawn under a frame-rate cap shows (`mpv_get_time_us` microseconds).
+    last_shown: Option<i64>,
+    frame_id: u64,
+    rendered: u64,
+}
+
+impl<'a> Renderer<'a> {
+    fn new(shared: &'a Shared, native: Native, d3d: D3d, rctx: *mut mpv_render_context) -> Self {
+        let path = if readback_choice() == Readback::Always {
+            eprintln!("mpv-surface: copying frames through the CPU (MPV_SURFACE_READBACK is set)");
+            Path::Copied
+        } else {
+            Path::Untried
+        };
+        Self {
+            shared,
+            native,
+            d3d,
+            rctx,
+            presenter: None,
+            retiring: None,
+            path,
+            plain: None,
+            plain_size: [0, 0],
+            window_only: false,
+            last_shown: None,
+            frame_id: 0,
+            rendered: 0,
+        }
+    }
+
+    /// The render loop. Ok: the player quits. Err: why Direct3D can't go on.
+    fn draw(&mut self) -> Result<(), String> {
+        let shared = self.shared;
+        loop {
+            let usable = self.native.0.usable();
+            if !usable && let Some(presenter) = self.presenter.take() {
+                self.retiring = Some((presenter.target.layer, Instant::now()));
+            }
+            self.retire();
+            let (update, asked, element, video, max_fps, place) = {
+                let current = self.drawn_size();
+                let shown = self.presenter.as_ref().and_then(Presenter::shown);
+                let (shared_textures, window_only) = (matches!(self.path, Path::Shared(_)), self.window_only);
+                let idle = |ctl: &Ctl| match ctl.native {
+                    Some(place) if usable => shown == Some(place),
+                    _ => !window_only && wanted(shared_textures, ctl.size, ctl.video) == current,
+                };
+                let mut ctl = lock(&shared.ctl);
+                while !ctl.update && !ctl.asked && !ctl.quit && idle(&ctl) {
+                    let Some((_, since)) = &self.retiring else {
+                        ctl = shared.wake.wait(ctl).unwrap_or_else(|e| e.into_inner());
+                        continue;
+                    };
+                    let left = RETIRE_WAIT.saturating_sub(since.elapsed());
+                    if left.is_zero() {
+                        break;
+                    }
+                    ctl = shared.wake.wait_timeout(ctl, left).unwrap_or_else(|e| e.into_inner()).0;
+                }
+                if ctl.quit {
+                    return Ok(());
+                }
+                (std::mem::take(&mut ctl.update), std::mem::take(&mut ctl.asked), ctl.size, ctl.video, ctl.max_fps, ctl.native)
+            };
+            if adapter_luid().is_some_and(|luid| luid != self.d3d.luid) {
+                return Err("the window moved to another graphics adapter".into());
+            }
+            // A new ask: what is on the layer may not be what the window last heard.
+            if asked && let Some(presenter) = self.presenter.as_mut() {
+                presenter.rest();
+            }
+            match place.filter(|_| usable) {
+                Some(place) => self.on_layer(place, update, max_fps)?,
+                None => self.for_window(update, element, video, max_fps)?,
+            }
+        }
+    }
+
+    fn on_layer(&mut self, place: Place, update: bool, max_fps: Option<u32>) -> Result<(), String> {
+        let shared = self.shared;
+        if self.presenter.is_none() {
+            match LayerTarget::new(&self.d3d, place.pixels) {
+                Ok(target) => {
+                    let surface = target.layer.surface();
+                    lock(&self.native.0.layers).set(surface);
+                    self.presenter = Some(Presenter::new(self.native.clone(), target));
+                }
+                Err(why) => return self.layer_failed(&why),
+            }
+        }
+        let Some(presenter) = self.presenter.as_mut() else { return Ok(()) };
+        let fresh = update_flags(self.rctx, update) & MPV_RENDER_UPDATE_FRAME != 0;
+        let moved = presenter.shown() != Some(place);
+        if (!fresh && !moved) || capped(self.rctx, shared, max_fps.filter(|_| !moved), &mut self.last_shown) {
+            return Ok(());
+        }
+        self.window_only = true;
+        if let Err(why) = presenter.present(shared, self.rctx, place, fresh) {
+            return if presenter.target.render_failed { Err(why) } else { self.layer_failed(&why) };
+        }
+        // The layer has the picture: Rune's way needs no textures until it draws again.
+        if moved && presenter.shown() == Some(place) {
+            self.free_drawn();
+        }
+        self.check_device()
+    }
+
+    /// The layer can't be used: native is given up and the window draws the frames, unless the device itself
+    /// is gone.
+    fn layer_failed(&mut self, why: &str) -> Result<(), String> {
+        if let Some(gone) = self.d3d.removed() {
+            return Err(gone);
+        }
+        if let Some(presenter) = self.presenter.take() {
+            self.retiring = Some((presenter.target.layer, Instant::now()));
+        }
+        self.native.give_up(why);
+        self.window_only = true;
+        (self.shared.notify)();
+        Ok(())
+    }
+
+    /// Lets a failed layer go once the window has the video back, or has had long enough to take it.
+    fn retire(&mut self) {
+        let Some((_, since)) = &self.retiring else { return };
+        if since.elapsed() < RETIRE_WAIT && lock(&self.shared.ctl).native.is_some() {
+            return;
+        }
+        if let Some((layer, _)) = self.retiring.take() {
+            self.park(layer);
+        }
+    }
+
+    /// The layer goes; its handle is the window's thread's to close.
+    fn park(&self, layer: Layer) {
+        let handle = layer.into_handle();
+        lock(&self.native.0.layers).park(handle);
+    }
+
+    fn drawn_size(&self) -> [u32; 2] {
+        match &self.path {
+            Path::Shared(frames) => frames.size(),
+            Path::Untried | Path::Copied => self.plain_size,
+        }
+    }
+
+    /// Shares textures with Rune once it says which adapter it draws with.
+    fn try_sharing(&mut self, element: [u32; 2]) {
+        if !matches!(self.path, Path::Untried) || element.contains(&0) || adapter_luid().is_none() {
+            return;
+        }
+        let made = if fault::hit("share") {
+            Err("sharing textures failed (MPV_SURFACE_FAULT)".into())
+        } else {
+            SharedFrames::new(&self.d3d, self.shared.surface.clone())
+        };
+        match made {
+            Ok(frames) => {
+                if self.native.announces() {
+                    eprintln!("mpv-surface: frames the window draws stay on the GPU (D3D11 textures shared with Rune's D3D12 device)");
+                }
+                self.path = Path::Shared(frames);
+            }
+            Err(e) => self.copy_instead(&e),
+        }
+    }
+
+    fn copy_instead(&mut self, why: &str) {
+        eprintln!("mpv-surface: sharing frames with the window failed, copying them through the CPU from now on: {why}");
+        self.path = Path::Copied;
+        self.plain = None;
+        self.plain_size = [0, 0];
+    }
+
+    /// Frees what frames for Rune are rendered into, but for the last one, which it still draws from.
+    fn free_drawn(&mut self) {
+        self.plain = None;
+        self.plain_size = [0, 0];
+        if let Path::Shared(frames) = &mut self.path {
+            frames.rest();
+        }
+    }
+
+    /// One frame for Rune to draw, when there is one to make.
+    fn for_window(&mut self, update: bool, element: [u32; 2], video: [u32; 2], max_fps: Option<u32>) -> Result<(), String> {
+        let shared = self.shared;
+        if let Some(presenter) = self.presenter.as_mut() {
+            presenter.rest();
+        }
+        self.try_sharing(element);
+        let mut size = wanted(matches!(self.path, Path::Shared(_)), element, video);
+        let resized = self.drawn_size() != size;
+        if resized {
+            if let Path::Shared(frames) = &mut self.path {
+                self.plain = None;
+                if let Err(e) = frames.resize(&self.d3d, size) {
+                    self.copy_instead(&e);
+                    size = readback_size(element, video);
+                }
+            }
+            if !matches!(self.path, Path::Shared(_)) {
+                // Kept even if the texture can't be made, so that size isn't tried again and again.
+                self.plain_size = size;
+                self.plain = None;
+                if !size.contains(&0) {
+                    match self.d3d.texture(size, Kind::Plain) {
+                        Ok(texture) => self.plain = Some(texture),
+                        Err(e) => self.failed(e)?,
+                    }
+                }
+            }
+        }
+        let flags = update_flags(self.rctx, update);
+        // A picture only the layer had is drawn again for Rune, at once: the window's frame waits for it.
+        let redraw = std::mem::take(&mut self.window_only);
+        if size.contains(&0) || (flags & MPV_RENDER_UPDATE_FRAME == 0 && !resized && !redraw) {
+            return Ok(());
+        }
+        if capped(self.rctx, shared, max_fps.filter(|_| !resized && !redraw), &mut self.last_shown) {
+            return Ok(());
+        }
+        let t0 = Instant::now();
+        match &mut self.path {
+            Path::Shared(frames) => {
+                {
+                    let mut stats = lock(&shared.stats);
+                    stats.zero_copy = true;
+                    stats.native = false;
+                    stats.size = size;
+                }
+                let slot = match frames.free() {
+                    Ok(slot) => slot,
+                    Err(e) => {
+                        self.copy_instead(&e);
+                        self.window_only = true;
+                        return Ok(());
+                    }
+                };
+                let Some((slot, texture)) = slot.and_then(|slot| frames.texture(slot).map(|texture| (slot, texture))) else {
+                    skip(self.rctx);
+                    lock(&shared.stats).skipped += 1;
+                    return Ok(());
+                };
+                render(self.rctx, texture, !redraw)?;
+                let t1 = Instant::now();
+                self.frame_id += 1;
+                let frame = match frames.finish(&self.d3d, slot) {
+                    Ok(frame) => frame,
+                    Err(e) => {
+                        if let Some(gone) = self.d3d.removed() {
+                            return Err(gone);
+                        }
+                        self.copy_instead(&e);
+                        self.window_only = true;
+                        return Ok(());
+                    }
+                };
+                match shared.surface.push_shared(frame, self.frame_id) {
+                    Ok(()) => {
+                        drew(shared);
+                        let mut stats = lock(&shared.stats);
+                        stats.frames += 1;
+                        stats.render_ms.push(ms(t1 - t0));
+                        stats.readback_ms.push(ms(t1.elapsed()));
+                    }
+                    Err(e) => self.failed(e)?,
+                }
+            }
+            Path::Untried | Path::Copied => {
+                let Some(texture) = &self.plain else { return Ok(()) };
+                render(self.rctx, texture, !redraw)?;
+                let t1 = Instant::now();
+                self.frame_id += 1;
+                match self.d3d.read_bgra(texture, size) {
+                    Ok(pixels) => {
+                        {
+                            let mut stats = lock(&shared.stats);
+                            stats.zero_copy = false;
+                            stats.native = false;
+                            stats.size = size;
+                        }
+                        let [width, height] = size;
+                        let frame = ByteFrame { width, height, format: Format::Bgra, color: ColorInfo::default(), planes: [pixels, Vec::new()] };
+                        deliver(shared, frame, self.frame_id, ms(t1 - t0), ms(t1.elapsed()));
+                    }
+                    Err(e) => self.failed(e)?,
+                }
+            }
+        }
+        self.check_device()
+    }
+
+    /// A frame couldn't be made. Err when that's because the device is gone.
+    fn failed(&self, why: String) -> Result<(), String> {
+        if let Some(gone) = self.d3d.removed() {
+            return Err(gone);
+        }
+        lock(&self.shared.status).phase = Phase::Failed(why);
+        (self.shared.notify)();
+        Ok(())
+    }
+
+    /// After a frame: Err when the device is gone.
+    fn check_device(&mut self) -> Result<(), String> {
+        self.rendered += 1;
+        if self.rendered == 60 && fault::hit("lost") {
+            return Err("the Direct3D device is gone (MPV_SURFACE_FAULT)".into());
+        }
+        self.d3d.removed().map_or(Ok(()), Err)
+    }
+
+    /// Frees everything. `lost`: playback goes on without this renderer.
+    fn close(mut self, lost: bool) {
+        // The window hears that nothing runs before the layer goes.
+        self.native.renderer_gone();
+        // SAFETY: the render context on its own thread.
+        unsafe { mpv_render_context_set_update_callback(self.rctx, None, ptr::null_mut()) };
+        // With no video track selected, freeing the renderer can't end a file that has no audio.
+        if lost {
+            set_video(&self.shared.mpv, c"no");
+        }
+        // SAFETY: freed once, before the mpv handle is destroyed (render.h).
+        unsafe { mpv_render_context_free(self.rctx) };
+        self.free_drawn();
+        if let Some(presenter) = self.presenter.take() {
+            self.park(presenter.target.layer);
+        }
+        if let Some((layer, _)) = self.retiring.take() {
+            self.park(layer);
+        }
+        if lost {
+            (self.shared.notify)();
+        }
+    }
+}
+
+/// How often OpenGL is tried once Direct3D has stopped, and how far apart: a driver may be restarting.
+const RESTARTS: u32 = 5;
+const RESTART_WAIT: Duration = Duration::from_millis(500);
+
+/// OpenGL's renderer, taking over from Direct3D's. None: the player quits.
+pub(crate) fn restart_as_opengl(shared: &Shared) -> Option<Result<(crate::Opened, crate::Renderer), String>> {
+    let mut started = crate::start_renderer(shared);
+    for _ in 1..RESTARTS {
+        if started.is_ok() {
+            break;
+        }
+        let waited = shared.wake.wait_timeout_while(lock(&shared.ctl), RESTART_WAIT, |ctl| !ctl.quit);
+        if waited.unwrap_or_else(|e| e.into_inner()).0.quit {
+            return None;
+        }
+        started = crate::start_renderer(shared);
+    }
+    Some(started)
+}
+
+/// Selects mpv's video track (`no` or `auto`). Queued, not waited for: a render thread must not wait for
+/// mpv's core (render.h).
+pub(crate) fn set_video(mpv: &Handle, track: &CStr) {
+    let mut args = [c"set".as_ptr(), c"vid".as_ptr(), track.as_ptr(), ptr::null()];
+    // SAFETY: a live handle and a NULL-terminated array of NUL-terminated strings, which mpv copies
+    // before returning.
+    let rc = unsafe { mpv_command_async(mpv.0, 0, args.as_mut_ptr()) };
+    if rc < 0 {
+        eprintln!("mpv-surface: mpv didn't take `set vid {}`: {}", track.to_string_lossy(), error_string(rc));
+    }
+}

@@ -143,6 +143,7 @@ libmpv! {
     fn mpv_set_option_string(ctx: *mut mpv_handle, name: *const c_char, data: *const c_char) -> c_int = NOT_LOADED;
     fn mpv_set_property_string(ctx: *mut mpv_handle, name: *const c_char, data: *const c_char) -> c_int = NOT_LOADED;
     fn mpv_command(ctx: *mut mpv_handle, args: *mut *const c_char) -> c_int = NOT_LOADED;
+    fn mpv_command_async(ctx: *mut mpv_handle, userdata: u64, args: *mut *const c_char) -> c_int = NOT_LOADED;
     fn mpv_get_property_string(ctx: *mut mpv_handle, name: *const c_char) -> *mut c_char = ptr::null_mut();
     fn mpv_observe_property(ctx: *mut mpv_handle, userdata: u64, name: *const c_char, format: c_int) -> c_int = NOT_LOADED;
     fn mpv_wait_event(ctx: *mut mpv_handle, timeout: c_double) -> *mut mpv_event = (&raw const SHUTDOWN.0).cast_mut();

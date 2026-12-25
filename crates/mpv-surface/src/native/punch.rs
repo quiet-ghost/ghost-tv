@@ -365,7 +365,7 @@ mod tests {
     use rune::{Color, Cx, El, Env, col, el};
 
     fn player() -> El {
-        el().size(200.0, 100.0).child(Native::new(false, |_| {}).slot(true))
+        el().size(200.0, 100.0).children(Native::new(false, |_| {}).slot(true))
     }
 
     /// A player and its slot inside an ancestor drawn larger than laid out.
