@@ -63,6 +63,12 @@ mod check {
     const CLIP_SECS: f64 = 40.0;
     /// How far behind the player's clock a picture on the screen may be.
     const LAG: f64 = 1.0;
+    /// The same just after a second minimised, where Windows first shows what the window last drew, and while
+    /// OpenGL starts, where the last picture stands still.
+    const RESTORED: f64 = 2.0;
+    const STANDING_STILL: f64 = 3.0;
+    /// How far a picture may fall behind one already shown: the bar's resolution, and a little.
+    const BACK: f64 = 0.5;
     /// How long the screen may be black, one read after another: while the window only changes its size or
     /// renderer, while Windows animates it back onto the screen, and while the device is lost and OpenGL starts.
     const BLINK: Duration = Duration::from_millis(150);
@@ -392,6 +398,9 @@ mod check {
         /// Seconds behind the player's clock at worst, and ahead of it.
         behind: f64,
         ahead: f64,
+        /// The newest picture shown, and how far behind it a later one fell at worst.
+        newest: Option<f64>,
+        back: f64,
         /// The bar's time in the first picture of the clip.
         first: Option<f64>,
         /// The first picture that was too old.
@@ -430,9 +439,18 @@ mod check {
                 Seen::Clip(shown) => {
                     self.dark = None;
                     self.first.get_or_insert(shown);
+                    // The clip loops.
+                    let back = self.newest.map_or(0.0, |newest| (newest - shown).rem_euclid(CLIP_SECS));
+                    if back > 0.0 && back < CLIP_SECS / 2.0 {
+                        self.back = self.back.max(back);
+                    } else {
+                        self.newest = Some(shown);
+                    }
+                    if self.back > BACK && self.stale.is_none() {
+                        self.stale = Some(shot.clone());
+                    }
                     if let Some(at) = at {
                         self.clips += 1;
-                        // The clip loops.
                         let mut lag = (at - shown).rem_euclid(CLIP_SECS);
                         if lag > CLIP_SECS / 2.0 {
                             lag -= CLIP_SECS;
@@ -459,8 +477,9 @@ mod check {
         fn detail(&self) -> String {
             let error = self.error.as_ref().map(|e| format!("; {e}")).unwrap_or_default();
             format!(
-                "{:.2} s behind at worst over {} reads; {} black, {} ms in a row; {} without the clip{error}",
+                "{:.2} s behind the clock and {:.2} s behind an earlier picture at worst over {} reads; {} black, {} ms in a row; {} without the clip{error}",
                 self.behind,
+                self.back,
                 self.clips,
                 self.black,
                 self.longest_dark.as_millis(),
@@ -624,9 +643,10 @@ mod check {
             Ok(self.last.insert(shot))
         }
 
-        /// `dark`: how long the screen may have been black in one go.
-        fn ages(&mut self, name: &str, ages: Ages, dark: Duration) {
-            let ok = ages.clips >= 5 && ages.behind <= LAG && ages.longest_dark <= dark;
+        /// `lag`: how far behind the clock a picture may have been. `dark`: how long the screen may have been
+        /// black in one go.
+        fn ages(&mut self, name: &str, ages: Ages, lag: f64, dark: Duration) {
+            let ok = ages.clips >= 5 && ages.behind <= lag && ages.back <= BACK && ages.longest_dark <= dark;
             if !self.check(name, ok, ages.detail()) && self.bad.is_none() {
                 self.bad = ages.stale;
             }
@@ -861,14 +881,14 @@ mod check {
         window.resize([original[0] + 160, original[1] + 90], SWP_ASYNCWINDOWPOS);
         let (ok, seen) = presents(run, window, player, Some(was), Duration::from_secs(5), &mut ages);
         report.check("(d) presents again at the new size", ok, seen);
-        report.ages("(d) never an old picture on the way", ages, BLINK);
+        report.ages("(d) never an old picture on the way", ages, LAG, BLINK);
         picture(run, window, report, "(d) the picture at the new size", true);
 
         let mut ages = Ages::default();
         churn(run, window, player, original, &mut ages, report);
         let (ok, seen) = presents(run, window, player, None, Duration::from_secs(5), &mut ages);
         report.check("(e) presents again once the size holds", ok, seen);
-        report.ages("(e) never an old picture while resizing", ages, BLINK);
+        report.ages("(e) never an old picture while resizing", ages, LAG, BLINK);
 
         // SAFETY: a window of this process; the call takes no pointers.
         unsafe { ShowWindowAsync(window.0, SW_MINIMIZE) }.ok().ok();
@@ -881,7 +901,7 @@ mod check {
         window.front();
         let (ok, seen) = presents(run, window, player, None, Duration::from_secs(5), &mut ages);
         report.check("(f) presents again after being minimised", minimised && ok, format!("minimised {minimised}; {seen}"));
-        report.ages("(f) never an old picture on the way back", ages, APPEARING);
+        report.ages("(f) never an old picture on the way back", ages, RESTORED, APPEARING);
         picture(run, window, report, "(f) the picture after being restored", true);
 
         if let Err(e) = player.set_property("pause", "yes") {
@@ -937,7 +957,7 @@ mod check {
         window.front();
         let (ok, seen) = presents(run, window, player, None, Duration::from_secs(8).saturating_sub(opened.elapsed()), &mut ages);
         report.check("(h) presents again when reopened", ok, seen);
-        report.ages("(h) never an old picture on reopening", ages, APPEARING);
+        report.ages("(h) never an old picture on reopening", ages, LAG, APPEARING);
         picture(run, window, report, "(h) the reopened picture", true);
     }
 
@@ -1073,7 +1093,8 @@ mod check {
         report.check("frames never stopped for long", longest < Duration::from_secs(5), detail);
         if let Some(ages) = ages {
             report.check("the switch from the layer was watched", switched.is_some(), format!("a current picture on the layer first {armed}, then off it {}", switched.is_some()));
-            report.ages("never an old picture through the switch", ages, if lost { RESTARTING } else { BLINK });
+            let (lag, dark) = if lost { (STANDING_STILL, RESTARTING) } else { (LAG, BLINK) };
+            report.ages("never an old picture through the switch", ages, lag, dark);
         }
 
         let at = watch.time();

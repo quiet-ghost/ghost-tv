@@ -40,6 +40,7 @@ mod check;
 mod fault;
 mod ffi;
 mod gl;
+mod glance;
 mod native;
 mod readback;
 #[cfg(not(windows))]
@@ -56,6 +57,7 @@ use win::zero_copy;
 pub use cache::Buffered;
 pub use check::play_headless;
 pub use ffi::MPV_ERROR_OPTION_NOT_FOUND;
+pub use glance::{GLANCES_KEPT, Glance};
 use ffi::*;
 use gl::{Context, Gl, Target, cstr, from_cstr};
 pub use native::{Moment, Native};
@@ -209,49 +211,6 @@ pub struct Stats {
     pub glances: Vec<Glance>,
 }
 
-/// Glances [`Stats`] keeps between two [`Player::take_stats`]: an embedder that never takes them
-/// doesn't hold a glance for every frame of a session.
-pub const GLANCES_KEPT: usize = 1024;
-
-/// A frame read back, at a glance: a few samples, enough to tell a picture from black and one
-/// picture from the next.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Glance {
-    /// The brightest channel of the sampled pixels.
-    pub brightest: u8,
-    /// A hash of the samples.
-    pub digest: u64,
-}
-
-impl Glance {
-    /// Nothing brighter than a few code values above black.
-    pub fn black(&self) -> bool {
-        self.brightest <= 8
-    }
-
-    /// For headless checks of a clip that moves every frame: the frames read back show a picture,
-    /// the frames after the first picture aren't all black, and at least half of them differ
-    /// from the frame before (a few repeat, as when mpv redraws). Returns how many differ; an
-    /// error says which part failed.
-    pub fn check_moving(glances: &[Glance]) -> Result<usize, String> {
-        let Some(first) = glances.iter().position(|g| !g.black()) else {
-            return Err(format!("all {} frames read back were black", glances.len()));
-        };
-        let after = &glances[first + 1..];
-        if after.is_empty() {
-            return Err(format!("only the last of {} frames read back showed a picture", glances.len()));
-        }
-        if after.iter().all(Glance::black) {
-            return Err(format!("the {} frames read back after the first picture were all black", after.len()));
-        }
-        let changed = glances[first..].windows(2).filter(|w| w[0].digest != w[1].digest).count();
-        if changed * 2 < after.len() {
-            return Err(format!("only {changed} of the {} frames read back after the first picture differed from the frame before", after.len()));
-        }
-        Ok(changed)
-    }
-}
-
 struct Handle(*mut mpv_handle);
 // SAFETY: libmpv's client API is thread-safe for one handle (client.h, "Thread safety").
 unsafe impl Send for Handle {}
@@ -273,6 +232,9 @@ struct Ctl {
     /// `native` was asked again, even if it reads the same.
     #[cfg(windows)]
     asked: bool,
+    /// The file was stopped and no other has started: mpv may still time its last frames, which nobody wants.
+    #[cfg(windows)]
+    stopped: bool,
 }
 
 struct Shared {
@@ -452,6 +414,10 @@ impl Player {
     }
 
     pub fn command(&self, args: &[&str]) -> Result<(), String> {
+        #[cfg(windows)]
+        if args.first() == Some(&"stop") {
+            lock(&self.shared.ctl).stopped = true;
+        }
         let owned: Vec<_> = args.iter().map(|a| cstr(a)).collect();
         let mut ptrs: Vec<*const c_char> = owned.iter().map(|a| a.as_ptr()).collect();
         ptrs.push(ptr::null());
@@ -565,7 +531,10 @@ fn event_loop(shared: &Shared) {
                 MPV_EVENT_SHUTDOWN => return,
                 MPV_EVENT_START_FILE => {
                     #[cfg(windows)]
-                    shared.swapping.store(false, Ordering::Release);
+                    {
+                        shared.swapping.store(false, Ordering::Release);
+                        lock(&shared.ctl).stopped = false;
+                    }
                     st.phase = Phase::Loading;
                     st.buffered = Buffered::default();
                 }
@@ -861,9 +830,12 @@ fn render_thread(shared: &Arc<Shared>, ready: mpsc::Sender<Result<(), String>>) 
     if let Some(ready) = &ready {
         ready.send(Ok(())).ok();
     }
-    // Direct3D dropped the video track on its way out: the picture comes back on this renderer.
+    // Direct3D dropped the video track on its way out: the picture comes back on this renderer. Until it does
+    // mpv draws black, and the window keeps the last picture instead.
     #[cfg(windows)]
-    if ready.is_none() {
+    let mut pictureless = ready.is_none();
+    #[cfg(windows)]
+    if pictureless {
         native::d3d::set_video(shared, c"auto");
     }
 
@@ -1013,6 +985,13 @@ fn render_thread(shared: &Arc<Shared>, ready: mpsc::Sender<Result<(), String>>) 
             None => target.as_ref().map(|t| t.fbo),
         };
         let Some(fbo) = fbo else { continue };
+        #[cfg(windows)]
+        if pictureless {
+            if flags & MPV_RENDER_UPDATE_FRAME == 0 {
+                continue;
+            }
+            pictureless = false;
+        }
         if flags & MPV_RENDER_UPDATE_FRAME == 0 && !resized && !redraw {
             continue;
         }

@@ -520,6 +520,12 @@ impl<'a> Renderer<'a> {
         let flags = update_flags(self.rctx, update);
         // A picture only the layer had is drawn again for Rune, at once: the window's frame waits for it.
         let redraw = std::mem::take(&mut self.window_only);
+        if lock(&shared.ctl).stopped {
+            if flags & MPV_RENDER_UPDATE_FRAME != 0 {
+                skip(self.rctx);
+            }
+            return Ok(());
+        }
         // A cleared surface stays blank until mpv has a new frame: a redraw could bring back the last video's.
         let blank = shared.surface.latest().is_none();
         let fresh = std::mem::take(&mut self.owed) || flags & MPV_RENDER_UPDATE_FRAME != 0;
