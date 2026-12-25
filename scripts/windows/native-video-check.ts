@@ -21,7 +21,7 @@ type End = "native" | "drawn" | "opengl";
 interface Case {
   readonly name: string;
   /** The example's `--scenario` where it isn't `layer` for no fault and `fault` for one. */
-  readonly scenario?: "end" | "quit";
+  readonly scenario?: "end" | "quit" | "switch";
   /** `MPV_SURFACE_FAULT`; null for a healthy run. */
   readonly fault: string | null;
   readonly end: End;
@@ -41,6 +41,10 @@ const CASES: readonly Case[] = [
   { name: "lost", fault: "lost", end: "opengl", native: [0, 1], fallback: 1, stopped: 1 },
   { name: "lost-end", scenario: "end", fault: "lost", end: "opengl", native: [0, 1], fallback: 1, stopped: 1 },
   { name: "quit", scenario: "quit", fault: null, end: "native", native: [1], fallback: 0, stopped: 0 },
+  // Off at first and pressed while playing. It's left on eight times, each long enough to say so, but not on a loaded runner.
+  { name: "switch", scenario: "switch", fault: null, end: "native", native: [1, 2, 3, 4, 5, 6, 7, 8], fallback: 0, stopped: 0 },
+  { name: "switch-fails", scenario: "switch", fault: "renderer", end: "opengl", native: [0], fallback: 2, stopped: 0 },
+  { name: "switch-hangs", scenario: "switch", fault: "hang", end: "drawn", native: [0], fallback: 1, stopped: 0 },
   // The renderer is swapped while the clip, which has no sound, is loading.
   { name: "early", fault: "early", end: "native", native: [1], fallback: 0, stopped: 0 },
   { name: "moved", fault: "moved", end: "native", native: [1], fallback: 0, stopped: 0 },

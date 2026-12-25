@@ -6,7 +6,7 @@
 
 use media_core::{Quality, Queue, Visit};
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -130,6 +130,10 @@ pub struct Settings {
     pub mini_corner: Corner,
     /// The mini-player's frame rate (Settings › Playback).
     pub mini_fps: MiniFps,
+    /// Direct video (Settings › Playback), once the person has chosen. Left out of the file until then, so a new
+    /// default reaches everyone who never touched the switch.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub direct_video: Option<bool>,
     /// Streamer tools (Settings › General): the Stream mode, its service, the tray. Off on a
     /// fresh install, which stays viewer-only until it's turned on.
     pub streamer_tools: bool,
@@ -177,6 +181,7 @@ impl Default for Settings {
             error_reports: false,
             mini_corner: Corner::BottomRight,
             mini_fps: MiniFps::Sixty,
+            direct_video: None,
             streamer_tools: false,
             check_updates: true,
             auto_update: false,
@@ -263,19 +268,37 @@ fn write(path: PathBuf, bytes: Vec<u8>) {
     if cfg!(test) {
         return;
     }
-    std::thread::spawn(move || {
-        let result = (|| {
-            if let Some(parent) = path.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
-            let tmp = path.with_extension("json.tmp");
-            std::fs::write(&tmp, &bytes)?;
-            std::fs::rename(&tmp, &path)
-        })();
-        if let Err(e) = result {
-            eprintln!("ghost-tv: couldn't save {} ({e}); the change lasts until the app closes.", path.display());
+    std::thread::spawn(move || write_now(&path, &bytes));
+}
+
+fn write_now(path: &Path, bytes: &[u8]) {
+    let result = (|| {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
         }
-    });
+        let tmp = path.with_extension("json.tmp");
+        std::fs::write(&tmp, bytes)?;
+        std::fs::rename(&tmp, path)
+    })();
+    if let Err(e) = result {
+        eprintln!("ghost-tv: couldn't save {} ({e}); the change lasts until the app closes.", path.display());
+    }
+}
+
+/// Saves the settings before returning: a restarted app reads them before this one has quit.
+pub fn save_before_restart(settings: &Settings) {
+    if cfg!(test) || crate::app::headless() {
+        return;
+    }
+    match serde_json::to_vec_pretty(settings) {
+        Ok(bytes) => write_now(&settings_path(), &bytes),
+        Err(e) => eprintln!("ghost-tv: couldn't encode {} ({e}).", settings_path().display()),
+    }
+}
+
+/// The choice about direct video, which the window opens by, before the app's state is there.
+pub fn load_direct_video() -> Option<bool> {
+    read::<Settings>(&settings_path()).direct_video
 }
 
 /// Loads both files. Called from `init`: they're a few KB, so the first frame can show them.
@@ -384,5 +407,18 @@ mod tests {
         let json = serde_json::to_string(&thirty).unwrap();
         assert!(json.contains(r#""mini_fps":"30""#), "{json}");
         assert_eq!(serde_json::from_str::<Settings>(&json).unwrap().mini_fps, MiniFps::Thirty);
+    }
+
+    #[test]
+    fn direct_video_is_kept_as_on_off_or_not_chosen() {
+        let old: Settings = serde_json::from_str(r#"{"theme":"nord"}"#).unwrap();
+        assert_eq!(old.direct_video, None, "a file from before the setting: not chosen");
+        assert!(!serde_json::to_string(&old).unwrap().contains("direct_video"), "and it stays that way when saved");
+        assert_eq!(serde_json::from_str::<Settings>(r#"{"direct_video":null}"#).unwrap().direct_video, None);
+        for on in [false, true] {
+            let json = serde_json::to_string(&Settings { direct_video: Some(on), ..Settings::default() }).unwrap();
+            assert!(json.contains(&format!(r#""direct_video":{on}"#)), "{json}");
+            assert_eq!(serde_json::from_str::<Settings>(&json).unwrap().direct_video, Some(on), "chosen, whatever the default is");
+        }
     }
 }

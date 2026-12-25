@@ -14,6 +14,7 @@ use crate::app::{App, Overlay};
 use crate::shell::AppState;
 use ghost_kernel::{Kernel, SectionBody, SettingRow, SettingsSection, Shell};
 use ghost_ui::fuzzy::Match;
+use ghost_ui::info::InfoBy;
 use ghost_ui::theme;
 use rune::{TextEdit, Tx};
 use rune_kit::search::Fold;
@@ -81,7 +82,7 @@ impl Item {
     /// What search looks in as plain text, not fuzzily: the description and keywords.
     fn prose(self) -> Vec<&'static str> {
         let mut prose = match self {
-            Item::Row(r, _) => vec![r.description, r.keywords],
+            Item::Row(r, _) => vec![r.description, r.keywords, r.info.unwrap_or_default()],
             Item::Theme(..) => Vec::new(),
         };
         prose.push(self.section().keywords);
@@ -188,6 +189,8 @@ pub struct SettingsPage {
     pub menu_open: bool,
     pub copied_at: Option<Instant>,
     pub notices: Option<Notices>,
+    /// The rows whose info icon the pointer rests on, and the keyboard is on.
+    pub info: [Option<&'static str>; 2],
 }
 
 /// `sample`: scenes' notices, instead of the release's file.
@@ -205,7 +208,27 @@ impl Default for SettingsPage {
 
 impl SettingsPage {
     pub fn on(page: &'static str) -> Self {
-        Self { page, find: Find::default(), reveal: None, marked_at: None, quality_open: false, menu_open: false, copied_at: None, notices: None }
+        Self { page, find: Find::default(), reveal: None, marked_at: None, quality_open: false, menu_open: false, copied_at: None, notices: None, info: [None; 2] }
+    }
+
+    /// The tooltip of `row`'s info icon shows.
+    pub fn info_open(&self, row: &str) -> bool {
+        self.info.contains(&Some(row))
+    }
+
+    /// The pointer or the keyboard reached `row`'s info icon, or left it.
+    pub fn reach_info(&mut self, row: &'static str, by: InfoBy, on: bool) {
+        let at = &mut self.info[by as usize];
+        if on {
+            *at = Some(row);
+        } else if *at == Some(row) {
+            *at = None;
+        }
+    }
+
+    /// Escape: closes the tooltip that's open, if one is.
+    pub fn close_info(&mut self) -> bool {
+        std::mem::take(&mut self.info) != [None; 2]
     }
 
     pub fn mark(&mut self, key: String) {

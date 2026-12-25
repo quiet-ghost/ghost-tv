@@ -1,7 +1,7 @@
 //! What the window's thread and the render thread know of each other ([`Link`]): where frames are wanted, what
 //! is shown and how many reached Rune. Its lock is never held together with the player's `ctl`.
 
-use super::{Moment, Native, Place};
+use super::{Moment, Native, Place, Refusal, Unusable};
 use crate::{Shared, lock};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
@@ -34,7 +34,12 @@ pub(super) struct Link<S = Surface, P = Shared> {
 
 #[cfg_attr(windows, allow(dead_code))]
 pub(super) struct State<S, P> {
+    /// Off, nothing is shown on the surface or asked of it, whatever its state.
+    on: bool,
     window: Window<S>,
+    /// How often native was turned on while playing, on Windows, and how many of those the renderer has answered.
+    turned_on: u64,
+    answered: u64,
     /// A render thread has the surface, so the display connection must outlive it.
     held: bool,
     /// The last ask, for a player that connects after it.
@@ -53,14 +58,24 @@ enum Window<S> {
     /// Open, its surface not yet taken.
     Attached(S),
     Taken,
-    Unusable(String),
+    Unusable(Refusal),
     Closed,
+}
+
+impl<S, P> State<S, P> {
+    /// On, and with a surface to show the video on.
+    fn usable(&self) -> bool {
+        self.on && matches!(self.window, Window::Attached(_) | Window::Taken)
+    }
 }
 
 impl<S, P> Link<S, P> {
     pub(super) fn new() -> Self {
         let state = State {
+            on: true,
             window: Window::Waiting,
+            turned_on: 0,
+            answered: 0,
             held: false,
             ask: None,
             shown: None,
@@ -96,6 +111,11 @@ impl<S, P> Link<S, P> {
             Moment::FirstShow if told.is_none() && self.usable() => *told = Some(moment),
             Moment::Shown if *told == Some(Moment::FirstShow) => *told = Some(moment),
             Moment::FirstShow | Moment::Shown => return false,
+            Moment::Started => {
+                let mut state = self.state();
+                state.answered = state.turned_on;
+                self.changed.notify_all();
+            }
             Moment::Hung | Moment::Software | Moment::Drew => {}
         }
         (self.app)(moment);
@@ -107,7 +127,30 @@ impl<S, P> Link<S, P> {
     }
 
     pub(super) fn usable(&self) -> bool {
-        matches!(self.state().window, Window::Attached(_) | Window::Taken)
+        self.state().usable()
+    }
+
+    /// Why the surface can't be used, once that is known.
+    pub(super) fn unusable(&self) -> Option<Unusable> {
+        match &self.state().window {
+            Window::Unusable(refusal) => Some(refusal.reason),
+            Window::Waiting | Window::Attached(_) | Window::Taken | Window::Closed => None,
+        }
+    }
+
+    /// Turned on, and the renderer hasn't said yet whether it started.
+    pub(super) fn starting(&self) -> bool {
+        let state = self.state();
+        state.answered != state.turned_on && !matches!(state.window, Window::Unusable(_))
+    }
+
+    pub(super) fn turn(&self, on: bool) {
+        let mut state = self.state();
+        state.on = on;
+        if !on {
+            state.shown = None;
+            self.presenting.store(false, Ordering::Release);
+        }
     }
 
     pub(super) fn attach(&self, surface: S) {
@@ -119,14 +162,14 @@ impl<S, P> Link<S, P> {
     }
 
     /// True the first time, unless the display has closed: the fallback is worth saying once.
-    pub(super) fn fail(&self, why: &str) -> bool {
+    pub(super) fn fail(&self, refusal: impl Into<Refusal>) -> bool {
         let mut state = self.state();
         state.shown = None;
         self.presenting.store(false, Ordering::Release);
         if matches!(state.window, Window::Unusable(_) | Window::Closed) {
             return false;
         }
-        state.window = Window::Unusable(why.into());
+        state.window = Window::Unusable(refusal.into());
         self.changed.notify_all();
         true
     }
@@ -198,7 +241,7 @@ impl<S, P> Link<S, P> {
             }
             other => {
                 let why = match &other {
-                    Window::Unusable(why) => why.clone(),
+                    Window::Unusable(refusal) => refusal.why.clone(),
                     Window::Closed => "the window closed".into(),
                     Window::Waiting => format!("the window didn't open within {} s", timeout.as_secs()),
                     Window::Taken | Window::Attached(_) => "the window's video surface is already in use".into(),
@@ -222,7 +265,7 @@ impl<S, P> Link<S, P> {
 
     pub(super) fn seen(&self) -> (bool, Option<Place>, u64) {
         let state = self.state();
-        (matches!(state.window, Window::Attached(_) | Window::Taken), state.shown, state.drawn)
+        (state.usable(), state.shown, state.drawn)
     }
 
     pub(super) fn close(&self) -> Option<Arc<P>> {
@@ -244,6 +287,28 @@ impl<S, P> Link<S, P> {
 /// The window's side of a layer, which asks on every frame and is answered at once.
 #[cfg(any(windows, test))]
 impl<S, P> Link<S, P> {
+    /// Before being turned on again: a failure that may not come back is forgotten, and the app hears of the next
+    /// show as of the first.
+    pub(super) fn try_again(&self, surface: S) {
+        *lock(&self.told) = None;
+        let mut state = self.state();
+        match &state.window {
+            Window::Unusable(refusal) if refusal.reason.lasts() => return,
+            Window::Unusable(_) => state.window = Window::Attached(surface),
+            Window::Waiting | Window::Attached(_) | Window::Taken | Window::Closed => {}
+        }
+        state.turned_on += 1;
+    }
+
+    /// Waits up to `limit` for the renderer to answer every time native was turned on. False: it hasn't, or it's
+    /// already known that it won't.
+    pub(super) fn wait_answered(&self, limit: Duration) -> bool {
+        let stuck = |s: &State<S, P>| matches!(&s.window, Window::Unusable(refusal) if refusal.reason == Unusable::Stuck);
+        let waited = self.changed.wait_timeout_while(self.state(), limit, |s| s.answered != s.turned_on && !stuck(s));
+        let state = waited.unwrap_or_else(|e| e.into_inner()).0;
+        state.answered == state.turned_on
+    }
+
     /// [`Link::ask`] for an ask that differs from the last: an ask repeated every frame must not forget what
     /// was shown. None also when it doesn't differ.
     pub(super) fn ask_changed(&self, ask: Option<Place>) -> Option<Arc<P>> {
@@ -256,14 +321,14 @@ impl<S, P> Link<S, P> {
     /// Whether the surface is usable and shows frames of `pixels`.
     pub(super) fn shows(&self, pixels: [u32; 2]) -> bool {
         let state = self.state();
-        matches!(state.window, Window::Attached(_) | Window::Taken) && state.shown.is_some_and(|place| place.pixels == pixels)
+        state.usable() && state.shown.is_some_and(|place| place.pixels == pixels)
     }
 
     /// What an ask for `pixels` is told: shown, a renderer connected, native refused. Sets `presenting` to the
     /// first, under the lock a failure takes.
     pub(super) fn answer(&self, pixels: Option<[u32; 2]>) -> (bool, bool, bool) {
         let state = self.state();
-        let usable = matches!(state.window, Window::Attached(_) | Window::Taken);
+        let usable = state.usable();
         let showing = usable && pixels.is_some() && state.shown.map(|place| place.pixels) == pixels;
         self.presenting.store(showing, Ordering::Release);
         (showing, state.player.strong_count() > 0, !usable)
@@ -368,9 +433,39 @@ impl Native {
         self.0.holds_newest()
     }
 
+    /// Turns native on or off without restarting playback. It starts on. Once a player has it, turn it through
+    /// [`crate::Player::turn_native`]. On Windows turning it on also tries again after a failure.
+    pub fn turn(&self, on: bool) {
+        #[cfg(windows)]
+        if on {
+            self.0.try_again(());
+        }
+        // Turning it off is orderly, so a first show that was under way did no harm.
+        if !on {
+            self.tell(Moment::Shown);
+        }
+        self.0.turn(on);
+    }
+
+    /// Windows: it was turned on while playing, and whether it works isn't known yet.
+    pub fn starting(&self) -> bool {
+        self.0.starting()
+    }
+
+    pub fn is_on(&self) -> bool {
+        self.0.state().on
+    }
+
+    /// Why it can't be used in this run, once that is known. It says nothing of whether it's on.
+    pub fn unusable(&self) -> Option<Unusable> {
+        self.0.unusable()
+    }
+
     /// Unusable from now on; the first call says why playback stays offscreen.
-    pub(crate) fn give_up(&self, why: &str) {
-        if self.0.fail(why) {
+    pub(crate) fn give_up(&self, refusal: impl Into<Refusal>) {
+        let refusal = refusal.into();
+        let why = refusal.why.clone();
+        if self.0.fail(refusal) {
             eprintln!("mpv-surface: video backend in use: offscreen (native isn't available: {why}); playback is unchanged");
         }
         // Giving up is orderly, so the start did no harm.
@@ -384,7 +479,7 @@ impl Native {
 
 #[cfg(test)]
 mod tests {
-    use super::{Layers, Link, Moment, Place};
+    use super::{Layers, Link, Moment, Place, Refusal, Unusable};
     use std::cell::RefCell;
     use std::sync::Arc;
     use std::sync::atomic::Ordering;
@@ -587,6 +682,77 @@ mod tests {
         link.tell(Moment::FirstShow);
         link.tell(Moment::Hung);
         assert_eq!(TOLD.take(), [Moment::FirstShow, Moment::Shown, Moment::Hung]);
+    }
+
+    #[test]
+    fn turned_off_it_shows_nothing_and_turned_on_it_is_as_before() {
+        let link = Link::<u8, u8>::new();
+        link.attach(1);
+        link.ask(Some(place(160)));
+        link.presented(place(160));
+        link.presenting.store(true, Ordering::Release);
+        link.turn(false);
+        assert!(!link.usable() && !link.presenting.load(Ordering::Acquire));
+        assert_eq!(link.seen(), (false, None, 0));
+        assert_eq!(link.answer(Some([160, 90])), (false, false, true), "the window takes the video back");
+        assert!(!link.tell(Moment::FirstShow), "nothing is about to show");
+        assert_eq!(link.unusable(), None, "off isn't a failure");
+        link.turn(true);
+        assert!(link.usable());
+        link.presented(place(160));
+        assert_eq!(link.seen(), (true, Some(place(160)), 0));
+    }
+
+    #[test]
+    fn a_failure_keeps_its_reason_while_off() {
+        let link = Link::<u8>::new();
+        link.attach(1);
+        link.turn(false);
+        assert!(link.fail(Refusal::new(Unusable::GraphicsCard, "Vulkan runs in software here")));
+        link.turn(true);
+        assert!(!link.usable());
+        assert_eq!(link.unusable(), Some(Unusable::GraphicsCard));
+        assert_eq!(link.take(LONG), Err("Vulkan runs in software here".to_owned()));
+    }
+
+    #[test]
+    fn trying_again_forgets_a_failure_but_not_a_window_that_can_t() {
+        let link = Link::<u8>::new();
+        link.attach(1);
+        assert!(link.tell(Moment::FirstShow));
+        assert!(link.fail("a frame couldn't be shown"));
+        assert_eq!(link.unusable(), Some(Unusable::Failed));
+        link.try_again(2);
+        assert!(link.usable());
+        assert!(link.tell(Moment::FirstShow), "the next show counts as a first one");
+        for lasting in [Unusable::Window, Unusable::Hung, Unusable::Stuck] {
+            let link = Link::<u8>::new();
+            link.attach(1);
+            link.fail(Refusal::new(lasting, "only another run changes it"));
+            link.try_again(3);
+            assert_eq!(link.unusable(), Some(lasting));
+            assert!(!link.starting(), "nothing is under way");
+        }
+    }
+
+    #[test]
+    fn turning_on_waits_for_the_renderer_s_answer() {
+        let link = Arc::new(Link::<u8>::new());
+        link.attach(1);
+        assert!(link.wait_answered(Duration::ZERO), "nobody asked");
+        link.try_again(1);
+        link.try_again(1);
+        assert!(link.starting() && !link.wait_answered(Duration::from_millis(1)));
+        let answering = link.clone();
+        let answered = std::thread::spawn(move || answering.tell(Moment::Started));
+        assert!(link.wait_answered(LONG), "one answer is for both");
+        assert!(answered.join().is_ok() && !link.starting());
+        link.try_again(1);
+        link.fail(Refusal::new(Unusable::Stuck, "it didn't start in time"));
+        assert!(!link.starting());
+        assert!(!link.wait_answered(LONG), "known at once, without the wait");
+        link.tell(Moment::Started);
+        assert!(link.wait_answered(LONG), "it came back after all");
     }
 
     #[test]

@@ -3,7 +3,7 @@
 //! or, while it's still loading, as having nothing to play.
 //!
 //! Two locks, never held together by the render thread, which takes only the first: [`Swap`]'s state, held for no
-//! call, and the last `loadfile`, held while mpv takes one or a `stop`, so that loading a file again can't
+//! call and with no other lock taken under it, and the last `loadfile`, held while mpv takes one or a `stop`, so that loading a file again can't
 //! overtake what the user asked for since.
 
 use std::ffi::CStr;
@@ -166,6 +166,9 @@ pub(crate) fn on_event(shared: &Shared, event: &mpv_event) -> bool {
         }
         MPV_EVENT_COMMAND_REPLY if event.reply_userdata != 0 => {
             let (over, again) = lock(state).end(event.reply_userdata);
+            // The render thread may be waiting for this to change renderers again ([`under_way`]).
+            drop(lock(&shared.ctl));
+            shared.wake.notify_all();
             match again {
                 Some(entry) => {
                     if !load_again(shared, entry) {
@@ -236,6 +239,12 @@ fn set_video(shared: &Shared, track: &CStr, reply: u64) -> Result<(), String> {
     // before returning.
     let rc = unsafe { mpv_command_async(shared.mpv.0, reply, args.as_mut_ptr()) };
     if rc < 0 { Err(format!("mpv didn't take `set vid {}`: {}", track.to_string_lossy(), error_string(rc))) } else { Ok(()) }
+}
+
+/// mpv hasn't taken up the renderer that draws now. One freed before that takes the video with it: mpv finds
+/// nothing to show it on, which ends a file that has no audio.
+pub(crate) fn under_way(shared: &Shared) -> bool {
+    lock(&shared.swap.state).on.is_some()
 }
 
 /// Before the old renderer goes: with no video track selected, freeing it can't end a file that has no audio.

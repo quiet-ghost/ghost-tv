@@ -148,6 +148,8 @@ pub struct App {
     /// The player's height in device pixels, for Auto quality.
     pub player_px: Option<u32>,
     pub settings: Settings,
+    /// Where direct video stands in this run, for its Settings row.
+    pub direct_video: crate::shell::native_video::DirectVideo,
     pub queue: Queue,
     pub(crate) store: Store,
     pub toast: Option<(String, Instant)>,
@@ -201,6 +203,7 @@ impl App {
             tick: Tick::default(),
             player_px: None,
             settings: Settings::default(),
+            direct_video: Default::default(),
             queue: Queue::default(),
             store: Store::default(),
             toast: None,
@@ -1435,14 +1438,6 @@ pub fn smoke(s: &mut App, tx: &mut Tx) -> bool {
         crate::smoke::step(s, tx);
     }
     false
-}
-
-/// Who's signed in, as reports must not name them.
-pub fn account_names(s: &App) -> Vec<String> {
-    let mut names = Vec::new();
-    names.extend(s.youtube.account_names());
-    names.extend(s.twitch.account_names());
-    names
 }
 
 /// Saves what's pending before the window goes.

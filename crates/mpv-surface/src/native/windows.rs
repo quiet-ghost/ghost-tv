@@ -10,7 +10,7 @@ use rune::NativeSurface;
 use rune::native_surface::{AppLayer, LayerStatus};
 
 use super::link::{Link, steer};
-use super::{Moment, Native};
+use super::{Moment, Native, Refusal, Unusable};
 use crate::lock;
 
 /// How long the window's frame waits for the picture when it takes the video back.
@@ -27,7 +27,7 @@ impl Native {
     /// on the window's thread at launch. `asked`: someone asked for native by name, which also allows a
     /// software adapter and Remote Desktop. `announce`: also print the line that says it is in use. `tell` is
     /// called from any of the threads involved.
-    pub fn for_session(asked: bool, announce: bool, tell: fn(Moment)) -> Result<Self, String> {
+    pub fn for_session(asked: bool, announce: bool, tell: fn(Moment)) -> Result<Self, Refusal> {
         let mut link = Link::telling(announce, tell);
         link.asked = asked;
         // No window to wait for: the layer is the renderer's to make.
@@ -90,7 +90,7 @@ impl AppLayer for Native {
     }
 
     fn refused(&self, why: &str) {
-        self.give_up(why);
+        self.give_up(Refusal::new(Unusable::Window, why));
         // The render thread draws for the window from now on, without waiting to be asked.
         if let Some(shared) = self.0.ask_changed(None) {
             steer(&shared, None, false);
@@ -117,6 +117,22 @@ mod tests {
         let status = native.ask(Some((160, 90)));
         assert_eq!((status.showing, status.running, status.refused), (false, false, true));
         assert!(!native.presenting());
+    }
+
+    #[test]
+    fn turned_off_the_window_is_refused_and_turned_on_it_is_asked_again() {
+        let native = native();
+        native.turn(false);
+        assert!(native.ask(Some((160, 90))).refused);
+        native.turn(true);
+        assert!(!native.ask(Some((160, 90))).refused);
+        native.give_up("mpv's Direct3D renderer failed to start");
+        assert_eq!(native.unusable(), Some(Unusable::Failed));
+        native.turn(true);
+        assert_eq!(native.unusable(), None, "a fresh try");
+        native.refused("the window can't show it");
+        native.turn(true);
+        assert_eq!(native.unusable(), Some(Unusable::Window), "the same window still can't");
     }
 
     #[test]

@@ -79,9 +79,17 @@ pub fn poll(s: &mut Shell, now: f64, tx: &mut Tx) -> bool {
     let demo = crate::app::demo::tick(s.app_mut(), now);
     let changed = s.poll(now, tx) | demo;
     if changed && crate::telemetry::active() {
-        crate::telemetry::set_accounts(crate::app::account_names(s.app()));
+        crate::telemetry::set_accounts(account_names(s.app()));
     }
     changed
+}
+
+/// Who's signed in, as reports must not name them.
+fn account_names(s: &App) -> Vec<String> {
+    let mut names = Vec::new();
+    names.extend(s.youtube.account_names());
+    names.extend(s.twitch.account_names());
+    names
 }
 
 pub fn on_key(s: &mut Shell, e: &KeyEvent, tx: &mut Tx) -> bool {

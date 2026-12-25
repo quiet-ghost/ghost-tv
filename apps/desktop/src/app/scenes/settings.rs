@@ -1,8 +1,10 @@
-//! Every Settings page and the notices dialog, in Rosé Pine dark and light.
+//! Every Settings page, what Direct video's row says, and the notices dialog, in Rosé Pine dark and light.
 
 use super::{App, scene_grid, scene_settings_accounts};
 use crate::settings::Appearance;
+use crate::shell::native_video::{DirectVideo, Standing};
 use crate::shell::settings::Notices;
+use ghost_player::Unusable;
 use std::sync::Arc;
 
 /// Shaped as `scripts/notices` writes the file.
@@ -101,6 +103,53 @@ pub fn accounts_dark(s: &mut App) {
 pub fn accounts_light(s: &mut App) {
     scene_settings_accounts(s);
     page(s, "accounts", true);
+}
+
+/// Direct video's row with its info icon's tooltip open.
+fn direct_video_info(s: &mut App) {
+    if let Some(p) = &mut s.settings_page {
+        p.reach_info("direct-video", ghost_ui::info::InfoBy::Pointer, true);
+    }
+}
+
+pub fn direct_video_info_dark(s: &mut App) {
+    playback_dark(s);
+    direct_video_info(s);
+}
+
+pub fn direct_video_info_light(s: &mut App) {
+    playback_light(s);
+    direct_video_info(s);
+}
+
+fn direct_video_unusable(s: &mut App) {
+    s.settings.direct_video = Some(true);
+    s.direct_video = DirectVideo { standing: Standing::Unusable(Unusable::NotWayland), ..DirectVideo::default() };
+}
+
+pub fn direct_video_unusable_dark(s: &mut App) {
+    playback_dark(s);
+    direct_video_unusable(s);
+}
+
+pub fn direct_video_unusable_light(s: &mut App) {
+    playback_light(s);
+    direct_video_unusable(s);
+}
+
+fn direct_video_restart(s: &mut App) {
+    s.settings.direct_video = Some(true);
+    s.direct_video = DirectVideo { standing: Standing::NeedsRestart, ..DirectVideo::default() };
+}
+
+pub fn direct_video_restart_dark(s: &mut App) {
+    playback_dark(s);
+    direct_video_restart(s);
+}
+
+pub fn direct_video_restart_light(s: &mut App) {
+    playback_light(s);
+    direct_video_restart(s);
 }
 
 pub fn notices_dark(s: &mut App) {

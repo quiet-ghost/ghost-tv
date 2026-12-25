@@ -17,6 +17,8 @@ pub type ViewFn = fn(&Shell, &mut Cx<Shell>) -> El;
 pub type ControlFn = fn(&Shell, &mut Cx<Shell>, &mut Vec<El>) -> El;
 /// Text read off the shell (a row's live description, a palette detail).
 pub type TextFn = fn(&Shell) -> String;
+/// A line a row shows only while there's something to say.
+pub type NoteFn = fn(&Shell) -> Option<String>;
 
 /// A top-level mode: the switch at the top of the sidebar (YouTube, Twitch, later Stream).
 #[derive(Clone, Copy)]
@@ -133,12 +135,16 @@ pub struct SettingRow {
     pub detail: Option<TextFn>,
     /// Enter in the palette applies it (`query` names the choice); `None` opens its page.
     pub apply: Option<fn(&mut Shell, &str)>,
+    /// More about it than fits the row: shown by an info icon beside the title, and searched.
+    pub info: Option<&'static str>,
+    /// A line under the description for what the person should know now; `None`, or none from it: no line.
+    pub note: Option<NoteFn>,
 }
 
 impl SettingRow {
     /// A row with no control, live text or palette action yet.
     pub const fn new(id: &'static str, section: &'static str, order: u16, title: &'static str, description: &'static str, keywords: &'static str) -> Self {
-        Self { id, section, order, title, description, keywords, names: &[], control: Control::None, describe: None, detail: None, apply: None }
+        Self { id, section, order, title, description, keywords, names: &[], control: Control::None, describe: None, detail: None, apply: None, info: None, note: None }
     }
 
     pub const fn names(mut self, names: &'static [&'static str]) -> Self {
@@ -168,6 +174,16 @@ impl SettingRow {
 
     pub const fn apply(mut self, apply: fn(&mut Shell, &str)) -> Self {
         self.apply = Some(apply);
+        self
+    }
+
+    pub const fn info(mut self, info: &'static str) -> Self {
+        self.info = Some(info);
+        self
+    }
+
+    pub const fn note(mut self, note: NoteFn) -> Self {
+        self.note = Some(note);
         self
     }
 

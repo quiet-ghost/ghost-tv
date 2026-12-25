@@ -7,7 +7,7 @@ use crate::app::Route;
 use media_core::Platform;
 use crate::settings::MiniFps;
 use media_core::Visited;
-use crate::shell::AppState;
+use crate::shell::{AppState, native_video};
 use crate::shell::core::{INGEST, PERSIST, REACT};
 use ghost_kernel::{Builder, CommandEntry, Lead, Listing, Module, PaletteRow, PaletteSource, SettingRow, Shell, Trail};
 use ghost_ui::icons;
@@ -127,6 +127,26 @@ impl Module for Watch {
             })
             .control(crate::ui::settings::controls::mini_fps),
         );
+        if native_video::SUPPORTED {
+            b.setting(
+                SettingRow::new(
+                    "direct-video",
+                    "playback",
+                    25,
+                    "Direct video",
+                    "Sends video straight to the screen.",
+                    "native backend gpu cpu graphics card battery power performance hardware overlay flicker black screen wayland",
+                )
+                .info(
+                    "Video goes straight to the screen instead of through the app's interface, which uses less of your graphics \
+                     card and processor. Turn it off if video flickers, looks wrong or doesn't show.",
+                )
+                .note(|s| native_video::row(s.app()).note)
+                .detail(|s| crate::ui::settings::on_off(native_video::row(s.app()).on))
+                .apply(|s, _| native_video::toggle_from_palette(s.app_mut()))
+                .control(crate::ui::settings::controls::direct_video),
+            );
+        }
         const KEYS: [SettingRow; 8] = [
             SettingRow::new("pause", "player", 0, "Play or pause", "", "space resume").keys(&[&["Space"], &["K"]]),
             SettingRow::new("seek-10", "player", 10, "Back or ahead 10 seconds", "", "seek skip rewind forward").keys(&[&["J"], &["L"]]),
@@ -141,7 +161,7 @@ impl Module for Watch {
             b.setting(row);
         }
         b.schedule(INGEST, "watch.images", |s, _, _| crate::app::poll_images(s.app_mut())).after("youtube.sign-in");
-        b.schedule(INGEST, "watch.playback", |s, _, tx| crate::app::poll_playback(s.app_mut(), tx)).after("watch.images");
+        b.schedule(INGEST, "watch.playback", |s, _, tx| crate::app::poll_playback(s.app_mut(), tx) | native_video::follow(s.app_mut())).after("watch.images");
         b.schedule(INGEST, "watch.streams", |s, _, tx| crate::app::poll_streams(s.app_mut(), tx)).after("watch.playback");
         b.schedule(REACT, "watch.controls", |s, _, tx| crate::app::hide_controls(s.app_mut(), tx));
         b.schedule(PERSIST, "watch.save", |s, _, tx| crate::app::save(s.app_mut(), tx));

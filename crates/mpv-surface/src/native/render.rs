@@ -32,7 +32,7 @@ pub(crate) fn window_context(native: &Native) -> Option<(Released, Egl, Presente
         let (context, target) = Egl::wayland(video)?;
         Ok((released, context, Presenter::new(native.clone(), target)))
     });
-    made.inspect_err(|why| native.give_up(why)).ok()
+    made.inspect_err(|why| native.give_up(why.as_str())).ok()
 }
 
 impl Target for WindowTarget {

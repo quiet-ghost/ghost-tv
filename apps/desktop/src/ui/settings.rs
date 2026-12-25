@@ -3,6 +3,7 @@
 //! with the command palette.
 
 use ghost_ui::palette::swatch;
+use ghost_ui::info::info_icon;
 use ghost_ui::settings::{FADE, back, keys, marked, small as style};
 use crate::app::App;
 use crate::shell::AppState;
@@ -418,9 +419,12 @@ fn setting(sh: &Shell, r: &SettingRow, lit: bool, k: &'static Kit, cx: &mut Cx<S
         .shrink()
         .min_w(0.0)
         .gap(3.0)
-        .child(text(r.title).key("title").font(if shortcut { ty::nav(k) } else { ty::heading(k) }).color(k.c.text_strong).wrap());
+        .child(title(sh, r, k, layer));
     if !description.is_empty() {
         words = words.child(text(description).key("about").font(ty::detail(k)).color(k.c.text_muted).wrap());
+    }
+    if let Some(note) = r.note.and_then(|f| f(sh)) {
+        words = words.child(text(note).key("note").role("status").font(ty::detail(k)).color(k.c.text_base).wrap());
     }
     let control = match r.control {
         Control::None => el(),
@@ -441,6 +445,20 @@ fn setting(sh: &Shell, r: &SettingRow, lit: bool, k: &'static Kit, cx: &mut Cx<S
     let mark =
         el().key("search-reveal").pin(Some(-12.0), Some(4.0), Some(-12.0), Some(4.0)).radius(radius::TILE).fill(t.selected).border(1.0, t.edge);
     col().w_full().child(mark).child(out)
+}
+
+/// A row's title, with its info icon when it has more to say.
+fn title(sh: &Shell, r: &SettingRow, k: &Kit, layer: &mut Vec<El>) -> El {
+    let title = text(r.title).key("title").font(if r.is_shortcut() { ty::nav(k) } else { ty::heading(k) }).color(k.c.text_strong).wrap();
+    let Some(info) = r.info else { return title };
+    let open = sh.app().settings_page.as_ref().is_some_and(|p| p.info_open(r.id));
+    let id = r.id;
+    let on_open = move |s: &mut Shell, by, on| {
+        if let Some(p) = &mut s.app_mut().settings_page {
+            p.reach_info(id, by, on);
+        }
+    };
+    row().gap(space::XS).items_center().child(title.shrink().min_w(0.0)).child(info_icon(id, r.title, info, open, on_open, k, layer))
 }
 
 pub fn on_off(on: bool) -> String {
@@ -576,6 +594,22 @@ pub mod controls {
             })
             .build(seg)
             .key("settings-mini-fps")
+    }
+
+    /// With a Restart beside it while that's what it takes.
+    pub fn direct_video(sh: &Shell, cx: &mut Cx<Shell>, _: &mut Vec<El>) -> El {
+        let (_, k) = kits(sh, cx);
+        let now = crate::shell::native_video::row(sh.app());
+        let switch = switch(now.on, "Direct video")
+            .disabled(now.locked)
+            .on_toggle(|s: &mut Shell| crate::shell::native_video::toggle(s.app_mut()))
+            .build(k)
+            .key("switch-direct-video");
+        if !now.restart {
+            return switch;
+        }
+        let restart = Button::new("Restart").variant(ButtonVariant::Neutral).on_press_tx(crate::shell::update::restart).build(k).key("restart-direct-video");
+        row().gap(space::MD).items_center().child(restart).child(switch)
     }
 
     pub fn account_on_bot_check(sh: &Shell, cx: &mut Cx<Shell>, _: &mut Vec<El>) -> El {
@@ -863,6 +897,108 @@ mod tests {
         assert_eq!(rt.state.app().settings.mini_fps, MiniFps::Sixty);
         crate::shell::settings::apply(&mut rt.state, item, "fps");
         assert_eq!(rt.state.app().settings.mini_fps, MiniFps::Thirty);
+    }
+
+    /// Settings' Playback page, open.
+    fn playback() -> Runtime<Shell> {
+        let mut rt = runtime(scene_grid);
+        ctrl_p(&mut rt);
+        click(&mut rt, "settings-nav-playback");
+        rt
+    }
+
+    #[test]
+    fn direct_video_is_switched_on_playback_found_by_search_and_kept() {
+        let mut rt = playback();
+        let default = crate::shell::native_video::row(rt.state.app()).on;
+        assert_eq!(rt.state.app().settings.direct_video, None, "not chosen");
+        assert!(rt.find("setting-direct-video").is_some() && rt.find("setting-direct-video/note").is_none(), "nothing to say where it works");
+        click(&mut rt, "switch-direct-video");
+        assert_eq!(rt.state.app().settings.direct_video, Some(!default));
+        click(&mut rt, "switch-direct-video");
+        assert_eq!(rt.state.app().settings.direct_video, Some(default));
+        click(&mut rt, "settings-search-input");
+        typed(&mut rt, "flickers");
+        assert!(rt.find("settings-result-setting-direct-video").is_some(), "search looks in the tooltip's words too");
+        let item = crate::shell::settings::shown(&rt.state.kernel, "direct video").into_iter().find(|i| i.key() == "setting-direct-video").expect("found");
+        assert!(item.acts(), "the palette switches it");
+        crate::shell::settings::apply(&mut rt.state, item, "direct video");
+        assert_eq!(rt.state.app().settings.direct_video, Some(!default));
+    }
+
+    #[test]
+    fn direct_video_s_row_says_what_stops_it_and_offers_a_restart_only_where_that_helps() {
+        use crate::shell::native_video::{Asked, Standing};
+        use ghost_player::Unusable;
+        let mut rt = playback();
+        rt.state.app_mut().settings.direct_video = Some(true);
+        for (standing, restart) in [(Standing::Unusable(Unusable::NotWayland), false), (Standing::NeedsRestart, true), (Standing::Guarded, false)] {
+            rt.update(|s, _| s.app_mut().direct_video.standing = standing);
+            settle(&mut rt);
+            assert!(rt.find("note").is_some(), "{standing:?}");
+            assert_eq!(rt.find("restart-direct-video").is_some(), restart, "{standing:?}");
+        }
+        rt.update(|s, _| s.app_mut().direct_video.asked = Asked::Offscreen);
+        settle(&mut rt);
+        click(&mut rt, "switch-direct-video");
+        assert_eq!(rt.state.app().settings.direct_video, Some(true), "the variable decides, so the switch stays");
+        assert!(rt.find("note").is_some(), "and the row says so");
+    }
+
+    #[test]
+    fn the_info_icon_opens_for_the_pointer_the_keyboard_and_a_press_and_escape_closes_it_first() {
+        let mut rt = playback();
+        let icon = "direct-video-info";
+        let open = |rt: &Runtime<Shell>| rt.find("direct-video-tooltip").is_some();
+        let (x, y) = rt.find(icon).expect("the icon");
+        assert!(!open(&rt));
+        rt.pointer_move(x, y);
+        settle(&mut rt);
+        assert!(open(&rt), "resting the pointer on it");
+        rt.pointer_move(x, y + 200.0);
+        settle(&mut rt);
+        assert!(!open(&rt), "until it leaves");
+        rt.update(|_, tx| tx.focus(icon, true));
+        press(&mut rt, Key::Tab, Mods::default());
+        press(&mut rt, Key::Tab, Mods { shift: true, ..Mods::default() });
+        settle(&mut rt);
+        assert!(open(&rt), "the keyboard on it");
+        press(&mut rt, Key::Escape, Mods::default());
+        settle(&mut rt);
+        assert!(!open(&rt) && rt.state.app().settings_page.is_some(), "Escape closes the tooltip, not Settings");
+        click(&mut rt, icon);
+        assert!(open(&rt), "a press");
+        press(&mut rt, Key::Escape, Mods::default());
+        press(&mut rt, Key::Escape, Mods::default());
+        assert!(rt.state.app().settings_page.is_none(), "the next Escape leaves Settings");
+    }
+
+    #[test]
+    fn the_info_icon_s_words_are_read_out_whether_or_not_it_s_open() {
+        let mut rt = playback();
+        let words = rt.state.kernel.row("direct-video").and_then(|r| r.info).expect("its words");
+        for _ in 0..2 {
+            let tree = rt.accessibility_json().to_string();
+            assert!(tree.contains("About Direct video") && tree.contains(words), "{tree}");
+            let (x, y) = rt.find("direct-video-info").expect("the icon");
+            rt.pointer_move(x, y);
+            settle(&mut rt);
+        }
+    }
+
+    #[test]
+    fn the_info_icon_s_tooltip_stays_inside_every_window() {
+        for (size, scale) in [((720.0, 480.0), 1.0), ((720.0, 480.0), 1.5), ((760.0, 500.0), 2.0), ((1440.0, 900.0), 1.25)] {
+            let mut s = App::new();
+            crate::app::settings::direct_video_info_dark(&mut s);
+            let mut rt = Runtime::new(crate::shell::build(s, true), crate::ui::view, size, Env::new(true, scale));
+            rt.frame(0.0);
+            rt.update(|_, tx| tx.scroll_into_view("setting-direct-video"));
+            settle(&mut rt);
+            let [x, y, w, h] = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("direct-video-tooltip")).expect("open").rect;
+            assert!(x >= 0.0 && y >= 0.0 && x + w <= size.0 && y + h <= size.1, "{size:?} at {scale}: {:?}", [x, y, w, h]);
+            assert!(w <= 325.0 && h > 40.0, "wrapped: {w} x {h}");
+        }
     }
 
     #[test]

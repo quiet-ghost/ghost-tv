@@ -83,6 +83,8 @@ pub struct Playback {
     pub surface: NativeSurface,
     engine: Engine,
     options: Options,
+    native: Option<Native>,
+    shader_cache: Option<PathBuf>,
     volume: f64,
     muted: bool,
     size: [u32; 2],
@@ -104,37 +106,52 @@ pub fn mpv_options() -> Options {
     Options { options }
 }
 
-/// Keeps mpv's compiled shaders in `dir`. With `config=no` mpv has no folder of its own, so its
-/// Direct3D renderer would compile them again at every start.
-fn cache_shaders(options: &mut Options, dir: &Path) {
+/// The mpv option that keeps compiled shaders in `dir`, once the folder is there. With `config=no` mpv has no
+/// folder of its own, so its Direct3D renderer would compile them again at every start.
+fn shader_cache_option(dir: &Path) -> Option<(&'static str, String)> {
     // mpv makes only the last folder of a path with backslashes.
     if let Err(e) = std::fs::create_dir_all(dir) {
         eprintln!("ghost-tv: couldn't make {} for the video renderer's shaders ({e}); playback works, starting it takes longer.", dir.display());
-        return;
+        return None;
     }
-    if let Some(dir) = dir.to_str() {
-        options.options.push(("gpu-shader-cache-dir".to_owned(), dir.to_owned()));
-    }
+    Some(("gpu-shader-cache-dir", dir.to_str()?.to_owned()))
 }
 
 impl Playback {
-    /// `native`: the window's video surface to present on, when that backend is on.
-    /// `shader_cache`: a folder for the renderer's compiled shaders, where compiling them is slow.
+    /// `native`: the window's video surface to present on; one that's turned off waits for
+    /// [`Playback::turn_native`]. `shader_cache`: a folder for native's compiled shaders, where compiling them
+    /// is slow.
     pub fn start(waker: Waker, volume: f64, muted: bool, native: Option<Native>, shader_cache: Option<PathBuf>) -> Self {
         let surface = NativeSurface::new();
         surface.set_waker(waker.clone());
         let options = mpv_options();
         let (tx, rx) = mpsc::channel();
-        let (thread_surface, mut thread_options) = (surface.clone(), options.clone());
+        let (thread_surface, mut thread_options, thread_native) = (surface.clone(), options.clone(), native.clone());
+        let cache = shader_cache.clone().filter(|_| native.as_ref().is_some_and(Native::is_on));
         std::thread::spawn(move || {
-            if let Some(dir) = shader_cache {
-                cache_shaders(&mut thread_options, &dir);
+            if let Some((name, value)) = cache.and_then(|dir| shader_cache_option(&dir)) {
+                thread_options.options.push((name.to_owned(), value));
             }
-            let player = Player::with_native(thread_surface, &thread_options, waker.clone(), native);
+            let player = Player::with_native(thread_surface, &thread_options, waker.clone(), thread_native);
             tx.send(player).ok();
             waker();
         });
-        Self { surface, engine: Engine::Starting { rx, queued: None }, options, volume, muted, size: [0, 0] }
+        Self { surface, engine: Engine::Starting { rx, queued: None }, options, native, shader_cache, volume, muted, size: [0, 0] }
+    }
+
+    /// Turns native video on or off at once, without restarting what plays. False when there's nothing to turn: the
+    /// player is still starting or didn't start, or it was given no native.
+    pub fn turn_native(&self, on: bool) -> bool {
+        let (Engine::Embedded(player), Some(_)) = (&self.engine, &self.native) else { return false };
+        // Read when the renderer starts, so it goes first.
+        if on
+            && let Some((name, value)) = self.shader_cache.as_deref().and_then(shader_cache_option)
+            && let Err(e) = player.set_property(name, &value)
+        {
+            eprintln!("ghost-tv: {e}");
+        }
+        player.turn_native(on);
+        true
     }
 
     /// Moves a finished start into place. True when that changed what's shown.

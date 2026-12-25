@@ -42,6 +42,7 @@ mod ffi;
 mod gl;
 mod glance;
 mod native;
+mod pacing;
 mod readback;
 #[cfg(not(windows))]
 mod vk_bridge;
@@ -60,9 +61,10 @@ pub use ffi::MPV_ERROR_OPTION_NOT_FOUND;
 pub use glance::{GLANCES_KEPT, Glance};
 use ffi::*;
 use gl::{Context, Gl, Target, cstr, from_cstr};
-pub use native::{Moment, Native};
+pub use native::{Moment, Native, Refusal, Unusable};
 #[cfg(not(windows))]
 use native::render::{Presenter, Released};
+use pacing::{in_micros, paced_frame_shows};
 use zero_copy::ZeroCopy;
 
 /// Checks the GPU-only frame path on this machine without mpv, and says what it found. Linux: the
@@ -230,6 +232,8 @@ struct Ctl {
     /// `native` was asked again, even if it reads the same.
     #[cfg(windows)]
     asked: bool,
+    /// Native was turned on or off since the render thread looked. Only Windows changes renderers for it.
+    turn: Option<bool>,
     /// The file was stopped and no other has started: mpv may still time its last frames, which nobody wants.
     #[cfg(windows)]
     stopped: bool,
@@ -280,16 +284,16 @@ impl Player {
     /// [`Player::new`], drawing into the surface or layer `native` puts under the app's window while
     /// the app asks for it. On Linux it waits for that window, so it mustn't be called on the window's own
     /// thread; without one, or when starting on it hangs, it plays as [`Player::new`] does, and fails if
-    /// that start hangs after the window's did.
+    /// that start hangs after the window's did. One that's turned off is kept for [`Player::turn_native`].
     pub fn with_native(surface: NativeSurface, options: &Options, notify: Notify, native: Option<Native>) -> Result<Self, String> {
-        if let Some(native) = native {
+        if let Some(native) = native.clone().filter(Native::is_on) {
             // Opening the window doesn't count against START_WAIT.
             native.wait_opened();
             let (player, ready) = Self::launch(surface.clone(), options, notify.clone(), Some(native.clone()))?;
             if let Some(started) = player.answered_in_time(ready) {
                 return started;
             }
-            native.give_up(&format!("it didn't start within {} s", START_WAIT.as_secs()));
+            native.give_up(Refusal::new(Unusable::Hung, format!("it didn't start within {} s", START_WAIT.as_secs())));
             native.tell(Moment::Hung);
             // The stuck thread may hold a driver lock that this start needs too.
             let (player, ready) = Self::launch(surface, options, notify, None)?;
@@ -468,6 +472,18 @@ impl Player {
         lock(&self.shared.ctl).max_fps = fps.filter(|f| *f > 0);
     }
 
+    /// Turns the [`Native`] it was given on or off at once: what plays goes on.
+    pub fn turn_native(&self, on: bool) {
+        let Some(native) = &self.shared.native else { return };
+        eprintln!("mpv-surface: native video turned {}", if on { "on" } else { "off" });
+        native.turn(on);
+        // What can't work again in this run leaves the renderer that draws now alone.
+        lock(&self.shared.ctl).turn = Some(on && native.unusable().is_none());
+        self.shared.wake.notify_all();
+        #[cfg(windows)]
+        native::turns::watch_start(&self.shared);
+    }
+
     pub fn status(&self) -> Status {
         lock(&self.shared.status).clone()
     }
@@ -481,6 +497,12 @@ impl Player {
             let mut ctl = lock(&self.shared.ctl);
             ctl.quit = true;
             self.shared.wake.notify_one();
+        }
+        #[cfg(windows)]
+        if !native::turns::can_join(&self.shared) {
+            // What the stuck thread holds goes with the process.
+            (self.render, self.events) = (None, None);
+            return;
         }
         if let Some(t) = self.render.take() {
             t.join().ok();
@@ -782,7 +804,7 @@ fn start_renderer(shared: &Shared) -> Result<(Opened, Renderer), String> {
         #[cfg(not(windows))]
         Err(why) if presenter.is_some() => {
             if let Some(native) = &shared.native {
-                native.give_up(&why);
+                native.give_up(why);
             }
             drop(presenter);
             drop(context);
@@ -796,20 +818,16 @@ fn start_renderer(shared: &Shared) -> Result<(Opened, Renderer), String> {
 }
 
 fn render_thread(shared: &Arc<Shared>, ready: mpsc::Sender<Result<(), String>>) {
-    // With native on, Direct3D draws until it can't. No `ready`: it stopped while playing, long after
-    // the player started.
     #[cfg(windows)]
-    let (ready, started) = match native::d3d::run(shared, &ready) {
-        native::d3d::Ended::Quit => return,
-        native::d3d::Ended::Unused => (Some(ready), start_renderer(shared)),
-        native::d3d::Ended::Lost => {
-            eprintln!("mpv-surface: mpv's Direct3D renderer stopped; OpenGL draws the video from now on and playback goes on");
-            let Some(started) = native::d3d::restart_as_opengl(shared) else { return };
-            (None, started)
-        }
-    };
+    native::turns::take_turns(shared, ready);
     #[cfg(not(windows))]
-    let (ready, started) = (Some(ready), start_renderer(shared));
+    draw_with_opengl(shared, start_renderer(shared), Some(ready));
+}
+
+/// Draws with the OpenGL renderer in `started` until the player quits, or on Windows until native is turned on:
+/// then true. `ready` hears whether it started; None when it takes over from Direct3D while playing.
+#[cfg_attr(windows, allow(unused_variables))]
+fn draw_with_opengl(shared: &Arc<Shared>, started: Result<(Opened, Renderer), String>, ready: Option<mpsc::Sender<Result<(), String>>>) -> bool {
     // Declared in this order so that, however the thread ends, the VA display goes first, then the
     // window's surface, then the context, and only then does the app hear that the display is free.
     #[cfg_attr(windows, allow(unused_variables, unused_mut))]
@@ -822,7 +840,7 @@ fn render_thread(shared: &Arc<Shared>, ready: mpsc::Sender<Result<(), String>>) 
                 #[cfg(windows)]
                 native::swap::give_up(shared, format!("the picture can't be drawn any more, as OpenGL didn't start after Direct3D stopped ({e}). Sound plays on; restart the app to get the picture back"));
             }
-            return;
+            return false;
         }
     };
     // SAFETY: `shared` outlives the callback, which is cleared before this thread returns.
@@ -861,7 +879,7 @@ fn render_thread(shared: &Arc<Shared>, ready: mpsc::Sender<Result<(), String>>) 
     // What [`zero_copy::start`] said, while native is in use and isn't announced.
     #[cfg_attr(windows, allow(unused_variables, unused_assignments))]
     let mut unsaid: Option<String> = None;
-    loop {
+    let turned_on = loop {
         let current = |zero: &Option<ZeroCopy>, target: &Option<Target>| match zero {
             Some(z) => z.size(),
             None => target.as_ref().map_or([0, 0], |t| t.size),
@@ -869,6 +887,9 @@ fn render_thread(shared: &Arc<Shared>, ready: mpsc::Sender<Result<(), String>>) 
         let wanted = |element: [u32; 2], video: [u32; 2], zero: &Option<ZeroCopy>| if zero.is_some() { element } else { readback_size(element, video) };
         // Nothing to draw until mpv or the app says so.
         let idle = |ctl: &Ctl| {
+            if cfg!(windows) && native::turned(shared, ctl) == Some(true) {
+                return false;
+            }
             // While frames go to the window only their place matters: Rune's path has no buffers.
             #[cfg(not(windows))]
             if let Some(window) = &presenter && ctl.native.is_some() {
@@ -878,7 +899,7 @@ fn render_thread(shared: &Arc<Shared>, ready: mpsc::Sender<Result<(), String>>) 
         };
         #[cfg(not(windows))]
         let place;
-        let (update, element, video, max_fps) = {
+        let (update, turn, element, video, max_fps) = {
             let mut ctl = lock(&shared.ctl);
             while !ctl.update && !ctl.quit && idle(&ctl) {
                 if !reader.pending() {
@@ -894,14 +915,22 @@ fn render_thread(shared: &Arc<Shared>, ready: mpsc::Sender<Result<(), String>>) 
                 }
             }
             if ctl.quit {
-                break;
+                break false;
             }
             #[cfg(not(windows))]
             {
                 place = ctl.native;
             }
-            (std::mem::take(&mut ctl.update), ctl.size, ctl.video, ctl.max_fps)
+            let turn = native::turned(shared, &ctl);
+            ctl.turn = ctl.turn.filter(|_| turn.is_none());
+            (std::mem::take(&mut ctl.update), turn, ctl.size, ctl.video, ctl.max_fps)
         };
+        match (turn, &shared.native) {
+            (Some(true), _) if cfg!(windows) => break true,
+            // Nothing starts, so nothing can go wrong with it.
+            (Some(false), Some(native)) => drop(native.tell(Moment::Started)),
+            _ => {}
+        }
         #[cfg(not(windows))]
         if unsaid.is_some() && !presenter.as_ref().is_some_and(Presenter::in_use) && let Some(text) = unsaid.take() {
             eprintln!("mpv-surface: {text}");
@@ -933,7 +962,7 @@ fn render_thread(shared: &Arc<Shared>, ready: mpsc::Sender<Result<(), String>>) 
                     if let Some(window) = presenter.take() && let Err(e) = window.abandon(&context, &why) {
                         lock(&shared.status).phase = Phase::Failed(e);
                         (shared.notify)();
-                        break;
+                        break false;
                     }
                     (shared.notify)();
                 }
@@ -1068,8 +1097,12 @@ fn render_thread(shared: &Arc<Shared>, ready: mpsc::Sender<Result<(), String>>) 
                 lock(&shared.status).phase = Phase::Failed(e);
             }
         }
-    }
+    };
     reader.reset();
+    #[cfg(windows)]
+    if turned_on {
+        native::swap::begin(shared);
+    }
     // SAFETY: clear the callback, then free the render context with its GL context current,
     // before the mpv handle is destroyed (render.h, mpv_render_context_free).
     unsafe {
@@ -1087,6 +1120,7 @@ fn render_thread(shared: &Arc<Shared>, ready: mpsc::Sender<Result<(), String>>) 
     #[cfg(not(windows))]
     drop(presenter);
     drop(context);
+    turned_on
 }
 
 /// When mpv will show the frame it asks for next, in `mpv_get_time_us` microseconds; `None` for
@@ -1099,24 +1133,6 @@ fn next_frame_time(rctx: *mut mpv_render_context, mpv: &Handle) -> Option<i64> {
     // SAFETY: a live handle.
     let now_us = unsafe { mpv_get_time_us(mpv.0) };
     (rc >= 0 && info.target_time > 0).then(|| in_micros(info.target_time, now_us))
-}
-
-/// A frame's display time in microseconds. render.h says `target_time` is in `mpv_get_time_us`
-/// units, but mpv 0.37 and later (whose clock went to nanoseconds) give nanoseconds; a time
-/// within a minute of `now_us` is microseconds, anything else nanoseconds.
-fn in_micros(target: i64, now_us: i64) -> i64 {
-    if (target - now_us).abs() < 60_000_000 { target } else { target / 1000 }
-}
-
-/// Whether a frame showing at `shows_at` is drawn under a cap of `fps`, the last one drawn
-/// having shown at `last`. Frames come at the video's own rate: one at least three quarters of
-/// the cap's interval after the last is drawn, so a 60 fps video shows every other frame at a
-/// 30 cap while a 30 fps one, its frames a little early or late, keeps them all. A frame mpv
-/// can't place in time (a redraw) is always drawn, as is one earlier than the last (a seek).
-fn paced_frame_shows(fps: u32, last: Option<i64>, shows_at: Option<i64>) -> bool {
-    let (Some(last), Some(at)) = (last, shows_at) else { return true };
-    let interval = 1_000_000 / i64::from(fps.max(1));
-    at < last || at - last >= interval * 3 / 4
 }
 
 /// What `MPV_SURFACE_READBACK` asks for.

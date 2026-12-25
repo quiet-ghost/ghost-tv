@@ -10,6 +10,8 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 const MARKER: &str = "native-video-start";
 /// Not one: a single kill or power cut at that moment must change nothing.
 const BAD: u32 = 2;
+/// `shows` of a window that Vulkan drew in software: more than bad runs can count to.
+const SOFTWARE: u32 = 3;
 
 /// This run's, once native video is in use.
 static GUARD: Mutex<Option<Guard>> = Mutex::new(None);
@@ -25,6 +27,19 @@ pub fn arm(explicit: bool) -> bool {
     let Some(guard) = Guard::begin(dir, build, explicit, crate::shell::update::on_trial()) else { return false };
     *lock() = Some(guard);
     true
+}
+
+/// What [`arm`] refused for was Vulkan running in software, not a start that ended badly.
+pub fn stopped_by_software() -> bool {
+    std::fs::read_to_string(ghost_sys::dirs::state().join(MARKER)).is_ok_and(|text| is_software(&text))
+}
+
+/// Forgets the starts that ended badly, so the next one may use native video again. Not while this run's own start
+/// is counted.
+pub fn forget() {
+    if lock().is_none() {
+        std::fs::remove_file(ghost_sys::dirs::state().join(MARKER)).ok();
+    }
 }
 
 /// What the native backend says happened.
@@ -135,7 +150,7 @@ impl Guard {
                 if !self.software {
                     self.software = true;
                     self.showing = false;
-                    self.shows = BAD;
+                    self.shows = SOFTWARE;
                     self.write();
                 }
             }
@@ -144,6 +159,7 @@ impl Guard {
                 Starting::Rendering => self.done(),
                 Starting::Drawn | Starting::Done | Starting::Hung => {}
             },
+            Moment::Started => self.started(),
         }
     }
 
@@ -180,6 +196,10 @@ impl Guard {
         let text = format!("{} {} {}\n", self.build, self.starts, self.shows);
         std::fs::create_dir_all(&self.dir).and_then(|()| ghost_sys::managed::write_atomic(&path, &text)).ok();
     }
+}
+
+fn is_software(marker: &str) -> bool {
+    parse(marker).is_some_and(|(_, _, shows)| shows == SOFTWARE)
 }
 
 /// The marker's build and counts.
@@ -290,6 +310,22 @@ mod tests {
     }
 
     #[test]
+    fn turned_on_while_running_it_counts_like_a_start() {
+        let dir = Temp::new("turned-on");
+        dir.write("1.0.0 2 0\n");
+        // As turning the switch on does on Windows: the window has long drawn.
+        let turn_on = || {
+            let mut guard = dir.begin("1.0.0", true, false).expect("asked for");
+            guard.tell(Moment::Drew);
+            guard
+        };
+        drop(turn_on());
+        assert_eq!(dir.marker().as_deref(), Some("1.0.0 1 0\n"), "a driver that ends the app there is counted");
+        turn_on().tell(Moment::Started);
+        assert_eq!(dir.marker(), None);
+    }
+
+    #[test]
     fn two_runs_that_end_between_the_two_turn_native_off() {
         for (order, [first, _]) in BOTH.into_iter().enumerate() {
             let dir = Temp::new(&format!("between-{order}"));
@@ -351,8 +387,10 @@ mod tests {
         guard.tell(Moment::Shown);
         guard.started();
         guard.closing();
-        assert_eq!(dir.marker().as_deref(), Some("1.0.0 0 2\n"));
+        assert_eq!(dir.marker().as_deref(), Some("1.0.0 0 3\n"));
         assert!(dir.start().is_none());
+        assert!(dir.marker().is_some_and(|text| is_software(&text)), "told apart from bad runs");
+        assert!(!is_software("1.0.0 2 2\n") && !is_software("garbage"));
     }
 
     #[test]

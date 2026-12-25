@@ -17,7 +17,7 @@ mod stream;
 pub use engine::{Playback, mpv_options};
 pub use live::{Dvr, LIVE_SLACK, LiveClock};
 pub use media_core::Quality;
-pub use mpv_surface::{Moment, Native, Phase};
+pub use mpv_surface::{Moment, Native, Phase, Refusal, Unusable};
 pub use session::{Advanced, Controls, Dock, NowPlaying, PlayerView, Start, Tick, buffered_bar, look_again};
 pub use source::{Opened, Pipe, PlayError, Source};
 pub use stream::Stream;
