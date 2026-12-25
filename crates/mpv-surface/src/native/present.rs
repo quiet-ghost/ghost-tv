@@ -62,8 +62,6 @@ impl<T: Target> Presenter<T> {
         let t1 = Instant::now();
         self.target.swap()?;
         let swap = t1.elapsed();
-        #[cfg(windows)]
-        crate::fault::note(format_args!("layer render {:.1} present {:.1}", ms(render), ms(swap)));
         {
             let mut stats = lock(&shared.stats);
             stats.frames += 1;

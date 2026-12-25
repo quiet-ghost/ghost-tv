@@ -21,6 +21,8 @@ pub(crate) mod wayland;
 #[cfg(windows)]
 pub(crate) mod d3d;
 #[cfg(windows)]
+pub(crate) mod swap;
+#[cfg(windows)]
 mod windows;
 
 #[cfg(not(windows))]

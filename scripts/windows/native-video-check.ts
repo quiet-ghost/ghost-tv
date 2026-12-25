@@ -41,6 +41,8 @@ const CASES: readonly Case[] = [
   { name: "lost", fault: "lost", end: "opengl", native: [0, 1], fallback: 1, stopped: 1 },
   { name: "lost-end", scenario: "end", fault: "lost", end: "opengl", native: [0, 1], fallback: 1, stopped: 1 },
   { name: "quit", scenario: "quit", fault: null, end: "native", native: [1], fallback: 0, stopped: 0 },
+  // The renderer is swapped while the clip, which has no sound, is loading.
+  { name: "early", fault: "early", end: "native", native: [1], fallback: 0, stopped: 0 },
   { name: "moved", fault: "moved", end: "native", native: [1], fallback: 0, stopped: 0 },
   { name: "share", fault: "share", end: "native", native: [1], fallback: 0, stopped: 0 },
   { name: "hang", fault: "hang", end: "opengl", native: [0], fallback: 1, stopped: 0 },
@@ -172,7 +174,9 @@ function timings(program: string, out: string): string[] {
         const log = `${r.stdout}\n--- stderr ---\n${r.stderr}\n--- exit ${r.status} ---\n`;
         writeFileSync(join(out, `${name}.log`), log);
         console.log(log);
-        if (r.status !== 0) slower.push(`${name} ${r.timedOut ? "timed out" : `exited ${r.status}`}`);
+        // Rune ends the program with 0 whatever it found.
+        const failure = r.timedOut ? "timed out" : r.status === 0 ? /^FAIL.*/m.exec(r.stdout)?.[0] : `exited ${r.status}`;
+        if (failure !== undefined) slower.push(`${name}: ${failure}`);
         for (const [, what, ms] of r.stdout.matchAll(/^timing (\S+) (-?\d+)/gm)) {
           if (what === undefined || ms === undefined) continue;
           const all = took.get(what) ?? { old: [], native: [] };

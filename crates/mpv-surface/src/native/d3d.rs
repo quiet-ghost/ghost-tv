@@ -2,9 +2,8 @@
 //! window while the window asks for one, and otherwise into textures Rune draws. The device, the layer, the
 //! textures and mpv's render context are made, used and dropped on this thread.
 
-use std::ffi::{CStr, c_int, c_void};
+use std::ffi::{c_int, c_void};
 use std::ptr;
-use std::sync::atomic::Ordering;
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
@@ -15,7 +14,7 @@ use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_REMOTESESSION
 use windows::core::Interface;
 
 use super::present::{Presenter, Target};
-use super::{Native, Place};
+use super::{Native, Place, swap};
 use crate::ffi::*;
 use crate::win::d3d::{D3d, Kind};
 use crate::win::layer::Layer;
@@ -32,8 +31,6 @@ const MOVES: u32 = 3;
 const RETIRE_WAIT: Duration = Duration::from_secs(1);
 /// How long the layer stays up once Direct3D has stopped, for the window to draw the video itself.
 const HAND_OVER_WAIT: Duration = Duration::from_millis(250);
-/// The reply id of the command that selects mpv's video track again.
-const VIDEO_BACK: u64 = 1;
 
 /// How the renderer ended.
 pub(crate) enum Ended {
@@ -58,10 +55,7 @@ pub(crate) fn run(shared: &Arc<Shared>, ready: &mpsc::Sender<Result<(), String>>
     loop {
         // Never waited for: Rune says it once its window has a GPU, which on the window's own thread, or with
         // only a software adapter, is after this has answered.
-        crate::fault::note(format_args!("start, adapter {:?}", adapter_luid()));
-        let begun = start(&shared.mpv, native.asked(), adapter_luid());
-        crate::fault::note(format_args!("started, adapter {:?}", adapter_luid()));
-        let (d3d, rctx) = match begun {
+        let (d3d, rctx) = match start(&shared.mpv, native.asked(), adapter_luid()) {
             Ok(started) => started,
             Err(why) => {
                 native.give_up(&why);
@@ -75,7 +69,7 @@ pub(crate) fn run(shared: &Arc<Shared>, ready: &mpsc::Sender<Result<(), String>>
             shared.surface.set_app_layer(Some(Arc::new(native.clone())));
             ready.send(Ok(())).ok();
         } else {
-            set_video(shared, c"auto");
+            swap::finish(shared);
         }
 
         let mut renderer = Renderer::new(shared, native.clone(), d3d, rctx, moves);
@@ -88,6 +82,10 @@ pub(crate) fn run(shared: &Arc<Shared>, ready: &mpsc::Sender<Result<(), String>>
                 renderer.hand_over(None);
                 renderer.close(true);
                 moves += 1;
+                if fault::hit("early") {
+                    // Long enough for a file to start loading with no renderer there.
+                    std::thread::sleep(Duration::from_secs(1));
+                }
             }
             Err(stop) => {
                 renderer.hand_over(Some(&stop.why()));
@@ -217,9 +215,7 @@ impl Target for LayerTarget {
             self.context.ClearState();
             self.context.Flush();
         }
-        let t = Instant::now();
         self.layer.fit(place.pixels)?;
-        crate::fault::note(format_args!("layer buffers {:.1}", ms(t.elapsed())));
         self.size = place.pixels;
         Ok(())
     }
@@ -367,23 +363,16 @@ impl<'a> Renderer<'a> {
         }
     }
 
-    fn answer(&self, update: bool) -> u64 {
-        let t = Instant::now();
-        let flags = update_flags(self.rctx, update);
-        crate::fault::note(format_args!("answered {update} flags {flags} {:.1}", ms(t.elapsed())));
-        flags
-    }
-
     /// Whether Rune is known to draw with another adapter than this device's: it couldn't open textures shared from it.
     fn moved(&self) -> bool {
-        let forced = self.moves == 0 && self.rendered >= 60 && fault::hit("moved");
+        let forced = self.moves == 0 && (fault::hit("early") || self.rendered >= 60 && fault::hit("moved"));
         forced || adapter_luid().is_some_and(|luid| luid != self.d3d.luid)
     }
 
     fn on_layer(&mut self, place: Place, update: bool, max_fps: Option<u32>) -> Result<(), String> {
         let shared = self.shared;
         // Before anything that can fail: every update is answered.
-        let fresh = self.answer(update) & MPV_RENDER_UPDATE_FRAME != 0;
+        let fresh = update_flags(self.rctx, update) & MPV_RENDER_UPDATE_FRAME != 0;
         self.pictureless &= !fresh;
         if self.pictureless {
             return Ok(());
@@ -404,10 +393,7 @@ impl<'a> Renderer<'a> {
             return Ok(());
         }
         self.window_only = true;
-        let t = Instant::now();
-        let presented = presenter.present(shared, self.rctx, place, fresh);
-        crate::fault::note(format_args!("layer {:?} {:.1} shown {}", place.pixels, ms(t.elapsed()), presenter.shown() == Some(place)));
-        if let Err(why) = presented {
+        if let Err(why) = presenter.present(shared, self.rctx, place, fresh) {
             return if presenter.target.render_failed { Err(why) } else { self.layer_failed(&why) };
         }
         // The layer has the picture: Rune's way needs no textures until it draws again.
@@ -514,13 +500,11 @@ impl<'a> Renderer<'a> {
         if !matches!(self.path, Path::Untried) || element.contains(&0) || adapter_luid().is_none() {
             return;
         }
-        let t = Instant::now();
         let made = if fault::hit("share") {
             Err("sharing textures failed (MPV_SURFACE_FAULT)".into())
         } else {
             SharedFrames::new(&self.d3d, self.shared.surface.clone())
         };
-        crate::fault::note(format_args!("sharing made {:.1}", ms(t.elapsed())));
         match made {
             Ok(frames) => {
                 if self.native.announces() {
@@ -565,10 +549,7 @@ impl<'a> Renderer<'a> {
         if resized {
             if let Path::Shared(frames) = &mut self.path {
                 self.plain = None;
-                let t = Instant::now();
-                let made = frames.resize(&self.d3d, size);
-                crate::fault::note(format_args!("textures {size:?} {:.1}", ms(t.elapsed())));
-                if let Err(e) = made {
+                if let Err(e) = frames.resize(&self.d3d, size) {
                     self.copy_instead(&e);
                     size = readback_size(element, video);
                 }
@@ -585,7 +566,7 @@ impl<'a> Renderer<'a> {
                 }
             }
         }
-        let flags = self.answer(update);
+        let flags = update_flags(self.rctx, update);
         self.pictureless &= flags & MPV_RENDER_UPDATE_FRAME == 0;
         if self.pictureless {
             return Ok(());
@@ -631,7 +612,6 @@ impl<'a> Renderer<'a> {
                 };
                 let Some((slot, texture)) = slot.and_then(|slot| frames.texture(slot).map(|texture| (slot, texture))) else {
                     skip(self.rctx);
-                    crate::fault::note(format_args!("skipped"));
                     lock(&shared.stats).skipped += 1;
                     return Ok(());
                 };
@@ -653,7 +633,6 @@ impl<'a> Renderer<'a> {
                 match shared.surface.push_shared(frame, self.frame_id) {
                     Ok(()) => {
                         drew(shared);
-                        crate::fault::note(format_args!("drawn {size:?} render {:.1} finish {:.1} redraw {redraw}", ms(t1 - t0), ms(t1.elapsed())));
                         let mut stats = lock(&shared.stats);
                         stats.frames += 1;
                         stats.render_ms.push(ms(t1 - t0));
@@ -668,9 +647,7 @@ impl<'a> Renderer<'a> {
                 let t1 = Instant::now();
                 self.frame_id += 1;
                 self.pushed = size;
-                let read = self.d3d.read_bgra(texture, size);
-                crate::fault::note(format_args!("read back {size:?} render {:.1} read {:.1}", ms(t1 - t0), ms(t1.elapsed())));
-                match read {
+                match self.d3d.read_bgra(texture, size) {
                     Ok(pixels) => {
                         let [width, height] = size;
                         let frame = ByteFrame { width, height, format: Format::Bgra, color: ColorInfo::default(), planes: [pixels, Vec::new()] };
@@ -721,10 +698,8 @@ impl<'a> Renderer<'a> {
         self.native.renderer_gone();
         // SAFETY: the render context on its own thread.
         unsafe { mpv_render_context_set_update_callback(self.rctx, None, ptr::null_mut()) };
-        // With no video track selected, freeing the renderer can't end a file that has no audio.
         if lost {
-            self.shared.swapping.store(true, Ordering::Release);
-            set_video(self.shared, c"no");
+            swap::begin(self.shared);
         }
         // SAFETY: freed once, before the mpv handle is destroyed (render.h).
         unsafe { mpv_render_context_free(self.rctx) };
@@ -779,44 +754,6 @@ pub(crate) fn restart_as_opengl(shared: &Shared) -> Option<Result<(crate::Opened
         started = crate::start_renderer(shared);
     }
     Some(started)
-}
-
-/// Selects mpv's video track (`no` or `auto`). Queued, not waited for: a render thread must not wait for
-/// mpv's core (render.h).
-pub(crate) fn set_video(shared: &Shared, track: &CStr) {
-    let mut args = [c"set".as_ptr(), c"vid".as_ptr(), track.as_ptr(), ptr::null()];
-    // Only selecting it again is waited for.
-    let reply = if track == c"auto" { VIDEO_BACK } else { 0 };
-    // SAFETY: a live handle and a NULL-terminated array of NUL-terminated strings, which mpv copies
-    // before returning.
-    let rc = unsafe { mpv_command_async(shared.mpv.0, reply, args.as_mut_ptr()) };
-    if rc < 0 {
-        // No reply will come to end the swap.
-        shared.swapping.store(false, Ordering::Release);
-        eprintln!("mpv-surface: mpv didn't take `set vid {}`: {}", track.to_string_lossy(), error_string(rc));
-    }
-}
-
-/// For the event thread, with `status` unlocked. Once mpv has taken the video track back, an end it reports is
-/// real. One that fell inside the swap was dropped and isn't sent again, so it's asked for here.
-pub(crate) fn on_reply(shared: &Shared, event: &mpv_event) {
-    if event.event_id != MPV_EVENT_COMMAND_REPLY || event.reply_userdata != VIDEO_BACK {
-        return;
-    }
-    shared.swapping.store(false, Ordering::Release);
-    // SAFETY: a live handle and a NUL-terminated name; a returned string is read, then freed with mpv_free.
-    let ended = unsafe {
-        let value = mpv_get_property_string(shared.mpv.0, c"eof-reached".as_ptr());
-        let ended = !value.is_null() && CStr::from_ptr(value) == c"yes";
-        if !value.is_null() {
-            mpv_free(value.cast());
-        }
-        ended
-    };
-    if ended {
-        lock(&shared.status).phase = Phase::Ended;
-        (shared.notify)();
-    }
 }
 
 #[cfg(test)]

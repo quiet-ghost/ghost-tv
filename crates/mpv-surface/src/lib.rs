@@ -79,8 +79,6 @@ pub use win::libmpv::loaded as libmpv_loaded_from;
 use rune::NativeSurface;
 use std::ffi::{c_char, c_int, c_void};
 use std::ptr;
-#[cfg(windows)]
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, mpsc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -246,10 +244,19 @@ struct Shared {
     stats: Mutex<Stats>,
     notify: Notify,
     native: Option<Native>,
-    /// OpenGL is taking over from Direct3D, with no video track until it has: a file without audio then
-    /// reads as at its end.
     #[cfg(windows)]
-    swapping: AtomicBool,
+    swap: native::swap::Swap,
+}
+
+impl Shared {
+    fn command(&self, args: &[&str]) -> Result<(), String> {
+        let owned: Vec<_> = args.iter().map(|a| cstr(a)).collect();
+        let mut ptrs: Vec<*const c_char> = owned.iter().map(|a| a.as_ptr()).collect();
+        ptrs.push(ptr::null());
+        // SAFETY: a NULL-terminated array of NUL-terminated strings that outlive the call.
+        let rc = unsafe { mpv_command(self.mpv.0, ptrs.as_mut_ptr()) };
+        if rc < 0 { Err(format!("mpv {}: {}", args.first().unwrap_or(&""), error_string(rc))) } else { Ok(()) }
+    }
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -342,7 +349,7 @@ impl Player {
             notify,
             native,
             #[cfg(windows)]
-            swapping: AtomicBool::new(false),
+            swap: Default::default(),
         });
         let events = {
             let shared = shared.clone();
@@ -415,15 +422,13 @@ impl Player {
 
     pub fn command(&self, args: &[&str]) -> Result<(), String> {
         #[cfg(windows)]
-        if args.first() == Some(&"stop") {
-            lock(&self.shared.ctl).stopped = true;
+        {
+            self.shared.swap.command(args);
+            if args.first() == Some(&"stop") {
+                lock(&self.shared.ctl).stopped = true;
+            }
         }
-        let owned: Vec<_> = args.iter().map(|a| cstr(a)).collect();
-        let mut ptrs: Vec<*const c_char> = owned.iter().map(|a| a.as_ptr()).collect();
-        ptrs.push(ptr::null());
-        // SAFETY: a NULL-terminated array of NUL-terminated strings that outlive the call.
-        let rc = unsafe { mpv_command(self.shared.mpv.0, ptrs.as_mut_ptr()) };
-        if rc < 0 { Err(format!("mpv {}: {}", args.first().unwrap_or(&""), error_string(rc))) } else { Ok(()) }
+        self.shared.command(args)
     }
 
     pub fn set_property(&self, name: &str, value: &str) -> Result<(), String> {
@@ -523,7 +528,9 @@ fn event_loop(shared: &Shared) {
         // SAFETY: a live handle; the event stays valid until the next wait on this thread.
         let ev = unsafe { &*mpv_wait_event(shared.mpv.0, -1.0) };
         #[cfg(windows)]
-        native::d3d::on_reply(shared, ev); // before `status` is locked: it asks mpv
+        if native::swap::on_event(shared, ev) {
+            continue;
+        }
         let mut visible = true;
         {
             let mut st = lock(&shared.status);
@@ -532,7 +539,6 @@ fn event_loop(shared: &Shared) {
                 MPV_EVENT_START_FILE => {
                     #[cfg(windows)]
                     {
-                        shared.swapping.store(false, Ordering::Release);
                         lock(&shared.ctl).stopped = false;
                     }
                     st.phase = Phase::Loading;
@@ -556,10 +562,6 @@ fn event_loop(shared: &Shared) {
                     // SAFETY: PROPERTY_CHANGE carries an mpv_event_property.
                     let p = unsafe { &*(ev.data as *const mpv_event_property) };
                     let shown = st.display_size;
-                    #[cfg(windows)]
-                    if shared.swapping.load(Ordering::Acquire) && from_cstr(p.name) == "eof-reached" {
-                        continue;
-                    }
                     visible = apply_property(&mut st, p);
                     if st.display_size != shown {
                         let mut ctl = lock(&shared.ctl);
@@ -836,7 +838,7 @@ fn render_thread(shared: &Arc<Shared>, ready: mpsc::Sender<Result<(), String>>) 
     let mut pictureless = ready.is_none();
     #[cfg(windows)]
     if pictureless {
-        native::d3d::set_video(shared, c"auto");
+        native::swap::finish(shared);
     }
 
     // Not tried now: Rune's GPU (which says whether it imports dmabufs) may not exist yet when

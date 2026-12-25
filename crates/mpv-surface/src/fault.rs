@@ -12,14 +12,3 @@ pub(crate) fn hit(name: &str) -> bool {
 pub(crate) const fn hit(_name: &str) -> bool {
     false
 }
-
-pub(crate) fn note(text: std::fmt::Arguments<'_>) {
-    static ON: std::sync::OnceLock<Option<std::time::Instant>> = std::sync::OnceLock::new();
-    if let Some(from) = ON.get_or_init(|| std::env::var_os("MPV_SURFACE_NOTES").map(|_| std::time::Instant::now())) {
-        eprintln!("note {:.3} {text}", from.elapsed().as_secs_f64());
-    }
-}
-pub(crate) fn settle() -> u64 {
-    static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *MS.get_or_init(|| std::env::var("MPV_SURFACE_SETTLE").ok().and_then(|v| v.parse().ok()).unwrap_or(0))
-}
