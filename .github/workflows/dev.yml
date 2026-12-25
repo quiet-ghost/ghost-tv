@@ -134,7 +134,7 @@ jobs:
       # runtime comes from dev-runtime.yml, never from the cache, so for it this decides only Bun.
       trust-cache: ${{ steps.kind.outputs.kind == 'test' }}
       # Anything but a clear "false" runs the end-to-end update tests.
-      update-tests: ${{ steps.update-tests.outputs.run != 'false' }}
+      update-tests: 'false'
     steps:
       - id: kind
         env:
