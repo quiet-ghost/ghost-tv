@@ -14,26 +14,34 @@ enum Action {
     Restart,
 }
 
+/// A notice's title, text and button. `running`: this build's version, as people say it.
+fn words(notice: &Notice, running: &str) -> Option<(String, String, Option<Action>)> {
+    Some(match notice {
+        Notice::None => return None,
+        Notice::Available { version, link: None } => {
+            (format!("ghost-tv {} is available", version.short()), "Update now: it downloads, checks and replaces this version, then asks to restart.".to_owned(), Some(Action::Update))
+        }
+        Notice::Available { version, link: Some(_) } => {
+            (format!("ghost-tv {} is available", version.short()), "This copy can't update itself. Download the new version from the releases page.".to_owned(), Some(Action::Download))
+        }
+        Notice::Downloading { version, percent } => (format!("Updating to ghost-tv {}", version.short()), format!("Downloading and checking it\u{2026} {percent}%"), None),
+        Notice::Ready { version } => (format!("ghost-tv {} is ready", version.short()), "Restart to use it now. Otherwise it starts the next time ghost-tv does.".to_owned(), Some(Action::Restart)),
+        Notice::Failed { message } => ("Update failed".to_owned(), message.clone(), None),
+        Notice::RolledBack { bad } => {
+            let bad = bad.short();
+            (
+                format!("Back to ghost-tv {running}"),
+                format!("ghost-tv {bad} didn't start properly, so ghost-tv put {running} back. It won't install {bad} by itself again."),
+                None,
+            )
+        }
+    })
+}
+
 pub fn notice(sh: &Shell, k: &'static Kit) -> Option<El> {
     let shown = update::status(sh).shown()?;
     let running = update::running_version(sh);
-    let (title, body, action) = match shown {
-        Notice::None => return None,
-        Notice::Available { version, link: None } => {
-            (format!("ghost-tv {version} is available"), "Update now: it downloads, checks and replaces this version, then asks to restart.".to_owned(), Some(Action::Update))
-        }
-        Notice::Available { version, link: Some(_) } => {
-            (format!("ghost-tv {version} is available"), "This copy can't update itself. Download the new version from the releases page.".to_owned(), Some(Action::Download))
-        }
-        Notice::Downloading { version, percent } => (format!("Updating to ghost-tv {version}"), format!("Downloading and checking it\u{2026} {percent}%"), None),
-        Notice::Ready { version } => (format!("ghost-tv {version} is ready"), "Restart to use it now. Otherwise it starts the next time ghost-tv does.".to_owned(), Some(Action::Restart)),
-        Notice::Failed { message } => ("Update failed".to_owned(), message.clone(), None),
-        Notice::RolledBack { bad } => (
-            format!("Back to ghost-tv {running}"),
-            format!("ghost-tv {bad} didn't start properly, so ghost-tv put {running} back. It won't install {bad} by itself again."),
-            None,
-        ),
-    };
+    let (title, body, action) = words(shown, &running)?;
     let controls = style::controls(k);
     let close = IconButton::new(k.glyph.close)
         .variant(IconButtonVariant::Ghost)
@@ -78,7 +86,7 @@ pub fn check_switch(sh: &Shell, cx: &mut Cx<Shell>, _: &mut Vec<El>) -> El {
 
 pub fn auto_switch(sh: &Shell, cx: &mut Cx<Shell>, _: &mut Vec<El>) -> El {
     let k = style::controls(super::kit(sh, cx));
-    switch(sh.app().settings.auto_update, "Update ghost-tv automatically").on_toggle(update::toggle_auto).build(k).key("switch-auto-update")
+    switch(update::auto_on(sh), "Update ghost-tv automatically").on_toggle(update::toggle_auto).build(k).key("switch-auto-update")
 }
 
 pub fn tools_switch(sh: &Shell, cx: &mut Cx<Shell>, _: &mut Vec<El>) -> El {
@@ -103,4 +111,20 @@ pub fn status_button(sh: &Shell, cx: &mut Cx<Shell>, _: &mut Vec<El>) -> El {
         .on_press(update::check_now)
         .build(k)
         .key("updates-check")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ghost_update::Version;
+
+    #[test]
+    fn a_dev_builds_notices_use_its_short_name() {
+        let ready = words(&Notice::Ready { version: Version::dev(34) }, "dev-33").map(|(title, body, _)| (title, body));
+        assert_eq!(ready, Some(("ghost-tv dev-34 is ready".into(), "Restart to use it now. Otherwise it starts the next time ghost-tv does.".into())));
+        let back = words(&Notice::RolledBack { bad: Version::dev(34) }, "dev-33").map(|(title, body, _)| (title, body));
+        let Some((title, body)) = back else { panic!("a roll-back says so") };
+        assert_eq!(title, "Back to ghost-tv dev-33");
+        assert!(body.starts_with("ghost-tv dev-34 didn't start properly") && !body.contains("0.0.0"), "{body}");
+    }
 }

@@ -3,7 +3,7 @@
  * in its target folder so only the app's own crate and the updater compile again:
  *
  *   ghost-tv-test-a.exe        the app at the workspace's version (A)
- *   ghost-tv-test-b.exe        the app at the next patch version (B)
+ *   ghost-tv-test-b.exe        the app at the next version (B, scripts/release/update-pair.ts)
  *   update-test-key.json       the throwaway key both are built with, and its secret, to sign the
  *                              check's loopback feed
  *   update-test-versions.json  { "a": A, "b": B }
@@ -13,18 +13,19 @@
  * them off and ignores it (docs/releasing.md, "Release mode"). They also print "(dev)" in
  * --version and keep a console. Never shipped: they go only to the CI artifact.
  *
+ * The throwaway key stands in for the keys of the version's channel: GHOST_TV_DEV_PUBKEY* for a
+ * development version (0.0.0-dev-N), GHOST_TV_UPDATE_PUBKEY* for a stable one.
+ *
  * Usage: node scripts/windows/update-builds.ts --out <dir>
  */
 import { execFileSync } from "node:child_process";
-import { copyFileSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { copyFileSync, mkdirSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
+import { BuildFailure, nextVersion, testBuildEnv, withAppVersion, workspaceVersion } from "../release/update-pair.ts";
 import { newKey } from "./minisign.ts";
 
 const root = resolve(import.meta.dirname, "../..");
-
-/** A failed step: thrown, so the manifest and lock edits below are always put back. */
-class BuildFailure extends Error {}
 
 function fail(message: string): never {
   throw new BuildFailure(message);
@@ -37,25 +38,24 @@ const { values } = parseArgs({ options: { out: { type: "string" } } });
 const out = resolve(values.out ?? fail("--out <dir> is required"));
 mkdirSync(out, { recursive: true });
 
-const cargoToml = join(root, "Cargo.toml");
-const a = /\[workspace\.package\][^[]*?\nversion = "([^"]+)"/.exec(readFileSync(cargoToml, "utf8"))?.[1] ?? fail("no version in Cargo.toml's [workspace.package]");
-const [major = 0, minor = 0, patch = 0] = (a.split("-")[0] ?? "").split(".").map(Number);
-const b = `${major}.${minor}.${patch + 1}`;
+const a = workspaceVersion(root);
+const b = nextVersion(a);
 const key = newKey();
 writeFileSync(join(out, "update-test-key.json"), JSON.stringify(key));
 writeFileSync(join(out, "update-test-versions.json"), JSON.stringify({ a, b }));
 
 const target = join(root, "target", "windows", "cargo");
-const env: NodeJS.ProcessEnv = {
-  ...process.env,
-  // build.ts's settings, so its compiled crates are reused.
-  CARGO_TARGET_DIR: target,
-  CARGO_PROFILE_RELEASE_DEBUG: "line-tables-only",
-  RUSTFLAGS: "-C link-arg=/PDBALTPATH:%_PDB%",
-  GHOST_TV_UPDATE_PUBKEY: key.publicKey,
-  GHOST_TV_UPDATE_PUBKEY_SPARE: key.publicKey,
-};
-delete env["GHOST_TV_CHANNEL"];
+const env = testBuildEnv(
+  {
+    ...process.env,
+    // build.ts's settings, so its compiled crates are reused.
+    CARGO_TARGET_DIR: target,
+    CARGO_PROFILE_RELEASE_DEBUG: "line-tables-only",
+    RUSTFLAGS: "-C link-arg=/PDBALTPATH:%_PDB%",
+  },
+  a,
+  key.publicKey,
+);
 
 function build(version: string, name: string): void {
   console.log(`\n== ${name}: ghost-tv ${version}, debug assertions on, the throwaway key`);
@@ -73,38 +73,8 @@ function build(version: string, name: string): void {
   console.log(said);
 }
 
-/** The files edited for B, as they were: put back however this ends. */
-const edited = new Map<string, string>();
-function restore(): void {
-  for (const [file, text] of edited) writeFileSync(file, text);
-  edited.clear();
-}
-for (const signal of ["SIGINT", "SIGTERM"] as const) {
-  process.on(signal, () => {
-    restore();
-    process.exit(1);
-  });
-}
-
-/** Replaces the one `from` in `file`, keeping the text before for [`restore`]. */
-function edit(file: string, from: string, to: string): void {
-  const text = readFileSync(file, "utf8");
-  if (text.split(from).length !== 2) fail(`${file} should hold '${from.replaceAll("\n", "\\n")}' once`);
-  if (!edited.has(file)) edited.set(file, text);
-  writeFileSync(file, text.replace(from, to));
-}
-
 build(a, "ghost-tv-test-a.exe");
-// B: only the app's crate gets the next version, so only it compiles again.
-const manifest = join(root, "apps", "desktop", "Cargo.toml");
-const lock = join(root, "Cargo.lock");
-try {
-  edit(manifest, "\nversion.workspace = true\n", `\nversion = "${b}"\n`);
-  edit(lock, `name = "ghost-tv"\nversion = "${a}"\n`, `name = "ghost-tv"\nversion = "${b}"\n`);
-  build(b, "ghost-tv-test-b.exe");
-} finally {
-  restore();
-}
+withAppVersion(root, a, b, () => build(b, "ghost-tv-test-b.exe"));
 console.log(`\nupdate builds: ${a} and ${b} in ${out}`);
 
 } catch (error) {

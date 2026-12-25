@@ -1,0 +1,309 @@
+# The development channel (docs/dev-channel.md): every merge to master is built, tested and, once
+# CI has passed on it, published as the pre-release dev-N, which installed dev builds update to.
+# Nothing is published until the repository variable GHOST_TV_DEV_PUBLISH is `true`; until then a
+# push to master stops after Plan. Pull requests that change the channel, and Run workflow on a
+# branch, make a test build: the same build and tests, with publishing only rehearsed.
+name: Dev build
+
+on:
+  push:
+    branches: [master]
+  workflow_dispatch:
+  pull_request:
+    branches: [master]
+    paths:
+      - .github/workflows/dev.yml
+      - .github/workflows/build.yml
+      - scripts/dev-channel/**
+      - scripts/release/feed.ts
+      - scripts/release/prerelease.sh
+      - scripts/release/pointer.sh
+      - scripts/release/stub-github.ts
+      - scripts/release/sums.sh
+      - scripts/release/update-*.ts
+      - scripts/appimage/update-*.ts
+      - scripts/windows/update-*.ts
+      # What makes a build a dev build, and its update.
+      - crates/ghost-update/**
+      - apps/desktop/src/build_info/**
+      - apps/desktop/src/shell/update.rs
+
+# A newer push replaces a pull request's run. Every other run has a group of its own, so a merge's
+# build is never cancelled and doesn't wait for an earlier one: a shared group would also drop all
+# but the newest waiting run. Order is kept when publishing: the pointer only moves forward.
+concurrency:
+  group: dev-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  plan:
+    name: Plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      # channel (published), test (never published) or off.
+      kind: ${{ steps.kind.outputs.kind }}
+      # "false" when off, or when a channel build is published already or superseded.
+      build: ${{ steps.state.outputs.build || (steps.kind.outputs.kind == 'test' && 'true') || 'false' }}
+      number: ${{ steps.version.outputs.number }}
+      version: ${{ steps.version.outputs.version }}
+      tag: ${{ steps.version.outputs.tag }}
+      change: ${{ steps.version.outputs.change }}
+      commit: ${{ steps.version.outputs.commit }}
+      # Empty for a build with the dev keys; else it compiles with its updater off.
+      channel: ${{ steps.keys.outputs.channel }}
+      # As in release.yml: only a build that's never published may use the Actions cache.
+      trust-cache: ${{ steps.kind.outputs.kind == 'test' }}
+    steps:
+      - id: kind
+        env:
+          PUBLISH: ${{ vars.GHOST_TV_DEV_PUBLISH }}
+        run: |
+          if [ "$GITHUB_EVENT_NAME" != pull_request ] && [ "$GITHUB_REF" = refs/heads/master ] && [ "$PUBLISH" = true ]; then
+            kind=channel
+          elif [ "$GITHUB_EVENT_NAME" = push ]; then
+            kind=off
+            echo "::notice::The dev channel is off (GHOST_TV_DEV_PUBLISH isn't true), so this merge isn't built. See docs/dev-channel.md, \"Turning it on\"."
+            echo "### The dev channel is off: nothing built (docs/dev-channel.md)" >> "$GITHUB_STEP_SUMMARY"
+          else
+            kind=test
+          fi
+          echo "kind=$kind" >> "$GITHUB_OUTPUT"
+      # The whole history: the build's number is master's commit count.
+      - uses: actions/checkout@v4
+        if: steps.kind.outputs.kind != 'off'
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        if: steps.kind.outputs.kind != 'off'
+        with:
+          node-version: 24
+      - id: version
+        name: The build's number and what changed (scripts/dev-channel/version.ts)
+        if: steps.kind.outputs.kind != 'off'
+        env:
+          KIND: ${{ steps.kind.outputs.kind }}
+          # A test build's line; a channel build takes its commit's title.
+          CHANGE: ${{ github.event.pull_request.title || github.ref_name }}
+        run: node scripts/dev-channel/version.ts "--$KIND"
+      - id: keys
+        name: The dev channel's public keys
+        if: steps.kind.outputs.kind != 'off'
+        env:
+          KIND: ${{ steps.kind.outputs.kind }}
+          GHOST_TV_DEV_PUBKEY: ${{ vars.GHOST_TV_DEV_PUBKEY }}
+          GHOST_TV_DEV_PUBKEY_SPARE: ${{ vars.GHOST_TV_DEV_PUBKEY_SPARE }}
+        run: |
+          missing=
+          for name in GHOST_TV_DEV_PUBKEY GHOST_TV_DEV_PUBKEY_SPARE; do [ -n "${!name}" ] || missing="$missing $name"; done
+          channel=
+          if [ -n "$missing" ]; then
+            if [ "$KIND" = channel ]; then
+              echo "::error::GHOST_TV_DEV_PUBLISH is true, but these repository variables are missing:$missing. A build without them couldn't update itself, so nothing is built or published. Run scripts/dev-channel/setup.sh (docs/dev-channel.md, \"Turning it on\")."
+              exit 1
+            fi
+            channel=dry-run
+            echo "::warning::Repository variables missing:$missing: this test build has its updater off."
+          fi
+          echo "channel=$channel" >> "$GITHUB_OUTPUT"
+      - id: state
+        name: Is there anything to publish (scripts/dev-channel/state.ts)
+        if: steps.kind.outputs.kind == 'channel'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          NUMBER: ${{ steps.version.outputs.number }}
+          COMMIT: ${{ steps.version.outputs.commit }}
+        run: node scripts/dev-channel/state.ts --number "$NUMBER" --commit "$COMMIT"
+      - name: Summary
+        if: steps.kind.outputs.kind != 'off'
+        env:
+          KIND: ${{ steps.kind.outputs.kind }}
+          VERSION: ${{ steps.version.outputs.version }}
+          CHANGE: ${{ steps.version.outputs.change }}
+          WHY: ${{ steps.state.outputs.why }}
+        run: |
+          {
+            echo "### $KIND build: ghost-tv $VERSION"
+            echo
+            printf '    %s\n' "$CHANGE"
+            echo
+            if [ -n "$WHY" ]; then echo "$WHY"; fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # No Sentry DSNs: a report naming a dev build would make a Sentry release of it.
+  build:
+    name: Build
+    needs: plan
+    if: needs.plan.outputs.build == 'true'
+    uses: ./.github/workflows/build.yml
+    with:
+      kind: ${{ needs.plan.outputs.kind == 'channel' && 'dev' || 'dry-run' }}
+      version: ${{ needs.plan.outputs.version }}
+      channel: ${{ needs.plan.outputs.channel }}
+      trust-cache: ${{ needs.plan.outputs.trust-cache }}
+      dev-version: ${{ needs.plan.outputs.version }}
+      change: ${{ needs.plan.outputs.change }}
+      reports: false
+      linux-update-check: true
+
+  # After the build, by when CI has normally finished: a merge whose tests fail isn't published.
+  tested:
+    name: CI passed on this commit
+    needs: [plan, build]
+    if: needs.plan.outputs.kind == 'channel'
+    runs-on: ubuntu-24.04
+    # The script's own limit is 45 minutes.
+    timeout-minutes: 60
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts/dev-channel
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Wait for CI (scripts/dev-channel/ci-passed.ts)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          COMMIT: ${{ needs.plan.outputs.commit }}
+        run: node scripts/dev-channel/ci-passed.ts
+
+  publish:
+    name: Sign and publish
+    needs: [plan, build, tested]
+    if: >-
+      needs.plan.outputs.kind == 'channel' && github.ref == 'refs/heads/master'
+      && needs.build.result == 'success' && needs.tested.result == 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    # Holds the dev channel's signing secret; its deployment branches: master only.
+    environment: dev
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            scripts/dev-channel
+            scripts/release
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      # As in release.yml's publish: each artifact checked against its build job's digests.
+      - uses: actions/download-artifact@v4
+        with:
+          name: appimage
+          path: in/appimage
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows
+          path: in/windows
+      - uses: actions/download-artifact@v4
+        with:
+          name: runtime-windows-x64-sources
+          path: in/runtime-windows
+      - name: The artifacts are what the builds made (their digests)
+        env:
+          APPIMAGE: ${{ needs.build.outputs.appimage-sums }}
+          WINDOWS: ${{ needs.build.outputs.windows-sums }}
+          RUNTIME_WINDOWS: ${{ needs.build.outputs.runtime-windows-sources }}
+        run: |
+          EXPECTED=$APPIMAGE scripts/release/sums.sh check in/appimage
+          EXPECTED=$WINDOWS scripts/release/sums.sh check in/windows
+          EXPECTED=$RUNTIME_WINDOWS scripts/release/sums.sh check in/runtime-windows
+          mkdir dist && cp in/appimage/* in/windows/* in/runtime-windows/* dist/
+          printf '%s\n%s\n%s\n' "$APPIMAGE" "$WINDOWS" "$RUNTIME_WINDOWS" | sed '/^$/d' > "$RUNNER_TEMP/built.sums"
+      - name: minisign
+        run: sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends minisign && minisign -v
+      # The token and the secret key only here.
+      - name: Sign and publish ${{ needs.plan.outputs.tag }} (scripts/dev-channel/publish.sh)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          NUMBER: ${{ needs.plan.outputs.number }}
+          COMMIT: ${{ needs.plan.outputs.commit }}
+          CHANGE: ${{ needs.plan.outputs.change }}
+          PUBKEY: ${{ vars.GHOST_TV_DEV_PUBKEY }}
+          DEV_MINISIGN_SECRET_KEY: ${{ secrets.DEV_MINISIGN_SECRET_KEY }}
+          SIGNING_PASSWORD: ${{ secrets.DEV_MINISIGN_PASSWORD }}
+        run: |
+          if [ "$GITHUB_REF" != refs/heads/master ]; then
+            echo "::error::Only master publishes dev builds (this is $GITHUB_REF). Nothing was published."
+            exit 1
+          fi
+          if [ -z "$DEV_MINISIGN_SECRET_KEY" ]; then
+            echo "::error::The dev environment has no DEV_MINISIGN_SECRET_KEY, so nothing was published. Run scripts/dev-channel/setup.sh (docs/dev-channel.md, \"Turning it on\"), then Re-run failed jobs."
+            exit 1
+          fi
+          key="$RUNNER_TEMP/minisign.key"
+          trap 'rm -f "$key"' EXIT
+          ( umask 077 && printf '%s\n' "$DEV_MINISIGN_SECRET_KEY" > "$key" )
+          unset DEV_MINISIGN_SECRET_KEY
+          set -o pipefail
+          SIGNING_KEY_FILE=$key BUILT_SUMS="$RUNNER_TEMP/built.sums" scripts/dev-channel/publish.sh dist | tee -a "$GITHUB_STEP_SUMMARY"
+
+  # publish.sh on this run's real files, against a stand-in for GitHub with a throwaway key.
+  rehearse:
+    name: Rehearse publishing (nothing is published)
+    needs: [plan, build]
+    if: needs.plan.outputs.kind == 'test'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            scripts/dev-channel
+            scripts/release
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Where this test build is
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
+        run: |
+          echo "ghost-tv $VERSION is in this run's \`appimage\` and \`windows\` artifacts, kept for 7 days. Nothing was published." >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/download-artifact@v4
+        with:
+          name: appimage
+          path: in/appimage
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows
+          path: in/windows
+      - uses: actions/download-artifact@v4
+        with:
+          name: runtime-windows-x64-sources
+          path: in/runtime-windows
+      - name: The artifacts are what the builds made (their digests)
+        env:
+          APPIMAGE: ${{ needs.build.outputs.appimage-sums }}
+          WINDOWS: ${{ needs.build.outputs.windows-sums }}
+          RUNTIME_WINDOWS: ${{ needs.build.outputs.runtime-windows-sources }}
+        run: |
+          EXPECTED=$APPIMAGE scripts/release/sums.sh check in/appimage
+          EXPECTED=$WINDOWS scripts/release/sums.sh check in/windows
+          EXPECTED=$RUNTIME_WINDOWS scripts/release/sums.sh check in/runtime-windows
+          mkdir dist && cp in/appimage/* in/windows/* in/runtime-windows/* dist/
+          printf '%s\n%s\n%s\n' "$APPIMAGE" "$WINDOWS" "$RUNTIME_WINDOWS" | sed '/^$/d' > "$RUNNER_TEMP/built.sums"
+      - name: minisign
+        run: sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends minisign && minisign -v
+      - name: Rehearse (scripts/dev-channel/rehearse.ts)
+        env:
+          NUMBER: ${{ needs.plan.outputs.number }}
+          COMMIT: ${{ needs.plan.outputs.commit }}
+          CHANGE: ${{ needs.plan.outputs.change }}
+        run: |
+          node scripts/dev-channel/rehearse.ts --files dist --number "$NUMBER" --commit "$COMMIT" --change="$CHANGE" \
+            --built-sums "$RUNNER_TEMP/built.sums"

@@ -2,6 +2,7 @@
 //!
 //! Modelled on opencode-rune's `features/settings` (MIT, see `crates/ghost-ui/LICENSE.opencode-rune`).
 
+use crate::build_info::BuildInfo;
 use crate::shell::AppState;
 use crate::shell::settings::COPIED_FOR;
 use ghost_kernel::Shell;
@@ -79,17 +80,17 @@ fn line(key: &str, words: &str, links: &[(&str, &str)], faint: bool, k: &Kit) ->
 }
 
 /// About's version line: a shipped build's names no channel.
-fn version_label(channel: Option<&str>) -> String {
-    match channel {
-        Some(channel) => format!("Version {} ({channel} build)", env!("CARGO_PKG_VERSION")),
-        None => format!("Version {}", env!("CARGO_PKG_VERSION")),
+fn version_label(build: &BuildInfo) -> String {
+    match build.channel {
+        Some(channel) => format!("Version {} ({channel} build)", build.version),
+        None => format!("Version {}", build.version),
     }
 }
 
 fn version(sh: &Shell, k: &Kit) -> El {
     let t = Tint::of(k);
     let copied = sh.app().settings_page.as_ref().is_some_and(|p| p.copied_at.is_some());
-    let label = version_label(crate::channel());
+    let label = version_label(&crate::shell::update::build_info(sh));
     let copy = label.clone();
     row()
         .key("setting-version")
@@ -135,6 +136,11 @@ pub fn view(sh: &Shell, cx: &mut Cx<Shell>) -> El {
         k,
     ));
     let group = |key: &str| col().key(key.to_owned()).w_full().items_center().gap(8.0);
+    // What changed in this build, right under its version; plain text, never links.
+    let build = match crate::shell::update::build_info(sh).change {
+        Some(change) => group("settings-about-build").child(version(sh, k)).child(line("settings-about-change", change, &[], true, k)),
+        None => version(sh, k),
+    };
     let content = col()
         .key("settings-about-content")
         .w_full()
@@ -144,7 +150,7 @@ pub fn view(sh: &Shell, cx: &mut Cx<Shell>) -> El {
         .gap(24.0)
         .items_center()
         .child(brand)
-        .child(version(sh, k))
+        .child(build)
         .child(
             group("settings-about-credits")
                 .child(line("settings-about-made", "Made by quietghost", &[("quietghost", OWNER)], false, k))
@@ -167,10 +173,30 @@ pub fn view(sh: &Shell, cx: &mut Cx<Shell>) -> El {
 
 #[cfg(test)]
 mod tests {
+    use crate::build_info::{BuildInfo, channel_for};
+    use rune::{Env, Runtime};
+
     #[test]
     fn a_shipped_build_names_no_channel() {
-        let version = env!("CARGO_PKG_VERSION");
-        assert_eq!(super::version_label(crate::channel_for(None, false)), format!("Version {version}"));
-        assert_eq!(super::version_label(Some("dev")), format!("Version {version} (dev build)"));
+        let label = |version, debug_build| super::version_label(&BuildInfo::of(version, channel_for(None, debug_build), None));
+        assert_eq!(label("0.1.0", false), "Version 0.1.0");
+        assert_eq!(label("0.0.0-dev-34", false), "Version 0.0.0-dev-34");
+        assert_eq!(label("0.1.0", true), "Version 0.1.0 (dev build)");
+    }
+
+    #[test]
+    fn only_a_build_with_a_change_line_shows_one() {
+        for (change, shown) in [(Some("fix: a thing (#32)"), true), (None, false)] {
+            let mut app = crate::app::App::new();
+            crate::app::settings::about_dark(&mut app);
+            let mut shell = crate::shell::build(app, true);
+            crate::shell::update::show_as(&mut shell, BuildInfo::of("0.0.0-dev-34", None, change));
+            let mut rt = Runtime::new(shell, crate::ui::view, (1440.0, 900.0), Env::new(true, 1.0));
+            for _ in 0..40 {
+                rt.frame(1.0 / 60.0);
+            }
+            assert!(rt.find("setting-version").is_some(), "the version line");
+            assert_eq!(rt.find("settings-about-change").is_some(), shown, "{change:?}");
+        }
     }
 }

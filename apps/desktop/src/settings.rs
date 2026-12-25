@@ -137,6 +137,9 @@ pub struct Settings {
     pub check_updates: bool,
     /// Off: ghost-tv says an update is available and asks first.
     pub auto_update: bool,
+    /// `auto_update` for dev builds, apart so trying them leaves the stable choice alone. On by
+    /// default: they're there to be tried as they land.
+    pub auto_update_dev: bool,
     /// Keep yt-dlp and Streamlink current from the signed tools list, apart from the app's own
     /// updates. Off stops updating; versions already downloaded stay in use.
     pub update_tools: bool,
@@ -177,6 +180,7 @@ impl Default for Settings {
             streamer_tools: false,
             check_updates: true,
             auto_update: false,
+            auto_update_dev: true,
             update_tools: true,
         }
     }
@@ -359,6 +363,7 @@ mod tests {
         assert!(!s.error_reports, "crash reports stay off until chosen");
         assert!(!s.streamer_tools, "a fresh install is viewer-only");
         assert!(s.check_updates && !s.auto_update, "a file from before the updater: checks on, automatic updates off");
+        assert!(s.auto_update_dev, "a file from before dev builds: they download by themselves");
         assert!(s.update_tools, "a file from before the tools updater: tools update");
         assert!(s.sidebar_open, "the guide starts docked");
         assert!(!s.sidebar_rail, "and expanded");

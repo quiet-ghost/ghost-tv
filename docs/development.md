@@ -627,6 +627,9 @@ scripts/guardrails.ts arch-check.ts (crate layers, unsafe allowlist, one rune re
                       file-size.ts, with their lists (*-exceptions.txt, unsafe-allowlist.txt)
 scripts/snap-diff.ts  renders every scene with a base build and this tree's, compares pixels
 scripts/screenshots.ts  the README/site screenshots; screenshot-images.ts fetches their images
+scripts/dev-channel/  numbers and publishes the build every merge makes (docs/dev-channel.md)
+scripts/appimage/, scripts/windows/, scripts/release/  the packages, their tests, and releases
+                      (docs/releasing.md)
 apps/site/            the website at ghost-tv.quietghost.dev (static, on Cloudflare; apps/site/README.md)
 ```
 
@@ -655,6 +658,8 @@ scripts/dev -- --snap grid.png --scene grid   # headless render with sample data
                                               # twitch-channel-offline, sign-in, sign-in-twitch,
                                               # settings-accounts, settings-accounts-out,
                                               # update-available, update-ready, update-settings,
+                                              # update-ready-dev, settings-about-dev (as a dev
+                                              # channel build shows them),
                                               # settings-<page>-dark/-light (general, appearance,
                                               # playback, shortcuts, accounts, about) and
                                               # settings-notices-dark/-light, in Rosé Pine
@@ -683,7 +688,10 @@ GHOST_TV_SMOKE_TWITCH_SIGN_IN=1 cargo run -p ghost-tv      # prints the Twitch s
 GHOST_TV_STREAMLINK_LOG=1 cargo run -p ghost-tv     # Streamlink's log on stderr
 GHOST_TV_MPV_LOG=all=info cargo run -p ghost-tv      # mpv's log on stderr
 GHOST_TV_UPDATE_FEED=http://127.0.0.1:8000/stable.json cargo run -p ghost-tv   # debug: check a test
-                                    # update feed (built with GHOST_TV_UPDATE_PUBKEY*; docs/releasing.md)
+                                    # update feed (built with GHOST_TV_UPDATE_PUBKEY*; docs/releasing.md).
+                                    # A build versioned 0.0.0-dev-N takes the folder instead, laid out
+                                    # as published: latest, dev-<N>/dev.json and .minisig
+                                    # (GHOST_TV_DEV_PUBKEY*; docs/dev-channel.md)
 GHOST_TV_TOOLS_LIST=http://127.0.0.1:8000 GHOST_TV_TOOLS_TEST_PUBKEY=RW… cargo run -p ghost-tv
                                     # debug: check test tools lists served as published (latest,
                                     # tools-<sequence>/tools.json and .minisig), signed with that
@@ -703,6 +711,9 @@ idle redraws); keep them at zero.
   guardrails, and the streamer tools' sidecar checks.
 - CI doesn't run `scripts/snap-diff` (it needs a GPU adapter and builds the base twice): run it
   locally before merging a change that could move pixels.
+- Each merge to `master` becomes a dev build that machines on the dev channel take by themselves
+  (`.github/workflows/dev.yml`; docs/dev-channel.md). The pull request's title is what they show as
+  "what changed".
 - The website (`apps/site`) deploys from `master` by `.github/workflows/site.yml` when a push
   touches it; see `apps/site/README.md`.
 

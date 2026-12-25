@@ -100,13 +100,14 @@ pub fn next(decision: &Decision, policy: Policy, method: Method, refused: Option
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::channel::Channel;
     use crate::feed::{Transport, parse};
     use proptest::prelude::*;
 
     const TARGET: &str = "linux-x86_64";
 
     fn feed(version: &str, rollout: u8, required: bool) -> Feed {
-        parse(&serde_json::to_vec(&crate::feed::tests::json(version, rollout, required)).unwrap(), Transport::HttpsOnly).unwrap()
+        parse(&serde_json::to_vec(&crate::feed::tests::json(version, rollout, required)).unwrap(), Transport::HttpsOnly, Channel::Stable).unwrap()
     }
 
     fn v(s: &str) -> Version {

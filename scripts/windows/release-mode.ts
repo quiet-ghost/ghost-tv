@@ -36,6 +36,13 @@ const alive = (pid: string): boolean => powershell(`if (Get-Process -Id ${pid} -
 /** A source path as written with `/` and with `\\`. */
 const both = (path: string): string[] => [path, path.replaceAll("/", "\\")];
 
+/** For a start of the app with its profile in `box`: a development build would otherwise download a
+ * newer published one by itself, into the install being checked. */
+function keepVersion(box: string): void {
+  mkdirSync(join(box, "Roaming", "ghost-tv"));
+  writeFileSync(join(box, "Roaming", "ghost-tv", "settings.json"), JSON.stringify({ auto_update_dev: false }));
+}
+
 // A failed check throws, so the listener and the app it started are ended; then it exits once.
 await runCheck(async () => {
 
@@ -158,6 +165,7 @@ for (const args of [["--snap", join(work, "grid.png"), "--scene", "grid", "--set
 step("a start on the runner's desktop: no smoke run, nothing sent, only the app's folders written");
 // Past the updater's first check (10 s after start), which must ignore GHOST_TV_UPDATE_FEED.
 const box = newBox();
+keepVersion(box.dir);
 const started = await startFor(box, [], 20);
 console.log(`still running after 20 s: ${started.exited === undefined}${started.exited === undefined ? "" : ` (exited ${started.exited})`}\nprocesses from the install: ${started.processes === "" ? "none" : `\n  ${started.processes.replaceAll("\n", "\n  ")}`}`);
 console.log(started.stderr.replace(/^/gm, "  stderr: "));
@@ -198,6 +206,7 @@ step("a start with only the test feed set (no smoke run): no request reaches it"
 // with a channel has its updater off anyway.
 {
   const feedOnly = newBox({ GHOST_TV_UPDATE_FEED: DEV_VARS.GHOST_TV_UPDATE_FEED });
+  keepVersion(feedOnly.dir);
   const before = requests.length;
   const ran = await startFor(feedOnly, [], 20);
   // An exe that crashed early would also send nothing: it must still be running.
@@ -215,6 +224,7 @@ step("started from a console window, it outlives the window");
 // then the window is closed as its close button does (WM_CLOSE), or, with no window, Ctrl+Break is sent.
 {
   const consoleBox = newBox();
+  keepVersion(consoleBox.dir);
   const pidFile = join(consoleBox.dir, "console-pid.txt");
   const script = join(consoleBox.dir, "console.ps1");
   const vars = Object.entries(consoleBox.env).filter(([name]) => PROFILE_VARS.includes(name.toUpperCase()) || name in DEV_VARS);

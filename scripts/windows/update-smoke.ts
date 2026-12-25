@@ -2,12 +2,15 @@
  * The in-app update on Windows, end to end on a clean Windows (a CI runner; docs/releasing.md,
  * "Checking the Windows updater"): the real setup installs version A into a temporary
  * %LOCALAPPDATA%; A checks a loopback feed signed with a throwaway key, downloads B's zip,
- * verifies and stages it; closing A hands over to B's applier, which swaps the folders. Then the
+ * verifies and stages it; closing A hands over to B's applier, which swaps the folders, and the
+ * profile seeded before A's first start is intact. Then A restarting itself into B, and the
  * failures: a zip with a wrong hash, files that aren't ghost-tv's in the install, a file held open,
  * a feed signed with another key, a junction planted beside the install, a new version that can't
  * start (rolled back by the applier), one that panics on its UI thread (rolled back), one ended
  * before its first frame was drawn (rolled back) and one ended after (kept), and an install
- * outside the user's profile (only linked to the setup).
+ * outside the user's profile (only linked to the setup). A development version (0.0.0-dev-N) also
+ * downloads with the stable "Update ghost-tv automatically" off, and refuses a feed labelled
+ * stable, a replayed older feed, a pointer at an older build and a truncated download.
  *
  * The builds come from update-builds.ts: A and B carry the throwaway key and read
  * GHOST_TV_UPDATE_FEED, which only a build with debug assertions does; a shipped build ignores it.
@@ -20,17 +23,19 @@
  */
 import { spawn, type ChildProcess } from "node:child_process";
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
-import { createHash } from "node:crypto";
-import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, join, relative, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { Schema } from "effect";
-import { TestKey, newKey, signFile } from "./minisign.ts";
+import { devVersion, parseDevVersion } from "../dev-channel/version.ts";
+import { type Offer, artifact, startFeed } from "../release/update-feed.ts";
+import { profileChanges, seedProfile } from "../release/update-pair.ts";
+import { TestKey, newKey } from "./minisign.ts";
 import { VC_RUNTIME, importsOf } from "./pe.ts";
 import { THROWAWAY, adminWrites, fail, powershell, requireThrowawayMachine, run, runCheck, step, summary } from "./run.ts";
 
 const sleep = (ms: number): Promise<void> => new Promise<void>((done) => setTimeout(() => done(), ms));
+const lineSaying = (output: string, says: RegExp): string => output.split(/\r?\n/).find((l) => says.test(l)) ?? "";
 const env = (name: string): string => process.env[name] ?? fail("update", `%${name}% isn't set`);
 const versionOf = (program: string): string => run(program, ["--version"]).stdout;
 
@@ -39,17 +44,6 @@ const walk = (dir: string): string[] => readdirSync(dir, { withFileTypes: true }
   const path = join(dir, e.name);
   return e.isDirectory() ? [path, ...walk(path)] : [path];
 });
-
-/** A zip as the feed serves it. */
-interface Served {
-  readonly bytes: Buffer;
-  readonly sha: string;
-}
-
-const zipOf = (zip: string): Served => {
-  const bytes = readFileSync(zip);
-  return { bytes, sha: createHash("sha256").update(bytes).digest("hex") };
-};
 
 /** A version's zip and its setup. */
 interface Package {
@@ -70,6 +64,9 @@ const builds = resolve(args.builds ?? fail("update", "--builds <folder> is requi
 const versions = Schema.decodeUnknownSync(Schema.Struct({ a: Schema.String, b: Schema.String }))(JSON.parse(readFileSync(join(builds, "update-test-versions.json"), "utf8")));
 const key = Schema.decodeUnknownSync(TestKey)(JSON.parse(readFileSync(join(builds, "update-test-key.json"), "utf8")));
 const tar = join(env("SystemRoot"), "System32", "tar.exe");
+const dev = parseDevVersion(versions.a);
+const newer = parseDevVersion(versions.b);
+if ((dev === null) !== (newer === null)) fail("update", `${versions.a} and ${versions.b} aren't on one channel`);
 const KEY = String.raw`HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\dev.quietghost.ghost_tv`;
 
 // A profile of its own: the install goes into its Local\Programs, and the app's data stays in it.
@@ -132,38 +129,22 @@ const bad = packageOf("bad", "ghost-tv-test-b.exe", (dir) => {
   if (marked.status !== 0) fail("package", marked.stderr);
 });
 console.log(`B that can't start: a damaged ${broken} beside it`);
-const good = zipOf(b.zip);
-console.log(`A ${versions.a}, B ${versions.b}: ${good.bytes.length} bytes, sha256 ${good.sha}`);
+const good = artifact(b.zip);
+console.log(`A ${versions.a}, B ${versions.b}: ${good.size} bytes, sha256 ${good.sha256}`);
 
 // ── The loopback feed: what it serves and signs with changes per case ──────────────────────────
-const requests: string[] = [];
-let served = good;
-let sha = good.sha;
-let signer = key;
-const server = createServer((req, res) => {
-  requests.push(req.url ?? "");
-  if (req.url === "/stable.json" || req.url === "/stable.json.minisig") {
-    const feed = Buffer.from(JSON.stringify({
-      schema: 1, app: "ghost-tv", channel: "stable", version: versions.b,
-      targets: { "windows-x86_64": { url: `http://127.0.0.1:${port}/b.zip`, size: served.bytes.length, sha256: sha, rollout_percent: 100, required: false } },
-    }));
-    res.writeHead(200).end(req.url === "/stable.json" ? feed : signFile(signer, feed));
-  } else if (req.url === "/b.zip") {
-    res.writeHead(200, { "content-length": served.bytes.length }).end(served.bytes);
-  } else {
-    res.writeHead(404).end();
-  }
-});
-await new Promise<void>((done) => server.listen(0, "127.0.0.1", done));
-const { port } = Schema.decodeUnknownSync(Schema.Struct({ port: Schema.Number }))(server.address());
-const serve = (p: Package): void => {
-  served = zipOf(p.zip);
-  sha = served.sha;
-};
+const feed = await startFeed({ version: versions.b, key, target: "windows-x86_64", file: good });
+const { requests } = feed;
+const downloaded = (): boolean => requests.includes(feed.filePath);
+const serve = (p: Package): void => feed.serve(artifact(p.zip));
 
-// Checks on and updates automatic, so A fetches B by itself, as a person's "Update" would.
-mkdirSync(join(box.roaming, "ghost-tv"), { recursive: true });
-writeFileSync(join(box.roaming, "ghost-tv", "settings.json"), JSON.stringify({ check_updates: true, auto_update: true, update_tools: false }));
+// Checks on, and whatever downloads B by itself for this channel, with choices of its own to keep.
+const profile = { config: join(box.roaming, "ghost-tv"), state: join(box.local, "ghost-tv") };
+seedProfile(profile, versions.a);
+const profileIntact = (): void => {
+  const changed = profileChanges(profile, versions.a);
+  if (changed.length > 0) fail("profile", changed.join("\n"));
+};
 
 const appEnv = (): NodeJS.ProcessEnv => {
   const e: NodeJS.ProcessEnv = {};
@@ -171,7 +152,7 @@ const appEnv = (): NodeJS.ProcessEnv => {
     if (/^(USERPROFILE|APPDATA|LOCALAPPDATA|TEMP|TMP|GHOST_TV_.*|SENTRY_.*)$/i.test(name)) continue;
     e[name] = value;
   }
-  return { ...e, USERPROFILE: box.profile, APPDATA: box.roaming, LOCALAPPDATA: box.local, TEMP: box.temp, TMP: box.temp, GHOST_TV_UPDATE_FEED: `http://127.0.0.1:${port}/stable.json`, GHOST_TV_KEYRING: "memory" };
+  return { ...e, USERPROFILE: box.profile, APPDATA: box.roaming, LOCALAPPDATA: box.local, TEMP: box.temp, TMP: box.temp, GHOST_TV_UPDATE_FEED: feed.address, GHOST_TV_KEYRING: "memory" };
 };
 
 interface App { readonly child: ChildProcess; output: string; exited: number | null | undefined }
@@ -219,8 +200,7 @@ function installA(): void {
   if (existsSync(noteFile)) fail("note", `the setup left the note for the next start: ${readFileSync(noteFile, "utf8")}`);
   if (version() !== `ghost-tv ${versions.a} (dev)`) fail("setup", `A's install says '${version()}'`);
   requests.length = 0;
-  serve(b);
-  signer = key;
+  feed.serve(good);
 }
 /** Starts A and waits until it has staged B. */
 async function staged(): Promise<App> {
@@ -264,6 +244,32 @@ function markerMatches(): boolean {
 }
 const runningFromInstall = (): string[] =>
   powershell(`Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -eq '${exe.replaceAll("'", "''")}' } | ForEach-Object { $_.ProcessId }`).split(/\r?\n/).filter((l) => l !== "");
+/** Ends what the applier started from the install: closes it, then ends what is left. */
+async function endRelaunched(): Promise<void> {
+  for (const pid of runningFromInstall()) run("taskkill.exe", ["/PID", pid]);
+  await sleep(5000);
+  for (const pid of runningFromInstall()) run("taskkill.exe", ["/PID", pid, "/T", "/F"]);
+}
+const stagedAnything = (): boolean => existsSync(join(programs, ".ghost-tv.staged")) || existsSync(join(updates, "staged.json"));
+/** A, offered a feed changed by `changes`, says `says`, downloads nothing and stays as it was. */
+async function refusedFeed(check: string, changes: Partial<Offer>, says: RegExp): Promise<void> {
+  installA();
+  feed.serve(good, changes);
+  const app = start();
+  await until("A refuses the feed", 60, () => says.test(app.output), app);
+  await sleep(3000);
+  await close(app);
+  if (downloaded()) fail(check, "A downloaded the update the feed named");
+  if (stagedAnything() || version() !== `ghost-tv ${versions.a} (dev)`) fail(check, `staged or changed anyway: ${beside().join(", ")}`);
+  console.log(lineSaying(app.output, says));
+}
+const lastCheck = (): number => {
+  try {
+    return Schema.decodeUnknownSync(Schema.Struct({ last_check: Schema.optional(Schema.NullOr(Schema.Number)) }))(JSON.parse(readFileSync(updaterState, "utf8"))).last_check ?? 0;
+  } catch {
+    return 0;
+  }
+};
 
 const writtenOutside = (): string[] =>
   walk(work).map((p) => relative(work, p).replaceAll("\\", "/")).filter((p) => !/^(profile|Roaming|Local|Temp|Local\/Programs|Local\/Programs\/ghost-tv|Local\/ghost-tv|Roaming\/ghost-tv|package-(a|b|bad)|(a|b|bad)\.zip|(a|b|bad)-setup\.exe|setup\.log)$/.test(p) && !/^(Local\/Programs\/ghost-tv|Local\/ghost-tv|Roaming\/ghost-tv|Temp|package-(a|b|bad))\//.test(p));
@@ -282,7 +288,7 @@ try {
   const first = await staged();
   console.log(`staged; beside the install: ${beside().join(", ")}`);
   if (version() !== `ghost-tv ${versions.a} (dev)`) fail("stage", "staging changed the install");
-  if (!requests.includes("/stable.json.minisig") || !requests.includes("/b.zip")) fail("stage", `requests: ${requests.join(", ")}`);
+  if (!requests.includes(feed.signaturePath()) || !downloaded()) fail("stage", `requests: ${requests.join(", ")}`);
 
   step("closing A hands over to B's applier, which swaps the folders and checks B answers");
   await close(first);
@@ -309,20 +315,38 @@ try {
   console.log(`${Date.now() - opened} ms in: confirmed, the previous version removed`);
   await close(second);
   await until("nothing is left beside the install", 30, () => beside().length === 0);
+  profileIntact();
+  console.log("the seeded settings, queue, searches and recent visits are as they were");
   const outside = writtenOutside();
   if (outside.length > 0) fail("written", `written outside the install and the app's folders: ${outside.join(", ")}`);
   const realNew = realData.filter((d) => existsSync(d) && !realBefore.includes(d));
   if (realNew.length > 0) fail("written", `written to the real profile: ${realNew.join(", ")}`);
   console.log("nothing beside the install; nothing written outside it, %LOCALAPPDATA%\\ghost-tv and %APPDATA%\\ghost-tv");
-  summary("- Update A → B: staged, swapped in one transaction, B answered `--version`; `--version`, the marker, `DisplayVersion` and the Start menu shortcut say B; the old folder stayed 5 s in and went at the confirmation");
+  summary("- Update A → B: staged, swapped in one transaction, B answered `--version`; `--version`, the marker, `DisplayVersion` and the Start menu shortcut say B; the old folder stayed 5 s in and went at the confirmation; the profile is intact");
+
+  step("GHOST_TV_UPDATE_TEST_RESTART: A does what Restart does, and B runs from the same path");
+  installA();
+  const restarting = start(exe, { GHOST_TV_UPDATE_TEST_RESTART: "1" });
+  await until("A stages B and quits to restart", 240, () => restarting.exited !== undefined, restarting);
+  await until("B's applier puts it in place", 120, () => /answers --version|couldn't|is back/.test(applyLog()));
+  console.log(applyLog().trim());
+  if (!/answers --version/.test(applyLog())) fail("restart", "the applier didn't put B in place");
+  await until("B is started from the install", 60, () => runningFromInstall().length > 0, restarting);
+  await until("B confirms its start", 60, () => besideNamed("old-").length === 0, restarting);
+  const restarted = runningFromInstall();
+  if (restarted.length === 0 || version() !== `ghost-tv ${versions.b} (dev)`) fail("restart", `B isn't running from the install (${version()}):\n${restarting.output}`);
+  console.log(`B runs from ${exe} (pid ${restarted.join(", ")})`);
+  await endRelaunched();
+  profileIntact();
+  summary("- Restart: A quit, B was put in place, started from the same path and confirmed; the profile is intact");
 
   step("a zip whose SHA-256 doesn't match the signed feed: nothing is staged");
   installA();
-  sha = "0".repeat(64);
+  feed.serve(good, { sha256: "0".repeat(64) });
   const hashed = start();
   await until("A reports the mismatch", 120, () => /SHA-256/.test(hashed.output), hashed);
   await close(hashed);
-  if (!requests.includes("/b.zip")) fail("hash", "A never downloaded the zip, so this proves nothing");
+  if (!downloaded()) fail("hash", "A never downloaded the zip, so this proves nothing");
   if (existsSync(join(programs, ".ghost-tv.staged")) || existsSync(join(updates, "staged.json"))) fail("hash", `staged anyway: ${beside().join(", ")}`);
   if (existsSync(updates) && readdirSync(updates).some((n) => n.endsWith(".zip"))) fail("hash", "the download was kept");
   if (version() !== `ghost-tv ${versions.a} (dev)`) fail("hash", "the install changed");
@@ -330,15 +354,44 @@ try {
   summary("- A zip whose SHA-256 doesn't match the signed feed: discarded, nothing staged, A unchanged");
 
   step("a feed signed with another key: refused, nothing downloaded");
-  installA();
-  signer = newKey();
-  const unsigned = start();
-  await until("A refuses the feed", 60, () => /isn't signed with ghost-tv's release key/.test(unsigned.output), unsigned);
-  await sleep(3000);
-  await close(unsigned);
-  if (requests.includes("/b.zip")) fail("signature", "A downloaded the update a stranger's feed named");
-  console.log(unsigned.output.split(/\r?\n/).find((l) => l.includes("release key")) ?? "");
+  await refusedFeed("signature", { signer: newKey() }, /isn't signed with ghost-tv's release key/);
   summary("- A feed signed with another key: refused, nothing downloaded");
+
+  if (dev !== null && newer !== null) {
+    step("a feed labelled stable, signed with the right key: refused, nothing downloaded");
+    await refusedFeed("channel", { channel: "stable" }, /it's the "stable" channel, not dev/);
+    summary("- A feed labelled `stable` signed with the right key: refused, nothing downloaded");
+
+    const replayed = devVersion(newer.number - 1, false);
+    step(`the pointer names dev-${newer.number} but the feed there is the signed one of ${replayed}: ignored`);
+    await refusedFeed("replay", { version: replayed }, /the signed feed there is for dev-\d+, so it was ignored/);
+    summary("- An older signed feed replayed behind a newer pointer: ignored, nothing downloaded");
+
+    const older = Math.max(1, dev.number - 1);
+    step(`the pointer names an older build, dev-${older}: nothing but the pointer is fetched`);
+    installA();
+    feed.serve(good, { pointer: older, version: devVersion(older, false) });
+    const behind = start();
+    await until("A checks the pointer", 60, () => lastCheck() > 0, behind);
+    await sleep(3000);
+    await close(behind);
+    if (requests.join() !== "/latest") fail("downgrade", `requests: ${requests.join(", ")}`);
+    if (stagedAnything() || version() !== `ghost-tv ${versions.a} (dev)`) fail("downgrade", "staged or changed anyway");
+    console.log(`asked for ${requests.join(", ")} only`);
+    summary("- A pointer at an older build: only the pointer was fetched");
+
+    step("a download cut off halfway: nothing is staged");
+    installA();
+    feed.serve(good, { truncated: true });
+    const cut = start();
+    await until("A reports the failed download", 120, () => /update to \S+ failed: /.test(cut.output), cut);
+    await close(cut);
+    if (!downloaded()) fail("truncated", "A never asked for the zip, so this proves nothing");
+    if (stagedAnything() || version() !== `ghost-tv ${versions.a} (dev)`) fail("truncated", `staged or changed anyway: ${beside().join(", ")}`);
+    if (existsSync(updates) && readdirSync(updates).some((n) => n.endsWith(".zip"))) fail("truncated", "the partial download was kept");
+    console.log(lineSaying(cut.output, /update to \S+ failed: /));
+    summary("- A truncated download: discarded, nothing staged, A unchanged");
+  }
 
   step("a file that isn't ghost-tv's in the install folder: A says why it can't update, downloads nothing");
   installA();
@@ -347,10 +400,10 @@ try {
   const besideBefore = beside().join();
   const foreign = start();
   await until("A says why", 30, () => /can't update itself \(its folder holds files ghost-tv didn't install \(Photos\)/.test(foreign.output), foreign);
-  await until("A checks the feed", 60, () => requests.includes("/stable.json.minisig"), foreign);
+  await until("A checks the feed", 60, () => requests.includes(feed.signaturePath()), foreign);
   await sleep(10_000);
   await close(foreign);
-  if (requests.includes("/b.zip")) fail("foreign", "A downloaded the update into an install with someone's files");
+  if (downloaded()) fail("foreign", "A downloaded the update into an install with someone's files");
   if (beside().join() !== besideBefore || readFileSync(join(root, "Photos", "kid.jpg"), "utf8") !== "keep me") fail("foreign", `changed: ${beside().join(", ")}`);
   rmSync(join(root, "Photos"), { recursive: true });
   console.log(foreign.output.split(/\r?\n/).find((l) => l.includes("can't update itself")) ?? "");
@@ -439,9 +492,7 @@ try {
   await noteRead();
   if (!/is back/.test(applyLog()) || version() !== `ghost-tv ${versions.a} (dev)`) fail("panic", `A wasn't put back:\n${applyLog()}`);
   console.log(applyLog().trim().split(/\r?\n/).slice(-2).join("\n"));
-  for (const pid of runningFromInstall()) run("taskkill.exe", ["/PID", pid]);
-  await sleep(5000);
-  for (const pid of runningFromInstall()) run("taskkill.exe", ["/PID", pid, "/T", "/F"]);
+  await endRelaunched();
   summary("- B panicked on its UI thread during its trial: recorded, and its next start put A back");
 
   step("B ended before its first frame was drawn: its next start puts A back");
@@ -466,12 +517,10 @@ try {
   await until("A is started again", 60, () => runningFromInstall().length > 0);
   await noteRead();
   console.log(applyLog().trim());
-  if (!/0\.0\.\d+ didn't start cleanly/.test(applyLog()) || !/is back/.test(applyLog())) fail("rollback", "A wasn't put back");
+  if (!applyLog().includes(`${versions.b} didn't start cleanly`) || !/is back/.test(applyLog())) fail("rollback", "A wasn't put back");
   if (version() !== `ghost-tv ${versions.a} (dev)` || entryValue("DisplayVersion") !== versions.a) fail("rollback", `the install says '${version()}', DisplayVersion ${entryValue("DisplayVersion") ?? "missing"}`);
   const relaunched = runningFromInstall();
-  for (const pid of relaunched) run("taskkill.exe", ["/PID", pid]);
-  await sleep(5000);
-  for (const pid of relaunched) run("taskkill.exe", ["/PID", pid, "/T", "/F"]);
+  await endRelaunched();
   console.log(`A is back and was started again (pid ${relaunched.join(", ")})`);
   summary("- B ended before its first frame was drawn: its next start handed over to A's applier, which put A back (`DisplayVersion` too) and started it");
 
@@ -501,10 +550,10 @@ try {
   requests.length = 0;
   const far = start(join(outsideRoot, "ghost-tv.exe"));
   await until("A says why", 30, () => /installed outside your user folder/.test(far.output), far);
-  await until("A checks the feed", 60, () => requests.includes("/stable.json.minisig"), far);
+  await until("A checks the feed", 60, () => requests.includes(feed.signaturePath()), far);
   await sleep(10_000);
   await close(far);
-  if (requests.includes("/b.zip")) fail("outside", "A downloaded an update for an install outside the profile");
+  if (downloaded()) fail("outside", "A downloaded an update for an install outside the profile");
   console.log(far.output.split(/\r?\n/).find((l) => l.includes("outside your user folder")) ?? "");
   const removedFar = run(join(outsideRoot, "ghost-tv-uninstall.exe"), ["--silent"], { timeoutMs: 300_000 });
   if (removedFar.status !== 0) fail("outside", `its uninstall exited ${removedFar.status}`);
@@ -513,7 +562,8 @@ try {
   console.log("\nupdate: all checks passed");
 } finally {
   for (const app of started) if (app.exited === undefined && app.child.pid !== undefined) run("taskkill.exe", ["/PID", String(app.child.pid), "/T", "/F"]);
-  server.close();
+  await endRelaunched();
+  await feed.stop();
   if (existsSync(join(root, "ghost-tv-uninstall.exe"))) run(join(root, "ghost-tv-uninstall.exe"), ["--silent"], { timeoutMs: 300_000 });
   const outside = join(process.env["ProgramData"] ?? String.raw`C:\ProgramData`, "ghost-tv-update-outside");
   if (existsSync(join(outside, "ghost-tv", "ghost-tv-uninstall.exe"))) run(join(outside, "ghost-tv", "ghost-tv-uninstall.exe"), ["--silent"], { timeoutMs: 300_000 });

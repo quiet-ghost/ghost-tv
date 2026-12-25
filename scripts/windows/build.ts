@@ -9,7 +9,9 @@
  * cargo-about 0.9.3. Builds in GHOST_TV_CHANNEL, GHOST_TV_SENTRY_DSN_APP, GHOST_TV_SENTRY_DSN_WORKER,
  * GHOST_TV_UPDATE_PUBKEY, GHOST_TV_UPDATE_PUBKEY_SPARE, GHOST_TV_TOOLS_PUBKEY and
  * GHOST_TV_TOOLS_PUBKEY_SPARE when set (a release build without the
- * update keys needs a channel to compile).
+ * update keys needs a channel to compile). A development version (0.0.0-dev-N) needs
+ * GHOST_TV_DEV_PUBKEY and GHOST_TV_DEV_PUBKEY_SPARE instead of the update keys, and takes
+ * GHOST_TV_CHANGE, what changed.
  *
  * Writes to --out (default target/windows/dist):
  *   ghost-tv-<version>-windows-x86_64-setup.exe   the per-user setup (the zip inside)

@@ -1,0 +1,676 @@
+# The build and test jobs of a release (release.yml) and of a dev build (dev.yml): the AppImage and
+# the Windows setup, each tested, with the SHA-256 of every uploaded file as outputs for the jobs
+# that use them. The caller decides what the run is; nothing here signs or publishes anything.
+name: Build
+
+on:
+  workflow_call:
+    inputs:
+      kind:
+        description: "The kind of run; `test` builds check only that the app starts, not its version."
+        type: string
+        required: true
+      version:
+        description: "The version the built app must report."
+        type: string
+        required: true
+      channel:
+        description: "Empty for a build with the update keys; else the channel it's compiled with (updater off)."
+        type: string
+        required: true
+      trust-cache:
+        description: "`true` to restore the runtime and Bun from the Actions cache; anything else builds or downloads them."
+        type: string
+        required: true
+      dev-version:
+        description: "A dev build's version, written into each job's checkout; empty for every other build."
+        type: string
+        default: ""
+      change:
+        description: "A dev build's line on what changed."
+        type: string
+        default: ""
+      reports:
+        description: "False builds in no Sentry DSN."
+        type: boolean
+        default: true
+      linux-update-check:
+        description: "Also test the in-app update on Linux, end to end."
+        type: boolean
+        default: false
+    outputs:
+      appimage-sums:
+        description: "SHA-256 of every file in the `appimage` artifact."
+        value: ${{ jobs.appimage.outputs.sums }}
+      windows-sums:
+        description: "SHA-256 of every file in the `windows` artifact."
+        value: ${{ jobs.windows.outputs.sums }}
+      windows-debug-sums:
+        description: "SHA-256 of every file in the `debug-windows` artifact."
+        value: ${{ jobs.windows.outputs.debug }}
+      runtime-windows-sources:
+        description: "SHA-256 of the Windows runtime's source offer (`runtime-windows-x64-sources`)."
+        value: ${{ jobs.runtime-windows.outputs.sources }}
+      debug-id:
+        description: "The debug ID the shipped ghost-tv.exe reports for itself."
+        value: ${{ jobs.smoke-windows.outputs.debug_id }}
+
+permissions:
+  contents: read
+
+# A called workflow doesn't inherit its caller's env.
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  appimage:
+    name: Linux AppImage (build)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    outputs:
+      # The SHA-256 of every file in the `appimage` artifact, checked by each job that uses it.
+      sums: ${{ steps.sums.outputs.sums }}
+      # The same for the `linux-ci` artifact (with linux-update-check).
+      ci: ${{ steps.ci-sums.outputs.ci }}
+    steps:
+      - uses: actions/checkout@v4
+      # A dev build is stamped before anything reads the version.
+      - uses: actions/setup-node@v4
+        if: inputs.dev-version != ''
+        with:
+          node-version: 24
+      - name: The dev build's version, in this checkout only (scripts/dev-channel/stamp.ts)
+        if: inputs.dev-version != ''
+        env:
+          DEV_VERSION: ${{ inputs.dev-version }}
+        run: node scripts/dev-channel/stamp.ts "$DEV_VERSION"
+
+      # runtime.yml's LGPL package: same key, so its cache hits; on a miss, and always when the
+      # caller doesn't trust the cache (a release, a dev channel build), it's built the same way.
+      # Keep in step with runtime.yml's Linux build.
+      - id: image
+        run: |
+          echo "manylinux=$(sed -n 's/^  MANYLINUX_IMAGE: //p' .github/workflows/runtime.yml)" >> "$GITHUB_OUTPUT"
+      - id: runtime
+        if: inputs.trust-cache == 'true'
+        uses: actions/cache@v4
+        with:
+          path: .runtime/out
+          key: runtime-linux-${{ steps.image.outputs.manylinux }}-${{ hashFiles('scripts/runtime/**', 'docs/runtime-builds.md', '.github/workflows/runtime.yml') }}
+      - name: Runtime sources (not cached)
+        if: steps.runtime.outputs.cache-hit != 'true'
+        run: scripts/runtime/fetch-sources.sh linux .runtime/sources
+      - name: Runtime build (not cached; manylinux_2_28 container)
+        if: steps.runtime.outputs.cache-hit != 'true'
+        env:
+          IMAGE: ${{ steps.image.outputs.manylinux }}
+        run: |
+          mkdir -p .runtime/out
+          docker run --rm -v "$PWD:/w" -w /w -e WORK=/w/.runtime/work -e RUNTIME_BUILD_IMAGE="$IMAGE" \
+            -e GITHUB_SHA -e GITHUB_RUN_ID -e GITHUB_SERVER_URL -e GITHUB_REPOSITORY \
+            "$IMAGE" bash -c 'git config --global --add safe.directory /w && scripts/runtime/build-linux.sh .runtime/sources .runtime/out'
+          sudo chown -R "$(id -u):$(id -g)" .runtime
+      - name: Runtime package
+        env:
+          FROM_CACHE: ${{ steps.runtime.outputs.cache-hit }}
+        run: |
+          if [ "$FROM_CACHE" = true ]; then
+            echo "runtime: restored from the Actions cache (checked only against its own SHA256SUMS)"
+          else
+            echo "runtime: built in this run from the sources pinned in scripts/runtime/sources.txt"
+          fi
+          (cd .runtime/out && sha256sum -c SHA256SUMS && ls -la)
+
+      # npm's cache is safe to restore: npm ci checks every package against package-lock.json.
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      # Its cache is checked only by the version Bun reports, so a release downloads it; build.sh
+      # checks it against bun-runtime-pins.txt before it first runs (check-bun.ts).
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.5
+          no-cache: ${{ inputs.trust-cache != 'true' }}
+      - name: Toolchain (the channel rust-toolchain.toml pins)
+        run: rustup toolchain install "$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)" --profile minimal
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-about@0.9.3
+      - name: Desktop entry and AppStream validators
+        run: sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends desktop-file-utils appstream
+
+      - name: Build the AppImage (scripts/appimage/build.sh)
+        env:
+          CHANNEL: ${{ inputs.channel }}
+          GHOST_TV_SENTRY_DSN_APP: ${{ inputs.reports && vars.GHOST_TV_SENTRY_DSN_APP || '' }}
+          GHOST_TV_SENTRY_DSN_WORKER: ${{ inputs.reports && vars.GHOST_TV_SENTRY_DSN_WORKER || '' }}
+          GHOST_TV_UPDATE_PUBKEY: ${{ vars.GHOST_TV_UPDATE_PUBKEY }}
+          GHOST_TV_UPDATE_PUBKEY_SPARE: ${{ vars.GHOST_TV_UPDATE_PUBKEY_SPARE }}
+          GHOST_TV_TOOLS_PUBKEY: ${{ vars.GHOST_TV_TOOLS_PUBKEY }}
+          GHOST_TV_TOOLS_PUBKEY_SPARE: ${{ vars.GHOST_TV_TOOLS_PUBKEY_SPARE }}
+          # A dev build's own update keys and change line; empty for every other build.
+          GHOST_TV_DEV_PUBKEY: ${{ inputs.dev-version != '' && vars.GHOST_TV_DEV_PUBKEY || '' }}
+          GHOST_TV_DEV_PUBKEY_SPARE: ${{ inputs.dev-version != '' && vars.GHOST_TV_DEV_PUBKEY_SPARE || '' }}
+          GHOST_TV_CHANGE: ${{ inputs.change }}
+        run: |
+          # Any channel turns the updater off, so a release sets none (the caller's plan job).
+          if [ -n "$CHANNEL" ]; then export GHOST_TV_CHANNEL=$CHANNEL; fi
+          scripts/appimage/build.sh --runtime "$(ls .runtime/out/libmpv-*-linux-x64.tar.xz)" --out dist
+          cp .runtime/out/libmpv-*-linux-x64-sources.tar dist/
+      # The player as the app starts it (its own mpv options), with the libmpv and FFmpeg the AppImage
+      # carries (AppDir/usr/lib), on Mesa's software renderer: the AppImage's smoke test can't play.
+      - name: The player starts with the bundled libmpv (headless, Mesa llvmpipe)
+        env:
+          MPV_SURFACE_READBACK: "1"
+          LIBGL_ALWAYS_SOFTWARE: "1"
+        run: |
+          sudo apt-get install -y -q --no-install-recommends libegl1 libegl-mesa0 libgl1-mesa-dri libgbm1 libva2 libva-drm2 \
+            libva-wayland2 libpipewire-0.3-0t64 libpulse0 libasound2t64 libegl-dev libwayland-dev libxkbcommon-dev libfontconfig1-dev pkg-config
+          runtime=target/appimage/runtime
+          RUSTFLAGS="-L native=$runtime/lib" CARGO_TARGET_DIR=target/player-check cargo build -p ghost-player --example headless_player --locked
+          "$runtime/bin/ffmpeg" -hide_banner -loglevel error -filter_complex "testsrc2=size=640x360:rate=30:duration=2[v];sine=frequency=440:duration=2[a]" \
+            -map "[v]" -map "[a]" -c:v mpeg4 -q:v 5 -c:a aac "$RUNNER_TEMP/clip.mkv"
+          export LD_LIBRARY_PATH="$PWD/target/appimage/AppDir/usr/lib"
+          ldd target/player-check/debug/examples/headless_player | grep -E 'libmpv|libav|libsw'
+          if ldd target/player-check/debug/examples/headless_player | grep -E 'libmpv|libav|libsw' | grep -v "$LD_LIBRARY_PATH"; then
+            echo "::error::the check loaded libmpv or FFmpeg from outside the AppImage"; exit 1
+          fi
+          # Three tries: llvmpipe on a cold shader cache sometimes renders black (docs/development.md).
+          for try in 1 2 3; do
+            target/player-check/debug/examples/headless_player "$RUNNER_TEMP/clip.mkv" --frames 30 && exit 0
+            echo "::warning::try $try of 3 failed"
+          done
+          exit 1
+      # For the update check only (update-linux): test builds that read a loopback feed, made with a
+      # throwaway key. Never published.
+      - name: Test builds for the update check (scripts/appimage/update-builds.ts)
+        if: inputs.linux-update-check
+        run: node scripts/appimage/update-builds.ts --runtime target/appimage/runtime --out dist-ci
+      - id: ci-sums
+        if: inputs.linux-update-check
+        run: |
+          { echo "ci<<SUMS_EOF"; scripts/release/sums.sh write dist-ci/*; echo SUMS_EOF; } >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        if: inputs.linux-update-check
+        with:
+          name: linux-ci
+          path: dist-ci/
+          retention-days: 7
+      - id: sums
+        run: |
+          { echo "sums<<SUMS_EOF"; scripts/release/sums.sh write dist/*.AppImage dist/THIRD_PARTY_NOTICES.md dist/*-sources.tar dist/yt-dlp-*.tar.gz; echo SUMS_EOF; } >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: appimage
+          path: |
+            dist/*.AppImage
+            dist/THIRD_PARTY_NOTICES.md
+            dist/*-sources.tar
+            dist/yt-dlp-*.tar.gz
+          retention-days: 7
+          compression-level: 0
+      - uses: actions/upload-artifact@v4
+        with:
+          name: debug-linux
+          path: |
+            dist/ghost-tv.debug
+            dist/ghost-tv.src.zip
+            dist/worker-sourcemaps/
+          retention-days: 7
+      - name: Summary
+        run: |
+          {
+            echo "| File | Size |"
+            echo "| --- | --- |"
+            for f in dist/*; do echo "| \`$(basename "$f")\` | $(du -h "$f" | cut -f1) |"; done
+            echo
+            echo "AppDir, unpacked:"
+            echo '```'
+            (cd target/appimage/AppDir && du -sh usr/bin usr/lib/*.so.* usr/lib/ghost-tv/* usr/lib/ghost-tv/tools/* 2>/dev/null)
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  smoke:
+    name: AppImage on ${{ matrix.os }}
+    needs: appimage
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            scripts/appimage
+            scripts/release
+            scripts/dev-channel
+      - uses: actions/setup-node@v4
+        if: inputs.dev-version != ''
+        with:
+          node-version: 24
+      - name: The dev build's version, in this checkout only (scripts/dev-channel/stamp.ts)
+        if: inputs.dev-version != ''
+        env:
+          DEV_VERSION: ${{ inputs.dev-version }}
+        run: node scripts/dev-channel/stamp.ts "$DEV_VERSION"
+      - uses: actions/download-artifact@v4
+        with:
+          name: appimage
+          path: dist
+      - name: The artifact is what the build made (its digests)
+        env:
+          EXPECTED: ${{ needs.appimage.outputs.sums }}
+        run: scripts/release/sums.sh check dist
+      # A desktop's libraries (smoke.sh's list). The container has no libva, to test the fallback.
+      - id: libs
+        run: |
+          case "${{ matrix.os }}" in
+            ubuntu-22.04) t64= ;;
+            *) t64=t64 ;;
+          esac
+          echo "desktop=libegl1 libgbm1 libdrm2 libasound2$t64 libwayland-client0 libwayland-cursor0 libwayland-egl1 libfontconfig1 libxkbcommon0 libpulse0 libpipewire-0.3-0$t64 libgnutls30$t64 zlib1g" >> "$GITHUB_OUTPUT"
+      - name: On the runner
+        env:
+          LIBS: ${{ steps.libs.outputs.desktop }}
+          VERSION: ${{ inputs.version }}
+          KIND: ${{ inputs.kind }}
+        run: |
+          sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends $LIBS libva2 libva-drm2 libva-wayland2
+          chmod +x dist/*.AppImage
+          # A test tag's version isn't the app's: check only that it starts.
+          [ "$KIND" = test ] && VERSION=
+          scripts/appimage/smoke.sh dist/ghost-tv-*-x86_64.AppImage "$VERSION"
+      # The build has a channel (and its updater off) unless the update keys were built in.
+      - name: Release mode (scripts/appimage/release-mode.sh)
+        env:
+          VERSION: ${{ inputs.version }}
+          KIND: ${{ inputs.kind }}
+          CHANNEL: ${{ inputs.channel }}
+        run: |
+          [ "$KIND" = test ] && VERSION=
+          scripts/appimage/release-mode.sh dist/ghost-tv-*-x86_64.AppImage "$VERSION" "$CHANNEL"
+      - name: In a clean container (only the desktop libraries, no libva)
+        env:
+          LIBS: ${{ steps.libs.outputs.desktop }}
+          VERSION: ${{ inputs.version }}
+          KIND: ${{ inputs.kind }}
+          RELEASE: ${{ matrix.os == 'ubuntu-22.04' && '22.04' || '24.04' }}
+        run: |
+          [ "$KIND" = test ] && VERSION=
+          # binutils for the check's readelf; the app doesn't need it.
+          docker run --rm -v "$PWD:/w:ro" -w /w -e LIBS -e VERSION "ubuntu:$RELEASE" bash -c '
+            apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends $LIBS binutils >/dev/null &&
+            scripts/appimage/smoke.sh dist/ghost-tv-*-x86_64.AppImage "$VERSION"'
+
+  # The test builds replace each other from a loopback feed, on a headless desktop.
+  update-linux:
+    name: The in-app update on Linux
+    needs: appimage
+    if: inputs.linux-update-check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - name: The dev build's version, in this checkout only (scripts/dev-channel/stamp.ts)
+        if: inputs.dev-version != ''
+        env:
+          DEV_VERSION: ${{ inputs.dev-version }}
+        run: node scripts/dev-channel/stamp.ts "$DEV_VERSION"
+      - uses: actions/download-artifact@v4
+        with:
+          name: appimage
+          path: dist
+      - uses: actions/download-artifact@v4
+        with:
+          name: linux-ci
+          path: linux-ci
+      - name: The artifacts are what the build made (their digests)
+        env:
+          EXPECTED_IMAGE: ${{ needs.appimage.outputs.sums }}
+          EXPECTED_CI: ${{ needs.appimage.outputs.ci }}
+        run: |
+          EXPECTED=$EXPECTED_IMAGE scripts/release/sums.sh check dist
+          EXPECTED=$EXPECTED_CI scripts/release/sums.sh check linux-ci
+      # The desktop libraries, as in smoke, and what a headless session needs: a compositor
+      # (grim for a screenshot when it fails), D-Bus and Mesa's software OpenGL and Vulkan.
+      - name: A headless desktop's libraries
+        run: |
+          sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends \
+            libegl1 libgbm1 libdrm2 libasound2t64 libwayland-client0 libwayland-cursor0 libwayland-egl1 libfontconfig1 libxkbcommon0 \
+            libpulse0 libpipewire-0.3-0t64 libgnutls30t64 zlib1g libva2 libva-drm2 libva-wayland2 \
+            sway grim dbus libegl-mesa0 libgl1-mesa-dri libvulkan1 mesa-vulkan-drivers
+      - run: npm ci --no-audit --no-fund --ignore-scripts
+      - name: appimagetool and the AppImage runtime (pinned in scripts/appimage/pins.txt)
+        run: scripts/appimage/fetch.sh "$RUNNER_TEMP/tools" appimagetool appimage-runtime
+      - name: The in-app update, end to end (scripts/appimage/update-smoke.ts)
+        run: |
+          chmod +x dist/*.AppImage
+          node scripts/appimage/update-smoke.ts --image "$(ls dist/ghost-tv-*-x86_64.AppImage)" --builds linux-ci \
+            --tools "$RUNNER_TEMP/tools" --out "$RUNNER_TEMP/update-smoke"
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: update-linux-logs
+          path: ${{ runner.temp }}/update-smoke/
+          retention-days: 7
+
+  # runtime.yml's LGPL libmpv/FFmpeg for Windows, cross-built on Linux: same key, so its cache hits;
+  # on a miss, and always when the caller doesn't trust the cache, it's built the same way. Keep in
+  # step with runtime.yml's Windows build.
+  runtime-windows:
+    name: Windows runtime (libmpv, FFmpeg)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    outputs:
+      # The SHA-256 of the source offer, checked before it's attached to the release.
+      sources: ${{ steps.sums.outputs.sources }}
+      # The SHA-256 of the runtime zip and its SHA256SUMS, checked before the Windows build uses them.
+      runtime: ${{ steps.sums.outputs.runtime }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        if: inputs.dev-version != ''
+        with:
+          node-version: 24
+      - name: The dev build's version, in this checkout only (scripts/dev-channel/stamp.ts)
+        if: inputs.dev-version != ''
+        env:
+          DEV_VERSION: ${{ inputs.dev-version }}
+        run: node scripts/dev-channel/stamp.ts "$DEV_VERSION"
+      - id: package
+        if: inputs.trust-cache == 'true'
+        uses: actions/cache@v4
+        with:
+          path: .runtime/out
+          key: runtime-windows-${{ hashFiles('scripts/runtime/**', 'docs/runtime-builds.md', '.github/workflows/runtime.yml') }}
+      # fetch-sources.sh checks every cached file against its pin, but an untrusted cache isn't used.
+      - if: steps.package.outputs.cache-hit != 'true' && inputs.trust-cache == 'true'
+        uses: actions/cache@v4
+        with:
+          path: .runtime/sources
+          key: runtime-sources-windows-${{ hashFiles('scripts/runtime/sources.txt') }}
+          restore-keys: runtime-sources-windows-
+      - name: Runtime sources (not cached)
+        if: steps.package.outputs.cache-hit != 'true'
+        run: scripts/runtime/fetch-sources.sh windows .runtime/sources
+      - name: Runtime build (not cached; llvm-mingw cross-compile)
+        if: steps.package.outputs.cache-hit != 'true'
+        env:
+          WORK: ${{ github.workspace }}/.runtime/work
+        run: |
+          sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends nasm ccache zip
+          scripts/runtime/build-windows.sh .runtime/sources .runtime/out
+      - name: Runtime package
+        env:
+          FROM_CACHE: ${{ steps.package.outputs.cache-hit }}
+        run: |
+          if [ "$FROM_CACHE" = true ]; then
+            echo "runtime: restored from the Actions cache (checked only against its own SHA256SUMS)"
+          else
+            echo "runtime: built in this run from the sources pinned in scripts/runtime/sources.txt"
+          fi
+          (cd .runtime/out && sha256sum -c SHA256SUMS && ls -la)
+      - id: sums
+        run: |
+          {
+            echo "sources<<SUMS_EOF"; scripts/release/sums.sh write .runtime/out/*-sources.tar; echo SUMS_EOF
+            echo "runtime<<SUMS_EOF"; scripts/release/sums.sh write .runtime/out/*.zip .runtime/out/SHA256SUMS; echo SUMS_EOF
+          } >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: runtime-windows-x64
+          path: |
+            .runtime/out/*.zip
+            .runtime/out/SHA256SUMS
+          retention-days: 7
+          compression-level: 0
+      # The LGPL source offer, attached to the release beside the Linux one.
+      - uses: actions/upload-artifact@v4
+        with:
+          name: runtime-windows-x64-sources
+          path: .runtime/out/*-sources.tar
+          retention-days: 7
+          compression-level: 0
+
+  windows:
+    name: Windows setup (build)
+    needs: runtime-windows
+    runs-on: windows-latest
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: bash
+    outputs:
+      # The SHA-256 of every file in the `windows`, `windows-ci` and `debug-windows` artifacts,
+      # checked by each job that uses them.
+      sums: ${{ steps.sums.outputs.sums }}
+      ci: ${{ steps.sums.outputs.ci }}
+      debug: ${{ steps.sums.outputs.debug }}
+    steps:
+      # LF checkouts, as on Linux: the notices compare and embed files byte for byte.
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        if: inputs.dev-version != ''
+        with:
+          node-version: 24
+      - name: The dev build's version, in this checkout only (scripts/dev-channel/stamp.ts)
+        if: inputs.dev-version != ''
+        env:
+          DEV_VERSION: ${{ inputs.dev-version }}
+        run: node scripts/dev-channel/stamp.ts "$DEV_VERSION"
+      - uses: actions/download-artifact@v4
+        with:
+          name: runtime-windows-x64
+          path: runtime
+      - name: The runtime is what its build made (its digests)
+        env:
+          EXPECTED: ${{ needs.runtime-windows.outputs.runtime }}
+        run: scripts/release/sums.sh check runtime
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.5
+          # As on Linux: build.ts checks this Bun's hash only once it builds the worker.
+          no-cache: ${{ inputs.trust-cache != 'true' }}
+      - name: Toolchain (the channel rust-toolchain.toml pins)
+        run: rustup toolchain install "$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)" --profile minimal
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-about@0.9.3
+      - name: Build the setup (scripts/windows/build.ts)
+        env:
+          CHANNEL: ${{ inputs.channel }}
+          GHOST_TV_SENTRY_DSN_APP: ${{ inputs.reports && vars.GHOST_TV_SENTRY_DSN_APP || '' }}
+          GHOST_TV_SENTRY_DSN_WORKER: ${{ inputs.reports && vars.GHOST_TV_SENTRY_DSN_WORKER || '' }}
+          GHOST_TV_UPDATE_PUBKEY: ${{ vars.GHOST_TV_UPDATE_PUBKEY }}
+          GHOST_TV_UPDATE_PUBKEY_SPARE: ${{ vars.GHOST_TV_UPDATE_PUBKEY_SPARE }}
+          # Unset, the tools list isn't checked and tools don't update; the build is otherwise the same.
+          GHOST_TV_TOOLS_PUBKEY: ${{ vars.GHOST_TV_TOOLS_PUBKEY }}
+          GHOST_TV_TOOLS_PUBKEY_SPARE: ${{ vars.GHOST_TV_TOOLS_PUBKEY_SPARE }}
+          # A dev build's own update keys and change line; empty for every other build.
+          GHOST_TV_DEV_PUBKEY: ${{ inputs.dev-version != '' && vars.GHOST_TV_DEV_PUBKEY || '' }}
+          GHOST_TV_DEV_PUBKEY_SPARE: ${{ inputs.dev-version != '' && vars.GHOST_TV_DEV_PUBKEY_SPARE || '' }}
+          GHOST_TV_CHANGE: ${{ inputs.change }}
+        run: |
+          # Any channel turns the updater off, so a release sets none (the caller's plan job).
+          if [ -n "$CHANNEL" ]; then export GHOST_TV_CHANNEL=$CHANNEL; fi
+          node scripts/windows/build.ts --runtime "$(ls runtime/libmpv-*-windows-x64.zip)" --out dist
+      # For the update check only (smoke-windows): the app at this version and the next, built with a
+      # throwaway key and debug assertions on (which a shipped build never has), so they read a
+      # loopback feed. Never published: they go to the windows-ci artifact.
+      - name: Test builds for the update check (scripts/windows/update-builds.ts)
+        run: node scripts/windows/update-builds.ts --out dist/ci
+      # The player as the app starts it (ghost-player's options), with the libmpv and FFmpeg DLLs the
+      # install carries beside it, on Mesa's software OpenGL (pinned in scripts/windows/pins.txt): the
+      # runner has no GPU, and Windows' own OpenGL 1.1 can't run the player's render path.
+      - name: The player starts with the packaged libmpv (headless, Mesa llvmpipe)
+        env:
+          MPV_SURFACE_READBACK: "1"
+          GALLIUM_DRIVER: llvmpipe
+        run: |
+          # The app's build settings, so the build reuses its compiled crates.
+          CARGO_TARGET_DIR=target/windows/cargo CARGO_PROFILE_RELEASE_DEBUG=line-tables-only RUSTFLAGS="-C link-arg=/PDBALTPATH:%_PDB%" \
+            cargo build --release --locked -p ghost-player --example headless_player
+          dir="$RUNNER_TEMP/player" && rm -rf "$dir" && mkdir -p "$dir"
+          cp target/windows/cargo/release/examples/headless_player.exe "$dir/"
+          cp target/windows/stage/*.dll "$dir/"
+          node scripts/windows/pins.ts "$RUNNER_TEMP/pins" mesa
+          7z e -y -o"$dir" "$(ls "$RUNNER_TEMP"/pins/mesa-*.7z)" x64/opengl32.dll x64/libgallium_wgl.dll >/dev/null
+          ffmpeg=$(find target/windows/runtime -path '*/bin/ffmpeg.exe' | head -n 1)
+          [ -n "$ffmpeg" ] || { echo "::error::no bin/ffmpeg.exe in the runtime package (target/windows/runtime)"; exit 1; }
+          "$ffmpeg" -hide_banner -loglevel error -filter_complex "testsrc2=size=640x360:rate=30:duration=2[v];sine=frequency=440:duration=2[a]" \
+            -map "[v]" -map "[a]" -c:v mpeg4 -q:v 5 -c:a aac "$RUNNER_TEMP/clip.mkv"
+          ls "$dir"
+          # Three tries: llvmpipe on a cold shader cache sometimes renders black (docs/development.md).
+          for try in 1 2 3; do
+            out=$("$dir/headless_player.exe" "$(cygpath -w "$RUNNER_TEMP/clip.mkv")" --frames 30) && ok=1 || ok=
+            echo "$out"
+            if [ -n "$ok" ]; then
+              # Which libmpv Windows loaded, as the process reports it: the one beside the exe.
+              loaded=$(sed -n 's/^libmpv loaded from: //p' <<< "$out" | tr -d '\r')
+              want=$(cygpath -w "$dir/libmpv-2.dll")
+              if [ "${loaded,,}" != "${want,,}" ]; then echo "::error::libmpv came from '$loaded', not '$want'"; exit 1; fi
+              exit 0
+            fi
+            echo "::warning::try $try of 3 failed"
+          done
+          exit 1
+      - id: sums
+        run: |
+          {
+            echo "sums<<SUMS_EOF"; scripts/release/sums.sh write dist/*-setup.exe dist/*-windows-x86_64.zip dist/THIRD_PARTY_NOTICES-windows.md; echo SUMS_EOF
+            echo "ci<<SUMS_EOF"; scripts/release/sums.sh write dist/ci/*; echo SUMS_EOF
+            echo "debug<<SUMS_EOF"; scripts/release/sums.sh write dist/debug/*; echo SUMS_EOF
+          } >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: |
+            dist/*-setup.exe
+            dist/*-windows-x86_64.zip
+            dist/THIRD_PARTY_NOTICES-windows.md
+          retention-days: 7
+          compression-level: 0
+      # The PDB and its sources, for the sentry job; never in the setup, the zip or the release.
+      - uses: actions/upload-artifact@v4
+        with:
+          name: debug-windows
+          path: dist/debug/
+          retention-days: 7
+      # The smoke test needs the packing tool.
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-ci
+          path: dist/ci/
+          retention-days: 7
+      - name: Summary
+        run: |
+          {
+            echo "| File | Size |"
+            echo "| --- | --- |"
+            for f in dist/*.exe dist/*.zip dist/debug/*; do echo "| \`$(basename "$f")\` | $(du -h "$f" | cut -f1) |"; done
+            echo
+            echo "Install folder, unpacked:"
+            echo '```'
+            (cd target/windows/stage && du -sh -- * tools/* 2>/dev/null)
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  smoke-windows:
+    name: Windows setup on windows-latest
+    needs: windows
+    runs-on: windows-latest
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+    outputs:
+      # The debug ID the shipped ghost-tv.exe reports for itself, for the sentry job to compare
+      # with the PDB's.
+      debug_id: ${{ steps.report.outputs.debug-id }}
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        if: inputs.dev-version != ''
+        with:
+          node-version: 24
+      - name: The dev build's version, in this checkout only (scripts/dev-channel/stamp.ts)
+        if: inputs.dev-version != ''
+        env:
+          DEV_VERSION: ${{ inputs.dev-version }}
+        run: node scripts/dev-channel/stamp.ts "$DEV_VERSION"
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows
+          path: dist
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-ci
+          path: ci
+      # Before anything else runs on this runner: the files are the ones the build made.
+      - name: The artifacts are what the build made (their digests)
+        env:
+          EXPECTED: ${{ needs.windows.outputs.sums }}
+          EXPECTED_CI: ${{ needs.windows.outputs.ci }}
+        run: |
+          scripts/release/sums.sh check dist
+          EXPECTED=$EXPECTED_CI scripts/release/sums.sh check ci
+      # The worker's smoke test (sidecars/youtube-worker/exe-smoke.ts) needs its packages and Bun.
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci --no-audit --no-fund
+      # The smoke test gates publishing, so a release gives it a downloaded, checked Bun too.
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.5
+          no-cache: ${{ inputs.trust-cache != 'true' }}
+      - name: The Bun is the pinned official build (bun-runtime-pins.txt)
+        run: node sidecars/youtube-worker/check-bun.ts
+      # Installs into the runner's own profile (a throwaway machine), then uninstalls, with a
+      # standard user's rights: the runner's account is an administrator, which would hide a write
+      # outside the profile.
+      - name: Install, check, upgrade, uninstall, as a standard user (scripts/windows/smoke.ts)
+        env:
+          VERSION: ${{ inputs.version }}
+          KIND: ${{ inputs.kind }}
+          CHANNEL: ${{ inputs.channel }}
+        run: |
+          # A test tag's version isn't the app's: check only that it starts.
+          [ "$KIND" = test ] && VERSION=
+          node scripts/windows/as-standard-user.ts --minutes 30 -- "$(cygpath -w "$(command -v node)")" scripts/windows/smoke.ts \
+            --setup "$(cygpath -w "$(ls dist/*-setup.exe)")" --zip "$(cygpath -w "$(ls dist/*-windows-x86_64.zip)")" \
+            --pack "$(cygpath -w ci/ghost-tv-pack.exe)" --version "$VERSION" --channel "$CHANNEL" --standard-user
+      # After the smoke test has uninstalled: the setup installs A, A updates itself to B from a
+      # loopback feed, then the failures (a wrong hash or signature, files that aren't ghost-tv's,
+      # a file held open, a planted junction, a B that can't start, B ended before or after its
+      # window was up, an install outside the profile). The two commands' minutes (30 + 45) stay
+      # inside the job's 90. publish needs this job, so a release waits for it.
+      - name: The in-app update, end to end, as a standard user (scripts/windows/update-smoke.ts)
+        run: |
+          node scripts/windows/as-standard-user.ts --minutes 45 -- "$(cygpath -w "$(command -v node)")" scripts/windows/update-smoke.ts \
+            --zip "$(cygpath -w "$(ls dist/*-windows-x86_64.zip)")" --pack "$(cygpath -w ci/ghost-tv-pack.exe)" --builds "$(cygpath -w ci)"
+      # A report the shipped exe sends, caught on loopback (nothing reaches Sentry): it must list
+      # ghost-tv.exe with the debug ID the sentry job uploads the PDB under.
+      - id: report
+        name: A report from the shipped app names its PDB (scripts/windows/report-check.ts)
+        env:
+          VERSION: ${{ inputs.version }}
+          KIND: ${{ inputs.kind }}
+        run: |
+          [ "$KIND" = test ] && VERSION=
+          node scripts/windows/report-check.ts "$(cygpath -w "$(ls dist/*-windows-x86_64.zip)")" "$VERSION"

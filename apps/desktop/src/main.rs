@@ -11,6 +11,7 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod app;
+mod build_info;
 mod connect;
 mod feed;
 mod modules;
@@ -22,6 +23,7 @@ mod suggest;
 mod telemetry;
 mod ui;
 
+pub use build_info::channel;
 use rune::{App, AppSpec};
 
 /// A scene of the app's state as one of the shell's (`AppSpec` scenes take the root state).
@@ -36,22 +38,6 @@ pub const APP_ID: &str = "ghost-tv";
 
 /// The window icon: `assets/ghost-tv.png` at 256 px (`scripts/icons` renders it).
 const APP_ICON: &[u8] = include_bytes!("../../../assets/icons/hicolor/256x256/apps/ghost-tv.png");
-
-/// `v0.0.1`, and the build's channel: `dev` for debug builds and `scripts/dev`.
-pub const VERSION: &str = concat!("v", env!("CARGO_PKG_VERSION"));
-
-pub fn channel() -> Option<&'static str> {
-    channel_for(option_env!("GHOST_TV_CHANNEL"), cfg!(debug_assertions))
-}
-
-/// A shipped build is a release build without `GHOST_TV_CHANNEL`: it has no channel.
-const fn channel_for(built: Option<&'static str>, debug_build: bool) -> Option<&'static str> {
-    match built {
-        Some(c) if !c.is_empty() => Some(c),
-        _ if debug_build => Some("dev"),
-        _ => None,
-    }
-}
 
 /// What a second launch looks for to find the first. A build with a channel (development, CI)
 /// has its own, so it runs beside the installed app.
@@ -235,20 +221,12 @@ const SCENES: &[Scene] = &[
     ("update-available", shell::update::scene_available),
     ("update-ready", shell::update::scene_ready),
     ("update-settings", shell::update::scene_settings),
+    ("update-ready-dev", shell::update::scene_ready_dev),
+    ("settings-about-dev", shell::update::scene_about_dev),
 ];
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn only_a_release_build_without_a_channel_is_shipped() {
-        use super::channel_for;
-        assert_eq!(channel_for(None, false), None);
-        assert_eq!(channel_for(Some(""), false), None, "blank counts as unset");
-        assert_eq!(channel_for(None, true), Some("dev"));
-        assert_eq!(channel_for(Some("dry-run"), false), Some("dry-run"));
-        assert_eq!(channel_for(Some("dev"), false), Some("dev"), "scripts/dev --release");
-    }
-
     #[test]
     fn each_channel_is_its_own_single_instance() {
         use super::instance_id;
@@ -257,6 +235,9 @@ mod tests {
         assert_eq!(instance_id(Some("dry-run")), "ghost-tv.dry-run");
         assert_eq!(instance_id(Some(r"a\b c")), "ghost-tv.a-b-c", "nothing that splits a pipe's name");
         assert_ne!(instance_id(None), instance_id(Some("dev")));
+        // The dev update channel is the version's: such a build sets no `GHOST_TV_CHANNEL`.
+        let dev_build = crate::build_info::BuildInfo::of("0.0.0-dev-34", crate::build_info::channel_for(None, false), None);
+        assert_eq!(instance_id(dev_build.channel), "ghost-tv", "a dev-channel build is the installed app");
     }
 
     #[test]

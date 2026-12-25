@@ -1,4 +1,4 @@
-//! ghost-tv's updater: checks the signed release feed and replaces the app in place (the
+//! ghost-tv's updater: checks its channel's signed release feed and replaces the app in place (the
 //! AppImage on Linux, the install folder on Windows), and keeps yt-dlp and Streamlink current from
 //! the signed tools list ([`tools`]). The app draws its UI.
 //!
@@ -7,6 +7,7 @@
 #![forbid(unsafe_code)]
 
 pub mod appimage;
+mod channel;
 pub mod decide;
 mod error;
 pub mod feed;
@@ -22,23 +23,18 @@ pub mod status;
 pub mod tools;
 pub mod version;
 
+pub use channel::{Channel, Source, THIS_BUILD};
 pub use decide::{Bucket, Decision, Method, Next, Offer, Policy};
 pub use error::{Fetch, UpdateError};
 pub use feed::{Feed, FeedError, Target, Transport};
 pub use install::{Install, Manual, Restart};
 pub use keys::{KeyError, KeyRole, Keys, SignatureError, ToolsKeys};
 pub use marker::Start;
-pub use service::{Command, Config, Event, Service};
+pub use service::{Command, Config, Event, Probe, Service};
 pub use status::{Notice, Status};
 pub use version::{Version, VersionError};
 
 pub const APP: &str = "ghost-tv";
-pub const CHANNEL: &str = "stable";
 
-/// Keeps working when the repository is re-created public: same owner and name.
-pub const FEED_URL: &str = "https://github.com/quiet-ghost/ghost-tv/releases/latest/download/stable.json";
-
-pub const RELEASES_URL: &str = "https://github.com/quiet-ghost/ghost-tv/releases/latest";
-
-/// Debug builds only: a test feed (loopback allowed), which also turns the updater on.
+/// Debug builds only: a test server ([`Channel::test_source`], loopback allowed), which also turns the updater on.
 pub const FEED_OVERRIDE_VAR: &str = "GHOST_TV_UPDATE_FEED";
