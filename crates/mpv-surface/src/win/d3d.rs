@@ -1,6 +1,7 @@
 //! The D3D11 device both Windows renderers draw through, on the adapter Rune draws with, and
 //! what they do with it: textures, fences and reading pixels back.
 
+use crate::win_plan::{Listed, likely_adapter, pci_ids};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use windows::Win32::Foundation::{HANDLE, HMODULE, LUID, WAIT_OBJECT_0};
 use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1};
@@ -13,8 +14,9 @@ use windows::Win32::Graphics::Direct3D11::{
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
 use windows::Win32::Graphics::Dxgi::{
-    CreateDXGIFactory1, DXGI_ADAPTER_DESC1, DXGI_ADAPTER_FLAG_SOFTWARE, IDXGIAdapter, IDXGIAdapter1, IDXGIFactory4,
+    CreateDXGIFactory1, DXGI_ADAPTER_DESC1, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_GPU_PREFERENCE_MINIMUM_POWER, IDXGIFactory6, IDXGIAdapter, IDXGIAdapter1, IDXGIFactory4,
 };
+use windows::Win32::Graphics::Gdi::{DISPLAY_DEVICE_ATTACHED_TO_DESKTOP, DISPLAY_DEVICE_PRIMARY_DEVICE, DISPLAY_DEVICEW, EnumDisplayDevicesW};
 use windows::Win32::System::Threading::WaitForSingleObject;
 use windows::core::Interface;
 
@@ -73,7 +75,7 @@ impl D3d {
             }
             let desc = adapter.cast::<IDXGIAdapter1>().and_then(|a| a.GetDesc1()).map_err(failed("describing the adapter"))?;
             let luid = (desc.AdapterLuid.HighPart, desc.AdapterLuid.LowPart);
-            Ok(Self { device, context, luid, software: software(&desc) })
+            Ok(Self { device, context, luid, software: listed_as(&desc).software() })
         }
     }
 
@@ -141,21 +143,46 @@ impl D3d {
     }
 }
 
-/// The adapter Rune picks for its window: the first DXGI lists (the primary display's) that isn't software; without
-/// one, the first with the software flag, as Windows without a display lists the same one twice and D3D12 takes only
-/// that entry.
+/// The adapter Rune picks for its window ([`likely_adapter`]).
 fn likely(factory: &IDXGIFactory4) -> Result<IDXGIAdapter, String> {
     // SAFETY: DXGI calls on a live factory and its adapters; past the last one it's an error.
-    let listed: Vec<(IDXGIAdapter1, DXGI_ADAPTER_DESC1)> = unsafe { (0..).map_while(|i| factory.EnumAdapters1(i).ok()).filter_map(|a| a.GetDesc1().ok().map(|desc| (a, desc))).collect() };
-    let flagged = |desc: &DXGI_ADAPTER_DESC1| desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0;
-    let picked = listed.iter().find(|(_, desc)| !software(desc)).or_else(|| listed.iter().find(|(_, desc)| flagged(desc))).or(listed.first());
+    let (listed, low_power): (Vec<_>, Vec<_>) = unsafe {
+        let described = |a: IDXGIAdapter1| a.GetDesc1().ok().map(|desc| (a, desc));
+        let listed = (0..).map_while(|i| factory.EnumAdapters1(i).ok()).filter_map(described).collect();
+        let by_power = factory.cast::<IDXGIFactory6>().ok();
+        let low_power = (0..).map_while(|i| by_power.as_ref()?.EnumAdapterByGpuPreference(i, DXGI_GPU_PREFERENCE_MINIMUM_POWER).ok());
+        (listed, low_power.filter_map(described).collect())
+    };
+    let plain: Vec<Listed> = listed.iter().map(|(_, desc)| listed_as(desc)).collect();
+    let same = |a: &DXGI_ADAPTER_DESC1, b: &DXGI_ADAPTER_DESC1| (a.AdapterLuid.HighPart, a.AdapterLuid.LowPart) == (b.AdapterLuid.HighPart, b.AdapterLuid.LowPart);
+    let preferred = low_power.iter().find(|(_, desc)| !listed_as(desc).software()).and_then(|(_, wanted)| listed.iter().position(|(_, desc)| same(desc, wanted)));
+    let picked = likely_adapter(&plain, &display_devices(), preferred).and_then(|i| listed.get(i));
     let (adapter, _) = picked.ok_or("there's no graphics adapter")?;
     adapter.cast().map_err(failed("IDXGIAdapter"))
 }
 
-/// The adapter draws on the CPU. Microsoft's basic render driver doesn't always carry the flag.
-fn software(desc: &DXGI_ADAPTER_DESC1) -> bool {
-    desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0 || (desc.VendorId, desc.DeviceId) == (0x1414, 0x8c)
+fn listed_as(desc: &DXGI_ADAPTER_DESC1) -> Listed {
+    Listed { ids: (desc.VendorId, desc.DeviceId), flagged: desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0 }
+}
+
+/// The cards driving the desktop's displays, the primary one's first.
+fn display_devices() -> Vec<(u32, u32)> {
+    let mut found = Vec::new();
+    for index in 0.. {
+        let mut device = DISPLAY_DEVICEW { cb: size_of::<DISPLAY_DEVICEW>() as u32, ..Default::default() };
+        // SAFETY: a local with its size set, as the call asks.
+        if !unsafe { EnumDisplayDevicesW(None, index, &mut device, 0) }.as_bool() {
+            break;
+        }
+        let id = String::from_utf16_lossy(&device.DeviceID);
+        if device.StateFlags.contains(DISPLAY_DEVICE_ATTACHED_TO_DESKTOP)
+            && let Some(ids) = pci_ids(&id)
+        {
+            let at = if device.StateFlags.contains(DISPLAY_DEVICE_PRIMARY_DEVICE) { 0 } else { found.len() };
+            found.insert(at, ids);
+        }
+    }
+    found
 }
 
 /// What a D3D11 texture is for.

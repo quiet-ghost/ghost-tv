@@ -142,6 +142,7 @@ function writeTimingClip(path: string, width: number, height: number): void {
 const SLACK = new Map([
   ["start", 150],
   ["first-picture", 200],
+  ["first-shown", 400],
   ["playing", 100],
   ["behind", 150],
   ["lost-at-first", 150],
@@ -178,6 +179,7 @@ function timings(program: string, out: string): string[] {
         // Rune ends the program with 0 whatever it found.
         const failure = r.timedOut ? "timed out" : r.status === 0 ? /^FAIL.*/m.exec(r.stdout)?.[0] : `exited ${r.status}`;
         if (failure !== undefined) slower.push(`${name}: ${failure}`);
+        else if (r.stderr.includes(FALLBACK_LINE)) slower.push(`${name} fell back, so it timed something else`);
         for (const [, what, ms] of r.stdout.matchAll(/^timing (\S+) (-?\d+)/gm)) {
           if (what === undefined || ms === undefined) continue;
           const all = took.get(what) ?? { old: [], native: [] };

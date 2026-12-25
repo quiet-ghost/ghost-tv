@@ -5,10 +5,12 @@
 //!         [--start-only] [--second <clip of another size>] [--shader-cache <folder>] [--samples <file.csv>] [--inside <WxH>] [--mpv-log <file>] [--libmpv <path>]
 //!
 //! Plays the clip on a loop in a window and prints one `timing <what> <milliseconds>` line each for: making the
-//! player (`start`), from loading to the first picture (`first-picture`), to `Playing` (`playing`) and to where the
+//! player (`start`), from loading to handing over the first picture (`first-picture`) and to its being on the screen (`first-shown`), to `Playing` (`playing`) and to where the
 //! clock would have been without any delay (`behind`); what three loops, twelve resizes of the video and nothing
 //! at all lose against the wall clock (`lost-*`); the longest wait for a frame while resizing; and seeking and switching to `--second` (as a change of quality
-//! does), until the clock moves on. `--thread window` makes the player on the window's own thread, which can't
+//! does), until the clock moves on. A black frame isn't a picture, but can only be told from one where frames are
+//! read back: on a GPU path the window's side may look quicker than it is. Native hands over nothing before mpv has
+//! a frame. `--thread window` makes the player on the window's own thread, which can't
 //! open its window meanwhile; the app makes it on a thread of its own. `--samples` keeps every sample.
 
 use mpv_surface::{Glance, Moment, Native, Options, Phase, Player};
@@ -217,9 +219,22 @@ fn steps(run: &Run, player: &Player, watch: &mut Watch) -> Result<(), String> {
     };
     let (at, time) = watch.step();
     say("behind", Some(at - (loaded - run.launched).as_secs_f64() - time))?;
+    let drawn = watch.seen.iter().find(|s| s.frames > 0 && !s.black).map_or(0, |s| s.drawn);
 
     // The window may still be moving to its GPU: what that costs shows in `behind` and here.
     say("lost-at-first", Some(watch.lost(length, 3.0, |_| {})))?;
+    // On the screen, not only handed over: on the layer, or in a frame the window drew since.
+    let from = (loaded - run.launched).as_secs_f64();
+    let shown = |s: &Sample| s.layered || s.drawn > drawn;
+    if !watch.seen.iter().any(shown) {
+        watch.until(Instant::now(), shown);
+    }
+    say("first-shown", watch.seen.iter().find(|s| shown(s)).map(|s| s.at - from))?;
+    if let Some(native) = &run.native
+        && watch.until(Instant::now(), |_| native.presenting()).is_none()
+    {
+        return Err("native video isn't showing, so there's nothing to compare".into());
+    }
     if run.args.start_only {
         return Ok(());
     }

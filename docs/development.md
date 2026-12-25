@@ -427,7 +427,7 @@ the script makes the clip, runs it healthy and once per fault, and checks the lo
 
 **The time it takes.** The script then runs `examples/playback_timing` in turn with native video and
 with the window drawing, and fails if native starts later or loses more time: making the player (on
-its own thread, and on the window's), from loading to the first picture, what loops and resizes lose
+its own thread, and on the window's), from loading to the first picture on the screen, what loops and resizes lose
 against the wall clock, seeking, and switching to another file. It works on Linux too; `--samples`
 keeps the player's clock every 5 ms. A player must not wait for the window while it starts: made on
 the window's thread, it would be waiting for itself. That is also why Direct3D starts on the adapter
@@ -445,7 +445,7 @@ hand-overs to the window and each fallback working there. Only a real PC shows:
 
 **What it costs**, measured on 25 December 2026 on Windows with an RTX 3080 Ti and nothing else
 running. Each value is the mean of four runs, two at 1920x1080 and two at 2543x1369, with six counter
-samples a run; the two sizes differ by less than the runs do:
+samples a run:
 
 |                                    | Window draws | Native    |
 | ---------------------------------- | ------------ | --------- |
@@ -459,8 +459,8 @@ samples a run; the two sizes differ by less than the runs do:
 | GPU memory                         | 634 MB       | 232 MB    |
 | Decoder                            | nvdec        | d3d11va   |
 
-Decoding takes a larger share because the card runs at about half the clock. No frame was dropped.
-Limits: a small program with one full-window video, not the app; one silent 15 s 1080p60 H.264 clip
+No frame was dropped. The larger share for decoding may come from the lower clock, or from the other
+decoder: neither was measured by itself. Limits: a small program with one full-window video, not the app; one silent 15 s 1080p60 H.264 clip
 on a loop; one graphics card; no 4K display attached, so the larger size was cut to 2543x1369.
 Presents weren't recorded.
 

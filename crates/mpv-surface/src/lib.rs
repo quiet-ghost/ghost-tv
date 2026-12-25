@@ -424,11 +424,12 @@ impl Player {
     pub fn command(&self, args: &[&str]) -> Result<(), String> {
         #[cfg(windows)]
         {
-            self.shared.swap.command(args);
             if args.first() == Some(&"stop") {
                 lock(&self.shared.ctl).stopped = true;
             }
+            native::swap::command(&self.shared, args)
         }
+        #[cfg(not(windows))]
         self.shared.command(args)
     }
 
@@ -818,8 +819,8 @@ fn render_thread(shared: &Arc<Shared>, ready: mpsc::Sender<Result<(), String>>) 
             if let Some(ready) = ready {
                 ready.send(Err(e)).ok();
             } else {
-                lock(&shared.status).phase = Phase::Failed(format!("the picture can't be drawn any more, as OpenGL didn't start after Direct3D stopped ({e}). Sound plays on; restart the app to get the picture back"));
-                (shared.notify)();
+                #[cfg(windows)]
+                native::swap::give_up(shared, format!("the picture can't be drawn any more, as OpenGL didn't start after Direct3D stopped ({e}). Sound plays on; restart the app to get the picture back"));
             }
             return;
         }
