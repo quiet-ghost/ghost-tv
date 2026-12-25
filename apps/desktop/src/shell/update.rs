@@ -2,6 +2,7 @@
 //! It runs only in shipped builds, and in debug builds given `GHOST_TV_UPDATE_FEED`.
 
 use std::ffi::OsString;
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use crate::build_info::BuildInfo;
@@ -167,6 +168,27 @@ pub fn startup() {
         std::process::exit(0);
     }
     STARTED.set(Started { feed, transport, install, start }).ok();
+}
+
+/// What starts this app again: the AppImage it runs from, else its executable. `APPIMAGE` alone doesn't say: a
+/// terminal that is one hands its own on.
+fn app_to_start(exe: PathBuf, appimage: Option<PathBuf>, appdir: Option<PathBuf>) -> PathBuf {
+    match (appimage, appdir) {
+        (Some(image), Some(mounted)) if image.is_absolute() && exe.starts_with(&mounted) => image,
+        _ => exe,
+    }
+}
+
+/// Starts this version again, which waits for this process to exit.
+fn start_again() {
+    let var = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty()).map(PathBuf::from);
+    let started = match std::env::current_exe() {
+        Ok(exe) => relaunch_with(&app_to_start(exe, var("APPIMAGE"), var("APPDIR"))).map_err(|e| e.to_string()),
+        Err(e) => Err(e.to_string()),
+    };
+    if let Err(e) = started {
+        eprintln!("ghost-tv: couldn't start again ({e}); start ghost-tv yourself.");
+    }
 }
 
 fn relaunch_with(path: &std::path::Path) -> Result<(), ghost_update::UpdateError> {
@@ -350,7 +372,9 @@ pub fn install(s: &mut Shell) {
     }
 }
 
+/// Quits and starts again: the update that's ready, else this version.
 pub fn restart(s: &mut Shell, tx: &mut Tx) {
+    crate::settings::save_before_restart(&s.app().settings);
     updater_mut(s).restarting = true;
     tx.quit();
 }
@@ -373,8 +397,14 @@ pub fn quit(s: &mut Shell) {
             eprintln!("ghost-tv: couldn't record that this version started cleanly ({e}); the next start tries again.");
         }
     }
-    let Some(restart) = u.restart.take() else { return };
-    let relaunch = u.restarting.then(relaunch);
+    let restarting = std::mem::take(&mut u.restarting);
+    let Some(restart) = u.restart.take() else {
+        if restarting {
+            start_again();
+        }
+        return;
+    };
+    let relaunch = restarting.then(relaunch);
     if let Err(e) = restart.run(relaunch.as_ref()) {
         eprintln!("ghost-tv: the update couldn't finish at quit ({e}); this version still works, and the next check offers it again.");
     }
@@ -589,6 +619,17 @@ pub fn scene_about_dev(s: &mut Shell) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_restart_starts_the_appimage_only_when_this_app_runs_from_it() {
+        let path = |p: &str| Some(PathBuf::from(p));
+        let packed = PathBuf::from("/tmp/.mount_ghost1/usr/bin/ghost-tv");
+        assert_eq!(app_to_start(packed.clone(), path("/apps/ghost-tv.AppImage"), path("/tmp/.mount_ghost1")), PathBuf::from("/apps/ghost-tv.AppImage"));
+        let plain = PathBuf::from("/usr/bin/ghost-tv");
+        assert_eq!(app_to_start(plain.clone(), path("/apps/terminal.AppImage"), path("/tmp/.mount_term1")), plain, "a terminal's");
+        assert_eq!(app_to_start(plain.clone(), None, None), plain);
+        assert_eq!(app_to_start(packed.clone(), None, path("/tmp/.mount_ghost1")), packed);
+    }
 
     #[test]
     fn only_a_panic_that_ends_the_app_during_its_trial_counts() {

@@ -42,6 +42,12 @@ impl<T: Target> Presenter<T> {
         self.shown
     }
 
+    /// Native was turned on again: the app hears once more when it's in use.
+    #[cfg(windows)]
+    pub(super) fn count_again(&mut self) {
+        self.swapped = 0;
+    }
+
     /// Frames go to Rune from here on.
     pub(crate) fn rest(&mut self) {
         self.shown = None;

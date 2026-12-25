@@ -27,6 +27,14 @@ pub fn arm(explicit: bool) -> bool {
     true
 }
 
+/// Forgets the starts that ended badly, so the next one may use native video again. Not while this run's own start
+/// is counted.
+pub fn forget() {
+    if lock().is_none() {
+        std::fs::remove_file(ghost_sys::dirs::state().join(MARKER)).ok();
+    }
+}
+
 /// What the native backend says happened.
 pub fn tell(moment: Moment) {
     with(|guard| guard.tell(moment));
@@ -144,6 +152,7 @@ impl Guard {
                 Starting::Rendering => self.done(),
                 Starting::Drawn | Starting::Done | Starting::Hung => {}
             },
+            Moment::Started => self.started(),
         }
     }
 
@@ -287,6 +296,22 @@ mod tests {
             second(&mut guard);
             assert_eq!(dir.marker(), None, "{order}");
         }
+    }
+
+    #[test]
+    fn turned_on_while_running_it_counts_like_a_start() {
+        let dir = Temp::new("turned-on");
+        dir.write("1.0.0 2 0\n");
+        // As turning the switch on does on Windows: the window has long drawn.
+        let turn_on = || {
+            let mut guard = dir.begin("1.0.0", true, false).expect("asked for");
+            guard.tell(Moment::Drew);
+            guard
+        };
+        drop(turn_on());
+        assert_eq!(dir.marker().as_deref(), Some("1.0.0 1 0\n"), "a driver that ends the app there is counted");
+        turn_on().tell(Moment::Started);
+        assert_eq!(dir.marker(), None);
     }
 
     #[test]

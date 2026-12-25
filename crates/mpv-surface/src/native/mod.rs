@@ -10,6 +10,7 @@
 
 mod link;
 mod present;
+mod refusal;
 #[cfg(not(windows))]
 mod place;
 #[cfg(not(windows))]
@@ -23,6 +24,8 @@ pub(crate) mod d3d;
 #[cfg(windows)]
 pub(crate) mod swap;
 #[cfg(windows)]
+pub(crate) mod turns;
+#[cfg(windows)]
 mod windows;
 
 #[cfg(not(windows))]
@@ -30,6 +33,7 @@ pub(crate) use place::Place;
 #[cfg(windows)]
 pub(crate) use windows::Place;
 
+pub use refusal::{Refusal, Unusable};
 use link::Link;
 use std::sync::Arc;
 #[cfg(not(windows))]
@@ -77,6 +81,8 @@ pub enum Moment {
     Software,
     /// The window's GPU drew a frame and went on to the next, so its see-through surface works.
     Drew,
+    /// Windows: Direct3D's renderer started, at the start or when native was turned on, or was given up without harm.
+    Started,
 }
 
 /// The native video backend of one app window and its player. Clones share it.
@@ -88,15 +94,15 @@ impl Native {
     /// Err says why this session can't have it. `asked`: someone asked for native by name, which only Windows
     /// treats differently. `announce`: also print the line that says it is in use. `tell` is called from any of
     /// the threads involved.
-    pub fn for_session(_asked: bool, announce: bool, tell: fn(Moment)) -> Result<Self, String> {
+    pub fn for_session(_asked: bool, announce: bool, tell: fn(Moment)) -> Result<Self, Refusal> {
         let var = std::env::var_os;
         if !on_wayland(var("WAYLAND_DISPLAY").as_deref(), var("WAYLAND_SOCKET").as_deref()) {
-            return Err("this isn't a Wayland session".into());
+            return Err(Refusal::new(Unusable::NotWayland, "this isn't a Wayland session"));
         }
         // With only a software Vulkan driver, Rune keeps an opaque window on its CPU painter, but
         // the video's slot moves a see-through one to that driver, which costs far more CPU.
         if !real_gpu(&render_drivers(Path::new("/sys/class/drm"))) {
-            return Err("there's no graphics card here to draw with".into());
+            return Err(Refusal::new(Unusable::GraphicsCard, "there's no graphics card here to draw with"));
         }
         Ok(Self::new(announce, tell))
     }
@@ -144,7 +150,7 @@ impl Native {
     fn window_opened(&self, window: &mut Option<wayland::Wayland>, handle: &rune::WindowHandle) {
         if let Some(open) = window {
             if let Err(why) = open.adopt(handle) {
-                self.give_up(&why);
+                self.give_up(why);
             }
         } else if self.0.waiting() {
             match wayland::Wayland::open(handle) {
@@ -152,7 +158,7 @@ impl Native {
                     *window = Some(open);
                     self.0.attach(surface);
                 }
-                Err(why) => self.give_up(&why),
+                Err(why) => self.give_up(Refusal::new(Unusable::Desktop, why)),
             }
         }
     }

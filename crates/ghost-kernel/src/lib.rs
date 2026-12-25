@@ -37,7 +37,7 @@ pub use overlay::{
 };
 pub use palette::{Lead, Listing, PaletteRow, PaletteSource, Trail};
 pub use registry::{
-    AccountProvider, AccountStatus, Control, ControlFn, ModeEntry, PageEntry, Profile, SectionBody, SettingRow, SettingsPageEntry,
+    AccountProvider, AccountStatus, Control, ControlFn, ModeEntry, NoteFn, PageEntry, Profile, SectionBody, SettingRow, SettingsPageEntry,
     SettingsSection, SidebarEntry, TextFn, ViewFn,
 };
 pub use scheduler::{CloseFn, LifecycleScheduler, Phase, Scheduled, SetupFn, Stage, SystemFn, VisibilityFn};

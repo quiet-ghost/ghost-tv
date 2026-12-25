@@ -14,7 +14,7 @@ use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_REMOTESESSION
 use windows::core::Interface;
 
 use super::present::{Presenter, Target};
-use super::{Native, Place, swap};
+use super::{Moment, Native, Place, Refusal, Unusable, swap};
 use crate::ffi::*;
 use crate::win::d3d::{D3d, Kind};
 use crate::win::layer::Layer;
@@ -36,15 +36,17 @@ const HAND_OVER_WAIT: Duration = Duration::from_millis(250);
 pub(crate) enum Ended {
     /// The player quits.
     Quit,
-    /// Direct3D didn't start and native is given up: nothing was drawn.
+    /// Native is off, or Direct3D didn't start and native is given up: nothing was drawn.
     Unused,
+    /// Native was turned off.
+    TurnedOff,
     /// Direct3D stopped while playing: something else has to draw from here on.
     Lost,
 }
 
-/// Draws with Direct3D until the player quits or Direct3D stops. `ready` hears that it started; when it
-/// doesn't start, `ready` is left for what starts instead.
-pub(crate) fn run(shared: &Arc<Shared>, ready: &mpsc::Sender<Result<(), String>>) -> Ended {
+/// Draws with Direct3D until the player quits, native is turned off or Direct3D stops. `ready` hears that it
+/// started; when it doesn't start, `ready` is left for what starts instead. None: it takes over while playing.
+pub(crate) fn run(shared: &Arc<Shared>, ready: Option<&mpsc::Sender<Result<(), String>>>) -> Ended {
     let Some(native) = shared.native.clone().filter(|native| native.0.usable()) else { return Ended::Unused };
     if fault::hit("hang") {
         loop {
@@ -57,26 +59,37 @@ pub(crate) fn run(shared: &Arc<Shared>, ready: &mpsc::Sender<Result<(), String>>
         // only a software adapter, is after this has answered.
         let (d3d, rctx) = match start(&shared.mpv, native.asked(), adapter_luid()) {
             Ok(started) => started,
-            Err(why) => {
-                native.give_up(&why);
+            Err(refusal) => {
+                native.give_up(refusal);
+                native.tell(Moment::Started);
                 return if moves == 0 { Ended::Unused } else { Ended::Lost };
             }
         };
+        native.tell(Moment::Started);
         // SAFETY: `shared` outlives the callback, which is cleared before this function returns or starts over.
         unsafe { mpv_render_context_set_update_callback(rctx, Some(on_update), Arc::as_ptr(shared) as *mut c_void) };
         native.connect(shared);
         if moves == 0 {
             shared.surface.set_app_layer(Some(Arc::new(native.clone())));
-            ready.send(Ok(())).ok();
-        } else {
-            swap::finish(shared);
+        }
+        let starting = ready.filter(|_| moves == 0);
+        match starting {
+            Some(ready) => {
+                ready.send(Ok(())).ok();
+            }
+            None => swap::finish(shared),
         }
 
-        let mut renderer = Renderer::new(shared, native.clone(), d3d, rctx, moves);
+        let mut renderer = Renderer::new(shared, native.clone(), d3d, rctx, moves, starting.is_none());
         match renderer.draw() {
             Ok(()) => {
                 renderer.close(false);
                 return Ended::Quit;
+            }
+            Err(Stop::TurnedOff) => {
+                renderer.hand_over(None);
+                renderer.close(true);
+                return Ended::TurnedOff;
             }
             Err(Stop::Moved) if moves < MOVES => {
                 renderer.hand_over(None);
@@ -98,6 +111,7 @@ pub(crate) fn run(shared: &Arc<Shared>, ready: &mpsc::Sender<Result<(), String>>
 
 /// Why drawing stops while the player goes on.
 enum Stop {
+    TurnedOff,
     /// Rune draws with another adapter than this device's.
     Moved,
     Failed(String),
@@ -106,6 +120,7 @@ enum Stop {
 impl Stop {
     fn why(self) -> String {
         match self {
+            Self::TurnedOff => "it was turned off".into(),
             Self::Moved => "the window keeps moving to other graphics adapters".into(),
             Self::Failed(why) => why,
         }
@@ -119,7 +134,7 @@ impl From<String> for Stop {
 }
 
 /// The device and mpv's renderer on it. `asked`: native was asked for by name.
-fn start(mpv: &Handle, asked: bool, luid: Option<(i32, u32)>) -> Result<(D3d, *mut mpv_render_context), String> {
+fn start(mpv: &Handle, asked: bool, luid: Option<(i32, u32)>) -> Result<(D3d, *mut mpv_render_context), Refusal> {
     if fault::hit("device") {
         return Err("making the Direct3D device failed (MPV_SURFACE_FAULT)".into());
     }
@@ -127,11 +142,11 @@ fn start(mpv: &Handle, asked: bool, luid: Option<(i32, u32)>) -> Result<(D3d, *m
     if !asked {
         // Both work, but cost more than drawing through OpenGL.
         if d3d.software {
-            return Err("there's only a software graphics adapter here".into());
+            return Err(Refusal::new(Unusable::GraphicsCard, "there's only a software graphics adapter here"));
         }
         // SAFETY: a plain query with no preconditions.
         if unsafe { GetSystemMetrics(SM_REMOTESESSION) } != 0 {
-            return Err("this is a Remote Desktop session".into());
+            return Err(Refusal::new(Unusable::RemoteDesktop, "this is a Remote Desktop session"));
         }
     }
     if fault::hit("renderer") {
@@ -150,7 +165,7 @@ fn start(mpv: &Handle, asked: bool, luid: Option<(i32, u32)>) -> Result<(D3d, *m
     let rc = unsafe { mpv_render_context_create(&mut rctx, mpv.0, params.as_mut_ptr()) };
     match rc {
         MPV_ERROR_NOT_IMPLEMENTED => Err("this libmpv has no Direct3D 11 renderer".into()),
-        rc if rc < 0 => Err(format!("mpv's Direct3D renderer failed to start: {}", error_string(rc))),
+        rc if rc < 0 => Err(format!("mpv's Direct3D renderer failed to start: {}", error_string(rc)).into()),
         _ => Ok((d3d, rctx)),
     }
 }
@@ -278,7 +293,7 @@ struct Renderer<'a> {
 }
 
 impl<'a> Renderer<'a> {
-    fn new(shared: &'a Shared, native: Native, d3d: D3d, rctx: *mut mpv_render_context, moves: u32) -> Self {
+    fn new(shared: &'a Shared, native: Native, d3d: D3d, rctx: *mut mpv_render_context, moves: u32, pictureless: bool) -> Self {
         let path = if readback_choice() == Readback::Always {
             eprintln!("mpv-surface: copying frames through the CPU (MPV_SURFACE_READBACK is set)");
             Path::Copied
@@ -298,7 +313,7 @@ impl<'a> Renderer<'a> {
             window_only: false,
             pushed: [0, 0],
             owed: false,
-            pictureless: moves > 0,
+            pictureless,
             moves,
             since: Instant::now(),
             last_shown: None,
@@ -316,7 +331,7 @@ impl<'a> Renderer<'a> {
                 self.retiring = Some((presenter.target.layer, Instant::now()));
             }
             self.retire();
-            let (update, asked, element, video, max_fps, place) = {
+            let (update, asked, turn, element, video, max_fps, place) = {
                 let current = self.drawn_size();
                 let shown = self.presenter.as_ref().and_then(Presenter::shown);
                 let (shared_textures, window_only, pushed) = (matches!(self.path, Path::Shared(_)), self.window_only, self.pushed);
@@ -327,7 +342,7 @@ impl<'a> Renderer<'a> {
                     _ => !window_only && wanted(shared_textures, ctl.size, ctl.video) == current,
                 };
                 let mut ctl = lock(&shared.ctl);
-                while !ctl.update && !ctl.asked && !ctl.quit && idle(&ctl) && !self.moved() {
+                while !ctl.update && !ctl.asked && !ctl.quit && ctl.turn.is_none() && idle(&ctl) && !self.moved() {
                     let left = match &self.retiring {
                         Some((_, since)) => RETIRE_WAIT.saturating_sub(since.elapsed()),
                         None if adapter_luid().is_none() && self.since.elapsed() < ADAPTER_WAIT => ADAPTER_POLL,
@@ -344,8 +359,19 @@ impl<'a> Renderer<'a> {
                 if ctl.quit {
                     return Ok(());
                 }
-                (std::mem::take(&mut ctl.update), std::mem::take(&mut ctl.asked), ctl.size, ctl.video, ctl.max_fps, ctl.native)
+                (std::mem::take(&mut ctl.update), std::mem::take(&mut ctl.asked), ctl.turn.take(), ctl.size, ctl.video, ctl.max_fps, ctl.native)
             };
+            match turn {
+                Some(false) => return Err(Stop::TurnedOff),
+                // Off and on again before this thread looked: it goes on, and the app counts from the start.
+                Some(true) => {
+                    self.native.tell(Moment::Started);
+                    if let Some(presenter) = self.presenter.as_mut() {
+                        presenter.count_again();
+                    }
+                }
+                None => {}
+            }
             if self.moved() {
                 return Err(Stop::Moved);
             }
@@ -429,7 +455,7 @@ impl<'a> Renderer<'a> {
 
     /// Drawing stops. A picture only the layer has is pushed first, and the layer stays until the window has
     /// stopped asking for it, so the video's place is never empty or showing an old frame. `why`: Direct3D can't go
-    /// on; none when it starts again on another adapter.
+    /// on; none when it starts again on another adapter, or was turned off.
     fn hand_over(&mut self, why: Option<&str>) {
         let shared = self.shared;
         let layer = self.presenter.as_ref().map(|presenter| &presenter.target.layer).or(self.retiring.as_ref().map(|(layer, _)| layer));
@@ -734,26 +760,6 @@ fn last_picture(d3d: &D3d, layer: &Layer) -> Vec<u8> {
         eprintln!("mpv-surface: the video's last picture couldn't be read back, so it's black until the next frame: {why}");
         [0, 0, 0, 255].repeat(size[0] as usize * size[1] as usize)
     })
-}
-
-/// How often OpenGL is tried once Direct3D has stopped, and how far apart: a driver may be restarting.
-const RESTARTS: u32 = 5;
-const RESTART_WAIT: Duration = Duration::from_millis(500);
-
-/// OpenGL's renderer, taking over from Direct3D's. None: the player quits.
-pub(crate) fn restart_as_opengl(shared: &Shared) -> Option<Result<(crate::Opened, crate::Renderer), String>> {
-    let mut started = crate::start_renderer(shared);
-    for _ in 1..RESTARTS {
-        if started.is_ok() {
-            break;
-        }
-        let waited = shared.wake.wait_timeout_while(lock(&shared.ctl), RESTART_WAIT, |ctl| !ctl.quit);
-        if waited.unwrap_or_else(|e| e.into_inner()).0.quit {
-            return None;
-        }
-        started = crate::start_renderer(shared);
-    }
-    Some(started)
 }
 
 #[cfg(test)]

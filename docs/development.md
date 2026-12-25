@@ -260,6 +260,30 @@ back is black, when the frames after the first picture all are, or when fewer th
 differ from the frame before (`Glance::check_moving`). CI runs them on runners whose shader cache
 starts cold, so each check gets three tries.
 
+### Direct video, and its switch
+
+"Native video" in the code and below is **Direct video** in Settings › Playback. What decides, first
+match wins (`apps/desktop/src/shell/native_video.rs`):
+
+1. `GHOST_TV_VIDEO_BACKEND`, for one run. The switch is locked and its row says why.
+2. The person's choice, `direct_video` in `settings.json`. It's left out of the file until they press
+   the switch, so a new default reaches everyone who never did.
+3. The default: on for Linux; for Windows, `ON_BY_DEFAULT_ON_WINDOWS`.
+
+What pressing it does while videos play:
+
+| | Turned off | Turned on |
+| --- | --- | --- |
+| Linux, started with it on | At once: the window draws the video | At once |
+| Linux, started with it off | (it is off) | After a restart, which the row offers: only a window opened for it can show it |
+| Windows | At once: OpenGL takes over in the same player | At once: Direct3D takes over in the same player |
+
+The row adds a line when the switch alone would mislead: the variable decides, a restart is needed, or
+the standard method is used and why (`Unusable` in mpv-surface: not Wayland, the desktop, the graphics
+card, Remote Desktop, a failure). When the crash guard (below) stopped it, the switch shows off;
+turning it on clears the guard's count and tries again. Turning it on under Windows counts as a start
+for the guard, as Direct3D starts then.
+
 ### Native video (Linux Wayland)
 
 The default on Linux Wayland, in every build: libmpv draws straight into a surface under the app's
@@ -268,9 +292,9 @@ above), is the fallback, what Windows uses [by default](#native-video-windows), 
 troubleshooting switch.
 
 Every build reads `GHOST_TV_VIDEO_BACKEND`. `native` asks for native; `offscreen` makes the window
-draw the frames, and `default` is another name for it; unset is native on Linux and offscreen on
-Windows. `offscreen` is named for what mpv does there, and says nothing about which of the two is
-the default. To run both:
+draw the frames, and `default` is another name for it; unset leaves it to [the
+switch](#direct-video-and-its-switch). `offscreen` is named for what mpv does there, and says nothing
+about which of the two is the default. To run both:
 
     scripts/dev --release
     GHOST_TV_VIDEO_BACKEND=offscreen scripts/dev --release
@@ -313,7 +337,7 @@ back a version that didn't start cleanly. Where Vulkan runs in software the wind
 CPU painter until the first video, which goes offscreen and moves it to that driver; the next launch
 is offscreen from the start, so its window is opaque. Drawing a see-through one with that driver takes
 over 20 times the CPU while scrolling.
-`GHOST_TV_VIDEO_BACKEND=native` tries again.
+Turning Direct video on in Settings, or `GHOST_TV_VIDEO_BACKEND=native`, tries again.
 
 Native needs nothing from libmpv that the bundled build lacks: it uses the render API and EGL, not
 mpv's own Wayland or X11 output (so not `wid`).
@@ -396,9 +420,9 @@ a headless one, with one 30 fps clip each.
 
 ### Native video (Windows)
 
-Off by default; `GHOST_TV_VIDEO_BACKEND=native` turns it on. How it draws, when the window draws
-instead, what falls back to what and the lines each logs:
-[windows-port.md](windows-port.md#native-video).
+Off by default; Settings › Playback › Direct video turns it on, and `GHOST_TV_VIDEO_BACKEND=native`
+does for one run. How it draws, when the window draws instead, what falls back to what and the lines
+each logs: [windows-port.md](windows-port.md#native-video).
 
     $env:GHOST_TV_VIDEO_BACKEND = "native"
 
@@ -406,15 +430,15 @@ It prints `ghost-tv: video backend requested: native` at launch and, after 30 fr
 `mpv-surface: video backend in use: native (libmpv draws into a DirectComposition layer under the
 window; decoder <d>), <w>x<h>`. `RUNE_VIDEO_LOG=1` prints each step to and from the layer.
 
-**Crash guard.** The `native-video-start` count described above is kept here too, but an explicit
-`native` starts it over and is never refused, and that is the only way to turn native on. If a
-driver crashes or hangs with it, unset the variable.
+**Crash guard.** The `native-video-start` count described above is kept here too. An explicit
+`native` starts it over and is never refused: if a driver crashes or hangs with it, unset the variable.
 
 **Forced failures.** In a build with mpv-surface's `faults` feature, which the app never enables,
 `MPV_SURFACE_FAULT=<name>` makes one thing fail: `device`, `renderer` or `hang` at the start,
 `layer` or `present` for the layer, `share` for the shared textures, `lost` for the device after 60
 frames. `moved` starts Direct3D again after 60 frames, as when Rune draws with another adapter;
-`early` does so while the first file is loading.
+`early` does so while the first file is loading. The `switch` runs turn native on and off while the
+clip plays and while it's paused, and once with Direct3D failing to start.
 
 **The check.** `examples/native_check` plays a clip in a real window and reads it off the screen;
 the script makes the clip, runs it healthy and once per fault, and checks the logs. On a Windows PC

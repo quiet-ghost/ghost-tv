@@ -11,7 +11,7 @@ use rune::Runtime;
 use rune::compose::{Compositor, DeviceKey, Frame};
 use rune::render::{CLIP_WGSL, Instance, Kind};
 
-use super::{Moment, Native};
+use super::{Moment, Native, Refusal, Unusable};
 use super::place::{Ask, Machine, Phase, Place, Seen, Spot, follow, window_points};
 use super::wayland::Wayland;
 
@@ -254,7 +254,7 @@ impl Punch {
         let Some(adapter) = f.adapter() else { return };
         self.typed = Some(key);
         if adapter.get_info().device_type == wgpu::DeviceType::Cpu {
-            self.native.give_up("Vulkan runs in software here");
+            self.native.give_up(Refusal::new(Unusable::GraphicsCard, "Vulkan runs in software here"));
             self.native.tell(Moment::Software);
         }
     }
@@ -268,7 +268,7 @@ impl Punch {
         if let (Some(window), Some(instance), Some(adapter)) = (self.window.borrow().as_ref(), f.instance(), f.adapter()) {
             self.checked = Some(key);
             if !window.see_through(instance, adapter) {
-                self.native.give_up("the graphics adapter can't present a see-through window");
+                self.native.give_up(Refusal::new(Unusable::GraphicsCard, "the graphics adapter can't present a see-through window"));
             }
         }
     }

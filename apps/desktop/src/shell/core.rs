@@ -107,6 +107,10 @@ fn escape(s: &mut Shell, e: &KeyEvent, _: &mut Tx) -> bool {
         crate::ui::notices::close(app);
         return true;
     }
+    // An info icon's tooltip closes before the page it's on.
+    if e.key == Key::Escape && app.overlay == Overlay::None && app.settings_page.as_mut().is_some_and(page::SettingsPage::close_info) {
+        return true;
+    }
     if e.key != Key::Escape || app.overlay == Overlay::None {
         return false;
     }

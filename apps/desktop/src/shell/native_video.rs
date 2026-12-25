@@ -1,29 +1,67 @@
-//! The native video backend: whether it's on, the player element's slot for it, and how often the
-//! watch page redraws while the video bypasses the window's frames. It's the default on Linux
-//! Wayland (`GHOST_TV_VIDEO_BACKEND=offscreen` turns it off) and off on Windows
-//! (`GHOST_TV_VIDEO_BACKEND=native` turns it on). Where it isn't used, mpv renders offscreen and
-//! the window draws each frame.
+//! Direct video, which the player calls native: libmpv draws straight to the screen beneath the window's interface.
+//! This decides whether this run uses it (`GHOST_TV_VIDEO_BACKEND`, then the person's choice in Settings, then the
+//! platform's default), carries the switch out while videos play, and says what Settings tells about it. It's also
+//! the player element's slot for the video, and how often the watch page redraws while the video bypasses the
+//! window's frames. Where it isn't used, mpv renders offscreen and the window draws each frame.
 
 use crate::app::{App, Start};
 use crate::shell::native_guard;
-use ghost_player::{Native, Phase};
+use ghost_player::{Moment, Native, Phase, Unusable};
 use rune::El;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 
-/// Off on Windows until its Direct3D path has run on enough graphics cards and drivers.
-const ON_BY_DEFAULT: bool = cfg!(not(windows));
+/// Direct video on Windows for everyone who never touched the switch. Off until its Direct3D path has run on enough
+/// graphics cards and drivers.
+const ON_BY_DEFAULT_ON_WINDOWS: bool = false;
 
-/// The native backend, unless it's off or this session can't have it.
-pub fn get() -> Option<&'static Native> {
-    static NATIVE: OnceLock<Option<Native>> = OnceLock::new();
-    NATIVE.get_or_init(start).as_ref()
+/// Whether this platform has direct video at all, and so the switch.
+pub const SUPPORTED: bool = cfg!(any(target_os = "linux", windows));
+
+const fn on_by_default(windows: bool) -> bool {
+    !windows || ON_BY_DEFAULT_ON_WINDOWS
 }
 
-fn start() -> Option<Native> {
-    // Headless runs and tests draw the same tree whatever the environment says.
-    if cfg!(test) || rune::is_headless() || crate::app::headless() {
-        return None;
+/// This run's backend, made once before the window opens.
+struct Run {
+    asked: Asked,
+    /// On Linux only when the window opened for it. On Windows always, turned off or on.
+    native: Option<Native>,
+    /// Why there's none, where that isn't a choice.
+    missing: Option<Unusable>,
+    /// The crash guard refused it, and nobody has turned it on since.
+    guarded: AtomicBool,
+    /// How the player last had it.
+    turned_on: AtomicBool,
+}
+
+impl Run {
+    /// `external`: videos open in mpv's own window.
+    fn standing(&self, external: bool) -> DirectVideo {
+        let unusable = self.missing.or_else(|| self.native.as_ref().and_then(Native::unusable));
+        let standing = match unusable.or(external.then_some(Unusable::Failed)) {
+            _ if self.guarded.load(Ordering::Relaxed) => Standing::Guarded,
+            Some(reason) => Standing::Unusable(reason),
+            None if self.native.is_none() => Standing::NeedsRestart,
+            None => Standing::Ready,
+        };
+        DirectVideo { asked: self.asked, standing }
     }
+}
+
+fn run() -> Option<&'static Run> {
+    static RUN: OnceLock<Option<Run>> = OnceLock::new();
+    // Headless runs and tests draw the same tree whatever the environment says.
+    let start = || (!cfg!(test) && !rune::is_headless() && !crate::app::headless()).then(start);
+    RUN.get_or_init(start).as_ref()
+}
+
+/// The native backend, on or off; None where this run can't have it.
+pub fn get() -> Option<&'static Native> {
+    run()?.native.as_ref()
+}
+
+fn start() -> Run {
     let value = std::env::var_os("GHOST_TV_VIDEO_BACKEND");
     let asked = asked(value.as_ref().map(|v| v.to_string_lossy()).as_deref()).unwrap_or_else(|()| {
         eprintln!("ghost-tv: GHOST_TV_VIDEO_BACKEND is neither \"native\" nor \"offscreen\", so it's ignored.");
@@ -34,21 +72,27 @@ fn start() -> Option<Native> {
         Asked::Native => eprintln!("ghost-tv: video backend requested: native"),
         Asked::Unset => {}
     }
-    if !wanted(asked, ON_BY_DEFAULT) {
-        return None;
-    }
+    let wanted = wanted(asked, crate::settings::load_direct_video(), on_by_default(cfg!(windows)));
     let explicit = asked == Asked::Native;
-    match Native::for_session(explicit, announces(crate::channel(), asked), native_guard::tell) {
-        Ok(native) if native_guard::arm(explicit) => Some(native),
-        Ok(_) => {
-            offscreen("it didn't start or show cleanly here before; GHOST_TV_VIDEO_BACKEND=native tries again");
-            None
+    let run = |native, missing, guarded, on| Run { asked, native, missing, guarded: AtomicBool::new(guarded), turned_on: AtomicBool::new(on) };
+    let native = match Native::for_session(explicit, announces(crate::channel(), asked), native_guard::tell) {
+        Ok(native) => native,
+        Err(refusal) => {
+            if wanted {
+                offscreen(&refusal.why);
+            }
+            return run(None, Some(refusal.reason), false, false);
         }
-        Err(why) => {
-            offscreen(&why);
-            None
-        }
+    };
+    let guarded = wanted && !native_guard::arm(explicit);
+    if guarded {
+        offscreen("it didn't start or show cleanly here before; turning Direct video on in Settings tries again, as does GHOST_TV_VIDEO_BACKEND=native");
     }
+    let on = wanted && !guarded;
+    native.turn(on);
+    // On Linux the window opens differently for it, so one that isn't wanted leaves the window alone.
+    let kept = on || cfg!(windows);
+    run(kept.then_some(native), None, guarded, on)
 }
 
 fn offscreen(why: &str) {
@@ -56,8 +100,9 @@ fn offscreen(why: &str) {
 }
 
 /// What the variable asks for.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Asked {
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Asked {
+    #[default]
     Unset,
     Native,
     Offscreen,
@@ -73,18 +118,156 @@ fn asked(value: Option<&str>) -> Result<Asked, ()> {
     }
 }
 
-/// Whether to try native video, on a platform where it's on or off `by_default`.
-fn wanted(asked: Asked, by_default: bool) -> bool {
+/// Whether to use direct video. `choice`: the person's, None while they never made one.
+fn wanted(asked: Asked, choice: Option<bool>, by_default: bool) -> bool {
     match asked {
         Asked::Native => true,
         Asked::Offscreen => false,
-        Asked::Unset => by_default,
+        Asked::Unset => choice.unwrap_or(by_default),
     }
 }
 
 /// Whether to say that native video is in use: a shipped build does only when asked for it.
 fn announces(channel: Option<&str>, asked: Asked) -> bool {
     channel.is_some() || asked == Asked::Native
+}
+
+/// Where direct video stands in this run: what Settings goes by.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DirectVideo {
+    pub asked: Asked,
+    pub standing: Standing,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Standing {
+    /// The switch works at once.
+    #[default]
+    Ready,
+    /// Linux: the window opened without it, so turning it on takes a restart.
+    NeedsRestart,
+    /// The crash guard turned it off.
+    Guarded,
+    Unusable(Unusable),
+}
+
+/// The Settings row: what the switch shows, whether it can be pressed, and the line under it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DirectVideoRow {
+    pub on: bool,
+    pub locked: bool,
+    pub note: Option<String>,
+    /// A Restart button would help.
+    pub restart: bool,
+}
+
+const RESTART: &str = "Restart ghost-tv to try again.";
+
+impl DirectVideo {
+    /// `choice`: the person's, None while they never made one.
+    pub fn row(self, choice: Option<bool>) -> DirectVideoRow {
+        self.row_on(cfg!(windows), choice, on_by_default(cfg!(windows)))
+    }
+
+    fn row_on(self, windows: bool, choice: Option<bool>, by_default: bool) -> DirectVideoRow {
+        let wanted = wanted(self.asked, choice, by_default);
+        let locked = self.asked != Asked::Unset;
+        let (note, restart) = match self.standing {
+            _ if !wanted => (None, false),
+            Standing::Ready => (None, false),
+            Standing::NeedsRestart => (Some("Restart ghost-tv to start using direct video. Until then it uses the standard method.".to_owned()), true),
+            Standing::Guarded => (Some("Turned off because it didn't work properly here before. Turn it on to try again.".to_owned()), false),
+            Standing::Unusable(reason) => {
+                let (why, again) = match reason {
+                    Unusable::NotWayland => ("direct video needs a Wayland session.", None),
+                    Unusable::Desktop => ("this desktop can't show direct video.", None),
+                    Unusable::GraphicsCard => ("there's no graphics card here that can show direct video.", None),
+                    Unusable::RemoteDesktop => ("direct video isn't used over Remote Desktop.", None),
+                    // Windows starts it again at once; elsewhere the window has to open for it.
+                    Unusable::Failed if windows && !locked => ("direct video ran into a problem.", Some("Turn it off and on to try again.")),
+                    Unusable::Failed | Unusable::Window => ("direct video ran into a problem.", Some(RESTART)),
+                };
+                let again_words = again.map_or(String::new(), |words| format!(" {words}"));
+                (Some(format!("Using the standard method: {why}{again_words}")), again == Some(RESTART))
+            }
+        };
+        let note = match self.asked {
+            Asked::Unset => note,
+            Asked::Native | Asked::Offscreen => {
+                let set = format!("GHOST_TV_VIDEO_BACKEND turns direct video {} for this run, so the switch can't change it.", if wanted { "on" } else { "off" });
+                Some(note.map_or_else(|| set.clone(), |note| format!("{set} {note}")))
+            }
+        };
+        DirectVideoRow { on: wanted && self.standing != Standing::Guarded, locked, note, restart }
+    }
+
+    /// Where it stands once the person has turned the switch on: a guarded one gets its fresh try.
+    fn turned_on(self, windows: bool) -> Self {
+        let standing = match self.standing {
+            Standing::Guarded if windows => Standing::Ready,
+            Standing::Guarded => Standing::NeedsRestart,
+            other => other,
+        };
+        Self { standing, ..self }
+    }
+}
+
+/// The Settings row as it is now.
+pub fn row(s: &App) -> DirectVideoRow {
+    s.direct_video.row(s.settings.direct_video)
+}
+
+/// The switch, pressed: keeps the choice for later runs, and carries it out now if this run can.
+pub fn toggle(s: &mut App) {
+    let row = row(s);
+    if row.locked {
+        return;
+    }
+    let on = !row.on;
+    s.settings.direct_video = Some(on);
+    s.store.settings_changed();
+    if on {
+        s.direct_video = s.direct_video.turned_on(cfg!(windows));
+        if let Some(run) = run() {
+            run.guarded.store(false, Ordering::Relaxed);
+            // The next start is the fresh try. With a backend here, turning it on is.
+            if run.native.is_none() {
+                native_guard::forget();
+            }
+        }
+    }
+    follow(s);
+}
+
+/// [`toggle`] from the palette, which closes: what the row's line would say comes as a toast.
+pub fn toggle_from_palette(s: &mut App) {
+    toggle(s);
+    if let Some(note) = row(s).note {
+        s.show_toast(note);
+    }
+}
+
+/// Looks where direct video stands, and has the player follow the switch as soon as it can. True when what the
+/// Settings row goes by changed.
+pub fn follow(s: &mut App) -> bool {
+    let Some(run) = run() else { return false };
+    // With videos in mpv's own window nothing can be shown here.
+    let external = s.playback.as_ref().is_some_and(|playback| playback.external_reason().is_some());
+    let before = std::mem::replace(&mut s.direct_video, run.standing(external));
+    let on = row(s).on;
+    let player = s.playback.as_ref().filter(|playback| playback.player().is_some());
+    if let (Some(_), Some(playback)) = (&run.native, player)
+        && run.turned_on.swap(on, Ordering::Relaxed) != on
+    {
+        if on && cfg!(windows) {
+            // Direct3D starts now, so a driver that ends the app here is counted. The window has long drawn.
+            native_guard::arm(true);
+            native_guard::tell(Moment::Drew);
+        }
+        playback.turn_native(on);
+        s.direct_video = run.standing(external);
+    }
+    s.direct_video != before
 }
 
 /// The player's element, with the native video's slot over its picture when the backend is on and
@@ -118,6 +301,13 @@ fn presenting_step(duration: Option<f64>, player_px: Option<u32>) -> i64 {
 mod tests {
     use super::*;
 
+    const ALL: [Unusable; 6] =
+        [Unusable::NotWayland, Unusable::Desktop, Unusable::GraphicsCard, Unusable::RemoteDesktop, Unusable::Window, Unusable::Failed];
+
+    fn standing(standing: Standing) -> DirectVideo {
+        DirectVideo { standing, ..DirectVideo::default() }
+    }
+
     #[test]
     fn the_variable_s_values() {
         for value in [None, Some("")] {
@@ -133,17 +323,108 @@ mod tests {
     }
 
     #[test]
-    fn an_ask_wins_over_the_platform_s_default() {
+    fn the_variable_wins_over_the_choice_and_the_choice_over_the_default() {
         for by_default in [false, true] {
-            assert!(wanted(Asked::Native, by_default), "{by_default}");
-            assert!(!wanted(Asked::Offscreen, by_default), "{by_default}");
-            assert_eq!(wanted(Asked::Unset, by_default), by_default);
+            for choice in [None, Some(false), Some(true)] {
+                assert!(wanted(Asked::Native, choice, by_default), "{choice:?} {by_default}");
+                assert!(!wanted(Asked::Offscreen, choice, by_default), "{choice:?} {by_default}");
+            }
+            assert!(wanted(Asked::Unset, Some(true), by_default));
+            assert!(!wanted(Asked::Unset, Some(false), by_default));
+            assert_eq!(wanted(Asked::Unset, None, by_default), by_default, "never touched: a new default reaches them");
         }
     }
 
     #[test]
-    fn unset_native_is_on_for_linux_and_off_for_windows() {
-        assert_eq!(wanted(Asked::Unset, ON_BY_DEFAULT), !cfg!(windows));
+    fn linux_has_it_on_by_default_and_windows_as_the_one_constant_says() {
+        assert!(on_by_default(false));
+        assert_eq!(on_by_default(true), ON_BY_DEFAULT_ON_WINDOWS);
+    }
+
+    #[test]
+    fn where_it_works_the_switch_shows_the_choice_and_says_nothing() {
+        for windows in [false, true] {
+            for by_default in [false, true] {
+                for (choice, on) in [(None, by_default), (Some(true), true), (Some(false), false)] {
+                    let row = standing(Standing::Ready).row_on(windows, choice, by_default);
+                    assert_eq!(row, DirectVideoRow { on, locked: false, note: None, restart: false });
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_variable_locks_the_switch_and_the_row_says_so() {
+        for (asked, on, word) in [(Asked::Native, true, "video on"), (Asked::Offscreen, false, "video off")] {
+            for choice in [None, Some(false), Some(true)] {
+                let row = DirectVideo { asked, standing: Standing::Ready }.row_on(false, choice, true);
+                assert!(row.locked && row.on == on, "{row:?}");
+                let note = row.note.expect("said");
+                assert!(note.contains(word) && note.contains("GHOST_TV_VIDEO_BACKEND"), "{note}");
+            }
+        }
+        let row = DirectVideo { asked: Asked::Native, standing: Standing::Unusable(Unusable::NotWayland) }.row_on(false, None, true);
+        assert!(row.note.is_some_and(|note| note.contains("GHOST_TV_VIDEO_BACKEND") && note.contains("Wayland session")), "asked for, and still not possible");
+    }
+
+    #[test]
+    fn where_it_can_t_be_used_the_row_says_why_while_it_s_on() {
+        for windows in [false, true] {
+            for reason in ALL {
+                let session = standing(Standing::Unusable(reason));
+                let row = session.row_on(windows, Some(true), false);
+                assert!(row.on && !row.locked, "{reason:?}");
+                let note = row.note.expect("said");
+                assert!(note.starts_with("Using the standard method: "), "{note}");
+                assert_eq!(row.restart, note.ends_with(RESTART), "{note}");
+                assert_eq!(session.row_on(windows, Some(false), true).note, None, "off is what they asked for");
+            }
+            let failed = standing(Standing::Unusable(Unusable::Failed)).row_on(windows, None, true);
+            assert_eq!(failed.restart, !windows, "Windows tries again without one");
+        }
+    }
+
+    #[test]
+    fn the_guard_turns_the_switch_off_and_turning_it_on_is_a_fresh_try() {
+        let guarded = standing(Standing::Guarded);
+        for windows in [false, true] {
+            let row = guarded.row_on(windows, None, true);
+            assert!(!row.on && !row.locked && !row.restart);
+            assert!(row.note.is_some_and(|note| note.contains("Turn it on to try again")));
+        }
+        let windows = guarded.turned_on(true).row_on(true, Some(true), false);
+        assert_eq!((windows.on, windows.note, windows.restart), (true, None, false), "at once on Windows");
+        let linux = guarded.turned_on(false).row_on(false, Some(true), true);
+        assert!(linux.on && linux.restart && linux.note.is_some(), "after a restart on Linux");
+    }
+
+    #[test]
+    fn a_window_that_opened_without_it_needs_a_restart_only_once_it_s_turned_on() {
+        let session = standing(Standing::NeedsRestart);
+        let off = session.row_on(false, Some(false), true);
+        assert_eq!((off.on, off.note, off.restart), (false, None, false));
+        let on = session.row_on(false, Some(true), true);
+        assert!(on.on && on.restart && on.note.is_some_and(|note| note.starts_with("Restart ghost-tv")));
+    }
+
+    #[test]
+    fn pressing_the_switch_keeps_the_choice_and_a_locked_one_stays() {
+        let mut s = App::new();
+        assert_eq!(s.settings.direct_video, None, "not chosen until pressed");
+        let before = row(&s).on;
+        toggle(&mut s);
+        assert_eq!(s.settings.direct_video, Some(!before));
+        toggle(&mut s);
+        assert_eq!(s.settings.direct_video, Some(before), "chosen, even if it's the default again");
+        s.direct_video.standing = Standing::Guarded;
+        s.settings.direct_video = Some(true);
+        assert!(!row(&s).on);
+        toggle(&mut s);
+        assert!(row(&s).on, "turned on again");
+        s.direct_video.asked = Asked::Offscreen;
+        toggle_from_palette(&mut s);
+        assert_eq!(s.settings.direct_video, Some(true), "locked");
+        assert!(s.toast.is_some_and(|(words, _)| words.contains("GHOST_TV_VIDEO_BACKEND")), "and says why");
     }
 
     #[test]

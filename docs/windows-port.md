@@ -380,8 +380,9 @@ cargo run -p mpv-surface --example play -- <file.mp4> --libmpv target/libmpv-win
 
 ### Native video
 
-Off by default; `GHOST_TV_VIDEO_BACKEND=native` turns it on. Without it the player is the one above
-and says nothing about native video. With it, libmpv's Direct3D 11 renderer draws on a device of
+Off by default. [Direct video in Settings](development.md#direct-video-and-its-switch) turns it on and
+off while the app runs, and `GHOST_TV_VIDEO_BACKEND=native` turns it on for one run. Without it the
+player is the one above and says nothing about native video. With it, libmpv's Direct3D 11 renderer draws on a device of
 mpv-surface's, on the adapter Rune draws with, into a swapchain on a DirectComposition surface
 handle. Rune shows that layer under its interface and punches the video's place out of its own
 pixels, so playing redraws nothing for the video, and corners, menus and controls stay over it.
@@ -399,8 +400,13 @@ above:
   minimised;
 - if the window can't show a layer, or with `RUNE_VIDEO_LAYER=0` (Rune's switch for its layers).
 
-A software adapter or a Remote Desktop session would keep OpenGL, as Direct3D costs more there, but
-asking for native by name allows both, and that's the only way to turn it on.
+A software adapter or a Remote Desktop session keeps OpenGL, as Direct3D costs more there; the row in
+Settings says so. Asking for native with the variable allows both.
+
+**Turned on or off while playing.** The render thread (`native/turns.rs`) frees one renderer and starts
+the other in the same player. mpv has no video track in between, so sound goes on and the window keeps
+the last picture until the new renderer has a frame. The layer stays up until the window has that
+picture. It logs `mpv-surface: native video turned on` or `off`.
 
 **Fallbacks.** Each keeps playback going. `<why>` says what failed, and the offscreen line is logged
 at most once:

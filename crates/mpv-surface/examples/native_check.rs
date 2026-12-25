@@ -4,7 +4,7 @@
 //! GPU, so on D3D12's and D3D11's software adapter (WARP).
 //!
 //!     cargo run -p mpv-surface --features faults --example native_check -- <clip>
-//!         [--scenario layer|fault|end|quit] [--expect native|drawn|opengl] [--secs N] [--shot <path.bmp>]
+//!         [--scenario layer|fault|end|quit|switch] [--expect native|drawn|opengl] [--secs N] [--shot <path.bmp>]
 //!         [--libmpv <path>]
 //!
 //! `<clip>` is 40 s of 16:9 with a green top half, a blue bottom half, a white block moving sideways
@@ -13,7 +13,9 @@
 //! but `quit` are run with `MPV_SURFACE_FAULT` set. `fault`: playback has to go on for `--secs` seconds
 //! and end up as `--expect` says (`drawn` and `opengl` both mean the window draws the video; the log
 //! says which renderer). `end`: the clip's end still has to be reported. `quit`: the player has to
-//! drop, and the app quit, while the window is closed to the tray. Exits 1 if a check failed, 3 if it
+//! drop, and the app quit, while the window is closed to the tray. `switch`: native starts turned off, as
+//! where nobody chose it, and is turned on and off while the clip plays; with `--expect opengl` turning
+//! it on fails and playback has to go on. Exits 1 if a check failed, 3 if it
 //! ran too long.
 
 // Allowlisted with the crate: reading the screen and moving the window are Win32 calls. Every block says why it holds.
@@ -31,7 +33,7 @@ fn main() -> std::process::ExitCode {
 
 #[cfg(windows)]
 mod check {
-    use mpv_surface::{Moment, Native, Options, Phase, Player};
+    use mpv_surface::{Moment, Native, Options, Phase, Player, Unusable};
     use rune::{App, AppHandle, AppSpec, Color, Cx, El, FrameOutcome, NativeSurface, SurfaceFit, Tx, Waker, col, el};
     use std::path::{Path, PathBuf};
     use std::process::ExitCode;
@@ -87,6 +89,7 @@ mod check {
         Fault,
         End,
         Quit,
+        Switch,
     }
 
     #[derive(Clone, Copy, PartialEq, Debug)]
@@ -116,6 +119,7 @@ mod check {
                     "fault" => Scenario::Fault,
                     "end" => Scenario::End,
                     "quit" => Scenario::Quit,
+                    "switch" => Scenario::Switch,
                     other => return Err(format!("unknown scenario {other}")),
                 },
                 "--expect" => out.expect = match value()?.as_str() {
@@ -132,7 +136,7 @@ mod check {
             }
         }
         if out.clip.is_empty() {
-            return Err("usage: native_check <clip> [--scenario layer|fault|end|quit] [--expect native|drawn|opengl] [--secs N] [--shot <path.bmp>] [--libmpv <path>]".into());
+            return Err("usage: native_check <clip> [--scenario layer|fault|end|quit|switch] [--expect native|drawn|opengl] [--secs N] [--shot <path.bmp>] [--libmpv <path>]".into());
         }
         Ok(out)
     }
@@ -189,6 +193,7 @@ mod check {
             Ok(native) => native,
             Err(e) => return failed(format!("no native video in this session: {e}")),
         };
+        native.turn(args.scenario != Scenario::Switch);
         let installer = native.clone();
         let run = Run { args, surface: NativeSurface::new(), native, laid: Mutex::default(), drawn: AtomicU64::new(0), passed: OnceLock::new() };
         if RUN.set(run).is_err() {
@@ -819,6 +824,15 @@ mod check {
             }
             Scenario::End => end(&player, report),
             Scenario::Quit => quit(run, window, player, report),
+            Scenario::Switch => {
+                let watch = Watch::start(player.clone(), 1.0);
+                if run.args.expect == Expect::OpenGl {
+                    switch_fails(run, window, &player, report);
+                } else {
+                    switch(run, window, &player, report);
+                }
+                watch.finish(report);
+            }
         }
         if let Some(why) = run.surface.last_error() {
             println!("note: the surface reports: {why}");
@@ -1118,6 +1132,79 @@ mod check {
         let ends_native = run.args.expect == Expect::Native;
         let ok = presenting == ends_native && stats.native == ends_native;
         report.check("the end state", ok, format!("expected {:?}; presenting {presenting}, frames on the layer {}", run.args.expect, stats.native));
+    }
+
+    /// Frames come from the renderer that should draw now: natively on the layer, or drawn by the window.
+    fn settles(run: &Run, window: Window, player: &Player, native: bool, ages: &mut Ages) -> (bool, String) {
+        let started = Instant::now();
+        player.take_stats();
+        loop {
+            ages.follow(run, window, player, Duration::from_millis(200));
+            let stats = player.take_stats();
+            let ok = run.native.presenting() == native && stats.frames > 0 && stats.native == native;
+            if ok || started.elapsed() > Duration::from_secs(20) {
+                let seen = format!("after {:.1} s: presenting {}, {} frames, on the layer {}", started.elapsed().as_secs_f32(), run.native.presenting(), stats.frames, stats.native);
+                ages.follow(run, window, player, Duration::from_millis(1500));
+                return (ok, seen);
+            }
+        }
+    }
+
+    /// The app's switch, pressed while the clip plays and while it's paused.
+    fn switch(run: &Run, window: Window, player: &Player, report: &mut Report) {
+        let (ok, seen) = settles(run, window, player, false, &mut Ages::default());
+        report.check("(a) turned off, the window draws the video", ok, seen);
+        picture(run, window, report, "(a) the picture", true);
+        for (name, on) in [("(b) turned on", true), ("(c) turned off again", false)] {
+            let mut ages = Ages::default();
+            player.turn_native(on);
+            let (ok, seen) = settles(run, window, player, on, &mut ages);
+            report.check(&format!("{name}, the video changes hands"), ok, seen);
+            report.ages(&format!("{name}, never an old picture"), ages, STANDING_STILL, RESTARTING);
+            picture(run, window, report, &format!("{name}, the picture"), true);
+        }
+        // Quicker than either renderer starts.
+        for on in [true, false, true, false, true] {
+            player.turn_native(on);
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        let (ok, seen) = settles(run, window, player, true, &mut Ages::default());
+        report.check("(d) pressed five times at once, the last one counts", ok, seen);
+        picture(run, window, report, "(d) the picture", true);
+
+        player.set_property("pause", "yes").ok();
+        std::thread::sleep(Duration::from_millis(700));
+        let held = block(run, window, report);
+        // Two frames of the clip.
+        let near = lock(&run.laid).rect[2].unsigned_abs() / 40;
+        for (name, on) in [("(e) turned off while paused", false), ("(f) turned on while paused", true)] {
+            player.turn_native(on);
+            let moved = wait(Duration::from_secs(20), || run.native.presenting() == on);
+            std::thread::sleep(Duration::from_secs(1));
+            picture(run, window, report, &format!("{name}, the picture"), true);
+            let now = block(run, window, report);
+            let same = held.zip(now).is_some_and(|(a, b)| a.abs_diff(b) <= near);
+            report.check(&format!("{name}, it stays where it was"), moved && same, format!("presenting {}, the block at {held:?}, then {now:?}", run.native.presenting()));
+        }
+        player.set_property("pause", "no").ok();
+        let (ok, seen) = settles(run, window, player, true, &mut Ages::default());
+        report.check("(g) and it plays on", ok, seen);
+    }
+
+    /// Direct3D doesn't start when it's turned on, either time.
+    fn switch_fails(run: &Run, window: Window, player: &Player, report: &mut Report) {
+        settles(run, window, player, false, &mut Ages::default());
+        for name in ["the first time", "tried again"] {
+            let mut ages = Ages::default();
+            player.turn_native(true);
+            let failed = wait(Duration::from_secs(20), || run.native.unusable() == Some(Unusable::Failed));
+            report.check(&format!("{name}, it says it failed"), failed, format!("{:?}", run.native.unusable()));
+            let (ok, seen) = settles(run, window, player, false, &mut ages);
+            report.check(&format!("{name}, the window draws on"), ok, seen);
+            report.ages(&format!("{name}, never an old picture"), ages, STANDING_STILL, RESTARTING);
+            picture(run, window, report, &format!("{name}, the picture"), true);
+            player.turn_native(false);
+        }
     }
 
     /// The clip's end after the fault, with no loop and no seek that would bring a lost one back.
