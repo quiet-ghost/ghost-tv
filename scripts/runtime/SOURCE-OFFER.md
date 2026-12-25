@@ -6,6 +6,11 @@ General Public License, version 2.1 or later. Other libraries are built into the
 `manifest.json` lists each one with its version, licence and source, and `licenses/` holds the
 licence texts.
 
+On Windows, `libmpv-2.dll` also contains shaderc and SPIRV-Tools, which are under the Apache
+License 2.0. That licence combines with version 3 of the LGPL but not with 2.1, so the Windows
+`libmpv-2.dll` as a whole is offered under the LGPL, version 3.0 or later (mpv allows any later
+version). Its texts are `licenses/mpv/COPYING.LGPLv3` and `COPYING.GPLv3`, which it builds on.
+
 The libraries are dynamically linked by ghost-tv and can be replaced with compatible builds:
 on Windows, replace the DLLs next to `ghost-tv.exe`; on Linux, extract the AppImage
 (`--appimage-extract`) or point `LD_LIBRARY_PATH` at your own build.
