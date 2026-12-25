@@ -1,7 +1,7 @@
 //! Keeps a graphics driver that crashes or hangs in native code from breaking start after start:
 //! a small marker counts the starts native video didn't survive, and enough of them turn it off.
-//! The marker is `<build> <starts> <shows>`: runs that ended in a row while native was starting,
-//! and while the first video was going to the window's surface.
+//! The marker is `<build> <starts> <shows>`: runs that ended in a row before both native had started
+//! and the window's GPU had drawn, and while the first video was going to the window's surface.
 
 use ghost_player::Moment;
 use std::path::PathBuf;
@@ -32,7 +32,7 @@ pub fn tell(moment: Moment) {
     with(|guard| guard.tell(moment));
 }
 
-/// The renderer started, or didn't: this start didn't crash. Cheap to call again.
+/// The renderer started, or didn't. The start counts until the window has drawn too. Cheap to call again.
 pub fn started() {
     with(Guard::started);
 }
@@ -64,6 +64,10 @@ fn build(version: &str, channel: Option<&str>) -> String {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Starting {
     Counted,
+    /// The renderer has started; the window's GPU hasn't drawn yet.
+    Rendering,
+    /// The window's GPU has drawn; the renderer hasn't started yet.
+    Drawn,
     Done,
     /// Stays counted however the run ends.
     Hung,
@@ -75,7 +79,7 @@ struct Guard {
     dir: PathBuf,
     build: String,
     starts: u32,
-    /// `starts` with this run in it, for a hang told after the renderer counted as started.
+    /// `starts` with this run in it, for a hang told after the start counted as done.
     counted: u32,
     shows: u32,
     starting: Starting,
@@ -135,19 +139,33 @@ impl Guard {
                     self.write();
                 }
             }
+            Moment::Drew => match self.starting {
+                Starting::Counted => self.starting = Starting::Drawn,
+                Starting::Rendering => self.done(),
+                Starting::Drawn | Starting::Done | Starting::Hung => {}
+            },
         }
     }
 
     fn started(&mut self) {
-        if self.starting == Starting::Counted {
-            self.starting = Starting::Done;
-            self.starts = 0;
-            self.write();
+        match self.starting {
+            Starting::Counted => self.starting = Starting::Rendering,
+            Starting::Drawn => self.done(),
+            Starting::Rendering | Starting::Done | Starting::Hung => {}
         }
     }
 
+    /// This start did no harm.
+    fn done(&mut self) {
+        self.starting = Starting::Done;
+        self.starts = 0;
+        self.write();
+    }
+
     fn closing(&mut self) {
-        self.started();
+        if !matches!(self.starting, Starting::Done | Starting::Hung) {
+            self.done();
+        }
         if self.showing && self.starting != Starting::Hung {
             self.tell(Moment::Shown);
         }
@@ -232,6 +250,7 @@ mod tests {
         for _ in 0..2 {
             let mut guard = dir.start().expect("native");
             guard.started();
+            guard.tell(Moment::Drew);
             guard.tell(Moment::FirstShow);
         }
         assert_eq!(dir.marker().as_deref(), Some("1.0.0 0 2\n"));
@@ -245,9 +264,52 @@ mod tests {
         guard.tell(Moment::FirstShow);
         let mut guard = dir.start().expect("native");
         guard.started();
+        guard.tell(Moment::Drew);
         guard.tell(Moment::FirstShow);
         guard.tell(Moment::Shown);
         assert_eq!(dir.marker(), None);
+    }
+
+    /// The two things a start waits for, in each order.
+    const BOTH: [[fn(&mut Guard); 2]; 2] = {
+        let drew: fn(&mut Guard) = |guard| guard.tell(Moment::Drew);
+        [[Guard::started, drew], [drew, Guard::started]]
+    };
+
+    #[test]
+    fn a_start_is_done_once_the_renderer_started_and_the_window_drew() {
+        for (order, [first, second]) in BOTH.into_iter().enumerate() {
+            let dir = Temp::new(&format!("both-{order}"));
+            let mut guard = dir.start().expect("native");
+            first(&mut guard);
+            first(&mut guard);
+            assert_eq!(dir.marker().as_deref(), Some("1.0.0 1 0\n"), "{order}");
+            second(&mut guard);
+            assert_eq!(dir.marker(), None, "{order}");
+        }
+    }
+
+    #[test]
+    fn two_runs_that_end_between_the_two_turn_native_off() {
+        for (order, [first, _]) in BOTH.into_iter().enumerate() {
+            let dir = Temp::new(&format!("between-{order}"));
+            for _ in 0..2 {
+                first(&mut dir.start().expect("native"));
+            }
+            assert_eq!(dir.marker().as_deref(), Some("1.0.0 2 0\n"), "{order}");
+            assert!(dir.start().is_none(), "{order}");
+        }
+    }
+
+    #[test]
+    fn closing_between_the_two_clears_the_start() {
+        for (order, [first, _]) in BOTH.into_iter().enumerate() {
+            let dir = Temp::new(&format!("closed-between-{order}"));
+            let mut guard = dir.start().expect("native");
+            first(&mut guard);
+            guard.closing();
+            assert_eq!(dir.marker(), None, "{order}");
+        }
     }
 
     #[test]
@@ -268,9 +330,11 @@ mod tests {
                 let mut guard = dir.start().expect("native");
                 if started_first {
                     guard.started();
+                    guard.tell(Moment::Drew);
                 }
                 guard.tell(Moment::Hung);
                 guard.started();
+                guard.tell(Moment::Drew);
                 guard.closing();
             }
             assert_eq!(dir.marker().as_deref(), Some("1.0.0 2 0\n"), "{started_first}");
