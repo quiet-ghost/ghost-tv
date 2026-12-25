@@ -16,7 +16,7 @@ possible. No push goes upstream and nothing is opened there from it.
 
 | Commit subject                                               | What it does | Why ghost-tv needs it | Where it's used |
 | ------------------------------------------------------------ | ------------ | --------------------- | --------------- |
-| `let a compositor say its transparent window opens opaque`   | Adds `Compositor::opens_opaque`, false by default. On Linux a see-through window that says true comes on screen with a CPU-painted frame, as an opaque one does, and the GPU takes over. About 20 lines of code, plus docs and three tests (two commits). | Without it the first frame waits for Vulkan. | `Punch`, in `crates/mpv-surface/src/native/punch.rs` |
+| `let a compositor say its transparent window opens opaque`   | Adds `Compositor::opens_opaque`, false by default. On Linux a see-through window that says true comes on screen with a CPU-painted frame, as an opaque one does, and the GPU takes over. About 20 lines of code, plus docs and three tests (two commits). | Without it the first frame waits for Vulkan. | Nowhere at the moment: Vulkan would start while mpv starts OpenGL, which froze an NVIDIA desktop. |
 | `feat(windows): let an app show its own video on the window's layers` | Windows only. Adds `AppLayer` and `NativeSurface::set_app_layer`: the window puts an app's swap chain on the layer under its interface that it has for Rune's own clips, while the video's place holds still. About 140 lines of code, plus docs and seven tests. | Without it every video frame is pushed to a `NativeSurface`, and each push redraws the window. | `crates/mpv-surface/src/native/windows.rs` (the layer) and `native/d3d.rs` (which sets it) |
 
 The first patch leaves Windows, macOS, the web, and see-through windows that don't say so as they
@@ -89,8 +89,9 @@ the layer's types in `crates/rune-media-av`; it wasn't tried there.
 - By hand on a Windows PC, native video ([development.md](development.md#native-video-windows)):
   the video stays on its layer while it rests, the window draws it while it moves, and neither
   change flashes. `RUNE_VIDEO_LOG=1` prints each step to and from the layer.
-- By hand on Linux Wayland, the opening speed. Run a release build with `WAYLAND_DEBUG=client` and
-  look at the first `wl_surface.attach`: its buffer must come from `wl_shm_pool.create_buffer`
+- By hand on Linux Wayland, the opening speed, when a compositor says it opens opaque (none does at
+  the moment, so the first frame comes from the GPU). Run a release build with `WAYLAND_DEBUG=client`
+  and look at the first `wl_surface.attach`: its buffer must come from `wl_shm_pool.create_buffer`
   (painted on the CPU), not from `zwp_linux_buffer_params_v1` (the GPU). The 1x1 `wl_shm` buffer is
   the black backdrop, not a frame.
 - Also by hand, watch the start and a video for a black or see-through flash, in light and dark, at

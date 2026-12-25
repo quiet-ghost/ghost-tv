@@ -352,11 +352,6 @@ impl<S: 'static> Compositor<S> for Punch {
         // The hole follows from the frame's instances and the phase, and `animating` asks for any frame the phase needs, so the window may rest.
         false
     }
-
-    fn opens_opaque(&self) -> bool {
-        // The page covers the window, and only the hole this cuts lets anything through.
-        !self.visible
-    }
 }
 
 #[cfg(test)]
@@ -399,10 +394,9 @@ mod tests {
     }
 
     #[test]
-    fn the_window_opens_opaque_until_the_surfaces_are_on_it() {
-        let mut punch = Punch::new(Native::new(false, |_| {}), Rc::default());
-        assert!(Compositor::<()>::opens_opaque(&punch));
-        punch.visible = true;
+    fn the_window_waits_for_its_gpu_so_vulkan_and_mpv_never_start_at_once() {
+        // An early CPU frame would start Vulkan beside mpv's OpenGL, which can freeze the window on NVIDIA.
+        let punch = Punch::new(Native::new(false, |_| {}), Rc::default());
         assert!(!Compositor::<()>::opens_opaque(&punch));
     }
 

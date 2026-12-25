@@ -309,10 +309,9 @@ A driver that crashes or hangs would do so at every launch, so `native-video-sta
 folder counts, for each build, the runs that ended while native was starting, before the window's own
 GPU had drawn, or while the first video was going to the window's surface. After two in a row that
 build starts offscreen. While an update is on trial one is enough, of any build: the updater takes
-back a version that didn't start cleanly. Where Vulkan runs in software the window stays on Rune's
-CPU painter until the first video, which goes offscreen and moves it to that driver; the next launch
-is offscreen from the start, so its window is opaque. Drawing a see-through one with that driver takes
-over 20 times the CPU while scrolling.
+back a version that didn't start cleanly. Where Vulkan runs in software the next launch is offscreen
+too, as Rune then keeps the window on its CPU painter: drawing a see-through one with that driver
+takes over 20 times the CPU while scrolling.
 `GHOST_TV_VIDEO_BACKEND=native` tries again.
 
 Native needs nothing from libmpv that the bundled build lacks: it uses the render API and EGL, not
@@ -329,13 +328,12 @@ The player keeps one timer for this (`ghost_player::Tick`): Rune keeps every `wa
 due, so one asked for at each poll polls again 100 ms later, and the polls pile up to the display's
 refresh rate.
 
-**Cost of opening.** The window's first frame comes 101 ms after the process starts, and 106 ms when
-the driver's shader cache is empty (the first start after installing the app or a driver). Rune paints
-it on the CPU because the app says its see-through window opens opaque (`Compositor::opens_opaque`, a
-patch in ghost-tv's Rune, `docs/rune-fork.md`). Vulkan is made meanwhile and takes over after about
-0.4 s (about 1.3 s with an empty shader cache) with no visible change. Without the patch the first
-frame waits for Vulkan: 334 ms, or 1.2 s with an empty cache. Measured on the RTX 4090 desktop: a
-private headless Sway, a release viewer build, the median of 12 starts, or 6 with an empty cache.
+**Cost of opening.** The window's first frame waits for Vulkan: it comes 334 ms after the process
+starts, or 1.2 s when the driver's shader cache is empty (the first start after installing the app or
+a driver). Rune can paint an earlier one on the CPU, after about 0.1 s (`Compositor::opens_opaque`, a
+patch in ghost-tv's Rune, `docs/rune-fork.md`), but ghost-tv leaves that off: Vulkan would then start
+while mpv starts OpenGL, and on an NVIDIA desktop the window froze. Measured on the RTX 4090 desktop:
+a private headless Sway, a release viewer build, the median of 12 starts, or 6 with an empty cache.
 
 **Limits.**
 
