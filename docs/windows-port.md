@@ -406,7 +406,7 @@ Settings says so. Asking for native with the variable allows both.
 **Turned on or off while playing.** The render thread (`native/turns.rs`) frees one renderer and starts
 the other in the same player. mpv has no video track in between, so sound goes on and the window keeps
 the last picture until the new renderer has a frame. The layer stays up until the window has that
-picture. It logs `mpv-surface: native video turned on` or `off`.
+picture. A renderer is replaced only once mpv has taken it up, so quick presses wait for each other. It logs `mpv-surface: native video turned on` or `off`.
 
 **Fallbacks.** Each keeps playback going. `<why>` says what failed, and the offscreen line is logged
 at most once:

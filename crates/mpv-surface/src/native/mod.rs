@@ -85,6 +85,17 @@ pub enum Moment {
     Started,
 }
 
+/// Whether native was turned on or off since the render thread looked, once it may act on it.
+pub(crate) fn turned(shared: &crate::Shared, ctl: &crate::Ctl) -> Option<bool> {
+    #[cfg(windows)]
+    if swap::under_way(shared) {
+        return None;
+    }
+    #[cfg(not(windows))]
+    let _ = shared;
+    ctl.turn
+}
+
 /// The native video backend of one app window and its player. Clones share it.
 #[derive(Clone)]
 pub struct Native(Arc<Link>);

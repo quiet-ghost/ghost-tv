@@ -348,7 +348,7 @@ impl<'a> Renderer<'a> {
                     _ => !window_only && wanted(shared_textures, ctl.size, ctl.video) == current,
                 };
                 let mut ctl = lock(&shared.ctl);
-                while !ctl.update && !ctl.asked && !ctl.quit && ctl.turn.is_none() && idle(&ctl) && !self.moved() {
+                while !ctl.update && !ctl.asked && !ctl.quit && super::turned(shared, &ctl).is_none() && idle(&ctl) && !self.moved() {
                     let left = match &self.retiring {
                         Some((_, since)) => RETIRE_WAIT.saturating_sub(since.elapsed()),
                         None if adapter_luid().is_none() && self.since.elapsed() < ADAPTER_WAIT => ADAPTER_POLL,
@@ -365,7 +365,9 @@ impl<'a> Renderer<'a> {
                 if ctl.quit {
                     return Ok(());
                 }
-                (std::mem::take(&mut ctl.update), std::mem::take(&mut ctl.asked), ctl.turn.take(), ctl.size, ctl.video, ctl.max_fps, ctl.native)
+                let turn = super::turned(shared, &ctl);
+                ctl.turn = ctl.turn.filter(|_| turn.is_none());
+                (std::mem::take(&mut ctl.update), std::mem::take(&mut ctl.asked), turn, ctl.size, ctl.video, ctl.max_fps, ctl.native)
             };
             match turn {
                 Some(false) => return Err(Stop::TurnedOff),
@@ -397,6 +399,9 @@ impl<'a> Renderer<'a> {
 
     /// Whether Rune is known to draw with another adapter than this device's: it couldn't open textures shared from it.
     fn moved(&self) -> bool {
+        if swap::under_way(self.shared) {
+            return false;
+        }
         let forced = self.moves == 0 && (fault::hit("early") || self.rendered >= 60 && fault::hit("moved"));
         forced || adapter_luid().is_some_and(|luid| luid != self.d3d.luid)
     }

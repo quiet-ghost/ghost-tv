@@ -887,7 +887,7 @@ fn draw_with_opengl(shared: &Arc<Shared>, started: Result<(Opened, Renderer), St
         let wanted = |element: [u32; 2], video: [u32; 2], zero: &Option<ZeroCopy>| if zero.is_some() { element } else { readback_size(element, video) };
         // Nothing to draw until mpv or the app says so.
         let idle = |ctl: &Ctl| {
-            if cfg!(windows) && ctl.turn == Some(true) {
+            if cfg!(windows) && native::turned(shared, ctl) == Some(true) {
                 return false;
             }
             // While frames go to the window only their place matters: Rune's path has no buffers.
@@ -921,7 +921,9 @@ fn draw_with_opengl(shared: &Arc<Shared>, started: Result<(Opened, Renderer), St
             {
                 place = ctl.native;
             }
-            (std::mem::take(&mut ctl.update), ctl.turn.take(), ctl.size, ctl.video, ctl.max_fps)
+            let turn = native::turned(shared, &ctl);
+            ctl.turn = ctl.turn.filter(|_| turn.is_none());
+            (std::mem::take(&mut ctl.update), turn, ctl.size, ctl.video, ctl.max_fps)
         };
         match (turn, &shared.native) {
             (Some(true), _) if cfg!(windows) => break true,

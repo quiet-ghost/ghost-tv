@@ -771,11 +771,43 @@ mod check {
         }
     }
 
+    /// A silent sound track as long as the clip, beside it: with one the clock goes on without a picture.
+    fn write_silence(clip: &str) -> std::io::Result<String> {
+        const RATE: u32 = 8000;
+        let samples = RATE * CLIP_SECS as u32;
+        let mut wav = Vec::with_capacity(44 + samples as usize);
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36 + samples).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        // PCM, one channel, 8 bits.
+        for half in [1u16, 1] {
+            wav.extend_from_slice(&half.to_le_bytes());
+        }
+        for word in [RATE, RATE] {
+            wav.extend_from_slice(&word.to_le_bytes());
+        }
+        for half in [1u16, 8] {
+            wav.extend_from_slice(&half.to_le_bytes());
+        }
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&samples.to_le_bytes());
+        wav.resize(44 + samples as usize, 128);
+        let path = format!("{clip}.wav");
+        std::fs::write(&path, wav)?;
+        Ok(path)
+    }
+
     fn start(run: &Run, notify: Waker) -> Result<Arc<Player>, String> {
         let looped = run.args.scenario != Scenario::End;
         let mut options = vec![("mute", "yes"), ("ao", "null"), ("hwdec", "auto-safe")];
         if looped {
             options.push(("loop-file", "inf"));
+        }
+        let silence;
+        if run.args.scenario == Scenario::Switch && run.args.expect == Expect::Drawn {
+            silence = write_silence(&run.args.clip).map_err(|e| format!("the clip's sound couldn't be written: {e}"))?;
+            options.push(("audio-files", silence.as_str()));
         }
         let options = Options { options: options.into_iter().map(|(k, v)| (k.to_owned(), v.to_owned())).collect() };
         let player = Arc::new(Player::with_native(run.surface.clone(), &options, notify, Some(run.native.clone()))?);
@@ -1164,13 +1196,15 @@ mod check {
             report.ages(&format!("{name}, never an old picture"), ages, STANDING_STILL, RESTARTING);
             picture(run, window, report, &format!("{name}, the picture"), true);
         }
-        // Quicker than either renderer starts.
-        for on in [true, false, true, false, true] {
-            player.turn_native(on);
-            std::thread::sleep(Duration::from_millis(30));
+        // Quicker than either renderer starts, and so that each start and hand-over is met at another moment.
+        for gap in [5, 30, 60, 100, 150, 250] {
+            for on in [false, true, false, true] {
+                player.turn_native(on);
+                std::thread::sleep(Duration::from_millis(gap));
+            }
+            let (ok, seen) = settles(run, window, player, true, &mut Ages::default());
+            report.check(&format!("(d) pressed four times {gap} ms apart, the last one counts"), ok, seen);
         }
-        let (ok, seen) = settles(run, window, player, true, &mut Ages::default());
-        report.check("(d) pressed five times at once, the last one counts", ok, seen);
         picture(run, window, report, "(d) the picture", true);
 
         player.set_property("pause", "yes").ok();
@@ -1218,7 +1252,7 @@ mod check {
         let said = wait(Duration::from_secs(20), || run.native.unusable() == Some(Unusable::Stuck));
         report.check("it says it's stuck", said && !run.native.starting(), format!("{:?} after {:.1} s", run.native.unusable(), started.elapsed().as_secs_f32()));
         let moved = (watch.time() - at).rem_euclid(CLIP_SECS);
-        report.check("the clock went on meanwhile", moved > 4.0, format!("{moved:.1} s"));
+        report.check("the sound goes on meanwhile", moved > 4.0, format!("{moved:.1} s"));
         picture(run, window, report, "the last picture stays", true);
         for on in [false, true] {
             player.turn_native(on);
