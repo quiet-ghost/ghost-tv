@@ -49,6 +49,23 @@ jobs:
       - run: cargo build --workspace --locked
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
+      # The window answers clicks and keys while the app starts, also with a graphics driver made slow:
+      # on a private headless Sway, drawn by llvmpipe.
+      - name: Compositor, tools and software drivers for the start-up check
+        run: |
+          sudo apt-get install -y --no-install-recommends \
+            sway grim wtype libvulkan-dev mesa-vulkan-drivers libegl1 libgl1-mesa-dri
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: The window answers while the app starts
+        run: node scripts/linux/start-check.ts --app target/debug/ghost-tv --software --out "$RUNNER_TEMP/start-check"
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: start-check
+          path: ${{ runner.temp }}/start-check/
+          retention-days: 7
 
   worker:
     name: YouTube worker and guardrails
