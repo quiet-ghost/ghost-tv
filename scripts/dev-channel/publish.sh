@@ -43,6 +43,7 @@ else
   grep -q "HTTP 404" "$err" || fail "couldn't read the dev channel's pointer, so nothing was published: $(cat "$err"). Run this job again"
 fi
 refs=$(gh api "repos/$GH_REPO/git/matching-refs/tags/$tag" 2>"$err") || fail "couldn't look for the tag $tag, so nothing was published: $(cat "$err")"
+jq -e 'type == "array"' <<< "$refs" > /dev/null 2>&1 || fail "GitHub's list of tags can't be read, so nothing was published. Run this job again"
 if jq -e --arg ref "refs/tags/$tag" 'any(.[]; .ref == $ref)' <<< "$refs" > /dev/null; then
   tagged=$(gh api "repos/$GH_REPO/commits/tags/$tag" 2>"$err") || fail "couldn't read the commit of $tag, so nothing was published: $(cat "$err")"
   tagged=$(jq -r '.sha | strings' <<< "$tagged") && [ -n "$tagged" ] || fail "GitHub's answer for the tag $tag names no commit, so nothing was published. Run this job again"

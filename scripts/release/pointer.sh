@@ -76,7 +76,7 @@ pushed=$(git rev-parse HEAD)
 there=
 for wait in 0 "${waits[@]}"; do
   sleep "$wait"
-  head=$(git ls-remote --heads "$remote" "$branch" | cut -f1) || head=
+  head=$(git ls-remote --heads "$remote" "$branch" | cut -f1) || fail "couldn't read $remote after the push of $pushed to $branch"
   if [ "$head" = "$pushed" ]; then there=true; break; fi
   # Another publisher may have moved it on since.
   if [ -n "$head" ] && read_branch && [ -n "$current" ] && [ "$current" -ge "$number" ]; then there=true; break; fi

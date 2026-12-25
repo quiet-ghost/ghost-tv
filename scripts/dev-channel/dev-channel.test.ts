@@ -500,6 +500,17 @@ test("publish.sh: reads that lag every write are read again until they show it",
   assert.equal(calls.filter((c) => /^api repos\/.*\/releases\/\d+$/.test(c)).length, LAGS.id + 1);
 });
 
+test("publish.sh: files the draft doesn't show yet are waited for", { skip: !publishing }, () => {
+  // An earlier attempt's draft: the reads after the uploads still show it with only its old file.
+  const w = world({ releases: [{ tag: "dev-7", draft: true, assets: [{ name: "old.zip", body: "old" }] }], lag: { id: 3 } });
+  const r = w.publish();
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  assert.equal(w.gh.calls().filter((c) => /^api repos\/.*\/releases\/\d+$/.test(c)).length, 1 + 3 + 1, "once before, then until it shows them");
+  assert.equal(dev7(w.gh).length, 1);
+  assert.deepEqual(assetNames(w.gh), ASSETS);
+  assert.equal(pointed(w.remote), "7\n");
+});
+
 test("publish.sh: a read that never catches up stops, says what is left, and a later run finishes", { skip: !publishing }, () => {
   const cases = [
     [{ id: 99 }, /no longer shows the draft dev-7 \(release \d+\).*nothing was published/, true],
@@ -532,6 +543,8 @@ test("publish.sh: an answer without a release or an id stops it, saying what is 
     ["the list: null", "releases?per_page", "null", /list of releases can't be read .*nothing was changed/],
     ["the list: nothing", "releases?per_page", "", /list of releases can't be read .*nothing was changed/],
     ["the list: an id of null", "releases?per_page", '[{"id":null,"tag_name":"dev-7"}]', /list of releases can't be read .*nothing was changed/],
+    ["the tags: null", "git/matching-refs", "null", /list of tags can't be read, so nothing was published/],
+    ["the tags: nothing", "git/matching-refs", "", /list of tags can't be read, so nothing was published/],
     ["the draft found: null", `GET repos/${REPO}/releases/2`, "null", /answer for release 2 isn't the release dev-7.*Nothing was changed/, [draft]],
     ["reading the draft back: null", `GET repos/${REPO}/releases/2`, "null", /isn't the release dev-7.*dev-7 stays a draft, nothing was published/],
   ];
@@ -606,6 +619,25 @@ exec '${real}' "$@"
   const never = move(remote, 7, 99);
   assert.equal(never.status, 1);
   assert.match(never.stderr, /GitHub took the push of [0-9a-f]{40} to dev-channel, but still shows the branch at [0-9a-f]{40}\. The release dev-7 is published/);
+
+  // A remote that can't be read is no lag: said as it is, and not tried again.
+  const broken = fresh("git-broken");
+  const log = join(broken, "reads");
+  writeFileSync(
+    join(broken, "git"),
+    `#!/bin/sh
+case " $* " in
+  *" push "*) '${real}' "$@" || exit; : > '${log}'; exit 0 ;;
+  *" ls-remote "*) if [ -f '${log}' ]; then echo read >> '${log}'; echo "fatal: Authentication failed" >&2; exit 128; fi ;;
+esac
+exec '${real}' "$@"
+`,
+  );
+  chmodSync(join(broken, "git"), 0o755);
+  const refused = run(join(here, "..", "release", "pointer.sh"), ["8"], { BRANCH: "dev-channel", RELEASE: "dev-8", MESSAGE: "build 8", REMOTE: remote, PATH: `${broken}:${clean["PATH"] ?? ""}` });
+  assert.equal(refused.status, 1);
+  assert.match(refused.stderr, /couldn't read .* after the push of [0-9a-f]{40} to dev-channel/);
+  assert.equal(readFileSync(log, "utf8"), "read\n");
 });
 
 /** Master's workflows after a merge changed them. */
