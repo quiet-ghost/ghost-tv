@@ -29,8 +29,10 @@ What works today, in detail.
   the field with it, Esc closes the list.
 - Watch page with **embedded playback**: libmpv renders on its own GL context at the player's
   on-screen size and Rune draws the frames. On Linux Wayland mpv instead draws straight into a
-  surface under the window ([Native video](#native-video-linux-wayland)); the path described here
-  draws the frames while the video moves and wherever native can't be used. Frames stay on the GPU: mpv renders into Vulkan memory
+  surface under the window ([Native video](#native-video-linux-wayland)), as it can on
+  [Windows](#native-video-windows) when asked; the path described here draws the frames while the
+  video moves and wherever native can't be used (with native on, Windows' Direct3D renderer draws
+  those). On Linux, frames stay on the GPU: mpv renders into Vulkan memory
   shared with OpenGL, Vulkan copies it into a dmabuf, and Rune copies that into its own texture
   (`crates/mpv-surface/src/vk_bridge.rs`). A self-test sends a few frames through it first. Where
   that isn't available, fails, or is known to show wrongly, frames are read back through the CPU
@@ -262,11 +264,13 @@ starts cold, so each check gets three tries.
 
 The default on Linux Wayland, in every build: libmpv draws straight into a surface under the app's
 window. "Offscreen", where mpv renders offscreen and the window draws each frame (the path described
-above), is the fallback, what Windows uses, and a troubleshooting switch.
+above), is the fallback, what Windows uses [by default](#native-video-windows), and a
+troubleshooting switch.
 
-Every build reads `GHOST_TV_VIDEO_BACKEND`. Unset or `native` is native; `offscreen` makes the window
-draw the frames, and `default` is another name for it. `offscreen` is named for what mpv does there,
-and says nothing about which of the two is the default. To run both:
+Every build reads `GHOST_TV_VIDEO_BACKEND`. `native` asks for native; `offscreen` makes the window
+draw the frames, and `default` is another name for it; unset is native on Linux and offscreen on
+Windows. `offscreen` is named for what mpv does there, and says nothing about which of the two is
+the default. To run both:
 
     scripts/dev --release
     GHOST_TV_VIDEO_BACKEND=offscreen scripts/dev --release
@@ -389,6 +393,46 @@ within the spread between runs.
 
 Not measured: AMD, GNOME, KDE. The desktop's numbers are from a virtual display and the laptop's from
 a headless one, with one 30 fps clip each.
+
+### Native video (Windows)
+
+Off by default; `GHOST_TV_VIDEO_BACKEND=native` turns it on. How it draws, when the window draws
+instead, what falls back to what and the lines each logs:
+[windows-port.md](windows-port.md#native-video).
+
+    $env:GHOST_TV_VIDEO_BACKEND = "native"
+
+It prints `ghost-tv: video backend requested: native` at launch and, after 30 frames on the layer,
+`mpv-surface: video backend in use: native (libmpv draws into a DirectComposition layer under the
+window; decoder <d>), <w>x<h>`. `RUNE_VIDEO_LOG=1` prints each step to and from the layer.
+
+**Crash guard.** The `native-video-start` count described above is kept here too, but an explicit
+`native` starts it over and is never refused, and that is the only way to turn native on. If a
+driver crashes or hangs with it, unset the variable.
+
+**Forced failures.** In a build with mpv-surface's `faults` feature, which the app never enables,
+`MPV_SURFACE_FAULT=<name>` makes one thing fail: `device`, `renderer` or `hang` at the start,
+`layer` or `present` for the layer, `share` for the shared textures, `lost` for the device after 60
+frames.
+
+**The check.** `examples/native_check` plays a clip in a real window and reads it off the screen;
+the script makes the clip, runs it healthy and once per fault, and checks the logs. On a Windows PC
+(no Mesa needed with a GPU), leaving the window alone while it runs:
+
+    cargo build -p mpv-surface --features faults --example native_check
+    node scripts/fetch-libmpv-windows.ts
+    cp target/libmpv-windows/libmpv-2.dll target/debug/examples/
+    node scripts/windows/native-video-check.ts --example target/debug/examples/native_check.exe --out target/native-video
+
+CI runs the same on a runner with no GPU: WARP and one 1024x768 screen. That shows the layer, the
+hand-overs to the window and each fallback working there. Only a real PC shows:
+
+- what it costs, against offscreen;
+- HDR;
+- several monitors, with other scales and refresh rates, and moving between them;
+- hardware decoding (the check's clip is raw video);
+- a real driver reset or GPU removal;
+- the player's own fast transitions (full screen, theater, the mini-player) in the app.
 
 ## Streamer tools
 
@@ -601,10 +645,13 @@ crates/ghost-sys/     the OS process calls std has no safe API for (SIGTERM, par
 crates/mpv-surface/   libmpv → surfaceless EGL (Windows: hidden WGL) → rune::NativeSurface
                       (GPU-only dmabuf or D3D11 path, readback fallback)
   src/vk_bridge.rs    Vulkan images shared with GL, blitted into linear dmabufs for Rune
+  src/native/         native video: mpv drawing under the app's window (Linux Wayland; Windows)
   src/win/            Windows: libmpv-2.dll at run time, WGL, WGL_NV_DX_interop2 into D3D11
-                      textures Rune opens by name (docs/windows-port.md)
+                      textures Rune opens by name, and native video's D3D11 device and
+                      composition layer (docs/windows-port.md)
   examples/zerocopy_probe.rs  checks the GPU-only path on this machine without mpv
   examples/play.rs    plays a local file and prints the frame path (`--headless`, `--libmpv`)
+  examples/native_check.rs  checks Windows' native video in a real window
   examples/spike.rs   playback benchmark (`cargo run -p mpv-surface --example spike -- <url>`)
 sidecars/youtube-worker/  YouTube.js JSON-lines worker (TypeScript); `browser-session.ts` reads a
                       browser profile's session (`browser-cookies.ts` the databases,

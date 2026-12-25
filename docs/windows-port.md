@@ -22,7 +22,7 @@ required checks in branch protection yet. They become required before the Window
 | ghost-module-stream-legacy | yes | 352 pass, 1 ignored | — (its host service ships for Windows in 0.2.0) | DEV-845 |
 | ghost-update | yes | unit and loopback tests (staging, the applier's pairing and every failure point, clean-up); the in-app update end to end in the release workflow (below) | — (real-machine checks in docs/releasing.md) | DEV-837 |
 | ghost-sys | yes | pass (Job Objects, stopping a helper, folders, tool lookup, the updater's folder swap in a KTM transaction: whole, stopped before its commit, and blocked by a held file) | — (below) | DEV-832 |
-| mpv-surface | yes | unit tests pass (with the pipe's C runtime descriptors); a test pattern and a piped clip play headless (below) | the GPU-only path needs a GPU, so CI runs only the readback path | DEV-829 (libmpv DLL: DEV-840) |
+| mpv-surface | yes | unit tests pass (with the pipe's C runtime descriptors); a test pattern and a piped clip play headless, and native video in a window (below) | OpenGL's GPU-only path and hardware decoding need a GPU | DEV-829 (libmpv DLL: DEV-840) |
 | browser-signin | yes | unit tests, and a DPAPI round trip (`CryptProtectData`, then the import's `CryptUnprotectData`) | — (cookie import on Windows: below; not yet tried against a real browser profile). The sign-in profile is in the temp folder (`XDG_RUNTIME_DIR` on Linux) | DEV-830 |
 | twitch-core | yes | unit tests | — | DEV-830 |
 | ghost-player | yes | 6 pass | — (piped streams: below) | DEV-858 |
@@ -347,14 +347,6 @@ or `… copying frames through the CPU instead: <why>`):
   anything but `0`. Frames read back are rendered at the video's size inside the player, never
   larger.
 
-[Native video](development.md#native-video-linux-wayland) is Linux only. Windows plays offscreen, the
-two paths above, and says nothing about it unless `GHOST_TV_VIDEO_BACKEND=native` asks, which logs
-the fallback. A Windows one has to get the video under the UI: Rune's window is composed with
-DirectComposition through `CreateTargetForHwnd(hwnd, topmost = false)`, so a child window with mpv's
-D3D11 output would cover the UI (menus and controls included) instead of sitting under it, and that
-lower slot is taken. Rune's own clips use a visual under the UI that isn't public. The bundled libmpv
-is also built without D3D11 output (`-Dd3d11=disabled`).
-
 libmpv is `libmpv-2.dll`, loaded at run time from beside the executable, from
 `MPV_SURFACE_LIBMPV`, or from the path an embedder passes to `load_libmpv`. `PATH` is never
 searched. The app will bundle a libmpv built in our CI (DEV-840). For testing,
@@ -363,8 +355,17 @@ into `target/libmpv-windows/`.
 
 CI has no GPU. The Windows job plays a generated test pattern headless with that libmpv and Mesa's
 software GL, so it covers loading the DLL, the WGL context, mpv's renderer and the readback path.
-It does not cover the GPU-only path, which needs a real GPU and a Rune window. To check playback
-on a Windows machine:
+It does not cover OpenGL's GPU-only path, which needs a real GPU and a Rune window.
+
+The job also runs `scripts/windows/native-video-check.ts`: `examples/native_check` opens a Rune
+window on the runner's desktop, with Windows' software adapter (WARP) for Direct3D and llvmpipe for
+OpenGL, and reads what's on the screen. It checks that the layer shows the picture while the window
+draws nothing, through a resize, minimising, pausing and seeking, and, with each part forced to
+fail, that playback goes on and the expected lines are logged. Its clip, logs and screenshots are
+the `native-video` artifact. What it can't show, and how to run it on a PC, is in
+[development.md](development.md#native-video-windows).
+
+To check playback on a Windows machine:
 
 ```sh
 node scripts/fetch-libmpv-windows.ts
@@ -373,6 +374,44 @@ cargo run -p mpv-surface --example play -- <file.mp4> --libmpv target/libmpv-win
 ```
 
 `play` prints the frame path once a second: `gpu-only` or `readback`.
+
+### Native video
+
+Off by default; `GHOST_TV_VIDEO_BACKEND=native` turns it on. Without it the player is the one above
+and says nothing about native video. With it, libmpv's Direct3D 11 renderer draws on a device of
+mpv-surface's, on the adapter Rune draws with, into a swapchain on a DirectComposition surface
+handle. Rune shows that layer under its interface and punches the video's place out of its own
+pixels, so playing redraws nothing for the video, and corners, menus and controls stay over it.
+It's the machinery Rune has for its own clips, opened to apps by a patch in
+[ghost-tv's Rune](rune-fork.md). D3D11VA decodes into the same device where the driver can
+([runtime-builds.md](runtime-builds.md#direct3d-11-on-windows)), and mpv's compiled shaders are kept
+in `shaders` in ghost-tv's cache folder.
+
+**Drawn by the window.** The same renderer draws frames that Rune draws, from textures shared as
+above:
+
+- while the video's place moves (a resize, scrolling, an animation, a fade), and until it has held
+  still;
+- while it's fully transparent or inside an isolated layer, and while the window is covered or
+  minimised;
+- if the window can't show a layer, or with `RUNE_VIDEO_LAYER=0` (Rune's switch for its layers).
+
+A software adapter or a Remote Desktop session would keep OpenGL, as Direct3D costs more there, but
+asking for native by name allows both, and that's the only way to turn it on.
+
+**Fallbacks.** Each keeps playback going. `<why>` says what failed, and the offscreen line is logged
+at most once:
+
+| What fails | What draws from then on | Logged |
+| --- | --- | --- |
+| At the start: the device, mpv's Direct3D renderer (or a libmpv without one) | OpenGL, the two paths above | `mpv-surface: video backend in use: offscreen (native isn't available: <why>); playback is unchanged` |
+| Direct3D doesn't answer within 8 s | OpenGL, from a second start (if that takes 8 s too, mpv's own window) | the same line |
+| While playing: the layer can't be made, resized or presented, or Rune can't show it | Direct3D, drawn by the window | the same line |
+| Sharing textures with Rune | Direct3D, read back for the window; the layer is still used | `mpv-surface: sharing frames with the window failed, copying them through the CPU from now on: <why>` |
+| While playing: the device is lost (a driver reset, a GPU removed), mpv can't draw, or the window moved to another adapter | OpenGL, in the same player | the offscreen line unless already said, then `mpv-surface: mpv's Direct3D renderer stopped; OpenGL draws the video from now on and playback goes on` |
+
+If OpenGL doesn't start after that last one either (it's tried five times), the sound plays on and
+the player says to restart the app for the picture.
 
 ### Piped streams
 
