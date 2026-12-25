@@ -420,6 +420,18 @@ test("publish.sh: a complete, checked release before the pointer names it", { sk
   assert.ok(!existsSync(join(scratch, "owned")));
 });
 
+test("publish.sh: a minisign that leaves the password unread still signs", { skip: !publishing }, () => {
+  const w = world();
+  const real = run("sh", ["-c", "command -v minisign"]).stdout.trim();
+  const shim = fresh("minisign-unread");
+  writeFileSync(join(shim, "minisign"), `#!/bin/sh\ncase " $* " in *" -S "*) exec < /dev/null; sleep 0.2 ;; esac\nexec '${real}' "$@"\n`);
+  chmodSync(join(shim, "minisign"), 0o755);
+  // More than a pipe holds, so a separate writer is still writing when stdin closes, every time.
+  const r = w.publish({ PATH: `${shim}:${clean["PATH"] ?? ""}`, SIGNING_PASSWORD: "x".repeat(100_000) });
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  assert.equal(pointed(w.remote), "7\n");
+});
+
 test("publish.sh: run again it changes nothing and keeps the published signature", { skip: !publishing }, () => {
   const w = world();
   // The first signature differs from any signed again, as minisign's own may.
