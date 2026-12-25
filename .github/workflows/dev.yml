@@ -18,9 +18,15 @@ on:
       - scripts/release/feed.ts
       - scripts/release/prerelease.sh
       - scripts/release/pointer.sh
+      - scripts/release/stub-github.ts
+      - scripts/release/sums.sh
       - scripts/release/update-*.ts
       - scripts/appimage/update-*.ts
+      - scripts/windows/update-*.ts
+      # What makes a build a dev build, and its update.
       - crates/ghost-update/**
+      - apps/desktop/src/build_info/**
+      - apps/desktop/src/shell/update.rs
 
 # A newer push replaces a pull request's run. Every other run has a group of its own, so a merge's
 # build is never cancelled and doesn't wait for an earlier one: a shared group would also drop all

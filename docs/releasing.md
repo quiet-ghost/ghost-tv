@@ -260,9 +260,11 @@ Versions only go forward. Then:
   Its Update button downloads, checks and replaces the app in place, then offers Restart.
 - **On**: it downloads, checks and replaces the app in the background; the new version runs from
   the next start, or at once with Restart.
-- **Linux**: the downloaded AppImage must first answer `--version` with its version (within 60
-  seconds); one that can't start on this system is refused like one that was rolled back, and
-  nothing changes. Then the AppImage at `$APPIMAGE` is replaced by one `rename(2)`; the old file
+  A download that fails changes nothing and is tried again at the next check, then after twice as
+  long each time, at most a day; Check now and a newer version fetch at once.
+- **Linux**: the downloaded AppImage must first answer `--version` with its version. One that can't
+  start on this system is refused like one that was rolled back, and nothing changes; one that gives
+  no answer within 60 seconds is tried once more before that. Then the AppImage at `$APPIMAGE` is replaced by one `rename(2)`; the old file
   stays as `<name>.previous` until the new version has been up for 10 seconds. If the new version's first
   start never gets that far, the next launch puts the old file back and starts it.
 - **Windows**: the new install folder is unpacked beside the install (`%LOCALAPPDATA%\Programs\ghost-tv`,

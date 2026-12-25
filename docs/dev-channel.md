@@ -49,10 +49,14 @@ meanwhile, it restarts into the one it downloaded and offers the newest shortly 
 - **A build that doesn't start** is undone without you: on Linux the new AppImage must answer
   `--version` before it replaces the old one, on Windows right after the swap; and one that crashes
   within its first 10 seconds is replaced by the previous build at the next start. ghost-tv says so,
-  and doesn't fetch that build by itself again; the next one it does.
-- **A build that starts but misbehaves:** install an earlier one from the releases page, the same way
-  as the first time, and turn off Settings › General › "Check for updates" so it stays. The ten newest
-  are kept.
+  and doesn't fetch that build by itself again; the next one it does. (One that only didn't answer in
+  time is tried once more first.)
+- **A download that fails** changes nothing. The same build is tried again after 30 minutes, then an
+  hour, two, and so on up to a day; a newer build, or Check now, is fetched at once.
+- **A build that starts but misbehaves:** first turn off Settings › General › "Check for updates", or
+  the earlier build would update itself again within seconds (every build on the machine shares the
+  setting). Then install an earlier one from the releases page, the same way as the first time. The ten
+  newest are kept. Turn the setting back on when a fixed build is out.
 
 ## Moving to stable
 
@@ -95,10 +99,14 @@ of the first report that names one.
 
 **Merges close together** build side by side and may finish in any order. The pointer only moves
 forward, by a push that git refuses if someone moved it meanwhile, so a build that finishes after a
-newer one publishes nothing. Its number isn't used again.
+newer one publishes nothing. Its number isn't used again. The same goes for a build overtaken by a
+merge that changed `.github/workflows/`: GitHub doesn't let a workflow's own token make a release of a
+commit whose workflows differ from `master`'s, so it ends as superseded and the later merge's build
+carries both changes.
 
-**Cost.** The repository is public, so runners are free. A build takes about an hour, most of it
-waiting on Windows; building the media runtime from source is about 10 minutes of that.
+**Cost.** The repository is public, so runners are free. A test build took 37 minutes from start to
+end (2026-12-25), most of it the Windows build and its tests; a published one also makes the media
+runtime from source, about 10 minutes more.
 
 ## The number
 
@@ -209,6 +217,7 @@ Nothing a machine reads changes until the pointer moves, which is the last step 
 | Signing | nothing | check the secret and the variables, then Re-run failed jobs |
 | Filling the draft, or a digest that doesn't read back | a draft `dev-N` | Re-run failed jobs: it fixes the draft |
 | After publishing, before the pointer | `dev-N` published, no machine sees it | Re-run failed jobs, or let the next merge pass it |
+| Overtaken, by a newer build or a merge that changed the workflows | nothing; the run is green and says so | nothing: the later merge's build has the change |
 | Deleting old builds | a warning, a few extra releases | nothing; the next build deletes them |
 
 ## Checking it
@@ -221,6 +230,8 @@ Nothing a machine reads changes until the pointer moves, which is the last step 
   a throwaway key: `scripts/windows/update-smoke.ts` on Windows and `scripts/appimage/update-smoke.ts`
   on Linux. Each checks the app ends up on the new build with its settings, queue and history intact,
   and that a build that can't start is undone. They use test builds: a shipped build reads no test feed.
+  CI runs the Windows one for stable versions too, the Linux one only for dev builds; it takes a stable
+  pair by hand.
 - **Publishing**, on every pull request that touches it: `scripts/dev-channel/rehearse.ts` runs the real
   `publish.sh` on the run's real files against a stand-in for GitHub.
 
@@ -228,6 +239,7 @@ The Linux check also runs on a desktop, in a session of its own (it needs `sway`
 
 ```sh
 gh run download <a Dev build run> -n appimage -n linux-ci -D /tmp/dev-check
+chmod +x /tmp/dev-check/appimage/*.AppImage   # artifacts lose it
 scripts/appimage/fetch.sh /tmp/dev-check/tools appimagetool appimage-runtime
 node scripts/appimage/update-smoke.ts --image /tmp/dev-check/appimage/ghost-tv-*.AppImage \
   --builds /tmp/dev-check/linux-ci --tools /tmp/dev-check/tools --out /tmp/dev-check/out
