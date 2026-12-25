@@ -263,10 +263,14 @@ cores. `.runtime/` is ignored by git.
   package (keyed on `scripts/runtime/**`, this file and the workflow). A run with no build change
   restores the package and only runs the smoke tests.
 - A restored package is checked only against the `SHA256SUMS` stored beside it in the same cache
-  entry, so it's only as trustworthy as whatever can write the repository's Actions cache. Pull
-  requests and dry runs of the release workflow use it; a release (a `vX.Y.Z` tag) never does: it
+  entry, so it's only as trustworthy as whatever can write the repository's Actions cache. Test
+  tags and dry runs of the release workflow use it; a release (a `vX.Y.Z` tag) never does: it
   builds both packages from the pinned sources, downloaded afresh (docs/releasing.md, "What a
   release trusts").
+- Dev builds don't use the cache either. They reuse a package an earlier `master` build made, once its
+  provenance attestation checks out, and otherwise build it from source
+  ([dev-channel.md](dev-channel.md#the-reused-runtime)). This file is one of the runtime's inputs
+  (it's packed into the source offer), so any change to it rebuilds the runtime.
 - Every file `fetch-sources.sh` keeps from the source cache is checked against its pin again; a
   `git` entry is cloned again each time (about 10 seconds), since only its commit is pinned.
 - The package isn't bit-for-bit reproducible: `manifest.json` records the build's date, commit and

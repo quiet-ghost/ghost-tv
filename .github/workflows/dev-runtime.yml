@@ -1,0 +1,224 @@
+# The libmpv/FFmpeg runtime for one dev build (dev.yml calls this, and nothing else does). A runtime
+# that an earlier master build attested is reused while what decides it is unchanged
+# (scripts/dev-channel/runtime-reuse.ts); else it's built from source, as build.yml does, and for a
+# published build attested by dev.yml's `attest` job. Stable releases don't come here: they always
+# build their own.
+name: Dev runtime
+
+on:
+  workflow_call:
+    inputs:
+      # The only input: a caller can't change what's built.
+      keep:
+        description: "`true` only for a build that's published: what's built here is kept for later builds."
+        type: string
+        required: true
+    outputs:
+      linux:
+        description: "SHA-256 of every file in the `runtime-linux-x64` artifact."
+        value: ${{ jobs.linux.outputs.sums }}
+      windows:
+        description: "SHA-256 of every file in the `runtime-windows-x64` artifact."
+        value: ${{ jobs.windows.outputs.sums }}
+      windows-sources:
+        description: "SHA-256 of the Windows runtime's source offer (`runtime-windows-x64-sources`)."
+        value: ${{ jobs.windows.outputs.sources }}
+      linux-made:
+        description: "SHA-256 of all four files of the Linux runtime when it was built in this run; empty when reused."
+        value: ${{ jobs.linux.outputs.made }}
+      windows-made:
+        description: "The same for the Windows runtime."
+        value: ${{ jobs.windows.outputs.made }}
+
+permissions:
+  contents: read
+
+# The build jobs run no npm, cargo or Bun and touch no Actions cache: nothing another run left behind
+# can reach what gets attested.
+jobs:
+  linux:
+    name: Linux runtime
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      actions: read
+      attestations: read
+    outputs:
+      sums: ${{ steps.sums.outputs.sums }}
+      # The artifact holds all four files.
+      made: ${{ steps.reuse.outputs.reused != 'true' && steps.sums.outputs.sums || '' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      # A failure here only means building from source.
+      - id: reuse
+        name: A runtime from an earlier master build (scripts/dev-channel/runtime-reuse.ts)
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: node scripts/dev-channel/runtime-reuse.ts --platform linux --commit "$GITHUB_SHA" --out .runtime/out
+      - name: Nothing left over from looking
+        if: steps.reuse.outputs.reused != 'true'
+        run: rm -rf .runtime
+
+      # Keep in step with build.yml's Linux build and runtime.yml's.
+      - id: image
+        if: steps.reuse.outputs.reused != 'true'
+        run: |
+          echo "manylinux=$(sed -n 's/^  MANYLINUX_IMAGE: //p' .github/workflows/runtime.yml)" >> "$GITHUB_OUTPUT"
+      - name: Runtime sources (not cached)
+        if: steps.reuse.outputs.reused != 'true'
+        run: scripts/runtime/fetch-sources.sh linux .runtime/sources
+      - name: Runtime build (not cached; manylinux_2_28 container)
+        if: steps.reuse.outputs.reused != 'true'
+        env:
+          IMAGE: ${{ steps.image.outputs.manylinux }}
+        run: |
+          mkdir -p .runtime/out
+          docker run --rm -v "$PWD:/w" -w /w -e WORK=/w/.runtime/work -e RUNTIME_BUILD_IMAGE="$IMAGE" \
+            -e GITHUB_SHA -e GITHUB_RUN_ID -e GITHUB_SERVER_URL -e GITHUB_REPOSITORY \
+            "$IMAGE" bash -c 'git config --global --add safe.directory /w && scripts/runtime/build-linux.sh .runtime/sources .runtime/out'
+          sudo chown -R "$(id -u):$(id -g)" .runtime
+
+      - name: Runtime package
+        env:
+          REUSED: ${{ steps.reuse.outputs.reused }}
+          WHY: ${{ steps.reuse.outputs.why }}
+        run: |
+          if [ "$REUSED" = true ]; then
+            from="reused from an earlier master build"
+          else
+            from="built in this run from the sources pinned in scripts/runtime/sources.txt"
+          fi
+          line="Linux runtime: $from${WHY:+ ($WHY)}"
+          echo "$line"
+          echo "$line" >> "$GITHUB_STEP_SUMMARY"
+          (cd .runtime/out && sha256sum -c SHA256SUMS && ls -la)
+      - id: sums
+        run: |
+          {
+            echo "sums<<SUMS_EOF"; scripts/release/sums.sh write .runtime/out/*.tar.xz .runtime/out/*.manifest.json .runtime/out/*-sources.tar .runtime/out/SHA256SUMS; echo SUMS_EOF
+          } >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: runtime-linux-x64
+          path: |
+            .runtime/out/*.tar.xz
+            .runtime/out/*.manifest.json
+            .runtime/out/*-sources.tar
+            .runtime/out/SHA256SUMS
+          retention-days: 7
+          compression-level: 0
+      # What later builds look for; the name is the key of what was built.
+      - name: Keep it for later builds
+        if: steps.reuse.outputs.reused != 'true' && inputs.keep == 'true' && steps.reuse.outputs.artifact != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.reuse.outputs.artifact }}
+          path: |
+            .runtime/out/*.tar.xz
+            .runtime/out/*.manifest.json
+            .runtime/out/*-sources.tar
+            .runtime/out/SHA256SUMS
+          retention-days: 14
+          compression-level: 0
+
+  windows:
+    name: Windows runtime
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      actions: read
+      attestations: read
+    outputs:
+      sums: ${{ steps.sums.outputs.sums }}
+      sources: ${{ steps.sums.outputs.sources }}
+      made: ${{ steps.reuse.outputs.reused != 'true' && steps.sums.outputs.all || '' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - id: reuse
+        name: A runtime from an earlier master build (scripts/dev-channel/runtime-reuse.ts)
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: node scripts/dev-channel/runtime-reuse.ts --platform windows --commit "$GITHUB_SHA" --out .runtime/out
+      - name: Nothing left over from looking
+        if: steps.reuse.outputs.reused != 'true'
+        run: rm -rf .runtime
+
+      # Keep in step with build.yml's Windows build and runtime.yml's.
+      - name: Runtime sources (not cached)
+        if: steps.reuse.outputs.reused != 'true'
+        run: scripts/runtime/fetch-sources.sh windows .runtime/sources
+      - name: Runtime build (not cached; llvm-mingw cross-compile)
+        if: steps.reuse.outputs.reused != 'true'
+        env:
+          WORK: ${{ github.workspace }}/.runtime/work
+        run: |
+          sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends nasm ccache zip
+          scripts/runtime/build-windows.sh .runtime/sources .runtime/out
+
+      - name: Runtime package
+        env:
+          REUSED: ${{ steps.reuse.outputs.reused }}
+          WHY: ${{ steps.reuse.outputs.why }}
+        run: |
+          if [ "$REUSED" = true ]; then
+            from="reused from an earlier master build"
+          else
+            from="built in this run from the sources pinned in scripts/runtime/sources.txt"
+          fi
+          line="Windows runtime: $from${WHY:+ ($WHY)}"
+          echo "$line"
+          echo "$line" >> "$GITHUB_STEP_SUMMARY"
+          (cd .runtime/out && sha256sum -c SHA256SUMS && ls -la)
+      # The build's out/test/ (a smoke test program) is in none of these.
+      - id: sums
+        run: |
+          {
+            echo "sums<<SUMS_EOF"; scripts/release/sums.sh write .runtime/out/*.zip .runtime/out/SHA256SUMS; echo SUMS_EOF
+            echo "sources<<SUMS_EOF"; scripts/release/sums.sh write .runtime/out/*-sources.tar; echo SUMS_EOF
+            echo "all<<SUMS_EOF"; scripts/release/sums.sh write .runtime/out/*.zip .runtime/out/*.manifest.json .runtime/out/*-sources.tar .runtime/out/SHA256SUMS; echo SUMS_EOF
+          } >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: runtime-windows-x64
+          path: |
+            .runtime/out/*.zip
+            .runtime/out/SHA256SUMS
+          retention-days: 7
+          compression-level: 0
+      # The LGPL source offer, attached to the release beside the Linux one.
+      - uses: actions/upload-artifact@v4
+        with:
+          name: runtime-windows-x64-sources
+          path: .runtime/out/*-sources.tar
+          retention-days: 7
+          compression-level: 0
+      - name: Keep it for later builds
+        if: steps.reuse.outputs.reused != 'true' && inputs.keep == 'true' && steps.reuse.outputs.artifact != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.reuse.outputs.artifact }}
+          path: |
+            .runtime/out/*.zip
+            .runtime/out/*.manifest.json
+            .runtime/out/*-sources.tar
+            .runtime/out/SHA256SUMS
+          retention-days: 14
+          compression-level: 0

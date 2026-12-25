@@ -91,6 +91,13 @@ which `release.yml` calls (they show as "Build / …") and the dev channel's wor
 | Sentry | Checks the debug files, then (release runs only) creates the Sentry release `ghost-tv@X.Y.Z` and uploads the app's debug info and sources and the worker's source maps ([Sentry](#sentry)). |
 | Site downloads (deploy) | Checks the published release as the site will use it, then starts the Site workflow on master, which deploys the site with the new downloads, and waits for that run; nothing is committed ([The site's downloads](#the-sites-downloads)). |
 
+`release.yml` calls `build.yml` with its defaults, so a release runs every job as above. The dev
+channel's calls differ: they pass in the runtime, so the Windows runtime job is skipped and the
+Windows player check is a job beside the setup's build, and they leave out the update tests and their
+test builds when nothing that can affect updating changed
+([dev-channel.md](dev-channel.md#how-a-build-is-made)). None of that applies to a stable, test or dry
+run, which builds, checks and tests as described here.
+
 **Kinds of run:**
 
 - **release**: a tag `vX.Y.Z`. Everything above. Only this kind uses the `release` environment.
@@ -119,11 +126,16 @@ exact sources and build scripts), and yt-dlp's source `yt-dlp-<version>.tar.gz`.
 
 Whatever can write this repository's Actions cache (a workflow run on `master`, for one) can put
 any files under a cache key, including a checksum file that agrees with them. So a release (kind
-`release`, a `vX.Y.Z` tag, and every build the dev channel publishes) restores no cache whose
-contents could reach what it signs, or what decides whether it's published, unchecked. The Plan job's `trust-cache` output is `true` only for
+`release`, a `vX.Y.Z` tag) and every build the dev channel publishes restore no cache whose
+contents could reach what they sign, or what decides whether they're published, unchecked. The Plan job's `trust-cache` output is `true` only for
 the kinds `dry-run` and `test`; for `release`, for any kind added later and for an empty value it
 isn't, and every job reads anything but `true` as "build from source, download afresh". Skipping
 a restore also skips the save, so a release writes none of those entries for later runs.
+
+**A runtime from an earlier run.** A stable release builds libmpv and FFmpeg from source and restores
+nothing. A published dev build reuses a runtime only with a verified attestation of which `master`
+build made it, and otherwise builds it from source
+([dev-channel.md, "The reused runtime"](dev-channel.md#the-reused-runtime)).
 
 | Cache | A release | Why |
 | --- | --- | --- |
@@ -1787,6 +1799,9 @@ The repository is public, so GitHub-hosted runners cost no Actions minutes. The 
 what each run takes on them, for planning and for the repository's 10 GB cache, not a bill.
 
 - **Release PR** and **PR title**: under a minute each per run.
+- **Dev build**: one per merge; its times are in [dev-channel.md](dev-channel.md#how-a-build-is-made).
+  What shortens it (a reused runtime, skipped update tests, the player check beside the setup's build)
+  doesn't apply to the times below: a release does all of its builds, checks and tests.
 - **Release**, Linux part: about 27 runner minutes a run (measured 2026-12-02 on a dry run and a
   test tag): the build job takes 21–23 minutes, 15 of them the app's release build in the
   container (no Rust cache, to keep the repository's 10 GB cache for CI); the two smoke jobs about a
