@@ -159,7 +159,7 @@ jobs:
       # needs a real GPU: the probe only reports what this runner has.
       - name: Player examples build (required)
         if: ${{ !cancelled() }}
-        run: cargo build -p mpv-surface --examples --locked
+        run: cargo build -p mpv-surface --examples --features faults --locked
       - uses: actions/setup-node@v4
         if: ${{ !cancelled() }}
         with:
@@ -217,6 +217,19 @@ jobs:
             echo "::warning::try $try of 3 failed"
           done
           exit 1
+      # Native video (off by default on Windows) in a real window on the runner's desktop, healthy
+      # and with each part forced to fail. WARP stands in for the GPU, llvmpipe for OpenGL.
+      - name: Native video in a window (required)
+        if: ${{ !cancelled() }}
+        env:
+          GALLIUM_DRIVER: llvmpipe
+        run: node scripts/windows/native-video-check.ts --example target/debug/examples/native_check.exe --out "$RUNNER_TEMP/native-video"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: native-video
+          path: ${{ runner.temp }}/native-video/
+          retention-days: 7
 
   windows-scripts:
     name: Windows (worker, guardrails, sidecars)
