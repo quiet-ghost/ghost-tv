@@ -93,8 +93,9 @@ which `release.yml` calls (they show as "Build / …") and the dev channel's wor
 
 `release.yml` calls `build.yml` with its defaults, so a release runs every job as above. The dev
 channel's calls differ: they pass in the runtime, so the Windows runtime job is skipped and the
-Windows player check is a job beside the setup's build, and they leave out the update tests and their
-test builds when nothing that can affect updating changed
+Linux and Windows player checks are jobs beside the AppImage's and the setup's builds. They leave out
+the update tests and their test builds when nothing that can affect updating changed; when those run,
+the Windows test builds (without LTO) and the Windows update test are jobs of their own
 ([dev-channel.md](dev-channel.md#how-a-build-is-made)). None of that applies to a stable, test or dry
 run, which builds, checks and tests as described here.
 
@@ -1800,7 +1801,7 @@ what each run takes on them, for planning and for the repository's 10 GB cache, 
 
 - **Release PR** and **PR title**: under a minute each per run.
 - **Dev build**: one per merge; its times are in [dev-channel.md](dev-channel.md#how-a-build-is-made).
-  What shortens it (a reused runtime, skipped update tests, the player check beside the setup's build)
+  What shortens it (a reused runtime, skipped update tests, the player checks beside the builds)
   doesn't apply to the times below: a release does all of its builds, checks and tests.
 - **Release**, Linux part: about 27 runner minutes a run (measured 2026-12-02 on a dry run and a
   test tag): the build job takes 21–23 minutes, 15 of them the app's release build in the

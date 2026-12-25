@@ -4,7 +4,7 @@
  */
 import assert from "node:assert/strict";
 import { existsSync, readFileSync, readdirSync } from "node:fs";
-import { join } from "node:path";
+import { join, relative } from "node:path";
 import { test } from "node:test";
 import { CANNOT_AFFECT_UPDATING } from "./update-tests.ts";
 
@@ -103,14 +103,19 @@ test("nothing in the Actions cache can reach a runtime that gets attested", () =
   assert.doesNotMatch(text, /actions\/cache|\bcache:|rust-cache/);
 });
 
-/** The `env` and `run` of the step of `jobText` that starts with or holds the line `marker`. */
-function commands(jobText: string, marker: string): string {
+/** The step of `jobText` that starts with or holds the line `marker`. */
+function step(jobText: string, marker: string): string {
   const steps = under(jobText, "    steps:").join("\n").split(/^(?= {6}- )/m);
-  const found = steps.filter((step) => step.includes(marker));
+  const found = steps.filter((one) => one.includes(marker));
   assert.equal(found.length, 1, `one step with ${JSON.stringify(marker)}`);
+  return found[0] ?? "";
+}
+
+/** The `env` and `run` of that step. */
+function commands(jobText: string, marker: string): string {
   const kept: string[] = [];
   let inside = false;
-  for (const line of (found[0] ?? "").split("\n")) {
+  for (const line of step(jobText, marker).split("\n")) {
     // A step's own keys, and the comments between steps, are no deeper than this.
     if (line.trim() !== "" && indent(line) <= 8) inside = /^ {8}(env|run):/.test(line);
     if (inside && line.trim() !== "") kept.push(line);
@@ -129,6 +134,79 @@ test("a dev build's runtime is built from source with build.yml's commands", () 
       assert.equal(commands(job("dev-runtime.yml", here), marker), commands(job("build.yml", there), marker), `${here}: ${marker}`);
     }
   }
+});
+
+test("the player is checked beside the build with a caller's runtime, else inside it", () => {
+  const platforms = [
+    ["linux", "appimage", "scripts/appimage/player-check.sh ", "The AppImage's libmpv and FFmpeg libraries are"],
+    ["windows", "windows", "scripts/windows/player-check.sh ", "The install's libmpv and FFmpeg DLLs are"],
+  ] as const;
+  for (const [platform, build, script, compare] of platforms) {
+    const input = `inputs.runtime-${platform}`;
+    const own = job("build.yml", `player-${platform}`).split("\n");
+    assert.ok(own.includes(`    if: ${input} != ''`), `player-${platform} runs with a caller's runtime`);
+    // A need that was skipped or failed would skip the check without failing Build.
+    assert.deepEqual(own.filter((line) => line.startsWith("    needs:")), []);
+    step(own.join("\n"), script);
+    const inside = step(job("build.yml", build), script).split("\n");
+    assert.ok(inside.includes(`        if: ${input} == ''`), `${build} checks without one`);
+    const same = step(job("build.yml", build), `name: ${compare}`).split("\n");
+    assert.ok(same.includes(`        if: ${input} != ''`), `${build} compares what ships`);
+  }
+});
+
+/** The `if` of the job, or of its step, in `text`, written at `depth` spaces. */
+function ifLine(text: string, depth: number): string {
+  const head = `${" ".repeat(depth)}if: `;
+  const found = text.split("\n").find((line) => line.startsWith(head));
+  assert.notEqual(found, undefined, "it has a condition");
+  return found?.slice(head.length) ?? "";
+}
+
+/** Whether Build's inputs meet `when`: parts joined by `&&`, each one of the three used here. */
+function holds(when: string, check: boolean, runtime: string): boolean {
+  return when.split(" && ").every((part) => {
+    if (part === "inputs.windows-update-check") return check;
+    if (part === "inputs.runtime-windows == ''") return runtime === "";
+    if (part === "inputs.runtime-windows != ''") return runtime !== "";
+    return assert.fail(`can't evaluate ${part}`);
+  });
+}
+
+test("the update check on Windows runs in jobs of its own with a caller's runtime, else where it did", () => {
+  const builds = "name: Test builds for the update check";
+  const smoke = "name: The in-app update, end to end";
+  const inside = ifLine(step(job("build.yml", "windows"), builds), 8);
+  assert.equal(ifLine(step(job("build.yml", "smoke-windows"), smoke), 8), inside);
+  const apart = ifLine(job("build.yml", "update-builds-windows"), 4);
+  // Once with the check asked for, never without: whether or not there's a caller's runtime.
+  for (const check of [true, false]) {
+    for (const runtime of ["", "digests"]) {
+      const places = [inside, apart].filter((when) => holds(when, check, runtime));
+      assert.equal(places.length, check ? 1 : 0, `check ${check}, runtime "${runtime}"`);
+    }
+  }
+  assert.ok(!holds(apart, true, ""), "a release has no job of its own for it");
+  step(job("build.yml", "update-builds-windows"), builds);
+  const own = job("build.yml", "update-windows");
+  assert.match(own, /^ {4}needs: \[windows, update-builds-windows\]$/m);
+  assert.match(own, /^ +!cancelled\(\) && needs\.windows\.result == 'success' && needs\.update-builds-windows\.result == 'success'$/m);
+  // The same command, but for the folder the test builds are in.
+  assert.equal(commands(own, smoke).replace("cygpath -w builds", "cygpath -w ci"), commands(job("build.yml", "smoke-windows"), smoke));
+});
+
+test("only the update check's test builds are built with another release profile", () => {
+  const alone = readdirSync(join(root, ".github", "workflows"))
+    .flatMap((name) => workflow(name).split("\n"))
+    .filter((line) => !line.trimStart().startsWith("#") && line.includes("--alone"));
+  assert.equal(alone.length, 1);
+  assert.ok(job("build.yml", "update-builds-windows").includes(alone[0] ?? ""));
+  const changing = [".github/workflows", "scripts"]
+    .flatMap((folder) => readdirSync(join(root, folder), { recursive: true, withFileTypes: true }))
+    .filter((entry) => entry.isFile())
+    .map((entry) => relative(root, join(entry.parentPath, entry.name)))
+    .filter((path) => path !== relative(root, import.meta.filename) && read(path).includes("CARGO_PROFILE_RELEASE_LTO"));
+  assert.deepEqual(changing, [join("scripts", "windows", "update-builds.ts")]);
 });
 
 test("everything that decides a reused runtime is in the repository", () => {

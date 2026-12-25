@@ -76,7 +76,7 @@ treats it as a downgrade.)
 | Plan | The build's number and the line on what changed (`scripts/dev-channel/version.ts`), whether there's anything to do (`state.ts`), and whether the update tests run (`update-tests.ts`, [below](#when-the-update-tests-run)). While publishing is off it stops here. |
 | Runtime | `.github/workflows/dev-runtime.yml`: libmpv and FFmpeg for both platforms. Each is reused from an earlier `master` build when its provenance checks out ([The reused runtime](#the-reused-runtime)), and otherwise built from source, with no Actions cache. |
 | Attest | Only when a published build built a runtime from source: signs its provenance, for later builds. No checkout; it's the only job in the repository that can sign. Nothing waits for it. |
-| Build | `.github/workflows/build.yml`, shared with stable releases: the AppImage and the Windows setup, with that runtime, tested on clean systems. `stamp.ts` first writes the version into `Cargo.toml` and `Cargo.lock`, in the job's checkout only. On Windows the player check ("The player on Windows": the player starts with the runtime's DLLs and draws frames) is a job beside the setup's build, which checks that the install carries those same DLLs byte for byte. |
+| Build | `.github/workflows/build.yml`, shared with stable releases: the AppImage and the Windows setup, with that runtime, tested on clean systems. `stamp.ts` first writes the version into `Cargo.toml` and `Cargo.lock`, in the job's checkout only. The player checks (the player starts with the runtime's libraries and draws frames) are jobs of their own, "The player on Linux" and "The player on Windows", beside the AppImage's and the setup's builds. Those builds check that what they ship carries the same libraries byte for byte. When the update tests run, the Windows one has two jobs of its own too: "Test builds for the update check (Windows)", beside the setup's build, and then "The in-app update on Windows", on a clean Windows. |
 | Tested | Waits for CI on the same commit (`ci-passed.ts`). A merge whose tests fail isn't published. |
 | Publish | Signs and publishes (`publish.sh`, below). The only job that reads a secret or can write releases and branches, and only on `master`. |
 
@@ -123,6 +123,12 @@ carries both changes.
 | An ordinary change | TIME_ORDINARY |
 | One that can affect updating | TIME_UPDATER |
 | One whose runtime has to be built | TIME_RUNTIME |
+
+A dev build is compiled with the same Cargo release profile as a stable one. Measured on 25 December
+2026 on an RTX 4090 desktop, leaving LTO out would save about a minute and a half of the Windows build
+but cost 18% more CPU while scrolling (3.1 to 3.7% of a core), 15 ms more to the first frame (31 to
+46 ms) and a 3 to 4% larger program. So only the test builds of the Windows update check, which nobody
+installs, do without it.
 
 ## When the update tests run
 

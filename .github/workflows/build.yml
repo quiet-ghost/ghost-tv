@@ -185,30 +185,37 @@ jobs:
           if [ -n "$CHANNEL" ]; then export GHOST_TV_CHANNEL=$CHANNEL; fi
           scripts/appimage/build.sh --runtime "$(ls .runtime/out/libmpv-*-linux-x64.tar.xz)" --out dist
           cp .runtime/out/libmpv-*-linux-x64-sources.tar dist/
-      # The player as the app starts it (its own mpv options), with the libmpv and FFmpeg the AppImage
-      # carries (AppDir/usr/lib), on Mesa's software renderer: the AppImage's smoke test can't play.
+      # The player with the libmpv and FFmpeg the AppImage carries (scripts/appimage/player-check.sh):
+      # the AppImage's smoke test can't play. With the caller's runtime, player-linux runs it beside
+      # this job instead.
       - name: The player starts with the bundled libmpv (headless, Mesa llvmpipe)
-        env:
-          MPV_SURFACE_READBACK: "1"
-          LIBGL_ALWAYS_SOFTWARE: "1"
+        if: inputs.runtime-linux == ''
         run: |
           sudo apt-get install -y -q --no-install-recommends libegl1 libegl-mesa0 libgl1-mesa-dri libgbm1 libva2 libva-drm2 \
             libva-wayland2 libpipewire-0.3-0t64 libpulse0 libasound2t64 libegl-dev libwayland-dev libxkbcommon-dev libfontconfig1-dev pkg-config
           runtime=target/appimage/runtime
           RUSTFLAGS="-L native=$runtime/lib" CARGO_TARGET_DIR=target/player-check cargo build -p ghost-player --example headless_player --locked
-          "$runtime/bin/ffmpeg" -hide_banner -loglevel error -filter_complex "testsrc2=size=640x360:rate=30:duration=2[v];sine=frequency=440:duration=2[a]" \
-            -map "[v]" -map "[a]" -c:v mpeg4 -q:v 5 -c:a aac "$RUNNER_TEMP/clip.mkv"
-          export LD_LIBRARY_PATH="$PWD/target/appimage/AppDir/usr/lib"
-          ldd target/player-check/debug/examples/headless_player | grep -E 'libmpv|libav|libsw'
-          if ldd target/player-check/debug/examples/headless_player | grep -E 'libmpv|libav|libsw' | grep -v "$LD_LIBRARY_PATH"; then
-            echo "::error::the check loaded libmpv or FFmpeg from outside the AppImage"; exit 1
+          scripts/appimage/player-check.sh target/player-check/debug/examples/headless_player target/appimage/AppDir/usr/lib "$runtime/bin/ffmpeg"
+      # What makes player-linux's check count for this AppImage: it played the libraries it carries.
+      - name: The AppImage's libmpv and FFmpeg libraries are the runtime package's
+        if: inputs.runtime-linux != ''
+        shell: bash
+        run: |
+          package=target/appimage/runtime/lib
+          shipped=target/appimage/AppDir/usr/lib
+          # Each library's name, and where it points if it's a link.
+          libs() { find "$1" -maxdepth 1 \( -type f -o -type l \) -printf '%f %l\n' | grep -E '^lib(mpv|av|sw)[^ ]*\.so\.' | sort; }
+          want=$(libs "$package") || { echo "::error::the runtime package has no libmpv or FFmpeg library ($package)"; exit 1; }
+          have=$(libs "$shipped") || { echo "::error::the AppImage has no libmpv or FFmpeg library ($shipped)"; exit 1; }
+          if [ "$want" != "$have" ] || ! grep -q '^libmpv\.so\.2 ' <<< "$have" || ! grep -q '^libavcodec\.so\.' <<< "$have"; then
+            echo "::error::the AppImage doesn't carry the runtime package's libraries. Package: ${want//$'\n'/, }. AppImage: ${have//$'\n'/, }"
+            exit 1
           fi
-          # Three tries: llvmpipe on a cold shader cache sometimes renders black (docs/development.md).
-          for try in 1 2 3; do
-            target/player-check/debug/examples/headless_player "$RUNNER_TEMP/clip.mkv" --frames 30 && exit 0
-            echo "::warning::try $try of 3 failed"
-          done
-          exit 1
+          while read -r lib _; do
+            cmp "$package/$lib" "$shipped/$lib" || { echo "::error::the AppImage's $lib isn't the runtime package's"; exit 1; }
+          done <<< "$have"
+          echo "the AppImage carries the runtime package's libraries:"
+          echo "$have"
       # For the update check only (update-linux): test builds that read a loopback feed, made with a
       # throwaway key. Never published.
       - name: Test builds for the update check (scripts/appimage/update-builds.ts)
@@ -257,6 +264,38 @@ jobs:
             (cd target/appimage/AppDir && du -sh usr/bin usr/lib/*.so.* usr/lib/ghost-tv/* usr/lib/ghost-tv/tools/* 2>/dev/null)
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
+
+  # The player check of the appimage job, beside the AppImage build rather than inside it, when the
+  # caller gave the runtime. A failure fails Build, so nothing is published.
+  player-linux:
+    name: The player on Linux
+    if: inputs.runtime-linux != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: runtime-linux-x64
+          path: .runtime/out
+      - name: The runtime is what the caller made (its digests)
+        env:
+          EXPECTED: ${{ inputs.runtime-linux }}
+        run: scripts/release/sums.sh check .runtime/out
+      - name: Toolchain (the channel rust-toolchain.toml pins)
+        run: rustup toolchain install "$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)" --profile minimal
+      # As build.sh unpacks it.
+      - name: The runtime package, unpacked
+        run: |
+          mkdir -p target/appimage/runtime
+          tar -xJf "$(ls .runtime/out/libmpv-*-linux-x64.tar.xz)" -C target/appimage/runtime --strip-components=1
+      - name: The player starts with the packaged libmpv (headless, Mesa llvmpipe)
+        run: |
+          sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends libegl1 libegl-mesa0 libgl1-mesa-dri libgbm1 libva2 libva-drm2 \
+            libva-wayland2 libpipewire-0.3-0t64 libpulse0 libasound2t64 libegl-dev libwayland-dev libxkbcommon-dev libfontconfig1-dev pkg-config
+          runtime=target/appimage/runtime
+          RUSTFLAGS="-L native=$runtime/lib" CARGO_TARGET_DIR=target/player-check cargo build -p ghost-player --example headless_player --locked
+          scripts/appimage/player-check.sh target/player-check/debug/examples/headless_player "$runtime/lib" "$runtime/bin/ffmpeg"
 
   smoke:
     name: AppImage on ${{ matrix.os }}
@@ -541,9 +580,10 @@ jobs:
           node scripts/windows/build.ts --runtime "$(ls runtime/libmpv-*-windows-x64.zip)" --out dist
       # For the update check only (smoke-windows): the app at this version and the next, built with a
       # throwaway key and debug assertions on (which a shipped build never has), so they read a
-      # loopback feed. Never published: they go to the windows-ci artifact.
+      # loopback feed. Never published: they go to the windows-ci artifact. With the caller's runtime,
+      # update-builds-windows makes them beside this job instead.
       - name: Test builds for the update check (scripts/windows/update-builds.ts)
-        if: inputs.windows-update-check
+        if: inputs.windows-update-check && inputs.runtime-windows == ''
         run: node scripts/windows/update-builds.ts --out dist/ci
       # The player with the libmpv and FFmpeg DLLs the install carries (scripts/windows/player-check.sh).
       # With the caller's runtime, player-windows runs it beside this job instead.
@@ -654,6 +694,46 @@ jobs:
           cargo build --locked -p ghost-player --example headless_player
           scripts/windows/player-check.sh target/debug/examples/headless_player.exe "$RUNNER_TEMP/dlls" "$RUNNER_TEMP/runtime/bin/ffmpeg.exe"
 
+  # The update check's test builds, beside the setup build rather than after it, when the caller gave
+  # the runtime. They need nothing that build makes, and without its compiled crates they go without
+  # LTO (update-builds.ts --alone). Never published.
+  update-builds-windows:
+    name: Test builds for the update check (Windows)
+    if: inputs.windows-update-check && inputs.runtime-windows != ''
+    runs-on: windows-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    outputs:
+      # The SHA-256 of every file in the `windows-update-builds` artifact, checked before it's used.
+      sums: ${{ steps.sums.outputs.sums }}
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - name: The dev build's version, in this checkout only (scripts/dev-channel/stamp.ts)
+        if: inputs.dev-version != ''
+        env:
+          DEV_VERSION: ${{ inputs.dev-version }}
+        run: node scripts/dev-channel/stamp.ts "$DEV_VERSION"
+      - name: Toolchain (the channel rust-toolchain.toml pins)
+        run: rustup toolchain install "$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)" --profile minimal
+      - run: npm ci --no-audit --no-fund --ignore-scripts
+      - name: Test builds for the update check (scripts/windows/update-builds.ts)
+        run: node scripts/windows/update-builds.ts --out dist/ci --alone
+      - id: sums
+        run: |
+          { echo "sums<<SUMS_EOF"; scripts/release/sums.sh write dist/ci/*; echo SUMS_EOF; } >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-update-builds
+          path: dist/ci/
+          retention-days: 7
+
   smoke-windows:
     name: Windows setup on windows-latest
     needs: windows
@@ -727,9 +807,10 @@ jobs:
       # loopback feed, then the failures (a wrong hash or signature, files that aren't ghost-tv's,
       # a file held open, a planted junction, a B that can't start, B ended before or after its
       # window was up, an install outside the profile). The two commands' minutes (30 + 45) stay
-      # inside the job's 90. publish needs this job, so a release waits for it.
+      # inside the job's 90. publish needs this job, so a release waits for it. With the caller's
+      # runtime, update-windows runs it on a Windows of its own instead.
       - name: The in-app update, end to end, as a standard user (scripts/windows/update-smoke.ts)
-        if: inputs.windows-update-check
+        if: inputs.windows-update-check && inputs.runtime-windows == ''
         run: |
           node scripts/windows/as-standard-user.ts --minutes 45 -- "$(cygpath -w "$(command -v node)")" scripts/windows/update-smoke.ts \
             --zip "$(cygpath -w "$(ls dist/*-windows-x86_64.zip)")" --pack "$(cygpath -w ci/ghost-tv-pack.exe)" --builds "$(cygpath -w ci)"
@@ -743,3 +824,51 @@ jobs:
         run: |
           [ "$KIND" = test ] && VERSION=
           node scripts/windows/report-check.ts "$(cygpath -w "$(ls dist/*-windows-x86_64.zip)")" "$VERSION"
+
+  # smoke-windows' update check, on a clean Windows of its own, with the test builds made beside the
+  # setup build. A failure fails Build, so nothing is published.
+  update-windows:
+    name: The in-app update on Windows
+    needs: [windows, update-builds-windows]
+    # Skipped with the test builds: without the caller's runtime, or without the update check.
+    if: >-
+      !cancelled() && needs.windows.result == 'success' && needs.update-builds-windows.result == 'success'
+    runs-on: windows-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows
+          path: dist
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-ci
+          path: ci
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-update-builds
+          path: builds
+      # Before anything else runs on this runner: the files are the ones their jobs made.
+      - name: The artifacts are what the builds made (their digests)
+        env:
+          EXPECTED: ${{ needs.windows.outputs.sums }}
+          EXPECTED_CI: ${{ needs.windows.outputs.ci }}
+          EXPECTED_BUILDS: ${{ needs.update-builds-windows.outputs.sums }}
+        run: |
+          scripts/release/sums.sh check dist
+          EXPECTED=$EXPECTED_CI scripts/release/sums.sh check ci
+          EXPECTED=$EXPECTED_BUILDS scripts/release/sums.sh check builds
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci --no-audit --no-fund --ignore-scripts
+      - name: The in-app update, end to end, as a standard user (scripts/windows/update-smoke.ts)
+        run: |
+          node scripts/windows/as-standard-user.ts --minutes 45 -- "$(cygpath -w "$(command -v node)")" scripts/windows/update-smoke.ts \
+            --zip "$(cygpath -w "$(ls dist/*-windows-x86_64.zip)")" --pack "$(cygpath -w ci/ghost-tv-pack.exe)" --builds "$(cygpath -w builds)"
