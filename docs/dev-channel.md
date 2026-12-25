@@ -128,9 +128,12 @@ carries both changes.
 
 | The merge | Takes |
 | --- | --- |
-| An ordinary change | TIME_ORDINARY |
-| One that can affect updating | TIME_UPDATER |
-| One whose runtime has to be built | TIME_RUNTIME |
+| An ordinary change | about 20 minutes |
+| One that can affect updating | about 26 minutes |
+| One that changes the runtime (it's built, and the update tests run) | about 35 minutes |
+
+Worked out from the job times of test builds on 25 December 2026; runners differ by several minutes.
+When only the stored runtime is missing or too old, an ordinary change takes about 8 minutes more.
 
 A dev build is compiled with the same Cargo release profile as a stable one. Measured on 25 December
 2026 on an RTX 4090 desktop, leaving LTO out would save about a minute and a half of the Windows build
