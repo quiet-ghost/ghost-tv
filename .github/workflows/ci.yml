@@ -223,7 +223,7 @@ jobs:
         if: ${{ !cancelled() }}
         env:
           GALLIUM_DRIVER: llvmpipe
-        run: node scripts/windows/native-video-check.ts --example target/debug/examples/native_check.exe --out "$RUNNER_TEMP/native-video"
+        run: node scripts/windows/native-video-check.ts --example target/debug/examples/native_check.exe --timing target/debug/examples/playback_timing.exe --out "$RUNNER_TEMP/native-video"
       - uses: actions/upload-artifact@v4
         if: always()
         with:

@@ -1,9 +1,10 @@
 /**
  * Native video on Windows, proved in a real window: runs mpv-surface's `native_check` example for
  * the healthy path, for quitting while closed to the tray and with each part forced to fail, and
- * checks what each run logged.
+ * checks what each run logged. Then times `playback_timing` with native video and with the window
+ * drawing every frame: native may not start later or lose more time.
  *
- * Usage: node scripts/windows/native-video-check.ts --example <native_check.exe> --out <folder>
+ * Usage: node scripts/windows/native-video-check.ts --example <native_check.exe> --timing <playback_timing.exe> --out <folder>
  *
  * The example is built with mpv-surface's `faults` feature and has libmpv-2.dll beside it, with
  * Mesa's opengl32.dll on a machine without a GPU. It needs a desktop to show its window on. The
@@ -117,10 +118,83 @@ function problems(test: Case, status: number | null, timedOut: boolean, stdout: 
   return found;
 }
 
+/** A clip that changes with every frame, for timing: nothing is read off the screen. */
+function writeTimingClip(path: string, width: number, height: number): void {
+  const luma = width * height;
+  const frame = Buffer.alloc((luma * 3) / 2, 128);
+  const out = openSync(path, "w");
+  try {
+    writeSync(out, `YUV4MPEG2 W${width} H${height} F${FPS}:1 Ip A1:1 C420jpeg\n`);
+    for (let i = 0; i < FPS * 6; i++) {
+      frame.fill(16 + ((i * 4) % 220), 0, luma);
+      writeSync(out, "FRAME\n");
+      writeSync(out, frame);
+    }
+  } finally {
+    closeSync(out);
+  }
+}
+
+/** How much longer than with the window drawing each may take, in milliseconds: a runner's noise. */
+const SLACK: Readonly<Record<string, number>> = {
+  start: 300,
+  "first-frame": 300,
+  playing: 100,
+  behind: 300,
+  "lost-at-first": 300,
+  "lost-in-loops": 200,
+  "lost-in-resizes": 200,
+  seek: 200,
+  switch: 300,
+};
+const ROUNDS = 3;
+const median = (of: readonly number[]): number => of.toSorted((a, b) => a - b)[Math.floor(of.length / 2)] ?? Number.NaN;
+
+/** Times native video and the window drawing in turn, prints both, and returns where native was slower. */
+function timings(program: string, out: string): string[] {
+  const [clip, second, shaders] = [join(out, "timing.y4m"), join(out, "timing-2.y4m"), join(out, "shaders")];
+  writeTimingClip(clip, 320, 180);
+  writeTimingClip(second, 160, 90);
+  const slower: string[] = [];
+  const rows: string[] = [];
+  // Made on the window's thread, a player that waits for the window waits for itself. Only the start differs.
+  for (const [thread, more] of [["own", ["--second", second]], ["window", ["--start-only"]]] as const) {
+    const took = new Map<string, { readonly old: number[]; readonly native: number[] }>();
+    for (let round = 1; round <= ROUNDS; round++) {
+      for (const mode of round % 2 === 1 ? (["old", "native"] as const) : (["native", "old"] as const)) {
+        const name = `timing-${thread}-${mode}-${round}`;
+        step(name);
+        const native = mode === "native" ? ["--native", "--shader-cache", shaders] : [];
+        const r = run(program, [clip, "--thread", thread, "--trace", join(out, `${name}.csv`), ...more, ...native], { timeoutMs: 120_000 });
+        const log = `${r.stdout}\n--- stderr ---\n${r.stderr}\n--- exit ${r.status} ---\n`;
+        writeFileSync(join(out, `${name}.log`), log);
+        console.log(log);
+        if (r.status !== 0) slower.push(`${name} ${r.timedOut ? "timed out" : `exited ${r.status}`}`);
+        for (const [, what, ms] of r.stdout.matchAll(/^timing (\S+) (-?\d+)/gm)) {
+          if (what === undefined || ms === undefined) continue;
+          const all = took.get(what) ?? { old: [], native: [] };
+          all[mode].push(Number(ms));
+          took.set(what, all);
+        }
+      }
+    }
+    for (const [what, { old, native }] of took) {
+      const slack = SLACK[what] ?? 0;
+      const ok = median(native) <= median(old) + slack;
+      if (!ok) slower.push(`${what} ${median(native)} ms against ${median(old)} ms (player made on ${thread === "own" ? "its own" : "the window's"} thread)`);
+      rows.push(`| ${what} | ${thread} | ${old.join(", ")} | ${native.join(", ")} | ${slack} | ${ok ? "ok" : "SLOWER"} |`);
+    }
+  }
+  const table = ["| Timing (ms) | Player's thread | Window draws | Native | Slack | Result |", "| --- | --- | --- | --- | --- | --- |", ...rows].join("\n");
+  console.log(`\n${table}`);
+  summary(table);
+  return slower;
+}
 await runCheck(async () => {
   if (process.platform !== "win32") fail("native video", "this checks native video on Windows and runs there");
-  const { values: args } = parseArgs({ options: { example: { type: "string" }, out: { type: "string" } } });
+  const { values: args } = parseArgs({ options: { example: { type: "string" }, timing: { type: "string" }, out: { type: "string" } } });
   const example = resolve(args.example ?? fail("native video", "--example <native_check.exe> is required"));
+  const timing = resolve(args.timing ?? fail("native video", "--timing <playback_timing.exe> is required"));
   const out = resolve(args.out ?? fail("native video", "--out <folder> is required"));
   mkdirSync(out, { recursive: true });
   const clip = join(out, "clip.y4m");
@@ -157,5 +231,6 @@ await runCheck(async () => {
   const table = ["| Native video run | Ends up | Result | Tries | Why |", "| --- | --- | --- | --- | --- |", ...rows].join("\n");
   console.log(`\n${table}`);
   summary(table);
-  if (failed.length > 0) fail("native video", `failed: ${failed.join(", ")}`);
+  failed.push(...timings(timing, out));
+  if (failed.length > 0) fail("native video", `failed: ${failed.join("; ")}`);
 });
