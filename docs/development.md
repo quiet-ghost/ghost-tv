@@ -306,7 +306,8 @@ or mpv's renderer failing at the start or while playing.
 
 A start that takes longer than 8 s is left behind, and its stuck thread may hold locks that the
 hand-over to Vulkan needs. So the window stays on Rune's CPU painter and videos open in mpv's own
-window for that run; if the stuck call returns, the GPU takes over then. An offscreen start gets 30 s before the same happens.
+window for that run; if the stuck call returns, the GPU takes over then. An offscreen start gets 30 s
+before the same happens.
 
 A driver that crashes or hangs would do so at every launch, so `native-video-start` in the state
 folder counts, for each build, the runs that ended while native was starting, before the window's own
@@ -337,12 +338,13 @@ the driver's shader cache is empty (the first start after installing the app or 
 it on the CPU because the app says its see-through window opens opaque (`Compositor::opens_opaque`, a
 patch in ghost-tv's Rune, `docs/rune-fork.md`). Vulkan starts only once mpv's own start is out of the
 graphics driver, and takes over with no visible change: after 0.7 s, or 2.3 s with an empty shader
-cache, on a busy machine, where starting both at once took as long. With both starting at once, the window's hand-over, on the interface's own
-thread, can wait on a lock that mpv's thread holds in NVIDIA's driver, and the interface stops
-answering for as long as that lasts. Until the hand-over the window is fully live on the CPU, and a
-page that shows a video is painted without the video. Without `opens_opaque` the first frame waits for
-Vulkan: 334 ms, or 1.2 s with an empty cache. Measured on the RTX 4090 desktop: a private headless
-Sway, a release viewer build, the median of 12 starts, or 6 with an empty cache.
+cache, on a busy machine, where starting both at once took as long. With both starting at once, the
+window's hand-over, on the interface's own thread, can wait on a lock that mpv's thread holds in
+NVIDIA's driver, and the interface stops answering for as long as that lasts. Until the hand-over the
+window is fully live on the CPU, and a page that shows a video is painted without the video. Without
+`opens_opaque` the first frame waits for Vulkan: 334 ms, or 1.2 s with an empty cache. Measured on the
+RTX 4090 desktop: a private headless Sway, a release viewer build, the median of 12 starts, or 6 with
+an empty cache.
 
 **Limits.**
 
