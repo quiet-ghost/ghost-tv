@@ -18,6 +18,7 @@ mod watch;
 
 use ghost_module_youtube::Page;
 use crate::app::{App, Overlay, Route};
+use crate::build_info::BuildInfo;
 use ghost_module_youtube::Account;
 use crate::feed::Source;
 use ghost_ui::theme::Ink;
@@ -144,7 +145,7 @@ pub fn view(sh: &Shell, cx: &mut Cx<Shell>) -> El {
     }
     // The streamer tools show their own build label.
     if !s.fullscreen && !s.stream {
-        root = root.child(version_badge(k));
+        root = root.child(version_badge(sh, k));
     }
     rune_kit::root(root, layer)
 }
@@ -446,14 +447,19 @@ fn nav_item(entry: &ghost_kernel::SidebarEntry, selected: bool, open: bool, k: &
     }
 }
 
-/// The bottom-left corner: the `dev` tag on development builds, the version on shipped ones.
-fn version_badge(k: &Kit) -> El {
+/// The bottom-left corner: the `dev` tag on development builds, the build's number (`dev-34`) on
+/// the dev channel, the version on stable ones.
+fn version_badge(sh: &Shell, k: &Kit) -> El {
     let tint = Ink::of(k);
     let badge = row().key("version").pin(Some(12.0), None, None, Some(8.0)).items_center().opacity(0.8);
+    let mut build = crate::shell::update::build_info(sh);
     // The demo scenes record what a shipped build shows, though they run a debug build.
-    match corner(crate::channel().filter(|_| !crate::app::demo::on())) {
-        Corner::Tag(channel) => badge.child(
-            row().px(5.0).py(1.0).radius(4.0).fill(tint.selected).child(text(channel).font(k.ty.small_medium).color(tint.accent)),
+    if crate::app::demo::on() {
+        build.channel = None;
+    }
+    match corner(&build) {
+        Corner::Tag(tag) => badge.child(
+            row().px(5.0).py(1.0).radius(4.0).fill(tint.selected).child(text(tag).font(k.ty.small_medium).color(tint.accent)),
         ),
         Corner::Version(version) => badge.child(text(version).font(k.ty.small).color(k.c.text_weak)),
     }
@@ -462,13 +468,17 @@ fn version_badge(k: &Kit) -> El {
 /// What the bottom-left corner shows.
 #[derive(Debug, PartialEq, Eq)]
 enum Corner {
-    /// A development or CI build's channel (`dev`, `dry-run`).
-    Tag(&'static str),
-    Version(&'static str),
+    /// A development or CI build's channel (`dev`, `dry-run`), or a dev build's number.
+    Tag(String),
+    Version(String),
 }
 
-fn corner(channel: Option<&'static str>) -> Corner {
-    channel.map_or(Corner::Version(crate::VERSION), Corner::Tag)
+fn corner(build: &BuildInfo) -> Corner {
+    match (build.channel, build.updates) {
+        (Some(channel), _) => Corner::Tag(channel.to_owned()),
+        (None, ghost_update::Channel::Dev) => Corner::Tag(build.short()),
+        (None, ghost_update::Channel::Stable) => Corner::Version(format!("v{}", build.version)),
+    }
 }
 
 #[cfg(test)]
@@ -504,8 +514,11 @@ mod tests {
     #[test]
     fn a_shipped_build_shows_its_version_in_the_corner() {
         use super::{Corner, corner};
-        assert_eq!(corner(crate::channel_for(None, false)), Corner::Version(concat!("v", env!("CARGO_PKG_VERSION"))));
-        assert_eq!(corner(crate::channel_for(None, true)), Corner::Tag("dev"));
+        let build = |version, debug_build| crate::build_info::BuildInfo::of(version, crate::build_info::channel_for(None, debug_build), None);
+        assert_eq!(corner(&build("0.1.0", false)), Corner::Version("v0.1.0".into()));
+        assert_eq!(corner(&build("0.1.0", true)), Corner::Tag("dev".into()));
+        assert_eq!(corner(&build("0.0.0-dev-34", false)), Corner::Tag("dev-34".into()), "which dev build this machine is on");
+        assert_eq!(corner(&build("0.0.0-dev-34", true)), Corner::Tag("dev".into()), "a build with a channel still shows it");
     }
 
     #[test]

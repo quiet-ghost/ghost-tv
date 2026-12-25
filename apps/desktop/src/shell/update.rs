@@ -4,17 +4,18 @@
 use std::ffi::OsString;
 use std::time::{Duration, Instant};
 
+use crate::build_info::BuildInfo;
 use crate::shell::AppState;
 use crate::shell::core::INGEST;
 use ghost_kernel::{Builder, CommandEntry, SettingRow, Shell, Slot};
-use ghost_update::{Command, Event, Install, Notice, Policy, Restart, Service, Start, Status, Transport, Version};
+use ghost_update::{Channel, Command, Event, Install, Notice, Policy, Restart, Service, Source, Start, Status, Transport, Version};
 use rune::Tx;
 
-// Without the real keys a shipped build could never verify an update (docs/releasing.md).
+// Without its channel's real keys a shipped build could never verify an update (docs/releasing.md).
 #[cfg(not(debug_assertions))]
 const _: () = assert!(
-    matches!(option_env!("GHOST_TV_CHANNEL"), Some(c) if !c.is_empty()) || ghost_update::keys::BUILT_IN,
-    "a ghost-tv release build needs GHOST_TV_UPDATE_PUBKEY and GHOST_TV_UPDATE_PUBKEY_SPARE (docs/releasing.md, \"Update signing keys\"); for a local optimised build set GHOST_TV_CHANNEL=dev, as scripts/dev --release does"
+    matches!(option_env!("GHOST_TV_CHANNEL"), Some(c) if !c.is_empty()) || ghost_update::THIS_BUILD.keys_built_in(),
+    "a ghost-tv release build needs its channel's update keys: GHOST_TV_UPDATE_PUBKEY and GHOST_TV_UPDATE_PUBKEY_SPARE for a stable version, GHOST_TV_DEV_PUBKEY and GHOST_TV_DEV_PUBKEY_SPARE for a 0.0.0-dev- version (docs/releasing.md, \"Update signing keys\"); for a local optimised build set GHOST_TV_CHANNEL=dev, as scripts/dev --release does"
 );
 
 pub static UPDATE: Slot<Updater> = Slot::new();
@@ -62,7 +63,23 @@ impl Run {
 }
 
 pub fn gate() -> Gate {
-    decide(Run::of_process(ghost_update::FEED_OVERRIDE_VAR), ghost_update::FEED_URL)
+    decide(Run::of_process(ghost_update::FEED_OVERRIDE_VAR), &published(BuildInfo::this().updates))
+}
+
+/// The address a channel publishes at: its feed, or the pointer to its newest one.
+fn published(channel: Channel) -> String {
+    match channel.source() {
+        Source::Feed(address) | Source::Pointer { pointer: address, .. } => address,
+    }
+}
+
+/// Where the app looks for updates, as the gate decided: a debug build's test address, else the
+/// channel's published ones.
+fn source(channel: Channel, address: &str, transport: Transport) -> Source {
+    match transport {
+        Transport::AllowLoopback => channel.test_source(address),
+        Transport::HttpsOnly => channel.source(),
+    }
 }
 
 /// Only a shipped build (release, no channel) checks the real `url`; the debug override wins
@@ -174,11 +191,13 @@ pub struct Updater {
     /// Set on an update's first start; confirmed after [`CONFIRM_AFTER`].
     trial: Option<Instant>,
     running: Option<Version>,
+    /// This process's build; scenes and tests show another's.
+    build: BuildInfo,
 }
 
 impl Default for Updater {
     fn default() -> Self {
-        Self { status: Status::new(None), service: None, gate: gate(), manual: None, restart: None, restarting: false, trial: None, running: running() }
+        Self { status: Status::new(None), service: None, gate: gate(), manual: None, restart: None, restarting: false, trial: None, running: running(), build: BuildInfo::this() }
     }
 }
 
@@ -190,9 +209,26 @@ fn updater_mut(s: &mut Shell) -> &mut Updater {
     s.slots.get_mut(&UPDATE)
 }
 
-fn policy(s: &Shell) -> Policy {
+pub fn build_info(s: &Shell) -> BuildInfo {
+    updater(s).build
+}
+
+/// Scenes and tests only: show what another build would.
+pub fn show_as(s: &mut Shell, build: BuildInfo) {
+    updater_mut(s).build = build;
+}
+
+/// Whether this build installs updates by itself: dev builds have a choice of their own.
+pub fn auto_on(s: &Shell) -> bool {
     let settings = &s.app().settings;
-    Policy { check: settings.check_updates, auto: settings.auto_update }
+    match updater(s).build.updates {
+        Channel::Stable => settings.auto_update,
+        Channel::Dev => settings.auto_update_dev,
+    }
+}
+
+fn policy(s: &Shell) -> Policy {
+    Policy { check: s.app().settings.check_updates, auto: auto_on(s) }
 }
 
 pub fn register(b: &mut Builder) {
@@ -213,6 +249,7 @@ fn setup(s: &mut Shell, waker: &rune::Waker) {
     let policy = policy(s);
     let u = updater_mut(s);
     let Some(running) = u.running.clone() else { return };
+    let channel = u.build.updates;
     let store = ghost_update::state::Store::new(crate::settings::folders().1.join("update.json"));
     u.status = Status::new(store.load().last_check());
     u.status.started(&started.start, &running);
@@ -220,7 +257,7 @@ fn setup(s: &mut Shell, waker: &rune::Waker) {
         Install::Manual(m) => Some(m.clone()),
         Install::AppImage(_) | Install::Folder(_) => None,
     };
-    let keys = match ghost_update::Keys::built_in() {
+    let keys = match ghost_update::Keys::built_in(channel) {
         Ok(keys) => keys,
         Err(e) => {
             u.status.notice = Notice::Failed { message: format!("Updates are off: {e}.") };
@@ -228,7 +265,7 @@ fn setup(s: &mut Shell, waker: &rune::Waker) {
         }
     };
     let config = ghost_update::Config {
-        feed_url: started.feed.clone(),
+        source: source(channel, &started.feed, started.transport),
         transport: started.transport,
         keys,
         running,
@@ -236,8 +273,9 @@ fn setup(s: &mut Shell, waker: &rune::Waker) {
         install: started.install.clone(),
         store,
         policy,
+        probe: ghost_update::appimage::answers,
         first_check: ghost_update::service::FIRST_CHECK,
-        interval: ghost_update::service::INTERVAL,
+        interval: channel.interval(),
     };
     let waker = waker.clone();
     let service = Service::start(config, move || waker());
@@ -279,6 +317,12 @@ fn poll(s: &mut Shell, _: f64, tx: &mut Tx) -> bool {
     }
     for line in said {
         s.app_mut().show_toast(line);
+    }
+    // Test builds only, as `GHOST_TV_UPDATE_TEST_PANIC` in `drawn`: the update check presses the
+    // notice's Restart. Not compiled into a release build.
+    #[cfg(debug_assertions)]
+    if ready(s) && !updater(s).restarting && std::env::var_os("GHOST_TV_UPDATE_TEST_RESTART").is_some() {
+        restart(s, tx);
     }
     changed
 }
@@ -364,7 +408,7 @@ pub fn status(s: &Shell) -> &Status {
 }
 
 pub fn running_version(s: &Shell) -> String {
-    updater(s).running.as_ref().map_or_else(|| env!("CARGO_PKG_VERSION").to_owned(), ToString::to_string)
+    updater(s).build.short()
 }
 
 fn describe(s: &Shell) -> String {
@@ -374,10 +418,10 @@ fn describe(s: &Shell) -> String {
         (Gate::Off(_), _) => return "Off in this run".into(),
         (Gate::On { .. }, Some(m)) => {
             let found = match &u.status.notice {
-                Notice::Available { version, .. } => format!("Version {version} available · "),
+                Notice::Available { version, .. } => format!("Version {} available · ", version.short()),
                 _ => String::new(),
             };
-            return format!("{found}This copy can't update itself ({}): new versions are at {}", m.reason(), ghost_update::RELEASES_URL);
+            return format!("{found}This copy can't update itself ({}): new versions are at {}", m.reason(), u.build.updates.releases_url());
         }
         (Gate::On { .. }, None) => {}
     }
@@ -389,11 +433,11 @@ fn describe(s: &Shell) -> String {
         crate::shell::palette::ago(media_core::now_ms(), then).to_lowercase()
     });
     match (&u.status.notice, checked) {
-        (Notice::Available { version, .. }, _) => format!("Version {version} available"),
-        (Notice::Downloading { version, percent }, _) => format!("Downloading version {version} · {percent}%"),
-        (Notice::Ready { version }, _) => format!("Version {version} ready · restart to use it"),
+        (Notice::Available { version, .. }, _) => format!("Version {} available", version.short()),
+        (Notice::Downloading { version, percent }, _) => format!("Downloading version {} · {percent}%", version.short()),
+        (Notice::Ready { version }, _) => format!("Version {} ready · restart to use it", version.short()),
         (Notice::Failed { message }, _) => message.clone(),
-        (Notice::RolledBack { bad }, _) => format!("Version {bad} didn't start properly, so this one came back"),
+        (Notice::RolledBack { bad }, _) => format!("Version {} didn't start properly, so this one came back", bad.short()),
         (Notice::None, Some(ago)) => format!("Up to date · checked {ago}"),
         (Notice::None, None) => "Not checked yet".into(),
     }
@@ -407,8 +451,12 @@ pub fn toggle_check(s: &mut Shell) {
 }
 
 pub fn toggle_auto(s: &mut Shell) {
+    let (channel, on) = (updater(s).build.updates, !auto_on(s));
     let app = s.app_mut();
-    app.settings.auto_update = !app.settings.auto_update;
+    match channel {
+        Channel::Stable => app.settings.auto_update = on,
+        Channel::Dev => app.settings.auto_update_dev = on,
+    }
     app.store.settings_changed();
     send_policy(s);
 }
@@ -426,6 +474,27 @@ pub fn active(s: &Shell) -> bool {
 
 pub fn ready(s: &Shell) -> bool {
     updater(s).restart.is_some()
+}
+
+const CHECK: &str = "Looks for a new version 10 seconds after ghost-tv starts and every 6 hours, and says when there is one.";
+const CHECK_DEV: &str = "Looks for a new dev build 10 seconds after ghost-tv starts and every 30 minutes, and says when there is one.";
+const AUTO: &str = "Downloads, checks and installs new versions in the background; they start the next time ghost-tv does. Off: ghost-tv asks first.";
+const AUTO_DEV: &str = "Downloads, checks and installs new dev builds in the background; they start the next time ghost-tv does. Off: ghost-tv asks first.";
+
+fn check_words(s: &Shell) -> String {
+    match updater(s).build.updates {
+        Channel::Stable => CHECK,
+        Channel::Dev => CHECK_DEV,
+    }
+    .to_owned()
+}
+
+fn auto_words(s: &Shell) -> String {
+    match updater(s).build.updates {
+        Channel::Stable => AUTO,
+        Channel::Dev => AUTO_DEV,
+    }
+    .to_owned()
 }
 
 fn rows(b: &mut Builder) {
@@ -451,9 +520,10 @@ fn rows(b: &mut Builder) {
             "updates",
             10,
             "Check for updates",
-            "Looks for a new version 10 seconds after ghost-tv starts and every 6 hours, and says when there is one.",
+            CHECK,
             "update updates version new release upgrade",
         )
+        .describe(check_words)
         .detail(|s| on_off(s.app().settings.check_updates))
         .apply(|s, _| toggle_check(s))
         .control(controls::check_switch),
@@ -464,10 +534,11 @@ fn rows(b: &mut Builder) {
             "updates",
             20,
             "Update ghost-tv automatically",
-            "Downloads, checks and installs new versions in the background; they start the next time ghost-tv does. Off: ghost-tv asks first.",
+            AUTO,
             "update updates automatic auto install background upgrade",
         )
-        .detail(|s| on_off(s.app().settings.auto_update))
+        .describe(auto_words)
+        .detail(|s| on_off(auto_on(s)))
         .apply(|s, _| toggle_auto(s))
         .control(controls::auto_switch),
     );
@@ -492,10 +563,26 @@ pub fn scene_settings(s: &mut Shell) {
     crate::shell::settings::open(s.app_mut());
     crate::shell::settings::show(s.app_mut(), "general");
     let u = updater_mut(s);
-    u.gate = Gate::On { feed: ghost_update::FEED_URL.to_owned(), transport: Transport::HttpsOnly };
+    u.gate = Gate::On { feed: published(u.build.updates), transport: Transport::HttpsOnly };
     if let Ok(version) = Version::parse("0.2.0") {
         u.status.notice = Notice::Available { version, link: None };
     }
+}
+
+/// A shipped dev-channel build, for the scenes that show one.
+fn show_as_dev(s: &mut Shell, version: &'static str) {
+    show_as(s, BuildInfo::of(version, None, Some("fix(player): Twitch streams use much less CPU and GPU (#32)")));
+}
+
+pub fn scene_ready_dev(s: &mut Shell) {
+    crate::app::scene_grid(s.app_mut());
+    show_as_dev(s, "0.0.0-dev-33");
+    updater_mut(s).status.notice = Notice::Ready { version: Version::dev(34) };
+}
+
+pub fn scene_about_dev(s: &mut Shell) {
+    crate::app::settings::about_dark(s.app_mut());
+    show_as_dev(s, "0.0.0-dev-34");
 }
 
 #[cfg(test)]
@@ -543,28 +630,84 @@ mod tests {
     #[test]
     fn only_a_shipped_build_checks_the_real_feed() {
         let shipped = || Run { headless: false, debug_build: false, feed_override: None, smoke: false, channel: None };
-        let real = Gate::On { feed: ghost_update::FEED_URL.to_owned(), transport: Transport::HttpsOnly };
-        assert_eq!(decide(shipped(), ghost_update::FEED_URL), real);
+        let url = published(Channel::Stable);
+        let real = Gate::On { feed: url.clone(), transport: Transport::HttpsOnly };
+        assert_eq!(decide(shipped(), &url), real);
         let feed = Some("http://127.0.0.1:8000/stable.json".to_owned());
-        assert_eq!(decide(Run { feed_override: feed.clone(), ..shipped() }, ghost_update::FEED_URL), real, "a release build ignores GHOST_TV_UPDATE_FEED");
-        assert_eq!(decide(Run { headless: true, ..shipped() }, ghost_update::FEED_URL), Gate::Off(Off::Headless));
-        assert_eq!(decide(Run { smoke: true, ..shipped() }, ghost_update::FEED_URL), Gate::Off(Off::Smoke));
-        assert_eq!(decide(Run { channel: Some("dev"), ..shipped() }, ghost_update::FEED_URL), Gate::Off(Off::Development), "scripts/dev --release");
-        assert_eq!(decide(Run { channel: Some("dry-run"), ..shipped() }, ghost_update::FEED_URL), Gate::Off(Off::Development));
+        assert_eq!(decide(Run { feed_override: feed.clone(), ..shipped() }, &url), real, "a release build ignores GHOST_TV_UPDATE_FEED");
+        assert_eq!(decide(Run { headless: true, ..shipped() }, &url), Gate::Off(Off::Headless));
+        assert_eq!(decide(Run { smoke: true, ..shipped() }, &url), Gate::Off(Off::Smoke));
+        assert_eq!(decide(Run { channel: Some("dev"), ..shipped() }, &url), Gate::Off(Off::Development), "scripts/dev --release");
+        assert_eq!(decide(Run { channel: Some("dry-run"), ..shipped() }, &url), Gate::Off(Off::Development));
         let debug = || Run { debug_build: true, channel: Some("dev"), ..shipped() };
-        assert_eq!(decide(debug(), ghost_update::FEED_URL), Gate::Off(Off::Development));
-        assert_eq!(decide(Run { feed_override: Some(" \n".into()), ..debug() }, ghost_update::FEED_URL), Gate::Off(Off::Development), "blank counts as unset");
+        assert_eq!(decide(debug(), &url), Gate::Off(Off::Development));
+        assert_eq!(decide(Run { feed_override: Some(" \n".into()), ..debug() }, &url), Gate::Off(Off::Development), "blank counts as unset");
         assert_eq!(
-            decide(Run { feed_override: feed, ..debug() }, ghost_update::FEED_URL),
+            decide(Run { feed_override: feed, ..debug() }, &url),
             Gate::On { feed: "http://127.0.0.1:8000/stable.json".into(), transport: Transport::AllowLoopback },
             "a debug build checks a test feed"
         );
-        assert_eq!(decide(Run { headless: true, ..debug() }, ghost_update::FEED_URL), Gate::Off(Off::Headless), "headless wins over the override");
+        assert_eq!(decide(Run { headless: true, ..debug() }, &url), Gate::Off(Off::Headless), "headless wins over the override");
+    }
+
+    fn shell_of(version: &'static str) -> Shell {
+        let mut s = crate::shell::build(crate::app::App::new(), true);
+        show_as(&mut s, BuildInfo::of(version, None, None));
+        s
+    }
+
+    fn said(s: &Shell, row: &str) -> Option<String> {
+        s.kernel.row(row).and_then(|r| r.describe).map(|f| f(s))
+    }
+
+    #[test]
+    fn a_dev_channel_build_is_shipped_and_looks_at_the_dev_channel() {
+        let build = BuildInfo::of("0.0.0-dev-34", crate::build_info::channel_for(None, false), None);
+        let address = published(build.updates);
+        let run = Run { headless: false, debug_build: false, feed_override: None, smoke: false, channel: build.channel };
+        assert_eq!(decide(run, &address), Gate::On { feed: address.clone(), transport: Transport::HttpsOnly }, "the gate the tools updater shares");
+        assert_eq!(source(build.updates, &address, Transport::HttpsOnly), Channel::Dev.source());
+        assert_ne!(Channel::Dev.source(), Channel::Stable.source());
+        let test = "http://127.0.0.1:8000";
+        assert_eq!(source(Channel::Dev, test, Transport::AllowLoopback), Channel::Dev.test_source(test));
+    }
+
+    #[test]
+    fn each_channel_has_its_own_automatic_choice() {
+        let mut s = shell_of("0.0.0-dev-34");
+        assert_eq!(policy(&s), Policy { check: true, auto: true }, "dev builds download by themselves");
+        toggle_auto(&mut s);
+        assert!(!s.app().settings.auto_update_dev && !s.app().settings.auto_update);
+        assert_eq!(policy(&s), Policy { check: true, auto: false });
+        show_as(&mut s, BuildInfo::of("0.1.0", None, None));
+        toggle_auto(&mut s);
+        assert!(s.app().settings.auto_update && !s.app().settings.auto_update_dev, "only the stable choice");
+        assert_eq!(policy(&s), Policy { check: true, auto: true });
+    }
+
+    #[test]
+    fn a_dev_build_says_what_it_looks_for() {
+        let stable = shell_of("0.1.0");
+        for row in ["check-updates", "auto-update"] {
+            assert_eq!(said(&stable, row).as_deref(), stable.kernel.row(row).map(|r| r.description), "{row}");
+        }
+        let mut s = shell_of("0.0.0-dev-34");
+        assert_eq!(said(&s, "check-updates").as_deref(), Some("Looks for a new dev build 10 seconds after ghost-tv starts and every 30 minutes, and says when there is one."));
+        assert_eq!(said(&s, "auto-update").as_deref(), Some("Downloads, checks and installs new dev builds in the background; they start the next time ghost-tv does. Off: ghost-tv asks first."));
+        assert_eq!(running_version(&s), "dev-34");
+        let u = updater_mut(&mut s);
+        u.gate = Gate::On { feed: published(Channel::Dev), transport: Transport::HttpsOnly };
+        u.status.notice = Notice::Available { version: Version::dev(35), link: None };
+        assert_eq!(describe(&s), "Version dev-35 available");
+        updater_mut(&mut s).manual = Some(ghost_update::Manual::NotPackaged);
+        let manual = describe(&s);
+        assert!(manual.starts_with("Version dev-35 available · This copy can't update itself"), "{manual}");
+        assert!(manual.ends_with(&format!("new versions are at {}", Channel::Dev.releases_url())), "{manual}");
     }
 
     #[test]
     fn the_settings_and_the_palette_have_updates() {
-        let mut s = crate::shell::build(crate::app::App::new(), true);
+        let mut s = shell_of("0.1.0");
         for row in ["check-updates", "auto-update", "update-status"] {
             assert_eq!(s.kernel.row(row).map(|r| r.section), Some("updates"), "{row} is in General › Updates");
             assert!(s.kernel.row(row).is_some(), "{row}");
