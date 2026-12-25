@@ -620,6 +620,8 @@ pub fn scene_about_dev(s: &mut Shell) {
 mod tests {
     use super::*;
 
+    // Linux's paths, and only Linux has AppImages.
+    #[cfg(not(windows))]
     #[test]
     fn a_restart_starts_the_appimage_only_when_this_app_runs_from_it() {
         let path = |p: &str| Some(PathBuf::from(p));
