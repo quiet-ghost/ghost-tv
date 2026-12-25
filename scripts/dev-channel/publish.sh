@@ -95,7 +95,9 @@ else
   grep -q "HTTP 404" "$err" || fail "couldn't look for the release $tag, so nothing was published: $(cat "$err"). Run this job again"
 fi
 if [ ! -f "$dir/dev.json.minisig" ]; then
-  printf '%s\n' "$password" | minisign -S -s "$SIGNING_KEY_FILE" -m "$dir/dev.json" -t "$comment" > /dev/null ||
+  # A here-string, not a pipeline: minisign leaves stdin unread for a key without a passphrase, and
+  # under pipefail a writer that loses that race fails the signing. bash puts a short one in a pipe, not a file.
+  minisign -S -s "$SIGNING_KEY_FILE" -m "$dir/dev.json" -t "$comment" > /dev/null <<< "$password" ||
     fail "the feed couldn't be signed (the key file or its password is wrong); nothing was published"
 fi
 # The key the builds carry must accept it, prehashed (-H) as the app requires.

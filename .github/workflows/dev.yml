@@ -1,32 +1,107 @@
 # The development channel (docs/dev-channel.md): every merge to master is built, tested and, once
 # CI has passed on it, published as the pre-release dev-N, which installed dev builds update to.
 # Nothing is published until the repository variable GHOST_TV_DEV_PUBLISH is `true`; until then a
-# push to master stops after Plan. Pull requests that change the channel, and Run workflow on a
-# branch, make a test build: the same build and tests, with publishing only rehearsed.
+# push to master stops after Plan. Pull requests that touch something that can affect updating, and
+# Run workflow on a branch, make a test build: the same build and tests, with publishing only
+# rehearsed. The runtime is reused from an earlier master build, or built (dev-runtime.yml), and the
+# end-to-end update tests run only when something that can affect updating changed (update-tests.ts).
 name: Dev build
 
 on:
   push:
     branches: [master]
   workflow_dispatch:
+    inputs:
+      full-update-tests:
+        description: "Run the end-to-end update tests even if nothing that affects updating changed"
+        type: boolean
+        default: false
   pull_request:
     branches: [master]
-    paths:
-      - .github/workflows/dev.yml
-      - .github/workflows/build.yml
-      - scripts/dev-channel/**
-      - scripts/release/feed.ts
-      - scripts/release/prerelease.sh
-      - scripts/release/pointer.sh
-      - scripts/release/stub-github.ts
-      - scripts/release/sums.sh
-      - scripts/release/update-*.ts
-      - scripts/appimage/update-*.ts
-      - scripts/windows/update-*.ts
-      # What makes a build a dev build, and its update.
-      - crates/ghost-update/**
-      - apps/desktop/src/build_info/**
-      - apps/desktop/src/shell/update.rs
+    # CANNOT_AFFECT_UPDATING in scripts/dev-channel/update-tests.ts, which owns the list.
+    paths-ignore:
+      - docs/**
+      - README.md
+      - AGENTS.md
+      - .oxlintrc.json
+      - clippy.toml
+      - licenses/**
+      - tools/**
+      - .github/assets/**
+      - .github/release-notes/**
+      - .github/workflows/ci.yml
+      - .github/workflows/notices.yml
+      - .github/workflows/pr-title.yml
+      - .github/workflows/release-please.yml
+      - .github/workflows/site.yml
+      - .github/workflows/tools.yml
+      - apps/site/**
+      - scripts/tools/**
+      - scripts/arch-check-exceptions.txt
+      - scripts/arch-check.ts
+      - scripts/dev
+      - scripts/fetch-libmpv-windows.ts
+      - scripts/file-size-exceptions.txt
+      - scripts/file-size.ts
+      - scripts/guardrails.sh
+      - scripts/guardrails.ts
+      - scripts/icons
+      - scripts/icons.ts
+      - scripts/screenshot-images
+      - scripts/screenshot-images.ts
+      - scripts/screenshots
+      - scripts/screenshots.ts
+      - scripts/snap-diff
+      - scripts/snap-diff.ts
+      - scripts/unsafe-allowlist.txt
+      - apps/desktop/src/app/scenes.rs
+      - apps/desktop/src/app/scenes/**
+      - apps/desktop/src/app/live.rs
+      - apps/desktop/src/app/twitch.rs
+      - apps/desktop/src/connect.rs
+      - apps/desktop/src/feed.rs
+      - apps/desktop/src/suggest.rs
+      - apps/desktop/src/modules/**
+      - apps/desktop/src/shell/chat.rs
+      - apps/desktop/src/shell/palette.rs
+      - apps/desktop/src/ui/account.rs
+      - apps/desktop/src/ui/avatar.rs
+      - apps/desktop/src/ui/connect.rs
+      - apps/desktop/src/ui/grid.rs
+      - apps/desktop/src/ui/mini.rs
+      - apps/desktop/src/ui/modes.rs
+      - apps/desktop/src/ui/notices.rs
+      - apps/desktop/src/ui/palette.rs
+      - apps/desktop/src/ui/suggest.rs
+      - apps/desktop/src/ui/watch.rs
+      - crates/browser-signin/src/**
+      - crates/ghost-images/src/**
+      - crates/ghost-player/examples/**
+      - crates/ghost-player/src/**
+      - crates/ghost-ui/assets/**
+      - crates/ghost-ui/src/**
+      - crates/media-ui/src/**
+      - crates/mpv-surface/examples/**
+      - crates/mpv-surface/src/**
+      - crates/stream-contract/src/**
+      - crates/twitch-core/src/**
+      - modules/stream-legacy/src/**
+      - modules/twitch/src/**
+      - modules/youtube/src/js_runtime.rs
+      - modules/youtube/src/lib.rs
+      - modules/youtube/src/page.rs
+      - modules/youtube/src/protocol.rs
+      - modules/youtube/src/resolve.rs
+      - modules/youtube/src/state.rs
+      - modules/youtube/src/ui/**
+      - sidecars/host-service/**
+      - sidecars/overlay/**
+      - sidecars/packages/**
+      - sidecars/scripts/**
+      - sidecars/youtube-worker/src/browser-*.ts
+      - sidecars/youtube-worker/src/chromium-*.ts
+      - sidecars/youtube-worker/src/feed-*.ts
+      - sidecars/youtube-worker/src/youtube-*.ts
 
 # A newer push replaces a pull request's run. Every other run has a group of its own, so a merge's
 # build is never cancelled and doesn't wait for an earlier one: a shared group would also drop all
@@ -55,8 +130,11 @@ jobs:
       commit: ${{ steps.version.outputs.commit }}
       # Empty for a build with the dev keys; else it compiles with its updater off.
       channel: ${{ steps.keys.outputs.channel }}
-      # As in release.yml: only a build that's never published may use the Actions cache.
+      # As in release.yml: only a build that's never published may use the Actions cache. A dev build's
+      # runtime comes from dev-runtime.yml, never from the cache, so for it this decides only Bun.
       trust-cache: ${{ steps.kind.outputs.kind == 'test' }}
+      # Anything but a clear "false" runs the end-to-end update tests.
+      update-tests: ${{ steps.update-tests.outputs.run != 'false' }}
     steps:
       - id: kind
         env:
@@ -90,6 +168,22 @@ jobs:
           # A test build's line; a channel build takes its commit's title.
           CHANGE: ${{ github.event.pull_request.title || github.ref_name }}
         run: node scripts/dev-channel/version.ts "--$KIND"
+      - id: update-tests
+        name: Do the end-to-end update tests run (scripts/dev-channel/update-tests.ts)
+        if: steps.kind.outputs.kind != 'off'
+        # No answer means they run.
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          COMMIT: ${{ steps.version.outputs.commit }}
+          KIND: ${{ steps.kind.outputs.kind }}
+          FORCE: ${{ inputs.full-update-tests }}
+        run: |
+          args=(--commit "$COMMIT")
+          if [ "$KIND" = channel ]; then args+=(--channel); else args+=(--test); fi
+          if [ "$FORCE" = true ]; then args+=(--force); fi
+          node scripts/dev-channel/update-tests.ts "${args[@]}"
       - id: keys
         name: The dev channel's public keys
         if: steps.kind.outputs.kind != 'off'
@@ -126,6 +220,8 @@ jobs:
           VERSION: ${{ steps.version.outputs.version }}
           CHANGE: ${{ steps.version.outputs.change }}
           WHY: ${{ steps.state.outputs.why }}
+          RUN_TESTS: ${{ steps.update-tests.outputs.run != 'false' }}
+          TESTS_WHY: ${{ steps.update-tests.outputs.why }}
         run: |
           {
             echo "### $KIND build: ghost-tv $VERSION"
@@ -133,12 +229,71 @@ jobs:
             printf '    %s\n' "$CHANGE"
             echo
             if [ -n "$WHY" ]; then echo "$WHY"; fi
+            echo
+            if [ "$RUN_TESTS" = false ]; then echo "End-to-end update tests: skipped"; else echo "End-to-end update tests: run"; fi
+            echo
+            printf '    %s\n' "${TESTS_WHY:-no reason was given}"
           } >> "$GITHUB_STEP_SUMMARY"
+
+  # libmpv and FFmpeg for both builds; only a published build's is kept for later ones.
+  runtime:
+    name: Runtime
+    needs: plan
+    if: needs.plan.outputs.build == 'true'
+    permissions:
+      contents: read
+      actions: read
+      attestations: read
+    uses: ./.github/workflows/dev-runtime.yml
+    with:
+      keep: ${{ needs.plan.outputs.kind == 'channel' && 'true' || 'false' }}
+
+  # The only job in the repository that can sign: no checkout, and all it runs is the pinned action on
+  # the digests the runtime jobs made. It waits for Build, so only a runtime that this run's player
+  # checks and tests passed with is ever signed: a signed one that doesn't play would be reused, and
+  # fail, until it aged out. Here rather than in dev-runtime.yml, because GitHub refuses a fork's pull
+  # request at the start if a called workflow asks for a signing token, even in a skipped job. Nothing
+  # needs it: publishing doesn't wait, and a failure to sign changes nothing about this build.
+  attest:
+    name: Attest the runtime built here
+    needs: [plan, runtime, build]
+    if: >-
+      !cancelled() && needs.runtime.result == 'success' && needs.build.result == 'success'
+      && needs.plan.outputs.kind == 'channel' && github.ref == 'refs/heads/master'
+      && (needs.runtime.outputs.linux-made != '' || needs.runtime.outputs.windows-made != '')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      id-token: write
+      attestations: write
+    steps:
+      - name: The digests of what was built here
+        env:
+          LINUX: ${{ needs.runtime.outputs.linux-made }}
+          WINDOWS: ${{ needs.runtime.outputs.windows-made }}
+        run: |
+          printf '%s\n' "$LINUX" > "$RUNNER_TEMP/linux.sums"
+          printf '%s\n' "$WINDOWS" > "$RUNNER_TEMP/windows.sums"
+      - id: linux
+        if: needs.runtime.outputs.linux-made != ''
+        continue-on-error: true
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-checksums: ${{ runner.temp }}/linux.sums
+      - id: windows
+        if: needs.runtime.outputs.windows-made != ''
+        continue-on-error: true
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-checksums: ${{ runner.temp }}/windows.sums
+      - name: Not attested
+        if: steps.linux.outcome == 'failure' || steps.windows.outcome == 'failure'
+        run: echo "::warning::The runtime built here couldn't be attested (above). This build is still good; the next one builds the runtime from source again."
 
   # No Sentry DSNs: a report naming a dev build would make a Sentry release of it.
   build:
     name: Build
-    needs: plan
+    needs: [plan, runtime]
     if: needs.plan.outputs.build == 'true'
     uses: ./.github/workflows/build.yml
     with:
@@ -149,13 +304,17 @@ jobs:
       dev-version: ${{ needs.plan.outputs.version }}
       change: ${{ needs.plan.outputs.change }}
       reports: false
-      linux-update-check: true
+      runtime-linux: ${{ needs.runtime.outputs.linux }}
+      runtime-windows: ${{ needs.runtime.outputs.windows }}
+      linux-update-check: ${{ needs.plan.outputs.update-tests != 'false' }}
+      windows-update-check: ${{ needs.plan.outputs.update-tests != 'false' }}
 
   # After the build, by when CI has normally finished: a merge whose tests fail isn't published.
   tested:
     name: CI passed on this commit
     needs: [plan, build]
-    if: needs.plan.outputs.kind == 'channel'
+    # Spelled out here and below: a job skipped further up must not skip these unseen.
+    if: ${{ !cancelled() && needs.build.result == 'success' && needs.plan.outputs.kind == 'channel' }}
     runs-on: ubuntu-24.04
     # The script's own limit is 45 minutes.
     timeout-minutes: 60
@@ -179,9 +338,10 @@ jobs:
 
   publish:
     name: Sign and publish
-    needs: [plan, build, tested]
+    needs: [plan, runtime, build, tested]
     if: >-
-      needs.plan.outputs.kind == 'channel' && github.ref == 'refs/heads/master'
+      !cancelled() && needs.plan.outputs.kind == 'channel' && github.ref == 'refs/heads/master'
+      && needs.plan.result == 'success' && needs.runtime.result == 'success'
       && needs.build.result == 'success' && needs.tested.result == 'success'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -216,7 +376,7 @@ jobs:
         env:
           APPIMAGE: ${{ needs.build.outputs.appimage-sums }}
           WINDOWS: ${{ needs.build.outputs.windows-sums }}
-          RUNTIME_WINDOWS: ${{ needs.build.outputs.runtime-windows-sources }}
+          RUNTIME_WINDOWS: ${{ needs.runtime.outputs.windows-sources }}
         run: |
           EXPECTED=$APPIMAGE scripts/release/sums.sh check in/appimage
           EXPECTED=$WINDOWS scripts/release/sums.sh check in/windows
@@ -255,8 +415,8 @@ jobs:
   # publish.sh on this run's real files, against a stand-in for GitHub with a throwaway key.
   rehearse:
     name: Rehearse publishing (nothing is published)
-    needs: [plan, build]
-    if: needs.plan.outputs.kind == 'test'
+    needs: [plan, runtime, build]
+    if: ${{ !cancelled() && needs.build.result == 'success' && needs.plan.outputs.kind == 'test' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -290,7 +450,7 @@ jobs:
         env:
           APPIMAGE: ${{ needs.build.outputs.appimage-sums }}
           WINDOWS: ${{ needs.build.outputs.windows-sums }}
-          RUNTIME_WINDOWS: ${{ needs.build.outputs.runtime-windows-sources }}
+          RUNTIME_WINDOWS: ${{ needs.runtime.outputs.windows-sources }}
         run: |
           EXPECTED=$APPIMAGE scripts/release/sums.sh check in/appimage
           EXPECTED=$WINDOWS scripts/release/sums.sh check in/windows
