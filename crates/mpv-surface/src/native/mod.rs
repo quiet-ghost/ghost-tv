@@ -60,8 +60,10 @@ pub enum Moment {
     Shown,
     /// Starting on the window's surface hung.
     Hung,
-    /// The window itself is drawn by a software Vulkan driver, which a see-through window can't avoid.
+    /// The window itself is drawn by a software Vulkan driver, which a see-through window can't avoid once a frame needs the GPU.
     Software,
+    /// The window's GPU drew a frame and went on to the next, so its see-through surface works.
+    Drew,
 }
 
 /// The native video backend of one app window and its player. Clones share it.
@@ -127,7 +129,7 @@ impl<S, P> Link<S, P> {
             Moment::FirstShow if told.is_none() && self.usable() => *told = Some(moment),
             Moment::Shown if *told == Some(Moment::FirstShow) => *told = Some(moment),
             Moment::FirstShow | Moment::Shown => return,
-            Moment::Hung | Moment::Software => {}
+            Moment::Hung | Moment::Software | Moment::Drew => {}
         }
         (self.app)(moment);
     }
@@ -275,8 +277,8 @@ impl Native {
         if !on_wayland(var("WAYLAND_DISPLAY").as_deref(), var("WAYLAND_SOCKET").as_deref()) {
             return Err("this isn't a Wayland session".into());
         }
-        // With only a software Vulkan driver, Rune keeps an opaque window on its CPU painter but
-        // draws a see-through one with that driver, which costs far more CPU.
+        // With only a software Vulkan driver, Rune keeps an opaque window on its CPU painter, but
+        // the video's slot moves a see-through one to that driver, which costs far more CPU.
         if !real_gpu(&render_drivers(Path::new("/sys/class/drm"))) {
             return Err("there's no graphics card here to draw with".into());
         }

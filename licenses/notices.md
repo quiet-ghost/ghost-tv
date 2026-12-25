@@ -117,9 +117,10 @@ from the logo (`assets/ghost-tv.png`, `assets/ghost-tv.ico`, `assets/icons/`), t
 
 ### Rune (MIT)
 
-<https://github.com/anomalyco/rune>, the UI framework, at the revision `Cargo.toml` pins. Its
-crates are also listed under [Rust crates](#4-rust-crates). The `SETTINGS` icon's rays in
-`crates/ghost-ui/src/icons.rs` follow the sun icon in Rune's `cursed-settings` example.
+Rune by Anomaly, <https://github.com/anomalyco/rune>, the UI framework, with ghost-tv's own small
+patches, from <https://github.com/quiet-ghost/rune> at the revision `Cargo.toml` pins, under the
+same licence. Its crates are also listed under [Rust crates](#4-rust-crates). The `SETTINGS`
+icon's rays in `crates/ghost-ui/src/icons.rs` follow the sun icon in Rune's `cursed-settings` example.
 
 ````text
 {{rune-licence}}

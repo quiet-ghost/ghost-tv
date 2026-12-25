@@ -15,7 +15,8 @@
  *      kernel's `Shell` struct never gains fields.
  *   6. File size: scripts/file-size.ts.
  *   7. No `use crate::*` in apps/.
- *   8. One anomalyco/rune rev across every manifest's dependencies and patches, and in Cargo.lock.
+ *   8. One Rune source (ghost-tv's fork) and full rev across every manifest's dependencies and
+ *      patches, and in Cargo.lock.
  *   9. modules/<id> is the package ghost-module-<id>; every Cargo.toml under apps/, modules/ and
  *      crates/ is a workspace member; every module is listed in an app's src/modules.rs.
  *  10. Tests stay: nothing here limits tests.
@@ -49,6 +50,11 @@ const SHELL_FIELD_CEILING = 4;
 const EXCEPTIONS = "scripts/arch-check-exceptions.txt";
 const UNSAFE_ALLOWLIST = "scripts/unsafe-allowlist.txt";
 
+/** Where Rune comes from (docs/rune-fork.md). */
+const RUNE_REPO = "quiet-ghost/rune";
+/** A GitHub `<owner>/rune` URL, whoever the owner; not `opencode-rune` or `rune-kit`. */
+const RUNE_URL = /github\.com\/([\w.-]+\/rune)(?:\.git)?(?![\w.-])/i;
+
 /** Crates kept apart from parts of the graph (rule 3); a reachable package matching is an error. */
 const ISOLATION = new Map<string, { why: string; forbidden: (name: string, isMember: boolean) => boolean }>([
   ["ghost-kernel", {
@@ -77,7 +83,7 @@ interface Member {
 const findings = new Findings("arch-check");
 const files = repoFiles();
 
-// ── Rule 8 first: a mixed rune rev fails before cargo resolves (and fetches) anything. ──
+// ── Rule 8 first: a wrong rune source or a mixed rev fails before cargo resolves (and fetches) anything. ──
 checkRuneRevs();
 
 const meta = cargoMetadata();
@@ -192,32 +198,52 @@ function loadExceptions(): Map<string, { line: number; used: boolean }> {
 }
 
 function checkRuneRevs(): void {
+  const errors: string[] = [];
   const revs = new Map<string, string[]>();
+  const checkSource = (repo: string, where: string): void => {
+    if (repo !== RUNE_REPO) errors.push(`${where}: found ${repo}, but Rune comes from the fork ${RUNE_REPO} (docs/rune-fork.md)`);
+  };
+  let rootHasRune = false;
   for (const manifest of files.filter((f) => f === "Cargo.toml" || f.endsWith("/Cargo.toml"))) {
     readRepoFile(manifest).split(/\r?\n/).forEach((raw, index) => {
       const line = raw.split("#")[0] ?? "";
-      if (!line.includes("github.com/anomalyco/rune")) return;
+      const repo = RUNE_URL.exec(line)?.[1];
+      if (repo === undefined) return;
+      if (manifest === "Cargo.toml") rootHasRune = true;
       const rev = /\brev\s*=\s*"([^"]+)"/.exec(line)?.[1];
       const where = `${manifest}:${index + 1}`;
-      if (rev === undefined) findings.error(`rule 8: ${where}: anomalyco/rune must be pinned with \`rev = "…"\` (not a branch or tag)`);
+      checkSource(repo, where);
+      if (rev === undefined) errors.push(`${where}: ${repo} must be pinned with \`rev = "…"\` (not a branch or tag)`);
+      // Left out of the one-rev comparison, which would report it a second time.
+      else if (!/^[0-9a-f]{40}$/.test(rev)) errors.push(`${where}: found rev = "${rev}", but ${repo} must be pinned at a full 40-character rev`);
       else revs.set(rev, [...(revs.get(rev) ?? []), where]);
     });
   }
+  // A check that matched nothing would otherwise pass.
+  if (!rootHasRune) errors.push(`Cargo.toml: no Rune entry found; Rune comes from the fork ${RUNE_REPO} (docs/rune-fork.md)`);
   const lock = existsSync(join(root, "Cargo.lock")) ? readRepoFile("Cargo.lock") : "";
-  for (const match of lock.matchAll(/source = "git\+https:\/\/github\.com\/anomalyco\/rune(?:\.git)?\?rev=([^#"]+)#/g)) {
-    const rev = match[1] ?? "";
-    // The lock may record a short rev; it names the manifest's rev when one starts the other.
-    const known = [...revs.keys()].find((r) => r.startsWith(rev) || rev.startsWith(r));
-    if (known === undefined) revs.set(rev, [...(revs.get(rev) ?? []), "Cargo.lock"]);
+  // Every crate repeats its source line; report each source once.
+  const sources = new Set([...lock.matchAll(/^source = "git\+([^"]+)"/gm)].map((match) => match[1] ?? ""));
+  for (const source of sources) {
+    const repo = RUNE_URL.exec(source)?.[1];
+    if (repo === undefined) continue;
+    checkSource(repo, "Cargo.lock");
+    const rev = /\?rev=([^#&]+)/.exec(source)?.[1];
+    if (rev === undefined) {
+      errors.push(`Cargo.lock: ${repo} is locked without a rev (${source})`);
+      continue;
+    }
+    if (!revs.has(rev)) revs.set(rev, ["Cargo.lock"]);
   }
   if (revs.size > 1) {
     const list = [...revs].map(([rev, where]) => `${rev} (${where.join(", ")})`).join("; ");
-    findings.error(`rule 8: one anomalyco/rune rev across every dependency and patch, found ${revs.size}: ${list}`);
+    errors.push(`one Rune rev across every dependency and patch, found ${revs.size}: ${list}`);
   }
-  if (/\[\[patch\.unused\]\][^[]*anomalyco\/rune/.test(lock)) {
-    findings.error("rule 8: Cargo.lock lists an unused rune patch: a [patch.crates-io] entry no longer matches the rune rev's crate");
+  if (lock.split("[[").some((block) => block.startsWith("patch.unused]]") && RUNE_URL.test(block))) {
+    errors.push("Cargo.lock lists an unused rune patch: a [patch.crates-io] entry no longer matches the rune rev's crate");
   }
-  if (revs.size > 1) process.exit(findings.finish());
+  for (const error of errors) findings.error(`rule 8: ${error}`);
+  if (errors.length > 0) process.exit(findings.finish());
 }
 
 function checkUnsafe(): void {

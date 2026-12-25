@@ -302,11 +302,13 @@ or mpv's renderer failing at the start or while playing; or a start that takes l
 offscreen start then takes as long too, videos open in mpv's own window).
 
 A driver that crashes or hangs would do so at every launch, so `native-video-start` in the state
-folder counts, for each build, the runs that ended while native was starting or while the first video
-was going to the window's surface. After two in a row that build starts offscreen. While an update is
-on trial one is enough, of any build: the updater takes back a version that didn't start cleanly. Where
-Vulkan runs in software the next launch is offscreen too, as Rune then keeps the window on its CPU
-painter: drawing a see-through one with that driver takes over 20 times the CPU while scrolling.
+folder counts, for each build, the runs that ended while native was starting, before the window's own
+GPU had drawn, or while the first video was going to the window's surface. After two in a row that
+build starts offscreen. While an update is on trial one is enough, of any build: the updater takes
+back a version that didn't start cleanly. Where Vulkan runs in software the window stays on Rune's
+CPU painter until the first video, which goes offscreen and moves it to that driver; the next launch
+is offscreen from the start, so its window is opaque. Drawing a see-through one with that driver takes
+over 20 times the CPU while scrolling.
 `GHOST_TV_VIDEO_BACKEND=native` tries again.
 
 Native needs nothing from libmpv that the bundled build lacks: it uses the render API and EGL, not
@@ -323,11 +325,13 @@ The player keeps one timer for this (`ghost_player::Tick`): Rune keeps every `wa
 due, so one asked for at each poll polls again 100 ms later, and the polls pile up to the display's
 refresh rate.
 
-**Cost of opening.** Rune paints an opaque window on the CPU before the GPU is ready, but a
-see-through one waits for Vulkan. On the RTX 4090 desktop the first frame comes after about 320 ms
-instead of 100 ms, and after about 1.2 s instead of 0.1 s when the driver's shader cache is empty (the
-first start after installing the app or a driver). Letting see-through windows open on the CPU painter
-is a change in Rune.
+**Cost of opening.** The window's first frame comes 101 ms after the process starts, and 106 ms when
+the driver's shader cache is empty (the first start after installing the app or a driver). Rune paints
+it on the CPU because the app says its see-through window opens opaque (`Compositor::opens_opaque`, a
+patch in ghost-tv's Rune, `docs/rune-fork.md`). Vulkan is made meanwhile and takes over after about
+0.4 s (about 1.3 s with an empty shader cache) with no visible change. Without the patch the first
+frame waits for Vulkan: 334 ms, or 1.2 s with an empty cache. Measured on the RTX 4090 desktop: a
+private headless Sway, a release viewer build, the median of 12 starts, or 6 with an empty cache.
 
 **Limits.**
 
@@ -623,8 +627,8 @@ sidecars/             a Bun workspace (package.json, bun.lock) for the streamer 
   scripts/            build (compile the service, contract fixtures), maintenance, test fixtures
 docs/stream/          the standalone app's CONTEXT.md, AGENTS.md and specs (paths as they were there)
 scripts/dev           the development runner
-scripts/guardrails.ts arch-check.ts (crate layers, unsafe allowlist, one rune rev, …) and
-                      file-size.ts, with their lists (*-exceptions.txt, unsafe-allowlist.txt)
+scripts/guardrails.ts arch-check.ts (crate layers, unsafe allowlist, one rune source and rev, …)
+                      and file-size.ts, with their lists (*-exceptions.txt, unsafe-allowlist.txt)
 scripts/snap-diff.ts  renders every scene with a base build and this tree's, compares pixels
 scripts/screenshots.ts  the README/site screenshots; screenshot-images.ts fetches their images
 scripts/dev-channel/  numbers and publishes the build every merge makes (docs/dev-channel.md)
@@ -720,7 +724,8 @@ idle redraws); keep them at zero.
 ## Licences and third-party notices
 
 ghost-tv is MIT (`LICENSE`). Code copied into the repo keeps its licence beside it (for example
-`crates/ghost-kernel/LICENSE.opencode-rune`, `tools/oxlint/anti-slop/LICENSE`).
+`crates/ghost-kernel/LICENSE.opencode-rune`, `tools/oxlint/anti-slop/LICENSE`). Rune comes from
+ghost-tv's fork (`docs/rune-fork.md`).
 
 Releases ship a `THIRD_PARTY_NOTICES.md` listing every library and asset they include, with its
 licence. It isn't kept in the repo: the release workflow generates it with `scripts/notices` (from
