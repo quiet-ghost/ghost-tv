@@ -1,0 +1,118 @@
+# TEMPORARY: compile times of release profiles on GitHub's runners. Delete before review.
+name: Profile timing
+
+on:
+  pull_request:
+    branches: [master]
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: profile-timing-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows:
+    name: Windows ${{ matrix.variant }} #${{ matrix.sample }}
+    runs-on: windows-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [full, local, "off", off-o2]
+        sample: [1, 2]
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+      - name: Toolchain (the channel rust-toolchain.toml pins)
+        run: rustup toolchain install "$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)" --profile minimal
+      - run: cargo fetch --locked
+      - name: Time the app build, then the update check's extra build
+        env:
+          VARIANT: ${{ matrix.variant }}
+          SAMPLE: ${{ matrix.sample }}
+          CARGO_INCREMENTAL: "0"
+        run: |
+          case "$VARIANT" in
+            full) ;;
+            local) export CARGO_PROFILE_RELEASE_LTO=false ;;
+            off) export CARGO_PROFILE_RELEASE_LTO=off ;;
+            off-o2) export CARGO_PROFILE_RELEASE_LTO=off CARGO_PROFILE_RELEASE_OPT_LEVEL=2 ;;
+          esac
+          export CARGO_TARGET_DIR=target/windows/cargo CARGO_PROFILE_RELEASE_DEBUG=line-tables-only
+          export RUSTFLAGS="-C link-arg=/PDBALTPATH:%_PDB%" GHOST_TV_CHANNEL=timing
+          build=(cargo build --release --locked -p ghost-tv --no-default-features)
+
+          start=$(date +%s)
+          "${build[@]}"
+          app=$(( $(date +%s) - start ))
+          exe=$(stat -c %s "$CARGO_TARGET_DIR/release/ghost-tv.exe")
+          pdb=$(stat -c %s "$CARGO_TARGET_DIR/release/ghost_tv.pdb")
+
+          # As update-builds.ts: no channel, a throwaway key, so what reads the keys compiles again.
+          # The key is in minisign's form: "Ed", an id, the Ed25519 key.
+          key=$(node -e 'const c = require("node:crypto"); const x = c.generateKeyPairSync("ed25519").publicKey.export({ format: "jwk" }).x; console.log(Buffer.concat([Buffer.from("Ed"), c.randomBytes(8), Buffer.from(x, "base64url")]).toString("base64"))')
+          unset GHOST_TV_CHANNEL
+          export GHOST_TV_UPDATE_PUBKEY="$key" GHOST_TV_UPDATE_PUBKEY_SPARE="$key"
+          start=$(date +%s)
+          "${build[@]}" --config profile.release.package.ghost-tv.debug-assertions=true --config profile.release.package.ghost-tv.opt-level=1
+          update=$(( $(date +%s) - start ))
+
+          echo "windows variant=$VARIANT sample=$SAMPLE app_s=$app update_s=$update exe_bytes=$exe pdb_bytes=$pdb" | tee -a "$GITHUB_STEP_SUMMARY"
+
+  linux:
+    name: Linux ${{ matrix.variant }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [full, local, "off", off-o2]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Runtime package (an earlier run's)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh run download 51688707380 -R "$GITHUB_REPOSITORY" -n runtime-linux-x64 -D .runtime/out
+          (cd .runtime/out && sha256sum -c SHA256SUMS)
+          mkdir -p target/appimage/runtime
+          tar -xJf .runtime/out/libmpv-*-linux-x64.tar.xz -C target/appimage/runtime --strip-components=1
+      - name: Time the app build (scripts/appimage/build-app.sh in manylinux)
+        env:
+          VARIANT: ${{ matrix.variant }}
+          GHOST_TV_CHANNEL: timing
+        run: |
+          case "$VARIANT" in
+            full) ;;
+            local) export CARGO_PROFILE_RELEASE_LTO=false ;;
+            off) export CARGO_PROFILE_RELEASE_LTO=off ;;
+            off-o2) export CARGO_PROFILE_RELEASE_LTO=off CARGO_PROFILE_RELEASE_OPT_LEVEL=2 ;;
+          esac
+          profile=()
+          for name in CARGO_PROFILE_RELEASE_LTO CARGO_PROFILE_RELEASE_OPT_LEVEL; do
+            if [ -n "${!name:-}" ]; then profile+=(-e "$name"); fi
+          done
+          image=$(sed -n 's/^  MANYLINUX_IMAGE: //p' .github/workflows/runtime.yml)
+          # The pull isn't the build.
+          docker pull -q "$image"
+          start=$(date +%s)
+          docker run --rm -v "$PWD:/w" -w /w -e HOST_UID="$(id -u)" -e HOST_GID="$(id -g)" -e GHOST_TV_CHANNEL "${profile[@]}" \
+            "$image" scripts/appimage/build-app.sh target/appimage/runtime target/appimage/app 2>&1 | tee "$RUNNER_TEMP/build.log"
+          app=$(( $(date +%s) - start ))
+          finished=$(grep -E '^ *Finished ' "$RUNNER_TEMP/build.log" | tail -n 1 | sed 's/^ *//')
+          exe=$(stat -c %s target/appimage/app/ghost-tv)
+          debug=$(stat -c %s target/appimage/app/ghost-tv.debug)
+          echo "linux variant=$VARIANT sample=1 container_s=$app exe_bytes=$exe debug_bytes=$debug cargo: $finished" | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: timing-linux-${{ matrix.variant }}
+          path: |
+            target/appimage/app/ghost-tv
+            target/appimage/app/ghost-tv.debug
+          retention-days: 3
