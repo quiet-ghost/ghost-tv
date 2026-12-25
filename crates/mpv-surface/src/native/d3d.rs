@@ -58,7 +58,10 @@ pub(crate) fn run(shared: &Arc<Shared>, ready: &mpsc::Sender<Result<(), String>>
     loop {
         // Never waited for: Rune says it once its window has a GPU, which on the window's own thread, or with
         // only a software adapter, is after this has answered.
-        let (d3d, rctx) = match start(&shared.mpv, native.asked(), adapter_luid()) {
+        crate::fault::note(format_args!("start, adapter {:?}", adapter_luid()));
+        let begun = start(&shared.mpv, native.asked(), adapter_luid());
+        crate::fault::note(format_args!("started, adapter {:?}", adapter_luid()));
+        let (d3d, rctx) = match begun {
             Ok(started) => started,
             Err(why) => {
                 native.give_up(&why);
@@ -364,6 +367,13 @@ impl<'a> Renderer<'a> {
         }
     }
 
+    fn answer(&self, update: bool) -> u64 {
+        let t = Instant::now();
+        let flags = update_flags(self.rctx, update);
+        crate::fault::note(format_args!("answered {update} flags {flags} {:.1}", ms(t.elapsed())));
+        flags
+    }
+
     /// Whether Rune is known to draw with another adapter than this device's: it couldn't open textures shared from it.
     fn moved(&self) -> bool {
         let forced = self.moves == 0 && self.rendered >= 60 && fault::hit("moved");
@@ -373,7 +383,7 @@ impl<'a> Renderer<'a> {
     fn on_layer(&mut self, place: Place, update: bool, max_fps: Option<u32>) -> Result<(), String> {
         let shared = self.shared;
         // Before anything that can fail: every update is answered.
-        let fresh = update_flags(self.rctx, update) & MPV_RENDER_UPDATE_FRAME != 0;
+        let fresh = self.answer(update) & MPV_RENDER_UPDATE_FRAME != 0;
         self.pictureless &= !fresh;
         if self.pictureless {
             return Ok(());
@@ -504,11 +514,13 @@ impl<'a> Renderer<'a> {
         if !matches!(self.path, Path::Untried) || element.contains(&0) || adapter_luid().is_none() {
             return;
         }
+        let t = Instant::now();
         let made = if fault::hit("share") {
             Err("sharing textures failed (MPV_SURFACE_FAULT)".into())
         } else {
             SharedFrames::new(&self.d3d, self.shared.surface.clone())
         };
+        crate::fault::note(format_args!("sharing made {:.1}", ms(t.elapsed())));
         match made {
             Ok(frames) => {
                 if self.native.announces() {
@@ -573,7 +585,7 @@ impl<'a> Renderer<'a> {
                 }
             }
         }
-        let flags = update_flags(self.rctx, update);
+        let flags = self.answer(update);
         self.pictureless &= flags & MPV_RENDER_UPDATE_FRAME == 0;
         if self.pictureless {
             return Ok(());
@@ -656,7 +668,9 @@ impl<'a> Renderer<'a> {
                 let t1 = Instant::now();
                 self.frame_id += 1;
                 self.pushed = size;
-                match self.d3d.read_bgra(texture, size) {
+                let read = self.d3d.read_bgra(texture, size);
+                crate::fault::note(format_args!("read back {size:?} render {:.1} read {:.1}", ms(t1 - t0), ms(t1.elapsed())));
+                match read {
                     Ok(pixels) => {
                         let [width, height] = size;
                         let frame = ByteFrame { width, height, format: Format::Bgra, color: ColorInfo::default(), planes: [pixels, Vec::new()] };

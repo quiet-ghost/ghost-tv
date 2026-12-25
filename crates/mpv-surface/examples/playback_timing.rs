@@ -2,7 +2,7 @@
 //! with the window drawing every frame:
 //!
 //!     cargo run --release -p mpv-surface --example playback_timing -- <clip> [--backend native|window] [--thread window|own]
-//!         [--start-only] [--second <clip of another size>] [--shader-cache <folder>] [--samples <file.csv>] [--inside <WxH>] [--libmpv <path>]
+//!         [--start-only] [--second <clip of another size>] [--shader-cache <folder>] [--samples <file.csv>] [--inside <WxH>] [--mpv-log <file>] [--libmpv <path>]
 //!
 //! Plays the clip on a loop in a window and prints one `timing <what> <milliseconds>` line each for: making the
 //! player (`start`), from loading to the first picture (`first-picture`), to `Playing` (`playing`) and to where the
@@ -30,12 +30,13 @@ struct Args {
     shader_cache: Option<String>,
     samples: Option<String>,
     libmpv: Option<String>,
+    mpv_log: Option<String>,
     /// The window's inside, in points.
     inside: [f32; 2],
 }
 
 fn args() -> Result<Args, String> {
-    let mut out = Args { clip: String::new(), second: None, native: false, on_window: false, start_only: false, shader_cache: None, samples: None, libmpv: None, inside: [960.0, 540.0] };
+    let mut out = Args { clip: String::new(), second: None, native: false, on_window: false, start_only: false, shader_cache: None, samples: None, libmpv: None, mpv_log: None, inside: [960.0, 540.0] };
     let mut it = rune::extra_args().iter();
     while let Some(a) = it.next() {
         let mut value = || it.next().cloned().ok_or_else(|| format!("{a} takes a value"));
@@ -54,6 +55,7 @@ fn args() -> Result<Args, String> {
             "--second" => out.second = Some(value()?),
             "--shader-cache" => out.shader_cache = Some(value()?),
             "--samples" => out.samples = Some(value()?),
+            "--mpv-log" => out.mpv_log = Some(value()?),
             "--inside" => {
                 let size = value()?;
                 out.inside = size.split_once('x').and_then(|(w, h)| Some([w.parse().ok()?, h.parse().ok()?])).ok_or_else(|| format!("--inside takes WxH, not {size}"))?;
@@ -166,6 +168,9 @@ fn start(run: &Run, waker: Waker) -> Result<Arc<Player>, String> {
     let mut options = vec![("mute", "yes"), ("ao", "null"), ("hwdec", "auto-safe"), ("loop-file", "inf")];
     if let Some(dir) = &run.args.shader_cache {
         options.push(("gpu-shader-cache-dir", dir));
+    }
+    if let Some(file) = &run.args.mpv_log {
+        options.extend([("log-file", file.as_str()), ("msg-level", "all=debug")]);
     }
     let options = Options { options: options.into_iter().map(|(k, v)| (k.to_owned(), v.to_owned())).collect() };
     let started = Instant::now();
