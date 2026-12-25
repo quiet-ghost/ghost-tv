@@ -34,7 +34,8 @@ permissions:
   contents: read
 
 # The build jobs run no npm, cargo or Bun and touch no Actions cache: nothing another run left behind
-# can reach what gets attested.
+# can reach what gets attested. Actions are pinned by commit here, though not everywhere: what these
+# jobs make is reused for days, so a tag moved for an hour would outlive its repair.
 jobs:
   linux:
     name: Linux runtime
@@ -49,11 +50,11 @@ jobs:
       # The artifact holds all four files.
       made: ${{ steps.reuse.outputs.reused != 'true' && steps.sums.outputs.sums || '' }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0
           persist-credentials: false
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 24
       # A failure here only means building from source.
@@ -106,7 +107,7 @@ jobs:
           {
             echo "sums<<SUMS_EOF"; scripts/release/sums.sh write .runtime/out/*.tar.xz .runtime/out/*.manifest.json .runtime/out/*-sources.tar .runtime/out/SHA256SUMS; echo SUMS_EOF
           } >> "$GITHUB_OUTPUT"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: runtime-linux-x64
           path: |
@@ -119,7 +120,7 @@ jobs:
       # What later builds look for; the name is the key of what was built.
       - name: Keep it for later builds
         if: steps.reuse.outputs.reused != 'true' && inputs.keep == 'true' && steps.reuse.outputs.artifact != ''
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: ${{ steps.reuse.outputs.artifact }}
           path: |
@@ -143,11 +144,11 @@ jobs:
       sources: ${{ steps.sums.outputs.sources }}
       made: ${{ steps.reuse.outputs.reused != 'true' && steps.sums.outputs.all || '' }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0
           persist-credentials: false
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 24
       - id: reuse
@@ -195,7 +196,7 @@ jobs:
             echo "sources<<SUMS_EOF"; scripts/release/sums.sh write .runtime/out/*-sources.tar; echo SUMS_EOF
             echo "all<<SUMS_EOF"; scripts/release/sums.sh write .runtime/out/*.zip .runtime/out/*.manifest.json .runtime/out/*-sources.tar .runtime/out/SHA256SUMS; echo SUMS_EOF
           } >> "$GITHUB_OUTPUT"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: runtime-windows-x64
           path: |
@@ -204,7 +205,7 @@ jobs:
           retention-days: 7
           compression-level: 0
       # The LGPL source offer, attached to the release beside the Linux one.
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: runtime-windows-x64-sources
           path: .runtime/out/*-sources.tar
@@ -212,7 +213,7 @@ jobs:
           compression-level: 0
       - name: Keep it for later builds
         if: steps.reuse.outputs.reused != 'true' && inputs.keep == 'true' && steps.reuse.outputs.artifact != ''
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: ${{ steps.reuse.outputs.artifact }}
           path: |

@@ -75,19 +75,27 @@ treats it as a downgrade.)
 | --- | --- |
 | Plan | The build's number and the line on what changed (`scripts/dev-channel/version.ts`), whether there's anything to do (`state.ts`), and whether the update tests run (`update-tests.ts`, [below](#when-the-update-tests-run)). While publishing is off it stops here. |
 | Runtime | `.github/workflows/dev-runtime.yml`: libmpv and FFmpeg for both platforms. Each is reused from an earlier `master` build when its provenance checks out ([The reused runtime](#the-reused-runtime)), and otherwise built from source, with no Actions cache. |
-| Attest | Only when a published build built a runtime from source: signs its provenance, for later builds. No checkout; it's the only job in the repository that can sign. Nothing waits for it. |
-| Build | `.github/workflows/build.yml`, shared with stable releases: the AppImage and the Windows setup, with that runtime, tested on clean systems. `stamp.ts` first writes the version into `Cargo.toml` and `Cargo.lock`, in the job's checkout only. The player checks (the player starts with the runtime's libraries and draws frames) are jobs of their own, "The player on Linux" and "The player on Windows", beside the AppImage's and the setup's builds. Those builds check that what they ship carries the same libraries byte for byte. When the update tests run, the Windows one has two jobs of its own too: "Test builds for the update check (Windows)", beside the setup's build, and then "The in-app update on Windows", on a clean Windows. |
+| Attest | Only when a published build built a runtime from source, and after its Build passed: signs the runtime's provenance, for later builds. So only a runtime that the player checks and tests passed with is ever signed. No checkout; it's the only job in the repository that can sign. Nothing waits for it, so publishing isn't delayed. |
+| Build | `.github/workflows/build.yml`, shared with stable releases: the AppImage and the Windows setup, with that runtime, tested on clean systems. `stamp.ts` first writes the version into `Cargo.toml` and `Cargo.lock`, in the job's checkout only. The player checks (the player starts with the runtime's libraries and draws frames) are jobs of their own, "The player on Linux" and "The player on Windows", beside the AppImage's and the setup's builds. Those builds check that what they ship carries the same libraries byte for byte. The Linux start check (`start-linux`) then opens the finished AppImage's window on a headless desktop. When the update tests run, the Windows one has two jobs of its own too: "Test builds for the update check (Windows)", beside the setup's build, and then "The in-app update on Windows", on a clean Windows. |
 | Tested | Waits for CI on the same commit (`ci-passed.ts`). A merge whose tests fail isn't published. |
 | Publish | Signs and publishes (`publish.sh`, below). The only job that reads a secret or can write releases and branches, and only on `master`. |
 
-**Every build** makes the AppImage and the Windows setup, starts the player on both, and installs,
-starts, upgrades and uninstalls on clean systems. **Only when it's relevant:**
+**Every build** makes the AppImage and the Windows setup, and checks on each system:
+
+- **Linux:** the player starts with the runtime's libraries; on clean Ubuntu 22.04 and 24.04 the
+  AppImage answers `--version`, every library resolves, its tools and worker run, and release mode
+  holds; on a headless desktop the app's own window is drawn, stays up 12 seconds and closes cleanly
+  (the Linux start check).
+- **Windows:** the player starts with the runtime's DLLs; on a clean Windows the setup installs, the
+  app's window opens and keeps running, and the setup upgrades and uninstalls.
+
+**Only when it's relevant:**
 
 - the in-app update tested end to end, and the test builds it needs, when something that can affect
   updating changed;
 - the runtime built from source, when there's no earlier one to reuse.
 
-A failure in any of these fails the build, so nothing is published.
+A failure in any of this fails the build, so nothing is published.
 
 `publish.sh` goes in this order, so what machines read is never half there:
 
@@ -141,11 +149,14 @@ the pointer names. Not with the last commit: a merge whose build failed, was can
 superseded would then never be tested. So every change that can affect updating has passed the tests
 before a published build carries it. A test build is compared with where its branch left `master`.
 
-**What counts.** Could the change alter finding, downloading, checking, swapping, starting, confirming
-or undoing an update, or the settings, queue and history an update must keep?
+**What counts.** Could the change alter finding, downloading, checking, swapping, confirming or undoing
+an update, or the files an update must keep (settings, queue, history)? Whether a new version opens at
+all isn't left to these tests: every dev build's own window is opened on both systems (on Linux on a
+headless desktop, sway: the window is drawn, stays up 12 seconds and closes cleanly; on Windows by the
+smoke test), and an update that doesn't start is [undone](#going-back).
 `CANNOT_AFFECT_UPDATING` in `scripts/dev-channel/update-tests.ts` lists what can't: docs, the site,
 the streamer tools, and code such as most of the app's pages. Everything else runs the tests: the
-updater and the setup, the app's start and quit, settings, the saved queue and history, `Cargo.toml`
+updater and the setup, the app's start and quit code, settings, the saved queue and history, `Cargo.toml`
 and `Cargo.lock`, the build's scripts and workflows. **A new file runs them until it's listed.**
 `dev.yml`'s `paths-ignore` for pull requests is the same list, and a test keeps the two equal.
 
@@ -229,7 +240,8 @@ from an earlier `master` build when it can prove where they came from
 `SHA256SUMS` vouches for them.
 
 **Trusted: GitHub's signed statement** (a provenance attestation) of which workflow, at which commit
-and ref, made exactly these bytes. All of this is checked:
+and ref, made exactly these bytes. A runtime is signed only after its run's Build passed, so one that
+builds but doesn't play is never reused. All of this is checked:
 
 | Checked | What it has to be |
 | --- | --- |
@@ -330,6 +342,7 @@ The runtime alone never stops a build for want of a stored copy:
 | --- | --- | --- |
 | No runtime to reuse (none yet, its inputs changed, or it's over 14 days old) | builds it from source | nothing |
 | A stored runtime was refused, or couldn't be fetched or checked | warns, and builds it from source | read why; if it keeps happening, [delete the artifacts](#the-reused-runtime) |
+| A build failed (or was cancelled) after building its own runtime | signs nothing; the next build warns about the unsigned copy and builds from source again | nothing for the runtime; fix what failed |
 | The attestation of a runtime built here wasn't made | warns; the build is good and publishing goes on | nothing: the next build refuses the unsigned copy and builds from source again |
 
 ## Checking it
@@ -347,8 +360,8 @@ The runtime alone never stops a build for want of a stored copy:
   build to a later one over a loopback feed with a throwaway key: `scripts/windows/update-smoke.ts` on Windows and `scripts/appimage/update-smoke.ts`
   on Linux. Each checks the app ends up on the new build with its settings, queue and history intact,
   and that a build that can't start is undone. They use test builds: a shipped build reads no test feed.
-  The release workflow runs the Windows one for stable versions too, the Linux one only dev builds;
-  it takes a stable pair by hand.
+  The release workflow runs the Windows one for stable versions too. The Linux update test runs only
+  for dev builds, so on Linux a stable pair is tried by hand.
 - **Publishing**, in every test build: `scripts/dev-channel/rehearse.ts` runs the real
   `publish.sh` on the run's real files against a stand-in for GitHub.
 

@@ -249,15 +249,17 @@ jobs:
       keep: ${{ needs.plan.outputs.kind == 'channel' && 'true' || 'false' }}
 
   # The only job in the repository that can sign: no checkout, and all it runs is the pinned action on
-  # the digests the runtime jobs made. Here rather than in dev-runtime.yml, because GitHub refuses a
-  # fork's pull request at the start if a called workflow asks for a signing token, even in a skipped
-  # job. Nothing needs it: publishing doesn't wait, and a failure to sign changes nothing about this
-  # build.
+  # the digests the runtime jobs made. It waits for Build, so only a runtime that this run's player
+  # checks and tests passed with is ever signed: a signed one that doesn't play would be reused, and
+  # fail, until it aged out. Here rather than in dev-runtime.yml, because GitHub refuses a fork's pull
+  # request at the start if a called workflow asks for a signing token, even in a skipped job. Nothing
+  # needs it: publishing doesn't wait, and a failure to sign changes nothing about this build.
   attest:
     name: Attest the runtime built here
-    needs: [plan, runtime]
+    needs: [plan, runtime, build]
     if: >-
-      needs.plan.outputs.kind == 'channel' && github.ref == 'refs/heads/master'
+      !cancelled() && needs.runtime.result == 'success' && needs.build.result == 'success'
+      && needs.plan.outputs.kind == 'channel' && github.ref == 'refs/heads/master'
       && (needs.runtime.outputs.linux-made != '' || needs.runtime.outputs.windows-made != '')
     runs-on: ubuntu-24.04
     timeout-minutes: 10

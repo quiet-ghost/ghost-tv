@@ -20,8 +20,10 @@ import { devTag } from "./version.ts";
 /**
  * Paths that can't affect updating, as GitHub's path filters read them; dev.yml's `paths-ignore`
  * is this list. A path belongs here only if changing it couldn't alter finding, downloading,
- * checking, swapping, starting, confirming or undoing an update, or the settings, queue and
- * history an update must keep. Everything else runs the tests, new files included.
+ * checking, swapping, confirming or undoing an update, or the files an update must keep (settings,
+ * queue, history). Whether a new version opens at all isn't left to these tests: every dev build's
+ * window is opened on both systems, and an update that doesn't start is undone. Everything else
+ * runs the tests, new files included.
  */
 export const CANNOT_AFFECT_UPDATING: readonly string[] = [
   "docs/**",

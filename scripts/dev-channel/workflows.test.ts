@@ -72,17 +72,25 @@ test("the runtime's workflow and the call of it ask for nothing to write", () =>
   assert.match(job("dev.yml", "runtime"), /^ +uses: \.\/\.github\/workflows\/dev-runtime\.yml$/m);
 });
 
-// What can sign runs no code from the repository, and only an action pinned by commit.
-test("the attest job signs on master's channel builds only, with no checkout", () => {
+// What can sign runs no code from the repository, and only an action pinned by commit. It signs
+// after Build, so a runtime the player checks and tests haven't passed with is never reused.
+test("the attest job signs on master's channel builds only, once Build passed, with no checkout", () => {
   const attest = job("dev.yml", "attest");
   const actions = [...attest.matchAll(/^[ -]+uses: (\S+)/gm)].map((found) => found[1] ?? "");
   assert.notEqual(actions.length, 0);
   for (const action of actions) assert.match(action, /^actions\/attest@[0-9a-f]{40}$/);
+  assert.match(attest, /^ {4}needs: \[plan, runtime, build\]$/m);
   const condition = under(attest, "    if: >-").map((line) => line.trim()).join(" ").trim();
   assert.equal(
     condition,
-    "needs.plan.outputs.kind == 'channel' && github.ref == 'refs/heads/master' && (needs.runtime.outputs.linux-made != '' || needs.runtime.outputs.windows-made != '')",
+    "!cancelled() && needs.runtime.result == 'success' && needs.build.result == 'success' && needs.plan.outputs.kind == 'channel' && github.ref == 'refs/heads/master' && (needs.runtime.outputs.linux-made != '' || needs.runtime.outputs.windows-made != '')",
   );
+});
+
+test("the jobs whose output gets signed run actions pinned by commit", () => {
+  const actions = [...workflow("dev-runtime.yml").matchAll(/^[ -]+uses: (\S+)/gm)].map((found) => found[1] ?? "");
+  assert.notEqual(actions.length, 0);
+  for (const action of actions) assert.match(action, /^[\w.-]+(\/[\w.-]+)+@[0-9a-f]{40}$/);
 });
 
 test("no job waits for the attestation", () => {
@@ -193,6 +201,14 @@ test("the update check on Windows runs in jobs of its own with a caller's runtim
   assert.match(own, /^ +!cancelled\(\) && needs\.windows\.result == 'success' && needs\.update-builds-windows\.result == 'success'$/m);
   // The same command, but for the folder the test builds are in.
   assert.equal(commands(own, smoke).replace("cygpath -w builds", "cygpath -w ci"), commands(job("build.yml", "smoke-windows"), smoke));
+});
+
+// The update tests are skipped for most merges; this is what still opens the app's window on Linux.
+test("every dev build's window is opened on Linux, whether or not the update tests run", () => {
+  const start = job("build.yml", "start-linux");
+  assert.match(start, /^ {4}needs: appimage$/m);
+  assert.equal(ifLine(start, 4), "inputs.dev-version != ''");
+  assert.match(job("dev.yml", "build"), /^ {6}dev-version: \$\{\{ needs\.plan\.outputs\.version \}\}$/m);
 });
 
 test("only the update check's test builds are built with another release profile", () => {

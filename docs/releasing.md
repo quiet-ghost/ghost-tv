@@ -93,9 +93,10 @@ which `release.yml` calls (they show as "Build / …") and the dev channel's wor
 
 `release.yml` calls `build.yml` with its defaults, so a release runs every job as above. The dev
 channel's calls differ: they pass in the runtime, so the Windows runtime job is skipped and the
-Linux and Windows player checks are jobs beside the AppImage's and the setup's builds. They leave out
-the update tests and their test builds when nothing that can affect updating changed; when those run,
-the Windows test builds (without LTO) and the Windows update test are jobs of their own
+Linux and Windows player checks are jobs beside the AppImage's and the setup's builds. They also open
+the AppImage's window on a headless desktop, and leave out the update tests and their test builds when
+nothing that can affect updating changed; when those run, the Windows test builds (without LTO) and
+the Windows update test are jobs of their own
 ([dev-channel.md](dev-channel.md#how-a-build-is-made)). None of that applies to a stable, test or dry
 run, which builds, checks and tests as described here.
 
