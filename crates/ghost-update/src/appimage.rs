@@ -17,6 +17,8 @@ use crate::version::{self, Version};
 const PROBE_WAIT: Duration = Duration::from_secs(60);
 /// The answer is one short line.
 const MAX_ANSWER_BYTES: u64 = 4 * 1024;
+/// Linux's "exec format error".
+const ENOEXEC: i32 = 8;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AppImage {
@@ -131,7 +133,7 @@ impl AppImage {
             Verdict::Failed { bad, back_to } => self.roll_back(bad, back_to),
             // Only Windows records a window being up; as a confirmed start.
             Verdict::Kept { .. } => {
-                if let Err(e) = self.confirm() {
+                if let Err(e) = self.confirm(running) {
                     eprintln!("ghost-tv: couldn't finish the last update's trial ({e}).");
                 }
                 Start::Normal
@@ -159,7 +161,15 @@ impl AppImage {
         Start::RollingBack { bad, back_to, relaunch: Some(self.path.clone()) }
     }
 
-    pub fn confirm(&self) -> Result<(), UpdateError> {
+    /// Ends `running`'s trial: the marker and the copy kept for going back are removed. Any other
+    /// marker stays, with that copy: the next version can be put in place before this one is
+    /// confirmed, and both are then its.
+    pub fn confirm(&self, running: &Version) -> Result<(), UpdateError> {
+        let on_trial = marker::read::<Marker>(&self.marker())
+            .is_some_and(|m| m.stage != Stage::Applied && Version::parse(&m.to).is_ok_and(|to| to.precedence(running).is_eq()));
+        if !on_trial {
+            return Ok(());
+        }
         marker::remove(&self.previous())?;
         marker::remove(&self.marker())
     }
@@ -200,8 +210,13 @@ fn answers_within(image: &Path, version: &Version, wait: Duration) -> Result<(),
     result
 }
 
+/// Whether the system's refusal to start it is about the file: it isn't a program, or what runs it
+/// (an interpreter, the loader) is missing. Running out of memory or processes, say, isn't.
+fn cannot_ever_start(error: &std::io::Error) -> bool {
+    error.kind() == std::io::ErrorKind::NotFound || (cfg!(unix) && error.raw_os_error() == Some(ENOEXEC))
+}
+
 fn run_for_version(image: &Path, answer: &Path, wait: Duration) -> Result<ExitStatus, UpdateError> {
-    let failed = |detail: String| UpdateError::NotStarting { detail };
     let out = std::fs::File::create(answer).map_err(|e| UpdateError::io("create", answer, &e))?;
     let mut command = Command::new(image);
     command.arg("--version").stdin(Stdio::null()).stdout(out).stderr(Stdio::null());
@@ -218,7 +233,10 @@ fn run_for_version(image: &Path, answer: &Path, wait: Duration) -> Result<ExitSt
             Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy && started.elapsed() < Duration::from_secs(2) => {
                 std::thread::sleep(Duration::from_millis(20));
             }
-            Err(e) => return Err(failed(format!("it couldn't be started ({e})"))),
+            Err(e) => {
+                let detail = format!("it couldn't be started ({e})");
+                return Err(if cannot_ever_start(&e) { UpdateError::NotStarting { detail } } else { UpdateError::NoAnswer { detail } });
+            }
         }
     };
     loop {
@@ -230,10 +248,11 @@ fn run_for_version(image: &Path, answer: &Path, wait: Duration) -> Result<ExitSt
                 // and killing it would leave the mount behind.
                 child.kill().ok();
                 child.wait().ok();
-                return Err(failed(match result {
+                let detail = match result {
                     Err(e) => format!("it couldn't be watched ({e})"),
                     Ok(_) => format!("it didn't answer --version within {} s", wait.as_secs()),
-                }));
+                };
+                return Err(UpdateError::NoAnswer { detail });
             }
         }
     }
@@ -337,9 +356,27 @@ mod tests {
         // The new version's first start:
         assert_eq!(a.start(&v("0.2.0")), Start::Trial { from: v("0.1.0"), to: v("0.2.0") });
         assert_eq!(marker::read::<Marker>(&a.marker()).unwrap().stage, Stage::Started);
-        a.confirm().unwrap();
+        a.confirm(&v("0.2.0")).unwrap();
         assert!(!a.previous().exists() && !a.marker().exists(), "confirmed: nothing left to undo");
         assert_eq!(a.start(&v("0.2.0")), Start::Normal);
+    }
+
+    #[test]
+    fn a_confirmation_ends_only_its_own_versions_trial() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = fake(dir.path());
+        let kept = |a: &AppImage| (marker::read::<Marker>(&a.marker()).map(|m| (m.to, m.stage)), a.previous().is_file());
+        a.confirm(&v("0.1.0")).unwrap();
+        a.install(&v("0.1.0"), &v("0.2.0"), put(b"two")).unwrap();
+        a.confirm(&v("0.2.0")).unwrap();
+        assert_eq!(kept(&a), (Some(("0.2.0".into(), Stage::Applied)), true), "not started yet, so not confirmed");
+        assert!(matches!(a.start(&v("0.2.0")), Start::Trial { .. }));
+        for other in ["0.1.0", "0.3.0"] {
+            a.confirm(&v(other)).unwrap();
+            assert_eq!(kept(&a), (Some(("0.2.0".into(), Stage::Started)), true), "{other} isn't on trial");
+        }
+        a.confirm(&v("0.2.0")).unwrap();
+        assert_eq!(kept(&a), (None, false));
     }
 
     #[test]
@@ -387,7 +424,7 @@ mod tests {
         let version = Version::dev(33);
         let probe = |script: &str, wait: Duration| {
             std::fs::write(&image, script).unwrap();
-            answers_within(&image, &version, wait).map_err(|e| e.to_string())
+            answers_within(&image, &version, wait)
         };
         let long = Duration::from_secs(30);
         assert_eq!(probe("#!/bin/sh\n[ \"$1\" = --version ] && echo 'ghost-tv 0.0.0-dev-33'\n", long), Ok(()));
@@ -397,14 +434,19 @@ mod tests {
             ("#!/bin/sh\n", "printed \"\""),
             // Refused by the kernel, or handed to sh, which fails on it: either way it didn't start.
             ("\u{7f}ELF, and nothing a program has after it", ""),
+            ("#!/nonexistent/interpreter\n", "it couldn't be started"),
         ] {
             let error = probe(script, long).unwrap_err();
+            assert!(matches!(error, UpdateError::NotStarting { .. }), "{script:?}: {error:?}");
+            let error = error.to_string();
             assert!(error.starts_with("the new version didn't start here (") && error.contains(why), "{script:?}: {error}");
         }
         // `exec`, so ending the child leaves nothing running.
         let started = Instant::now();
         let hung = probe("#!/bin/sh\nexec sleep 30\n", Duration::from_millis(300)).unwrap_err();
-        assert!(hung.contains("didn't answer --version within"), "{hung}");
+        assert!(matches!(hung, UpdateError::NoAnswer { .. }), "nothing learnt about it: {hung:?}");
+        let hung = hung.to_string();
+        assert!(hung.contains("couldn't be tried (it didn't answer --version within") && hung.ends_with("the next check tries again"), "{hung}");
         assert!(started.elapsed() < Duration::from_secs(20), "ended at the limit");
         // Something it started still holding its output doesn't hold up the answer.
         let started = Instant::now();
@@ -412,6 +454,11 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(4));
         let names: Vec<_> = std::fs::read_dir(dir.path()).unwrap().map(|e| e.unwrap().file_name()).collect();
         assert_eq!(names.len(), 1, "the answer's file is gone: {names:?}");
+        // The system refusing for another reason (here, permission: it's a folder) says nothing either.
+        let folder = dir.path().join("folder.AppImage");
+        std::fs::create_dir(&folder).unwrap();
+        let refused = answers_within(&folder, &version, long).unwrap_err();
+        assert!(matches!(&refused, UpdateError::NoAnswer { detail } if detail.starts_with("it couldn't be started (")), "{refused:?}");
     }
 
     #[cfg(unix)]

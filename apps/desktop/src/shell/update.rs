@@ -367,7 +367,8 @@ pub fn quit(s: &mut Shell) {
     if u.trial.take().is_some() {
         close_trial();
         if let Some(started) = STARTED.get()
-            && let Err(e) = started.install.confirm()
+            && let Some(running) = &u.running
+            && let Err(e) = started.install.confirm(running)
         {
             eprintln!("ghost-tv: couldn't record that this version started cleanly ({e}); the next start tries again.");
         }
@@ -615,7 +616,7 @@ mod tests {
             install.crashed();
         }
         install.crashed();
-        install.confirm().unwrap();
+        install.confirm(&Version::parse("0.2.0").unwrap()).unwrap();
         install.crashed();
         install.shown();
         assert!(!folder.marker().exists(), "nothing brings the confirmed trial back");

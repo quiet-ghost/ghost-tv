@@ -159,6 +159,11 @@ pub struct Setup {
 
 /// The AppImage in `dir` holds `old`; the checks happen when asked.
 pub fn start(setup: Setup, dir: &Path) -> (Service, mpsc::Receiver<()>, AppImage) {
+    start_every(setup, Duration::from_secs(3600), dir)
+}
+
+/// [`start`], with timed checks `interval` apart once the first has been asked for.
+pub fn start_every(setup: Setup, interval: Duration, dir: &Path) -> (Service, mpsc::Receiver<()>, AppImage) {
     let image = AppImage::new(dir.join("ghost-tv.AppImage"));
     std::fs::write(image.path(), b"old").unwrap();
     let config = Config {
@@ -172,7 +177,7 @@ pub fn start(setup: Setup, dir: &Path) -> (Service, mpsc::Receiver<()>, AppImage
         store: Store::new(dir.join("state").join("update.json")),
         policy: Policy { check: true, auto: setup.auto },
         first_check: Duration::from_secs(3600),
-        interval: Duration::from_secs(3600),
+        interval,
     };
     let (wake, woken) = mpsc::channel();
     let service = Service::start(config, move || {

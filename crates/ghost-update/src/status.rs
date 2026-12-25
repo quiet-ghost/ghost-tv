@@ -26,18 +26,33 @@ pub struct Status {
     pub checking: bool,
     /// Closed; a different notice shows again.
     pub dismissed: bool,
+    /// The version of the last failed update.
+    failed: Option<Version>,
+    /// The version whose failure was closed: the app's own retries of it stay closed.
+    closed: Option<Version>,
 }
 
 impl Status {
     pub fn new(last_check: Option<SystemTime>) -> Self {
-        Self { notice: Notice::None, last_check, checking: false, dismissed: false }
+        Self { notice: Notice::None, last_check, checking: false, dismissed: false, failed: None, closed: None }
     }
 
     fn show(&mut self, notice: Notice) {
         if notice != self.notice {
             self.dismissed = false;
         }
+        // An offer is asked for from its notice, so what follows it is shown.
+        if matches!(notice, Notice::Available { .. }) {
+            self.closed = None;
+        }
         self.notice = notice;
+    }
+
+    /// After showing `version`'s download or failure.
+    fn keep_closed(&mut self, version: &Version) {
+        if self.closed.as_ref() == Some(version) {
+            self.dismissed = true;
+        }
     }
 
     pub fn shown(&self) -> Option<&Notice> {
@@ -46,6 +61,9 @@ impl Status {
 
     pub fn dismiss(&mut self) {
         self.dismissed = true;
+        if matches!(self.notice, Notice::Failed { .. }) {
+            self.closed.clone_from(&self.failed);
+        }
     }
 
     pub fn started(&mut self, start: &Start, running: &Version) {
@@ -75,13 +93,19 @@ impl Status {
             Event::Checked { manual, at, decision, next } => {
                 self.checking = false;
                 self.last_check = Some(*at);
+                if *manual {
+                    self.closed = None;
+                }
                 match next {
                     Next::Notify(o) => self.show(Notice::Available { version: o.version.clone(), link: None }),
                     Next::Link(o) => {
                         let link = o.notes_url.clone().unwrap_or_else(|| THIS_BUILD.releases_url().to_owned());
                         self.show(Notice::Available { version: o.version.clone(), link: Some(link) });
                     }
-                    Next::Fetch(o) => self.show(Notice::Downloading { version: o.version.clone(), percent: 0 }),
+                    Next::Fetch(o) => {
+                        self.show(Notice::Downloading { version: o.version.clone(), percent: 0 });
+                        self.keep_closed(&o.version);
+                    }
                     Next::Nothing => {}
                 }
                 if *manual && *next != Next::Nothing {
@@ -105,6 +129,7 @@ impl Status {
             Event::Downloading { version, done, total } => {
                 let percent = u8::try_from(done.saturating_mul(100).checked_div(*total).unwrap_or(0).min(100)).unwrap_or(100);
                 self.show(Notice::Downloading { version: version.clone(), percent });
+                self.keep_closed(version);
                 None
             }
             Event::Ready { version, .. } => {
@@ -112,8 +137,10 @@ impl Status {
                 None
             }
             Event::Failed { version, error } => {
-                let (version, running) = (version.short(), running.short());
-                self.show(Notice::Failed { message: format!("Couldn't update to ghost-tv {version}: {error}. ghost-tv {running} still works.") });
+                let (short, running) = (version.short(), running.short());
+                self.failed = Some(version.clone());
+                self.show(Notice::Failed { message: format!("Couldn't update to ghost-tv {short}: {error}. ghost-tv {running} still works.") });
+                self.keep_closed(version);
                 None
             }
         }
@@ -161,6 +188,45 @@ mod tests {
         s.on(&Event::Failed { version: v("0.3.0"), error: UpdateError::Hash }, &running);
         let Some(Notice::Failed { message }) = s.shown() else { panic!("{s:?}") };
         assert!(message.contains("SHA-256") && message.ends_with("ghost-tv 0.1.0 still works."), "{message}");
+    }
+
+    #[test]
+    fn a_closed_failure_stays_closed_while_the_app_retries_it() {
+        let running = v("0.1.0");
+        let downloading = |version: &str| Event::Downloading { version: v(version), done: 1, total: 2 };
+        let failed = |version: &str| Event::Failed { version: v(version), error: UpdateError::Hash };
+        let retry = checked(false, Decision::Update(offer()), Next::Fetch(offer()));
+        let closed = || {
+            let mut s = Status::new(None);
+            s.on(&failed("0.2.0"), &running);
+            assert!(s.shown().is_some());
+            s.dismiss();
+            s
+        };
+
+        let mut s = closed();
+        for _ in 0..2 {
+            for event in [&retry, &downloading("0.2.0"), &failed("0.2.0"), &checked(false, Decision::Update(offer()), Next::Nothing)] {
+                s.on(event, &running);
+                assert_eq!(s.shown(), None, "{event:?}");
+            }
+        }
+        s.on(&downloading("0.2.0"), &running);
+        s.on(&Event::Ready { version: v("0.2.0"), restart: Restart::Exec("/x".into()) }, &running);
+        assert_eq!(s.shown(), Some(&Notice::Ready { version: v("0.2.0") }), "a retry that worked");
+
+        let mut s = closed();
+        s.on(&downloading("0.3.0"), &running);
+        assert!(s.shown().is_some(), "another version");
+        let mut s = closed();
+        s.on(&checked(true, Decision::Update(offer()), Next::Fetch(offer())), &running);
+        assert!(s.shown().is_some(), "asked for");
+        s.on(&failed("0.2.0"), &running);
+        assert!(s.shown().is_some(), "and its failure is said");
+        let mut s = closed();
+        s.on(&checked(false, Decision::Update(offer()), Next::Notify(offer())), &running);
+        s.on(&downloading("0.2.0"), &running);
+        assert!(s.shown().is_some(), "Update, pressed on its offer");
     }
 
     #[test]

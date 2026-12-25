@@ -164,9 +164,10 @@ impl Install {
         }
     }
 
-    pub fn confirm(&self) -> Result<(), UpdateError> {
+    /// `running` started cleanly.
+    pub fn confirm(&self, running: &Version) -> Result<(), UpdateError> {
         match self {
-            Install::AppImage(a) => a.confirm(),
+            Install::AppImage(a) => a.confirm(running),
             Install::Folder(f) => f.confirm(),
             Install::Manual(_) => Ok(()),
         }

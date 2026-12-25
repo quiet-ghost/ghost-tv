@@ -9,13 +9,16 @@ mod common;
 use std::net::TcpListener;
 use std::path::Path;
 use std::sync::mpsc;
+use std::time::Duration;
 
 use common::{Pair, Server, Setup, TARGET, pair, sign, until, v};
 use ghost_update::appimage::AppImage;
 use ghost_update::http::{Client, Sha256};
+use ghost_update::marker::{self, Marker, Stage};
 use ghost_update::service::check;
+use ghost_update::state::Store;
 use ghost_update::tools::PointerError;
-use ghost_update::{Bucket, Channel, Command, Decision, Event, FeedError, Fetch, Keys, Next, Probe, Service, SignatureError, Source, Start, Transport, UpdateError, Version};
+use ghost_update::{Bucket, Channel, Command, Decision, Event, FeedError, Fetch, Keys, Next, Policy, Probe, Service, SignatureError, Source, Start, Transport, UpdateError, Version};
 
 struct World {
     server: Server,
@@ -93,6 +96,18 @@ fn outcome(service: &Service, woken: &mpsc::Receiver<()>) -> Vec<Event> {
         Event::Checked { next, .. } => !matches!(next, Next::Fetch(_)),
         Event::Checking { .. } | Event::Downloading { .. } => false,
     })
+}
+
+/// Drops the service and waits for its worker to get through what it was sent.
+fn finish(service: Service, woken: &mpsc::Receiver<()>) {
+    drop(service);
+    loop {
+        match woken.recv_timeout(Duration::from_secs(20)) {
+            Ok(()) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            Err(mpsc::RecvTimeoutError::Timeout) => panic!("the worker didn't end"),
+        }
+    }
 }
 
 /// The AppImage is as it was, with no download, marker or kept copy beside it.
@@ -297,11 +312,121 @@ fn offline_changes_nothing_and_the_next_check_recovers() {
     assert_eq!(std::fs::read(image.path()).unwrap(), b"new");
 }
 
+#[test]
+fn confirming_a_trial_leaves_the_next_updates_roll_back() {
+    let w = world();
+    let dir = tempfile::tempdir().unwrap();
+    let (a, b, c) = (Version::dev(33), Version::dev(34), Version::dev(35));
+    let (service, woken, image) = w.service("0.0.0-dev-34", common::accepts, dir.path());
+    // A has put B in place, and B has made its first start.
+    image.install(&a, &b, |dest| std::fs::write(dest, b"B").map_err(|e| UpdateError::io("write", dest, &e))).unwrap();
+    assert_eq!(image.start(&b), Start::Trial { from: a, to: b.clone() });
+
+    // B's check puts C in place before the confirmation of B's start reaches the worker.
+    w.publish(35, b"C");
+    let events = outcome(&service, &woken);
+    assert!(events.iter().any(|e| matches!(e, Event::Ready { .. })), "{events:?}");
+    service.send(Command::Confirm);
+    finish(service, &woken);
+
+    let left: Marker = marker::read(&image.marker()).unwrap();
+    assert_eq!((left.from, left.to, left.stage), (b.to_string(), c.to_string(), Stage::Applied));
+    assert_eq!(std::fs::read(image.previous()).unwrap(), b"B");
+    assert_eq!(image.start(&c), Start::Trial { from: b.clone(), to: c.clone() });
+    // C never confirms.
+    assert_eq!(image.start(&c), Start::RollingBack { bad: c, back_to: b, relaunch: Some(image.path().to_owned()) });
+    assert_eq!(std::fs::read(image.path()).unwrap(), b"B");
+}
+
+/// A dev build 33 offered build 34, whose download isn't what was signed.
+fn broken_download(interval: Duration, dir: &Path) -> (World, Service, mpsc::Receiver<()>) {
+    let w = world();
+    w.publish(34, b"the new build");
+    w.server.put(&image_path(34), b"the bad build".to_vec());
+    let setup = Setup { source: w.source(), keys: w.keys(Channel::Dev), running: v("0.0.0-dev-33"), probe: common::accepts, auto: true };
+    let (service, woken, _) = common::start_every(setup, interval, dir);
+    (w, service, woken)
+}
+
+fn failed(events: &[Event]) -> bool {
+    events.iter().any(|e| matches!(e, Event::Failed { .. }))
+}
+
+#[test]
+fn a_download_that_keeps_failing_is_fetched_less_and_less_often() {
+    let dir = tempfile::tempdir().unwrap();
+    let (w, service, woken) = broken_download(Duration::from_millis(100), dir.path());
+    service.send(Command::Check { manual: false });
+    let mut events = Vec::new();
+    while events.iter().filter(|e| matches!(e, Event::Checked { .. })).count() < 8 {
+        events.extend(until(&service, &woken, |e| matches!(e, Event::Checked { .. })));
+    }
+    service.send(Command::Policy(Policy { check: false, auto: true }));
+    finish(service, &woken);
+    // On time that's checks 1, 2, 4 and 8. A slow machine spreads the checks out, so more of them
+    // find the wait over; the schedule itself is `Backoff`'s test.
+    let fetched = w.server.hits(&image_path(34));
+    assert!((3..8).contains(&fetched), "{fetched} downloads in 8 checks");
+    assert!(events.iter().any(|e| matches!(e, Event::Checked { next: Next::Nothing, .. })), "a check that waits says nothing new: {events:?}");
+}
+
+#[test]
+fn asking_and_a_newer_build_fetch_at_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let (w, service, woken) = broken_download(Duration::from_secs(3600), dir.path());
+    assert!(failed(&outcome(&service, &woken)));
+    for _ in 0..3 {
+        let events = outcome(&service, &woken);
+        assert!(events.iter().any(|e| matches!(e, Event::Checked { next: Next::Nothing, .. })), "{events:?}");
+    }
+    assert_eq!(w.server.hits(&image_path(34)), 1, "not again for an hour");
+
+    service.send(Command::Check { manual: true });
+    until(&service, &woken, |e| matches!(e, Event::Failed { .. }));
+    assert_eq!(w.server.hits(&image_path(34)), 2);
+    // Still offered, though the last timed check said nothing.
+    assert!(!failed(&outcome(&service, &woken)));
+    service.send(Command::Install);
+    until(&service, &woken, |e| matches!(e, Event::Failed { .. }));
+    assert_eq!(w.server.hits(&image_path(34)), 3);
+
+    w.publish(35, b"newer");
+    let events = outcome(&service, &woken);
+    assert!(events.iter().any(|e| matches!(e, Event::Ready { version, .. } if *version == Version::dev(35))), "{events:?}");
+}
+
+fn gives_no_answer(_: &Path, _: &Version) -> Result<(), UpdateError> {
+    Err(UpdateError::NoAnswer { detail: "it didn't answer --version within 60 s".into() })
+}
+
+#[test]
+fn a_build_that_gives_no_answer_is_tried_once_more_by_itself() {
+    let w = world();
+    w.publish(34, b"new");
+    let dir = tempfile::tempdir().unwrap();
+    let setup = Setup { source: w.source(), keys: w.keys(Channel::Dev), running: v("0.0.0-dev-33"), probe: gives_no_answer, auto: true };
+    // Long enough to look at the store between two checks.
+    let (service, woken, image) = common::start_every(setup, Duration::from_millis(1500), dir.path());
+    let store = Store::new(dir.path().join("state").join("update.json"));
+
+    let events = outcome(&service, &woken);
+    assert!(events.iter().any(|e| matches!(e, Event::Failed { error: UpdateError::NoAnswer { .. }, .. })), "{events:?}");
+    assert_eq!((store.load().slow.as_deref(), store.load().refused), (Some("0.0.0-dev-34"), None));
+    assert_untouched(&image, dir.path());
+
+    // The timed check tries it again, and that's the last time by itself.
+    let events = until(&service, &woken, |e| matches!(e, Event::Failed { .. }));
+    assert!(events.iter().any(|e| matches!(e, Event::Failed { error: UpdateError::NotStarting { .. }, .. })), "{events:?}");
+    assert_eq!(store.load().refused(), Some(Version::dev(34)));
+    until(&service, &woken, |e| matches!(e, Event::Checked { next: Next::Notify(_), .. }));
+    assert_eq!(w.server.hits(&image_path(34)), 2);
+    assert_untouched(&image, dir.path());
+}
+
 /// Shell scripts stand in for AppImages, run by the real probe.
 #[cfg(unix)]
 mod probe {
     use ghost_update::appimage::answers;
-    use ghost_update::state::Store;
 
     use super::*;
 

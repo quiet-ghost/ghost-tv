@@ -50,8 +50,11 @@ pub enum UpdateError {
     /// The feed the pointer leads to is another build's: an old one put up again, or a broken
     /// publish.
     Mismatch { pointed: u64, signed: Version },
-    /// The downloaded AppImage didn't answer `--version` (`appimage::answers`).
+    /// The downloaded AppImage doesn't start here, or isn't the version (`appimage::answers`).
     NotStarting { detail: String },
+    /// The downloaded AppImage couldn't be tried: no answer in time, or the system couldn't run it
+    /// just then. Says nothing about the build.
+    NoAnswer { detail: String },
     Signature(SignatureError),
     Keys(KeyError),
     Size { expected: u64, actual: u64 },
@@ -90,6 +93,7 @@ impl fmt::Display for UpdateError {
                 write!(f, "the dev channel points at dev-{pointed}, but the signed feed there is for {}, so it was ignored", signed.short())
             }
             UpdateError::NotStarting { detail } => write!(f, "the new version didn't start here ({detail}), so it wasn't installed"),
+            UpdateError::NoAnswer { detail } => write!(f, "the new version couldn't be tried ({detail}), so it wasn't installed; the next check tries again"),
             UpdateError::Signature(e) => write!(f, "{e}"),
             UpdateError::Keys(e) => write!(f, "{e}"),
             UpdateError::Size { expected, actual } => {
