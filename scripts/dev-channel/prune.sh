@@ -3,7 +3,8 @@
 # always the pointed-at one and anything newer. Only releases publish.sh made are touched: the tag
 # exactly dev-<number>, a prerelease, by the workflow's token, with the hidden line in its notes;
 # their drafts only after a day, as a slower run may be filling one. A failure is a warning: the
-# build is out, and the next run tries again.
+# build is out, and the next run tries again. GitHub may still show the list or the pointer as they
+# were before this run: that only keeps a build too many, as what's missing or older deletes less.
 #
 # Usage: GH_REPO=<owner/name> scripts/dev-channel/prune.sh
 # Needs gh (GH_TOKEN set, contents: write) and jq.
@@ -20,7 +21,7 @@ pointed=$(jq -r '.content // ""' <<< "$pointer" | base64 -d | head -c 32 | tr -d
 
 old=$(jq -rs --argjson pointed "$pointed" '
   [ (add // [])[]
-    | select((.tag_name | test("^dev-[1-9][0-9]{0,11}$")) and .prerelease and .author.login == "github-actions[bot]"
+    | select((.id | type) == "number" and (.tag_name | test("^dev-[1-9][0-9]{0,11}$")) and .prerelease and .author.login == "github-actions[bot]"
         and ((.body // "") | contains("<!-- ghost-tv-dev-channel -->")))
     | . + { number: (.tag_name[4:] | tonumber) } ] as $ours
   # created_at is the commit date on GitHub, so a draft is as old as the last thing done to it.

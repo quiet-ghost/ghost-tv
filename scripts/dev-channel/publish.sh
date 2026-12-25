@@ -45,7 +45,8 @@ fi
 refs=$(gh api "repos/$GH_REPO/git/matching-refs/tags/$tag" 2>"$err") || fail "couldn't look for the tag $tag, so nothing was published: $(cat "$err")"
 if jq -e --arg ref "refs/tags/$tag" 'any(.[]; .ref == $ref)' <<< "$refs" > /dev/null; then
   tagged=$(gh api "repos/$GH_REPO/commits/tags/$tag" 2>"$err") || fail "couldn't read the commit of $tag, so nothing was published: $(cat "$err")"
-  [ "$(jq -r .sha <<< "$tagged")" = "$COMMIT" ] || fail "the tag $tag is on $(jq -r .sha <<< "$tagged"), not on $COMMIT: one number means one commit. Nothing was published"
+  tagged=$(jq -r '.sha | strings' <<< "$tagged") && [ -n "$tagged" ] || fail "GitHub's answer for the tag $tag names no commit, so nothing was published. Run this job again"
+  [ "$tagged" = "$COMMIT" ] || fail "the tag $tag is on $tagged, not on $COMMIT: one number means one commit. Nothing was published"
 fi
 
 # The only file in the folder matching a pattern.
@@ -79,6 +80,7 @@ comment="ghost-tv $version dev"
 # A published build keeps its signature: published files never change, and minisign may sign the
 # same bytes differently each time.
 if release=$(gh api "repos/$GH_REPO/releases/tags/$tag" 2>"$err"); then
+  jq -e '.assets | type == "array"' <<< "$release" > /dev/null || fail "GitHub's answer for the published $tag lists no files; nothing was changed. Run this job again"
   if jq -e 'any(.assets[]; .name == "dev.json.minisig")' <<< "$release" > /dev/null; then
     mkdir "$work/published"
     gh release download "$tag" --repo "$GH_REPO" --dir "$work/published" --pattern dev.json.minisig ||
