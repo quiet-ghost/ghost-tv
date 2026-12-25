@@ -1,11 +1,12 @@
 # Releasing ghost-tv
 
 How a release is made, end to end, what it publishes so installed copies update themselves, and
-what the owner sets up once. Stable channel only, for Linux and Windows (x64).
+what the owner sets up once. Stable releases, for Linux and Windows (x64); the builds made from every
+merge are in [dev-channel.md](dev-channel.md).
 The pieces: release-please (versions and the changelog), `scripts/appimage/` (the AppImage),
 `scripts/windows/` and `apps/setup` (the Windows setup), `.github/workflows/release.yml` (the
-release), and the updater, `crates/ghost-update`, shown in the app by
-`apps/desktop/src/shell/update.rs`.
+release) and `build.yml` (the builds and their tests, shared with the dev channel), and the updater,
+`crates/ghost-update`, shown in the app by `apps/desktop/src/shell/update.rs`.
 
 ```
 pull requests (conventional titles) ─▶ master ─▶ release PR "chore(master): release X.Y.Z"
@@ -75,6 +76,9 @@ DEV-849). Types that aren't user-facing (`docs`, `ci`, `chore`, `refactor`, `tes
 
 ## The release workflow
 
+The jobs from the Linux AppImage to the Windows setup's tests are in `.github/workflows/build.yml`,
+which `release.yml` calls (they show as "Build / …") and the dev channel's workflow calls too.
+
 | Job | What it does |
 | --- | --- |
 | Plan | Decides the kind of run (below) and the version, and checks the settings built into both builds: a release stops here if `GHOST_TV_SENTRY_DSN_APP`, `GHOST_TV_SENTRY_DSN_WORKER`, `GHOST_TV_UPDATE_PUBKEY`, `GHOST_TV_UPDATE_PUBKEY_SPARE`, `GHOST_TV_TOOLS_PUBKEY` or `GHOST_TV_TOOLS_PUBKEY_SPARE` is missing; another run warns, and without the update keys builds with a channel. |
@@ -115,8 +119,8 @@ exact sources and build scripts), and yt-dlp's source `yt-dlp-<version>.tar.gz`.
 
 Whatever can write this repository's Actions cache (a workflow run on `master`, for one) can put
 any files under a cache key, including a checksum file that agrees with them. So a release (kind
-`release`, a `vX.Y.Z` tag) restores no cache whose contents could reach what it signs, or what
-decides whether it's published, unchecked. The Plan job's `trust-cache` output is `true` only for
+`release`, a `vX.Y.Z` tag, and every build the dev channel publishes) restores no cache whose
+contents could reach what it signs, or what decides whether it's published, unchecked. The Plan job's `trust-cache` output is `true` only for
 the kinds `dry-run` and `test`; for `release`, for any kind added later and for an empty value it
 isn't, and every job reads anything but `true` as "build from source, download afresh". Skipping
 a restore also skips the save, so a release writes none of those entries for later runs.
@@ -256,8 +260,10 @@ Versions only go forward. Then:
   Its Update button downloads, checks and replaces the app in place, then offers Restart.
 - **On**: it downloads, checks and replaces the app in the background; the new version runs from
   the next start, or at once with Restart.
-- **Linux**: the AppImage at `$APPIMAGE` is replaced by one `rename(2)`; the old file stays as
-  `<name>.previous` until the new version has been up for 10 seconds. If the new version's first
+- **Linux**: the downloaded AppImage must first answer `--version` with its version (within 60
+  seconds); one that can't start on this system is refused like one that was rolled back, and
+  nothing changes. Then the AppImage at `$APPIMAGE` is replaced by one `rename(2)`; the old file
+  stays as `<name>.previous` until the new version has been up for 10 seconds. If the new version's first
   start never gets that far, the next launch puts the old file back and starts it.
 - **Windows**: the new install folder is unpacked beside the install (`%LOCALAPPDATA%\Programs\ghost-tv`,
   or the folder chosen at setup), and the folders swap once the app has exited, in one NTFS
@@ -269,6 +275,11 @@ Versions only go forward. Then:
 
 Debug builds, headless runs, smoke runs and tests never check, unless a debug build is given a test
 feed (`GHOST_TV_UPDATE_FEED`, below).
+
+A build's version decides its channel. One versioned `0.0.0-dev-N` follows the dev channel instead:
+another address, its own keys, checks every 30 minutes, and downloads by itself unless told not to
+([dev-channel.md](dev-channel.md)). A stable install refuses a feed that names the dev channel or a
+dev version, even one signed with the stable key.
 
 ## The feed
 
@@ -304,6 +315,7 @@ Each release attaches `stable.json` (schema 1) and its signature `stable.json.mi
 }
 ```
 
+- `channel` must be the install's own: `stable` here, `dev` in the dev channel's `dev.json`.
 - `version` is semver, with or without a `v`. An install updates only to a newer one.
 - A target's name is `<os>-<arch>` as Rust names them (`linux-x86_64`, `linux-aarch64`,
   `windows-x86_64`). Every URL must be `https://`.
@@ -339,7 +351,8 @@ updater offer the same files and checksums.
 
 **A release build sets no `GHOST_TV_CHANNEL`**: the updater runs only in a build without one. A
 test or dry run without the update keys sets the channel to its kind, which lets it build without
-them and keeps its updater off.
+them and keeps its updater off. It isn't how a dev channel build is made: that one sets none
+either, and its version says what it is.
 
 ## The site's downloads
 
@@ -1058,11 +1071,12 @@ them carries placeholder keys whose secret keys never existed, so it can never i
 ## Release mode
 
 A shipped build is the viewer (`--no-default-features`) built in release mode without
-`GHOST_TV_CHANNEL`. What it does differently from a development build, and what keeps it so:
+`GHOST_TV_CHANNEL`, stable or dev channel alike. What it does differently from a development build,
+and what keeps it so:
 
 | What | In a shipped build | Kept so by |
 | --- | --- | --- |
-| Corner badge, Settings › About | the version (`v0.1.0`, `Version 0.1.0`), never a `dev` tag | `channel_for`, `corner` and `version_label` tests |
+| Corner badge, Settings › About | the version (`v0.1.0`, `Version 0.1.0`), never a plain `dev` tag; a dev channel build shows `dev-34`, `Version 0.0.0-dev-34` and what changed | `channel_for`, `corner` and `version_label` tests |
 | `--version` | `ghost-tv 0.1.0`, answered before anything else starts | `release-mode.sh` |
 | Crash reports | off until Settings › General turns them on; nothing reaches Sentry before | `consent` test; `release-mode.sh` (a loopback DSN receives nothing) |
 | Updater | checks the signed feed; off in debug, headless, smoke and channel builds; `GHOST_TV_UPDATE_FEED` ignored | at compile time: the override is read only under `cfg!(debug_assertions)` (`decide` and its test). `release-mode.ts` also starts a Windows build with only `GHOST_TV_UPDATE_FEED` set and expects it still running after 20 seconds with nothing at the loopback feed, which proves something only for a shipped build: a build with a channel has its updater off anyway, and the other release-mode starts set `GHOST_TV_SMOKE*`, which turns it off too |
