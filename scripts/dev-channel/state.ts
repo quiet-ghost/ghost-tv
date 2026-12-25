@@ -10,6 +10,7 @@
 import { appendFileSync } from "node:fs";
 import { parseArgs } from "node:util";
 import { ghApi } from "./gh.ts";
+import { readDevPointer } from "./pointer.ts";
 import { DEV_NUMBER_MAX, devTag } from "./version.ts";
 
 function fail(message: string): never {
@@ -33,20 +34,6 @@ function read(endpoint: string, what: string): string | null {
   return fail(`couldn't read ${what}, so nothing is decided: ${answer.error}. Run this job again.`);
 }
 
-/** The build the dev channel points at; 0 before the first. */
-function pointed(): number {
-  const body = read("contents/latest?ref=dev-channel", "the dev channel's pointer");
-  if (body === null) return 0;
-  const file: { readonly content?: string } = JSON.parse(body);
-  const text = Buffer.from(file.content ?? "", "base64").toString("latin1");
-  // The app's rule: digits and at most one final newline.
-  const digits = /^([1-9][0-9]{0,11})\n?$/.exec(text)?.[1];
-  if (digits === undefined || text.length > 32 || Number(digits) > DEV_NUMBER_MAX) {
-    fail(`the dev-channel branch's "latest" isn't a build number (${JSON.stringify(text.slice(0, 40))}), so no app follows it. Put the newest published build's number in it.`);
-  }
-  return Number(digits);
-}
-
 /** Whether dev-N is published (drafts have no tag, so they aren't found). */
 const published = read(`releases/tags/${tag}`, `the release ${tag}`) !== null;
 if (published) {
@@ -55,7 +42,9 @@ if (published) {
   if (tagged.sha !== commit) fail(`${tag} was published from ${tagged.sha}, not from ${commit}: one number means one commit (was master's history rewritten?). Nothing is built.`);
 }
 
-const latest = pointed();
+const pointer = readDevPointer(repo);
+if (!pointer.ok) fail(pointer.error);
+const latest = pointer.number;
 function decide(build: boolean, why: string): void {
   const lines = `build=${build}\nwhy=${why}\n`;
   process.stdout.write(lines);
