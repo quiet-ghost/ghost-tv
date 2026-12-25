@@ -214,7 +214,9 @@ impl Target for LayerTarget {
             self.context.ClearState();
             self.context.Flush();
         }
+        let t = Instant::now();
         self.layer.fit(place.pixels)?;
+        crate::fault::note(format_args!("layer buffers {:.1}", ms(t.elapsed())));
         self.size = place.pixels;
         Ok(())
     }
@@ -392,7 +394,10 @@ impl<'a> Renderer<'a> {
             return Ok(());
         }
         self.window_only = true;
-        if let Err(why) = presenter.present(shared, self.rctx, place, fresh) {
+        let t = Instant::now();
+        let presented = presenter.present(shared, self.rctx, place, fresh);
+        crate::fault::note(format_args!("layer {:?} {:.1} shown {}", place.pixels, ms(t.elapsed()), presenter.shown() == Some(place)));
+        if let Err(why) = presented {
             return if presenter.target.render_failed { Err(why) } else { self.layer_failed(&why) };
         }
         // The layer has the picture: Rune's way needs no textures until it draws again.
@@ -548,7 +553,10 @@ impl<'a> Renderer<'a> {
         if resized {
             if let Path::Shared(frames) = &mut self.path {
                 self.plain = None;
-                if let Err(e) = frames.resize(&self.d3d, size) {
+                let t = Instant::now();
+                let made = frames.resize(&self.d3d, size);
+                crate::fault::note(format_args!("textures {size:?} {:.1}", ms(t.elapsed())));
+                if let Err(e) = made {
                     self.copy_instead(&e);
                     size = readback_size(element, video);
                 }
@@ -611,6 +619,7 @@ impl<'a> Renderer<'a> {
                 };
                 let Some((slot, texture)) = slot.and_then(|slot| frames.texture(slot).map(|texture| (slot, texture))) else {
                     skip(self.rctx);
+                    crate::fault::note(format_args!("skipped"));
                     lock(&shared.stats).skipped += 1;
                     return Ok(());
                 };
@@ -632,6 +641,7 @@ impl<'a> Renderer<'a> {
                 match shared.surface.push_shared(frame, self.frame_id) {
                     Ok(()) => {
                         drew(shared);
+                        crate::fault::note(format_args!("drawn {size:?} render {:.1} finish {:.1} redraw {redraw}", ms(t1 - t0), ms(t1.elapsed())));
                         let mut stats = lock(&shared.stats);
                         stats.frames += 1;
                         stats.render_ms.push(ms(t1 - t0));

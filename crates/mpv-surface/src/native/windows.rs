@@ -62,6 +62,8 @@ impl Native {
     }
 }
 
+static SETTLED: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+
 impl AppLayer for Native {
     fn ask(&self, size: Option<(u32, u32)>) -> LayerStatus {
         let pixels = size.map(|(w, h)| [w, h]);
@@ -71,12 +73,17 @@ impl AppLayer for Native {
         }
         let place = pixels.map(|pixels| Place { pixels });
         if let Some(shared) = self.0.ask_changed(place) {
+            crate::fault::note(format_args!("ui ask {pixels:?}"));
+            if pixels.is_none() {
+                *lock(&SETTLED) = Some(std::time::Instant::now());
+            }
             steer(&shared, place, false);
         }
         let (surface, gone) = lock(&self.0.layers).take();
         // Closed here and nowhere else: Rune uses a handle right after asking for it, on this thread.
         drop(gone);
         let (showing, running, refused) = self.0.answer(pixels);
+        let running = running && lock(&SETTLED).is_none_or(|at| at.elapsed() >= Duration::from_millis(crate::fault::settle()));
         LayerStatus { surface, showing, running, refused }
     }
 
@@ -86,7 +93,9 @@ impl AppLayer for Native {
 
     fn take_back(&self, _surface: &NativeSurface) {
         // The render thread pushes it: only that thread may use mpv's renderer.
-        self.0.wait_taken_back(TAKE_BACK);
+        let t = std::time::Instant::now();
+        let got = self.0.wait_taken_back(TAKE_BACK);
+        crate::fault::note(format_args!("ui take_back {got} {:.1}", t.elapsed().as_secs_f64() * 1e3));
     }
 
     fn refused(&self, why: &str) {
