@@ -22,9 +22,12 @@ use crate::win::layer::Layer;
 use crate::win::shared_frames::SharedFrames;
 use crate::{Ctl, Handle, Phase, Readback, Shared, capped, deliver, drew, error_string, fault, lock, ms, on_update, readback_choice, readback_size, update_flags};
 
-/// How long to wait for Rune to say which adapter it draws with.
-const ADAPTER_WAIT: Duration = Duration::from_secs(2);
-const ADAPTER_POLL: Duration = Duration::from_millis(20);
+/// How long after the start to look out for Rune saying which adapter it draws with, and how often: moving there
+/// before a file plays costs nothing. Later it's noticed with the next frame.
+const ADAPTER_WAIT: Duration = Duration::from_secs(10);
+const ADAPTER_POLL: Duration = Duration::from_millis(50);
+/// Adapters followed before OpenGL takes over.
+const MOVES: u32 = 3;
 /// How long a layer that failed stays up while the window hasn't taken the video back.
 const RETIRE_WAIT: Duration = Duration::from_secs(1);
 /// How long the layer stays up once Direct3D has stopped, for the window to draw the video itself.
@@ -51,47 +54,66 @@ pub(crate) fn run(shared: &Arc<Shared>, ready: &mpsc::Sender<Result<(), String>>
             std::thread::park();
         }
     }
-    let luid = rune_adapter(shared);
-    if lock(&shared.ctl).quit {
-        return Ended::Quit;
-    }
-    let (d3d, rctx) = match start(&shared.mpv, native.asked(), luid) {
-        Ok(started) => started,
-        Err(why) => {
-            native.give_up(&why);
-            return Ended::Unused;
+    let mut moves = 0;
+    loop {
+        // Never waited for: Rune says it once its window has a GPU, which on the window's own thread, or with
+        // only a software adapter, is after this has answered.
+        let (d3d, rctx) = match start(&shared.mpv, native.asked(), adapter_luid()) {
+            Ok(started) => started,
+            Err(why) => {
+                native.give_up(&why);
+                return if moves == 0 { Ended::Unused } else { Ended::Lost };
+            }
+        };
+        // SAFETY: `shared` outlives the callback, which is cleared before this function returns or starts over.
+        unsafe { mpv_render_context_set_update_callback(rctx, Some(on_update), Arc::as_ptr(shared) as *mut c_void) };
+        native.connect(shared);
+        if moves == 0 {
+            shared.surface.set_app_layer(Some(Arc::new(native.clone())));
+            ready.send(Ok(())).ok();
+        } else {
+            set_video(shared, c"auto");
         }
-    };
-    // SAFETY: `shared` outlives the callback, which is cleared before this function returns.
-    unsafe { mpv_render_context_set_update_callback(rctx, Some(on_update), Arc::as_ptr(shared) as *mut c_void) };
-    native.connect(shared);
-    shared.surface.set_app_layer(Some(Arc::new(native.clone())));
-    ready.send(Ok(())).ok();
 
-    let mut renderer = Renderer::new(shared, native, d3d, rctx);
-    let ended = renderer.draw();
-    if let Err(why) = &ended {
-        renderer.hand_over(why);
-    }
-    renderer.close(ended.is_err());
-    match ended {
-        Ok(()) => Ended::Quit,
-        Err(_) => Ended::Lost,
+        let mut renderer = Renderer::new(shared, native.clone(), d3d, rctx, moves);
+        match renderer.draw() {
+            Ok(()) => {
+                renderer.close(false);
+                return Ended::Quit;
+            }
+            Err(Stop::Moved) if moves < MOVES => {
+                renderer.hand_over(None);
+                renderer.close(true);
+                moves += 1;
+            }
+            Err(stop) => {
+                renderer.hand_over(Some(&stop.why()));
+                renderer.close(true);
+                return Ended::Lost;
+            }
+        }
     }
 }
 
-/// Rune's adapter, once it has made a window on one. Worth a short wait: moving to it later means starting over.
-fn rune_adapter(shared: &Shared) -> Option<(i32, u32)> {
-    let until = Instant::now() + ADAPTER_WAIT;
-    loop {
-        if let Some(luid) = adapter_luid() {
-            return Some(luid);
+/// Why drawing stops while the player goes on.
+enum Stop {
+    /// Rune draws with another adapter than this device's.
+    Moved,
+    Failed(String),
+}
+
+impl Stop {
+    fn why(self) -> String {
+        match self {
+            Self::Moved => "the window keeps moving to other graphics adapters".into(),
+            Self::Failed(why) => why,
         }
-        let ctl = lock(&shared.ctl);
-        if ctl.quit || Instant::now() >= until {
-            return None;
-        }
-        drop(shared.wake.wait_timeout(ctl, ADAPTER_POLL));
+    }
+}
+
+impl From<String> for Stop {
+    fn from(why: String) -> Self {
+        Self::Failed(why)
     }
 }
 
@@ -243,6 +265,11 @@ struct Renderer<'a> {
     pushed: [u32; 2],
     /// A new frame came that a blank surface hasn't had yet.
     owed: bool,
+    /// Taking over in the middle of a file: mpv draws black until its first frame, so nothing is drawn before.
+    pictureless: bool,
+    /// How many devices there were before this one, and since when there has been this one.
+    moves: u32,
+    since: Instant,
     /// When the last frame drawn under a frame-rate cap shows (`mpv_get_time_us` microseconds).
     last_shown: Option<i64>,
     frame_id: u64,
@@ -250,7 +277,7 @@ struct Renderer<'a> {
 }
 
 impl<'a> Renderer<'a> {
-    fn new(shared: &'a Shared, native: Native, d3d: D3d, rctx: *mut mpv_render_context) -> Self {
+    fn new(shared: &'a Shared, native: Native, d3d: D3d, rctx: *mut mpv_render_context, moves: u32) -> Self {
         let path = if readback_choice() == Readback::Always {
             eprintln!("mpv-surface: copying frames through the CPU (MPV_SURFACE_READBACK is set)");
             Path::Copied
@@ -270,6 +297,9 @@ impl<'a> Renderer<'a> {
             window_only: false,
             pushed: [0, 0],
             owed: false,
+            pictureless: moves > 0,
+            moves,
+            since: Instant::now(),
             last_shown: None,
             frame_id: 0,
             rendered: 0,
@@ -277,7 +307,7 @@ impl<'a> Renderer<'a> {
     }
 
     /// The render loop. Ok: the player quits. Err: why Direct3D can't go on.
-    fn draw(&mut self) -> Result<(), String> {
+    fn draw(&mut self) -> Result<(), Stop> {
         let shared = self.shared;
         loop {
             let usable = self.native.0.usable();
@@ -289,17 +319,22 @@ impl<'a> Renderer<'a> {
                 let current = self.drawn_size();
                 let shown = self.presenter.as_ref().and_then(Presenter::shown);
                 let (shared_textures, window_only, pushed) = (matches!(self.path, Path::Shared(_)), self.window_only, self.pushed);
+                let pictureless = self.pictureless;
                 let idle = |ctl: &Ctl| match ctl.native {
+                    _ if pictureless => true,
                     Some(place) if usable => shown == Some(place) && (shared_textures || reshaped(pushed, ctl.size, ctl.video).is_none()),
                     _ => !window_only && wanted(shared_textures, ctl.size, ctl.video) == current,
                 };
                 let mut ctl = lock(&shared.ctl);
-                while !ctl.update && !ctl.asked && !ctl.quit && idle(&ctl) {
-                    let Some((_, since)) = &self.retiring else {
-                        ctl = shared.wake.wait(ctl).unwrap_or_else(|e| e.into_inner());
-                        continue;
+                while !ctl.update && !ctl.asked && !ctl.quit && idle(&ctl) && !self.moved() {
+                    let left = match &self.retiring {
+                        Some((_, since)) => RETIRE_WAIT.saturating_sub(since.elapsed()),
+                        None if adapter_luid().is_none() && self.since.elapsed() < ADAPTER_WAIT => ADAPTER_POLL,
+                        None => {
+                            ctl = shared.wake.wait(ctl).unwrap_or_else(|e| e.into_inner());
+                            continue;
+                        }
                     };
-                    let left = RETIRE_WAIT.saturating_sub(since.elapsed());
                     if left.is_zero() {
                         break;
                     }
@@ -310,8 +345,8 @@ impl<'a> Renderer<'a> {
                 }
                 (std::mem::take(&mut ctl.update), std::mem::take(&mut ctl.asked), ctl.size, ctl.video, ctl.max_fps, ctl.native)
             };
-            if adapter_luid().is_some_and(|luid| luid != self.d3d.luid) {
-                return Err("the window moved to another graphics adapter".into());
+            if self.moved() {
+                return Err(Stop::Moved);
             }
             // A new ask: what is on the layer may not be what the window last heard.
             if asked && let Some(presenter) = self.presenter.as_mut() {
@@ -327,10 +362,20 @@ impl<'a> Renderer<'a> {
         }
     }
 
+    /// Whether Rune is known to draw with another adapter than this device's: it couldn't open textures shared from it.
+    fn moved(&self) -> bool {
+        let forced = self.moves == 0 && self.rendered >= 60 && fault::hit("moved");
+        forced || adapter_luid().is_some_and(|luid| luid != self.d3d.luid)
+    }
+
     fn on_layer(&mut self, place: Place, update: bool, max_fps: Option<u32>) -> Result<(), String> {
         let shared = self.shared;
         // Before anything that can fail: every update is answered.
         let fresh = update_flags(self.rctx, update) & MPV_RENDER_UPDATE_FRAME != 0;
+        self.pictureless &= !fresh;
+        if self.pictureless {
+            return Ok(());
+        }
         if self.presenter.is_none() {
             match LayerTarget::new(&self.d3d, place.pixels) {
                 Ok(target) => {
@@ -381,9 +426,10 @@ impl<'a> Renderer<'a> {
         Ok(())
     }
 
-    /// Direct3D can't go on. A picture only the layer has is pushed first, and the layer stays until the window has
-    /// stopped asking for it, so the video's place is never empty or showing an old frame.
-    fn hand_over(&mut self, why: &str) {
+    /// Drawing stops. A picture only the layer has is pushed first, and the layer stays until the window has
+    /// stopped asking for it, so the video's place is never empty or showing an old frame. `why`: Direct3D can't go
+    /// on; none when it starts again on another adapter.
+    fn hand_over(&mut self, why: Option<&str>) {
         let shared = self.shared;
         let layer = self.presenter.as_ref().map(|presenter| &presenter.target.layer).or(self.retiring.as_ref().map(|(layer, _)| layer));
         let layered = layer.is_some();
@@ -400,7 +446,9 @@ impl<'a> Renderer<'a> {
                 Err(e) => eprintln!("mpv-surface: the window keeps an older picture until the next frame: {e}"),
             }
         }
-        self.native.give_up(why);
+        if let Some(why) = why {
+            self.native.give_up(why);
+        }
         (shared.notify)();
         if layered {
             drop(shared.wake.wait_timeout_while(lock(&shared.ctl), HAND_OVER_WAIT, |ctl| !ctl.quit && ctl.native.is_some()));
@@ -518,6 +566,10 @@ impl<'a> Renderer<'a> {
             }
         }
         let flags = update_flags(self.rctx, update);
+        self.pictureless &= flags & MPV_RENDER_UPDATE_FRAME == 0;
+        if self.pictureless {
+            return Ok(());
+        }
         // A picture only the layer had is drawn again for Rune, at once: the window's frame waits for it.
         let redraw = std::mem::take(&mut self.window_only);
         if lock(&shared.ctl).stopped {

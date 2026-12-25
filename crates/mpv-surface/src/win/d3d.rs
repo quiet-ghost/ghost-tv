@@ -13,7 +13,7 @@ use windows::Win32::Graphics::Direct3D11::{
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
 use windows::Win32::Graphics::Dxgi::{
-    CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, IDXGIAdapter, IDXGIAdapter1, IDXGIFactory4,
+    CreateDXGIFactory1, DXGI_ADAPTER_DESC1, DXGI_ADAPTER_FLAG_SOFTWARE, IDXGIAdapter, IDXGIAdapter1, IDXGIFactory4,
 };
 use windows::Win32::System::Threading::WaitForSingleObject;
 use windows::core::Interface;
@@ -32,7 +32,8 @@ pub(crate) struct D3d {
 }
 
 impl D3d {
-    /// On the adapter with `luid`, or the first one. `video`: for hardware decoding too, where the
+    /// On the adapter with `luid`, or else the one Rune draws with unless told otherwise: the first DXGI lists (the
+    /// primary display's) that isn't software, if there is one. `video`: for hardware decoding too, where the
     /// driver has it.
     pub fn new(luid: Option<(i32, u32)>, video: bool) -> Result<Self, String> {
         // SAFETY: plain D3D11 and DXGI calls with valid arguments and out-pointers to locals.
@@ -40,7 +41,10 @@ impl D3d {
             let factory: IDXGIFactory4 = CreateDXGIFactory1().map_err(failed("CreateDXGIFactory1"))?;
             let adapter: IDXGIAdapter = match luid {
                 Some((high, low)) => factory.EnumAdapterByLuid(LUID { LowPart: low, HighPart: high }).map_err(failed("EnumAdapterByLuid"))?,
-                None => factory.EnumAdapters(0).map_err(failed("EnumAdapters"))?,
+                None => match (0..).map_while(|i| factory.EnumAdapters1(i).ok()).find(|a| a.GetDesc1().is_ok_and(|desc| !software(&desc))) {
+                    Some(adapter) => adapter.cast().map_err(failed("IDXGIAdapter"))?,
+                    None => factory.EnumAdapters(0).map_err(failed("EnumAdapters"))?,
+                },
             };
             let create = |flags: D3D11_CREATE_DEVICE_FLAG| {
                 let (mut device, mut context): (Option<ID3D11Device>, Option<ID3D11DeviceContext>) = (None, None);
@@ -73,9 +77,7 @@ impl D3d {
             }
             let desc = adapter.cast::<IDXGIAdapter1>().and_then(|a| a.GetDesc1()).map_err(failed("describing the adapter"))?;
             let luid = (desc.AdapterLuid.HighPart, desc.AdapterLuid.LowPart);
-            // Microsoft's basic render driver doesn't always carry the software flag.
-            let software = desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0 || (desc.VendorId, desc.DeviceId) == (0x1414, 0x8c);
-            Ok(Self { device, context, luid, software })
+            Ok(Self { device, context, luid, software: software(&desc) })
         }
     }
 
@@ -141,6 +143,11 @@ impl D3d {
         }
         Ok(pixels)
     }
+}
+
+/// The adapter draws on the CPU. Microsoft's basic render driver doesn't always carry the flag.
+fn software(desc: &DXGI_ADAPTER_DESC1) -> bool {
+    desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0 || (desc.VendorId, desc.DeviceId) == (0x1414, 0x8c)
 }
 
 /// What a D3D11 texture is for.

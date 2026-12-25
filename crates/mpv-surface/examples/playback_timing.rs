@@ -2,16 +2,16 @@
 //! with the window drawing every frame:
 //!
 //!     cargo run --release -p mpv-surface --example playback_timing -- <clip> [--backend native|window] [--thread window|own]
-//!         [--start-only] [--second <clip of another size>] [--shader-cache <folder>] [--samples <file.csv>] [--libmpv <path>]
+//!         [--start-only] [--second <clip of another size>] [--shader-cache <folder>] [--samples <file.csv>] [--inside <WxH>] [--libmpv <path>]
 //!
 //! Plays the clip on a loop in a window and prints one `timing <what> <milliseconds>` line each for: making the
-//! player (`start`), from loading to the first frame (`first-frame`), to `Playing` (`playing`) and to where the
+//! player (`start`), from loading to the first picture (`first-picture`), to `Playing` (`playing`) and to where the
 //! clock would have been without any delay (`behind`); what three loops, twelve resizes of the video and nothing
-//! at all lose against the wall clock (`lost-*`); and seeking and switching to `--second` (as a change of quality
+//! at all lose against the wall clock (`lost-*`); the longest wait for a frame while resizing; and seeking and switching to `--second` (as a change of quality
 //! does), until the clock moves on. `--thread window` makes the player on the window's own thread, which can't
 //! open its window meanwhile; the app makes it on a thread of its own. `--samples` keeps every sample.
 
-use mpv_surface::{Moment, Native, Options, Phase, Player};
+use mpv_surface::{Glance, Moment, Native, Options, Phase, Player};
 use rune::{App, AppSpec, Color, Cx, El, NativeSurface, SurfaceFit, Tx, Waker, col, el};
 use std::fmt::Write as _;
 use std::process::ExitCode;
@@ -30,10 +30,12 @@ struct Args {
     shader_cache: Option<String>,
     samples: Option<String>,
     libmpv: Option<String>,
+    /// The window's inside, in points.
+    inside: [f32; 2],
 }
 
 fn args() -> Result<Args, String> {
-    let mut out = Args { clip: String::new(), second: None, native: false, on_window: false, start_only: false, shader_cache: None, samples: None, libmpv: None };
+    let mut out = Args { clip: String::new(), second: None, native: false, on_window: false, start_only: false, shader_cache: None, samples: None, libmpv: None, inside: [960.0, 540.0] };
     let mut it = rune::extra_args().iter();
     while let Some(a) = it.next() {
         let mut value = || it.next().cloned().ok_or_else(|| format!("{a} takes a value"));
@@ -52,6 +54,10 @@ fn args() -> Result<Args, String> {
             "--second" => out.second = Some(value()?),
             "--shader-cache" => out.shader_cache = Some(value()?),
             "--samples" => out.samples = Some(value()?),
+            "--inside" => {
+                let size = value()?;
+                out.inside = size.split_once('x').and_then(|(w, h)| Some([w.parse().ok()?, h.parse().ok()?])).ok_or_else(|| format!("--inside takes WxH, not {size}"))?;
+            }
             "--libmpv" => out.libmpv = Some(value()?),
             flag if flag.starts_with("--") => return Err(format!("unknown option {flag}")),
             clip => out.clip = clip.to_owned(),
@@ -69,6 +75,7 @@ struct Run {
     /// How far the video is inset in the window, which is how its size is changed.
     inset: AtomicU32,
     relaid: AtomicBool,
+    drawn: AtomicU32,
     passed: OnceLock<bool>,
     launched: Instant,
 }
@@ -85,6 +92,11 @@ struct Sample {
     time: f64,
     playing: bool,
     frames: u64,
+    /// Frames the window drew so far, and whether native video was on the screen without them.
+    drawn: u32,
+    layered: bool,
+    /// Every frame read back since the last sample was black: mpv draws one before it has a picture.
+    black: bool,
 }
 
 /// Samples the player until told otherwise.
@@ -98,8 +110,9 @@ impl Watch<'_> {
     fn sample(&mut self) -> &Sample {
         std::thread::sleep(SAMPLE);
         let status = self.player.status();
-        let frames = self.player.take_stats().frames;
-        self.seen.push(Sample { at: self.run.launched.elapsed().as_secs_f64(), time: status.time, playing: status.phase == Phase::Playing, frames });
+        let stats = self.player.take_stats();
+        let black = !stats.glances.is_empty() && stats.glances.iter().all(Glance::black);
+        self.seen.push(Sample { at: self.run.launched.elapsed().as_secs_f64(), time: status.time, playing: status.phase == Phase::Playing, frames: stats.frames, drawn: self.run.drawn.load(Ordering::Acquire), layered: self.run.native.as_ref().is_some_and(Native::presenting), black });
         &self.seen[self.seen.len() - 1]
     }
 
@@ -167,9 +180,9 @@ fn measure(run: &Run, player: &Player) -> Result<(), String> {
     let mut watch = Watch { run, player, seen: Vec::new() };
     let measured = steps(run, player, &mut watch);
     if let Some(path) = &run.args.samples {
-        let mut text = String::from("at,time,playing,frames\n");
+        let mut text = String::from("at,time,playing,frames,drawn,layered\n");
         for s in &watch.seen {
-            writeln!(text, "{:.3},{:.3},{},{}", s.at, s.time, u8::from(s.playing), s.frames).ok();
+            writeln!(text, "{:.3},{:.3},{},{},{},{}", s.at, s.time, u8::from(s.playing), s.frames, s.drawn, u8::from(s.layered)).ok();
         }
         std::fs::write(path, text).map_err(|e| format!("{path}: {e}"))?;
     }
@@ -177,12 +190,14 @@ fn measure(run: &Run, player: &Player) -> Result<(), String> {
 }
 
 fn steps(run: &Run, player: &Player, watch: &mut Watch) -> Result<(), String> {
+    // A frame drawn before there was a file isn't the clip's.
+    player.take_stats();
     let loaded = Instant::now();
     player.load(&run.args.clip)?;
     let (mut first, mut playing) = (None, None);
     let moving = watch.until(loaded, |s| {
         let now = loaded.elapsed().as_secs_f64();
-        if s.frames > 0 {
+        if s.frames > 0 && !s.black && player.status().video_size.is_some() {
             first.get_or_insert(now);
         }
         if s.playing {
@@ -190,7 +205,7 @@ fn steps(run: &Run, player: &Player, watch: &mut Watch) -> Result<(), String> {
         }
         first.is_some() && playing.is_some() && s.time > 0.0
     });
-    say("first-frame", first)?;
+    say("first-picture", first)?;
     say("playing", playing)?;
     let Some(length) = player.status().duration.filter(|l| *l > 1.0 && moving.is_some()) else {
         return Err("the clip didn't play, or is too short".into());
@@ -204,7 +219,7 @@ fn steps(run: &Run, player: &Player, watch: &mut Watch) -> Result<(), String> {
         return Ok(());
     }
     say("lost-in-loops", Some(watch.lost(length, length * 3.0 + 0.5, |_| {})))?;
-    let mut resizes = 0;
+    let (mut resizes, before) = (0, watch.seen.len());
     say("lost-in-resizes", Some(watch.lost(length, 4.0, |at| {
         if resizes < 12 && at >= f64::from(resizes) * 0.25 {
             resizes += 1;
@@ -213,13 +228,16 @@ fn steps(run: &Run, player: &Player, watch: &mut Watch) -> Result<(), String> {
         }
     })))?;
 
+    let frames: Vec<f64> = watch.seen[before..].iter().filter(|s| s.frames > 0).map(|s| s.at).collect();
+    say("longest-in-resizes", frames.windows(2).map(|pair| pair[1] - pair[0]).max_by(f64::total_cmp))?;
+
     let mut worst = Some(0.0_f64);
     for to in [0.6, 0.2, 0.7, 0.3].map(|part| part * length) {
         let asked = Instant::now();
         player.command(&["seek", &format!("{to:.3}"), "absolute+exact"])?;
         let mut frames = 0;
         let took = watch.until(asked, |s| {
-            frames += s.frames;
+            frames += if s.black { 0 } else { s.frames };
             frames > 0 && s.time > to && s.time < to + 1.0
         });
         worst = worst.zip(took).map(|(a, b)| a.max(b));
@@ -234,7 +252,7 @@ fn steps(run: &Run, player: &Player, watch: &mut Watch) -> Result<(), String> {
         let mut frames = 0;
         let took = watch.until(asked, |s| {
             let other = player.status().video_size.is_some_and(|now| Some(now) != was);
-            frames += if other { s.frames } else { 0 };
+            frames += if other && !s.black { s.frames } else { 0 };
             frames > 0 && s.time > to
         });
         say("switch", took)?;
@@ -321,21 +339,28 @@ fn main() -> ExitCode {
         }
     };
     let installer = native.clone();
+    let inside = args.inside;
     let run = Run {
         args,
         surface: NativeSurface::new(),
         native,
         player: Mutex::default(),
-        size: Mutex::new([960, 540]),
+        size: Mutex::new(inside.map(|side| side as u32)),
         inset: AtomicU32::new(0),
         relaid: AtomicBool::new(false),
+        drawn: AtomicU32::new(0),
         passed: OnceLock::new(),
         launched: Instant::now(),
     };
     if RUN.set(run).is_err() {
         return ExitCode::FAILURE;
     }
-    let app = App::new(AppSpec { setup: Some(setup), poll: Some(poll), ..AppSpec::new("ghost-tv playback timing", (960.0, 540.0), || (), view) });
+    let app = App::new(AppSpec { setup: Some(setup), poll: Some(poll), ..AppSpec::new("ghost-tv playback timing", (inside[0], inside[1]), || (), view) });
+    let app = app.on_frame_encoded(|frame| {
+        if frame.outcome() == rune::FrameOutcome::Drawn && let Some(run) = RUN.get() {
+            run.drawn.fetch_add(1, Ordering::AcqRel);
+        }
+    });
     match installer {
         Some(native) => native.install(app).run(),
         None => app.run(),

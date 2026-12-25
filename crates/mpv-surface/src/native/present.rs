@@ -73,8 +73,8 @@ impl<T: Target> Presenter<T> {
         }
         self.swapped = self.swapped.saturating_add(1);
         if self.swapped == LOG_AFTER {
-            self.native.tell(Moment::Shown);
-            if self.native.announces() {
+            // Once: another device's frames are nothing new.
+            if self.native.tell(Moment::Shown) && self.native.announces() {
                 let hwdec = lock(&shared.status).hwdec.clone();
                 let decoder = match hwdec.as_str() {
                     "" | "no" => "software",

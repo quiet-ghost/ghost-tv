@@ -1059,9 +1059,10 @@ mod check {
             return;
         }
 
-        // With these two a layer that shows the video stops doing so; the others never have one, or keep it.
+        // With these a layer that shows the video stops doing so; the others never have one, or keep it.
         let fault = std::env::var("MPV_SURFACE_FAULT").unwrap_or_default();
-        let lost = fault == "lost";
+        // Direct3D starts again in the middle of the video, or OpenGL does.
+        let lost = fault == "lost" || fault == "moved";
         let mut ages = (lost || fault == "present").then(Ages::default);
         let (mut armed, mut switched) = (false, None::<Instant>);
         let until = Instant::now() + Duration::from_secs(run.args.secs);

@@ -89,16 +89,17 @@ impl<S, P> Link<S, P> {
     }
 
     /// Passes `moment` on. `FirstShow` and `Shown` go once each: the first only while the surface is
-    /// usable, the second only after it.
-    pub(super) fn tell(&self, moment: Moment) {
+    /// usable, the second only after it. Whether it was passed on.
+    pub(super) fn tell(&self, moment: Moment) -> bool {
         let mut told = lock(&self.told);
         match moment {
             Moment::FirstShow if told.is_none() && self.usable() => *told = Some(moment),
             Moment::Shown if *told == Some(Moment::FirstShow) => *told = Some(moment),
-            Moment::FirstShow | Moment::Shown => return,
+            Moment::FirstShow | Moment::Shown => return false,
             Moment::Hung | Moment::Software | Moment::Drew => {}
         }
         (self.app)(moment);
+        true
     }
 
     pub(super) fn state(&self) -> MutexGuard<'_, State<S, P>> {
@@ -332,8 +333,9 @@ pub(super) fn steer(shared: &Shared, native: Option<Place>, quit: bool) {
 }
 
 impl Native {
-    pub(crate) fn tell(&self, moment: Moment) {
-        self.0.tell(moment);
+    /// Whether the app was told: `FirstShow` and `Shown` go once.
+    pub(crate) fn tell(&self, moment: Moment) -> bool {
+        self.0.tell(moment)
     }
 
     pub(crate) fn announces(&self) -> bool {

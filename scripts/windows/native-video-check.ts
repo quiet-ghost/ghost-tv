@@ -41,6 +41,7 @@ const CASES: readonly Case[] = [
   { name: "lost", fault: "lost", end: "opengl", native: [0, 1], fallback: 1, stopped: 1 },
   { name: "lost-end", scenario: "end", fault: "lost", end: "opengl", native: [0, 1], fallback: 1, stopped: 1 },
   { name: "quit", scenario: "quit", fault: null, end: "native", native: [1], fallback: 0, stopped: 0 },
+  { name: "moved", fault: "moved", end: "native", native: [1], fallback: 0, stopped: 0 },
   { name: "share", fault: "share", end: "native", native: [1], fallback: 0, stopped: 0 },
   { name: "hang", fault: "hang", end: "opengl", native: [0], fallback: 1, stopped: 0 },
 ];
@@ -126,7 +127,7 @@ function writeTimingClip(path: string, width: number, height: number): void {
   try {
     writeSync(out, `YUV4MPEG2 W${width} H${height} F${FPS}:1 Ip A1:1 C420jpeg\n`);
     for (let i = 0; i < FPS * 6; i++) {
-      frame.fill(16 + ((i * 4) % 220), 0, luma);
+      frame.fill(60 + ((i * 4) % 170), 0, luma);
       writeSync(out, "FRAME\n");
       writeSync(out, frame);
     }
@@ -138,12 +139,13 @@ function writeTimingClip(path: string, width: number, height: number): void {
 /** How much longer than with the window drawing each may take, in milliseconds: a runner's noise. */
 const SLACK = new Map([
   ["start", 300],
-  ["first-frame", 300],
+  ["first-picture", 300],
   ["playing", 100],
   ["behind", 300],
   ["lost-at-first", 300],
   ["lost-in-loops", 200],
   ["lost-in-resizes", 200],
+  ["longest-in-resizes", 100],
   ["seek", 200],
   ["switch", 300],
 ]);
@@ -153,8 +155,9 @@ const median = (of: readonly number[]): number => of.toSorted((a, b) => a - b)[M
 /** Times native video and the window drawing in turn, prints both, and returns where native was slower. */
 function timings(program: string, out: string): string[] {
   const [clip, second, shaders] = [join(out, "timing.y4m"), join(out, "timing-2.y4m"), join(out, "shaders")];
-  writeTimingClip(clip, 320, 180);
-  writeTimingClip(second, 160, 90);
+  // The window's size: with no GPU the old path reads back no more than the video's, and native draws the window's.
+  writeTimingClip(clip, 480, 270);
+  writeTimingClip(second, 320, 180);
   const slower: string[] = [];
   const rows: string[] = [];
   // Made on the window's thread, a player that waits for the window waits for itself. Only the start differs.
@@ -165,7 +168,7 @@ function timings(program: string, out: string): string[] {
         const name = `timing-${thread}-${mode}-${round}`;
         step(name);
         const native = mode === "native" ? ["--backend", "native", "--shader-cache", shaders] : [];
-        const r = run(program, [clip, "--thread", thread, "--samples", join(out, `${name}.csv`), ...more, ...native], { timeoutMs: 120_000 });
+        const r = run(program, [clip, "--inside", "480x270", "--thread", thread, "--samples", join(out, `${name}.csv`), ...more, ...native], { timeoutMs: 120_000 });
         const log = `${r.stdout}\n--- stderr ---\n${r.stderr}\n--- exit ${r.status} ---\n`;
         writeFileSync(join(out, `${name}.log`), log);
         console.log(log);
