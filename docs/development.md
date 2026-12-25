@@ -328,12 +328,17 @@ The player keeps one timer for this (`ghost_player::Tick`): Rune keeps every `wa
 due, so one asked for at each poll polls again 100 ms later, and the polls pile up to the display's
 refresh rate.
 
-**Cost of opening.** The window's first frame waits for Vulkan: it comes 334 ms after the process
-starts, or 1.2 s when the driver's shader cache is empty (the first start after installing the app or
-a driver). Rune can paint an earlier one on the CPU, after about 0.1 s (`Compositor::opens_opaque`, a
-patch in ghost-tv's Rune, `docs/rune-fork.md`), but ghost-tv leaves that off: Vulkan would then start
-while mpv starts OpenGL, and on an NVIDIA desktop the window froze. Measured on the RTX 4090 desktop:
-a private headless Sway, a release viewer build, the median of 12 starts, or 6 with an empty cache.
+**Cost of opening.** The see-through window native video uses waits for Vulkan to show its first
+frame: it comes 334 ms after the process starts, or 1.2 s when the driver's shader cache is empty (the
+first start after installing the app or a driver). Rune can paint an earlier one on the CPU, after
+about 0.1 s (`Compositor::opens_opaque`, a patch in ghost-tv's Rune, `docs/rune-fork.md`), but
+ghost-tv leaves that off: Vulkan would then start while mpv starts OpenGL, and on an NVIDIA desktop
+the window froze. Measured on the RTX 4090 desktop: a private headless Sway, a release viewer build,
+the median of 12 starts, or 6 with an empty cache.
+
+Without native video (X11, `GHOST_TV_VIDEO_BACKEND=offscreen`, or after two bad starts) the window is
+opaque, and Rune still paints its first frame on the CPU and makes Vulkan meanwhile, while mpv starts.
+If mpv's start then holds a lock Vulkan needs, the interface stops answering until it lets go.
 
 **Limits.**
 
