@@ -4,13 +4,16 @@
  *
  * Drafts have no tag until published; a published release is immutable when the repository
  * setting is on (its assets can't change, its tag can't be deleted while it exists); digests are
- * computed from the bytes stored, unless a test overrides one. With `GH_STUB=<folder>`.
+ * computed from the bytes stored, unless a test overrides one. As for GITHUB_TOKEN, no release is
+ * created or published on a commit whose workflows aren't master's. With `GH_STUB=<folder>`.
  */
 import { chmodSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 export const REPO = "quiet-ghost/ghost-tv";
 export const BOT = "github-actions[bot]";
+/** The tree of .github/workflows of master and of every commit, unless a test says otherwise. */
+const WORKFLOWS = "1".repeat(40);
 
 const STUB = String.raw`#!/usr/bin/env node
 const fs = require("node:fs"), path = require("node:path"), crypto = require("node:crypto"), child = require("node:child_process");
@@ -33,6 +36,8 @@ const view = (r) => ({ id: r.id, tag_name: r.tag_name, name: r.name, body: r.bod
 const out = (v) => process.stdout.write(JSON.stringify(v));
 const locked = (r) => !r.draft && r.immutable;
 const sha = (tag) => s.commits[tag] ?? "0".repeat(40);
+const treeOf = (commit) => commit in s.commitWorkflows ? s.commitWorkflows[commit] : "${WORKFLOWS}";
+const allowed = (commit) => { if (treeOf(commit) !== s.workflows) die("Not Found (HTTP 404)"); };
 if (args[0] === "release" && args[1] === "download") {
   const r = s.releases.find((x) => x.tag_name === args[2] && !x.draft) ?? die("release not found");
   const to = args[args.indexOf("--dir") + 1];
@@ -59,6 +64,7 @@ for (let i = 1; i < args.length; i++) {
 }
 if (method === "GET" && Object.keys(fields).length > 0) method = "POST";
 const key = method + " " + endpoint.replace("https://uploads.github.com/", "");
+if (s.merge && key.includes(s.merge.before)) { s.workflows = s.merge.workflows; s.merge = null; save(); }
 for (const [part, message] of Object.entries(s.failures)) if (key.includes(part)) die(message);
 const R = "repos/${REPO}/";
 const route = endpoint.replace("https://uploads.github.com/", "").replace(R, "");
@@ -73,11 +79,15 @@ else if (method === "GET" && route === "contents/latest?ref=dev-channel") {
     const shown = child.spawnSync("git", ["--git-dir", s.remote, "show", "refs/heads/dev-channel:latest"]);
     content(shown.status === 0 ? shown.stdout.toString("latin1") : null);
   }
+} else if (method === "GET" && (m = /^contents\/\.github(?:\?ref=(.+))?$/.exec(route))) {
+  const tree = m[1] === undefined ? s.workflows : treeOf(m[1]);
+  tree === null ? die("Not Found (HTTP 404)") : out([{ name: "workflows", type: "dir", sha: tree }]);
 } else if (method === "GET" && route.startsWith("actions/workflows/ci.yml/runs?")) {
   const query = new URLSearchParams(route.slice(route.indexOf("?") + 1));
   // Each call takes the next snapshot; the last one stays.
   const now = s.runs.length > 1 ? s.runs.shift() : (s.runs[0] ?? []);
   save();
+  if (typeof now === "string") die(now);
   const found = now.filter((r) => r.head_sha === query.get("head_sha") && r.event === query.get("event") && r.head_branch === query.get("branch"));
   out({ total_count: found.length, workflow_runs: found });
 } else if (method === "GET" && route === "releases?per_page=100") out(s.releases.map(view));
@@ -88,11 +98,13 @@ else if (method === "GET" && (m = /^git\/matching-refs\/tags\/(.*)$/.exec(route)
 else if (method === "GET" && (m = /^commits\/tags\/(.+)$/.exec(route))) s.tags.includes(m[1]) ? out({ sha: sha(m[1]) }) : die("No commit found for SHA (HTTP 422)");
 else if (method === "GET" && route === "immutable-releases") { s.setting === "forbidden" ? die("Resource not accessible by integration (HTTP 403)") : out({ enabled: s.setting, enforced_by_owner: false }); }
 else if (method === "POST" && route === "releases") {
+  allowed(fields.target_commitish);
   const r = { id: s.next++, tag_name: fields.tag_name, name: fields.name, body: fields.body, author: { login: "${BOT}" }, created_at: new Date().toISOString().replace(/\.\d+/, ""),
     draft: fields.draft, prerelease: fields.prerelease, immutable: false, assets: [], target_commitish: fields.target_commitish, make_latest: fields.make_latest };
   s.releases.push(r); save(); out(view(r));
 } else if (method === "PATCH" && (m = /^releases\/(\d+)$/.exec(route))) {
   const r = release(m[1]);
+  if (fields.draft === false && r.draft) allowed(fields.target_commitish ?? r.target_commitish);
   for (const k of ["name", "body", "target_commitish", "prerelease"]) if (fields[k] !== undefined) r[k] = fields[k];
   if (fields.draft === false && r.draft) {
     r.draft = false; r.immutable = s.setting === true;
@@ -172,9 +184,15 @@ export interface Options {
   readonly failures?: Record<string, string>;
   readonly corruptUpload?: boolean;
   readonly becomesLatest?: boolean;
-  /** CI's runs as each successive call sees them. */
-  readonly runs?: ReadonlyArray<readonly WorkflowRun[]>;
+  /** CI's runs as each successive call sees them; a string is that call failing with it. */
+  readonly runs?: ReadonlyArray<readonly WorkflowRun[] | string>;
   readonly link?: boolean;
+  /** The tree of master's .github/workflows; null when it has none. */
+  readonly workflows?: string | null;
+  /** Commits whose workflows differ from `WORKFLOWS`. */
+  readonly commitWorkflows?: Record<string, string | null>;
+  /** A merge landing just before the first call whose "METHOD path" contains `before`. */
+  readonly merge?: { readonly before: string; readonly workflows: string | null };
 }
 
 export interface StubRelease {
@@ -265,6 +283,9 @@ export function github(dir: string, options: Options = {}): World {
       becomesLatest: options.becomesLatest ?? false,
       runs: options.runs ?? [],
       link: options.link ?? false,
+      workflows: options.workflows === undefined ? WORKFLOWS : options.workflows,
+      commitWorkflows: options.commitWorkflows ?? {},
+      merge: options.merge ?? null,
       next,
     }),
   );
@@ -277,7 +298,7 @@ export function github(dir: string, options: Options = {}): World {
 }
 
 /** Changes a running stub, as time passing on GitHub would. */
-export function patch(world: World, edit: Pick<Options, "corruptUpload" | "failures" | "devPointer">): void {
+export function patch(world: World, edit: Pick<Options, "corruptUpload" | "failures" | "devPointer" | "workflows">): void {
   const file = join(world.dir, "state.json");
   writeFileSync(file, JSON.stringify({ ...JSON.parse(readFileSync(file, "utf8")), ...edit }));
 }

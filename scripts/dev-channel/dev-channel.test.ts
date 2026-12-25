@@ -265,7 +265,7 @@ const ci = (conclusion: string | null, extra: Partial<WorkflowRun> = {}): Workfl
 });
 
 test("ci-passed.ts: only a successful newest run passes", () => {
-  const passed = (runs: ReadonlyArray<readonly WorkflowRun[]>, env: Record<string, string> = {}, failures: Record<string, string> = {}) =>
+  const passed = (runs: NonNullable<Options["runs"]>, env: Record<string, string> = {}, failures: Record<string, string> = {}) =>
     node("ci-passed.ts", [], { COMMIT, GH_STUB: github({ runs, failures }).dir, CI_PASSED_POLL_MS: "10", ...env });
   let r = passed([[ci("success")]]);
   assert.equal(r.status, 0, r.stderr);
@@ -290,6 +290,30 @@ test("ci-passed.ts: only a successful newest run passes", () => {
   r = passed([[ci("success")]], {}, { "actions/workflows": "Bad Gateway (HTTP 502)" });
   assert.equal(r.status, 1, "an outage is never a pass");
   assert.match(r.stderr, /HTTP 502/);
+});
+
+test("ci-passed.ts: a few failed reads are waited out, a lasting outage fails", () => {
+  const down = "Bad Gateway (HTTP 502)";
+  const wait = (runs: NonNullable<Options["runs"]>, env: Record<string, string> = {}) => {
+    const gh = github({ runs });
+    return { gh, ...node("ci-passed.ts", [], { COMMIT, GH_STUB: gh.dir, CI_PASSED_POLL_MS: "10", ...env }) };
+  };
+  const streaks = wait([down, down, [ci(null)], down, [ci("success")]]);
+  assert.equal(streaks.status, 0, streaks.stderr);
+  assert.equal(streaks.stdout.match(/trying again/g)?.length, 2, "said once for each streak");
+
+  const nine = Array.from({ length: 9 }, () => down);
+  assert.equal(wait([...nine, [ci(null)], ...nine, [ci("success")]]).status, 0, "only failures in a row count");
+
+  const lasting = wait([down]);
+  assert.equal(lasting.status, 1);
+  assert.match(lasting.stderr, /10 in a row.*isn't a pass.*HTTP 502/);
+  assert.equal(lasting.gh.calls().length, 10);
+
+  const late = wait([down], { CI_PASSED_LIMIT_MS: "1" });
+  assert.equal(late.status, 1, "the time limit holds through errors too");
+  assert.match(late.stderr, /HTTP 502/);
+  assert.equal(late.gh.calls().length, 1);
 });
 
 // ── publish.sh ───────────────────────────────────────────────────────────────────────────────
@@ -417,15 +441,19 @@ test("publish.sh: run again it changes nothing and keeps the published signature
 
 test("publish.sh: whatever step fails, running it again finishes the job", { skip: !publishing }, () => {
   const steps = [
-    ["creating the draft", `POST repos/${REPO}/releases`],
-    ["an upload", "assets?name=dev.json"],
-    ["publishing", "PATCH "],
-    ["the checks after publishing", "releases/latest"],
+    ["listing the releases", "releases?per_page", /GitHub refused --paginate repos\/.*releases\?per_page=100/],
+    ["comparing the workflows", "contents/.github", /couldn't read \.github\/workflows/],
+    ["creating the draft", `POST repos/${REPO}/releases`, /GitHub refused -X POST repos\/[^ ]*\/releases /],
+    ["an upload", "assets?name=dev.json", /GitHub refused -X POST .*assets\?name=dev\.json/],
+    ["publishing", "PATCH ", /GitHub refused -X PATCH repos\/[^ ]*\/releases\/\d+/],
+    ["the checks after publishing", "releases/latest", /couldn't read the latest release/],
   ] as const;
-  for (const [why, call] of steps) {
+  for (const [why, call, named] of steps) {
     const w = world({ failures: { [call]: "Bad Gateway (HTTP 502)" } });
     let r = w.publish();
     assert.equal(r.status, 1, why);
+    assert.match(r.stderr, named, why);
+    assert.match(r.stderr, /HTTP 502/, why);
     assert.equal(pointed(w.remote), "", `${why}: the pointer doesn't move`);
     patch(w.gh, { failures: {} });
     r = w.publish();
@@ -440,11 +468,66 @@ test("publish.sh: whatever step fails, running it again finishes the job", { ski
   chmodSync(hook, 0o755);
   let r = w.publish();
   assert.equal(r.status, 1);
-  assert.match(r.stdout, /the push to dev-channel was refused/);
+  assert.match(r.stderr, /the push to dev-channel was refused/);
   rmSync(hook);
   r = w.publish();
   assert.equal(r.status, 0, r.stdout + r.stderr);
   assert.equal(pointed(w.remote), "7\n");
+});
+
+/** Master's workflows after a merge changed them. */
+const MOVED = "2".repeat(40);
+
+test("publish.sh: overtaken by a change of the workflows, it leaves nothing and succeeds", { skip: !publishing }, () => {
+  const create = `POST repos/${REPO}/releases`;
+  const cases: ReadonlyArray<readonly [string, Options]> = [
+    ["before the draft", { workflows: MOVED }],
+    ["master has no workflows left", { workflows: null }],
+    ["a draft an earlier attempt left", { workflows: MOVED, releases: [{ tag: "dev-7", draft: true }] }],
+    ["between the check and creating the draft", { merge: { before: create, workflows: MOVED } }],
+    ["between the draft and publishing", { merge: { before: "assets?name=dev.json", workflows: MOVED } }],
+    ["between the check and publishing", { merge: { before: "PATCH ", workflows: MOVED } }],
+  ];
+  for (const [when, options] of cases) {
+    const w = world(options);
+    movePointer(w.remote, 6);
+    const r = w.publish();
+    assert.equal(r.status, 0, `${when}: ${r.stdout}${r.stderr}`);
+    assert.match(r.stdout, /a later merge changed the workflows.*the later merge's build carries this change/, when);
+    assert.deepEqual(dev7(w.gh), [], `${when}: no draft left`);
+    assert.ok(!w.gh.state().tags.includes("dev-7"), when);
+    assert.equal(pointed(w.remote), "6\n", `${when}: the pointer stays`);
+    if (when === "before the draft") assert.deepEqual(writes(w.gh.calls()), [], "nothing is created");
+  }
+});
+
+test("publish.sh: workflows that don't differ, or an already published build, are no obstacle", { skip: !publishing }, () => {
+  const none = world({ workflows: null, commitWorkflows: { [COMMIT]: null } });
+  let r = none.publish();
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  assert.equal(pointed(none.remote), "7\n", "neither side has workflows");
+
+  const w = world();
+  assert.equal(w.publish().status, 0);
+  patch(w.gh, { workflows: MOVED });
+  r = w.publish();
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  assert.match(r.stdout, /already published with exactly these files/);
+});
+
+test("publish.sh: a refusal that isn't about the workflows still fails", { skip: !publishing }, () => {
+  const refusals = [
+    [`POST repos/${REPO}/releases`, "Not Found (HTTP 404)"],
+    ["PATCH ", "Resource not accessible by integration (HTTP 403)"],
+  ] as const;
+  for (const [call, answer] of refusals) {
+    const w = world({ failures: { [call]: answer } });
+    const r = w.publish();
+    assert.equal(r.status, 1, r.stdout);
+    assert.match(r.stderr, /GitHub refused -X (POST|PATCH) /);
+    assert.ok(r.stderr.includes(answer), r.stderr);
+    assert.equal(pointed(w.remote), "");
+  }
 });
 
 test("publish.sh: a build the channel is past publishes nothing", { skip: !publishing }, () => {
@@ -494,13 +577,13 @@ test("publish.sh: another commit's or another build's dev-N is refused", { skip:
   const other = world({ releases: [{ tag: "dev-7", commit: OTHER }] });
   let r = other.publish();
   assert.equal(r.status, 1);
-  assert.match(r.stdout, /one number means one commit/);
+  assert.match(r.stderr, /one number means one commit/);
   assert.deepEqual(writes(other.gh.calls()), []);
   assert.equal(pointed(other.remote), "");
   const files = world({ releases: [{ tag: "dev-7", commit: COMMIT, assets: [{ name: "dev.json", body: "{}" }] }] });
   r = files.publish();
   assert.equal(r.status, 1);
-  assert.match(r.stdout, /already published with other files/);
+  assert.match(r.stderr, /already published with other files/);
   assert.deepEqual(writes(files.gh.calls()), []);
   assert.equal(pointed(files.remote), "");
 });
@@ -510,7 +593,7 @@ test("publish.sh: a wrong key or a file the build didn't make stops it before an
     const w = world({}, passphrase);
     const r = w.publish(env(w));
     assert.equal(r.status, 1, r.stdout);
-    assert.match(r.stdout, why);
+    assert.match(r.stderr, why);
     assert.deepEqual(writes(w.gh.calls()), []);
     assert.equal(pointed(w.remote), "");
   };
@@ -590,6 +673,7 @@ test("rehearse.ts: the whole publish, on a stand-in", { skip: !publishing }, () 
   assert.equal(r.status, 0, r.stdout + r.stderr);
   assert.match(r.stdout, /dev-40/);
   assert.match(r.stdout, /dev-39 finishing late publishes nothing/);
+  assert.match(r.stdout, /dev-41, overtaken by a merge that changed the workflows/);
   assert.ok(!r.stdout.includes("Failed"));
   assert.equal(readFileSync(summary, "utf8"), r.stdout);
   assert.deepEqual(readdirSync(dir).toSorted(), [...NAMES].toSorted(), "the build's folder is left as it was");
@@ -625,16 +709,42 @@ interface Call {
   readonly stdin: string;
 }
 
+/** A `minisign` without the slow key derivation, for cases where the keys themselves don't matter. */
+const SETUP_MINISIGN = `#!/bin/sh
+mode= pub= key= sig=
+while [ $# -gt 0 ]; do
+  case $1 in
+    -h) echo -E; exit 0 ;;
+    -G | -S) mode=$1 ;;
+    -p) pub=$2 ;;
+    -s) key=$2 ;;
+    -x) sig=$2 ;;
+  esac
+  shift
+done
+[ -z "$mode" ] || cat > /dev/null
+if [ "$mode" = -G ]; then
+  printf 'untrusted comment: stand-in\\nRWstandin\\n' > "$pub"
+  printf 'untrusted comment: stand-in\\nstand-in\\n' > "$key"
+elif [ "$mode" = -S ]; then
+  : > "$sig"
+fi
+`;
+
 interface Repository {
   readonly exists?: readonly string[];
   readonly rules?: readonly string[];
   readonly policy?: string;
 }
 
-function setup(state: Repository = {}) {
+function setup(state: Repository = {}, keys: "real" | "stand-in" = "real") {
   const dir = fresh("setup");
   writeFileSync(join(dir, "gh"), SETUP_GH);
   chmodSync(join(dir, "gh"), 0o755);
+  if (keys === "stand-in") {
+    writeFileSync(join(dir, "minisign"), SETUP_MINISIGN);
+    chmodSync(join(dir, "minisign"), 0o755);
+  }
   writeFileSync(join(dir, "state.json"), JSON.stringify({ exists: [], rules: [], policy: "false true", ...state }));
   writeFileSync(join(dir, "calls.log"), "");
   const keep = join(dir, "keep");
@@ -689,7 +799,7 @@ test("setup.sh: the branch rule before the secret, and no secret on a command li
 });
 
 test("setup.sh: refuses what exists, an open environment and a folder in the repository", { skip: settingUp }, () => {
-  let s = setup({ exists: ["GHOST_TV_DEV_PUBKEY"] });
+  let s = setup({ exists: ["GHOST_TV_DEV_PUBKEY"] }, "stand-in");
   let r = s.run(["--keep", s.keep]);
   assert.equal(r.status, 1);
   assert.match(r.stderr, /GHOST_TV_DEV_PUBKEY exists already[\s\S]*--replace/);
@@ -701,14 +811,14 @@ test("setup.sh: refuses what exists, an open environment and a folder in the rep
 
   const open: readonly Repository[] = [{ rules: ["1 branch *"] }, { policy: "true false" }];
   for (const state of open) {
-    s = setup(state);
+    s = setup(state, "stand-in");
     r = s.run(["--keep", s.keep]);
     assert.equal(r.status, 1);
     assert.match(r.stderr, /signing key|no secret was stored/);
     assert.match(r.stderr, /stopped partway/);
     assert.deepEqual(uploads(s.calls()), []);
   }
-  s = setup();
+  s = setup({}, "stand-in");
   r = s.run(["--keep", join(root, "keys-here")]);
   assert.equal(r.status, 1);
   assert.match(r.stderr, /inside the repository/);

@@ -4,7 +4,8 @@
 # against its build's digests: the signed feed dev.json and SHA256SUMS are added, the release
 # dev-$NUMBER is published once complete (scripts/release/prerelease.sh), then the dev-channel
 # branch's pointer moves to it and old builds are deleted. A build the channel is already past
-# publishes nothing. Run again after a failure, with the same files, it finishes the job.
+# publishes nothing, nor does one whose commit GitHub no longer takes a release on because a later
+# merge changed the workflows. Run again after a failure, with the same files, it finishes the job.
 #
 # Usage: GH_REPO=<owner/name> NUMBER=<n> COMMIT=<sha> CHANGE=<line> BUILT_SUMS=<file of
 #          "<sha256>  <name>" lines> PUBKEY=<dev public key> SIGNING_KEY_FILE=<file> \
@@ -16,7 +17,7 @@ dir=${1:?usage: publish.sh <dir>}
 # Kept out of the environment of every program but minisign, which reads it on stdin.
 password=${SIGNING_PASSWORD:-}
 unset SIGNING_PASSWORD
-fail() { echo "::error::publish: $*"; exit 1; }
+fail() { echo "::error::publish: $*" >&2; exit 1; }
 [[ "${NUMBER:-}" =~ ^[1-9][0-9]{0,11}$ ]] && [ "$NUMBER" -le 100000000000 ] || fail "NUMBER '${NUMBER:-}' isn't a build number; nothing was published"
 [[ "${COMMIT:-}" =~ ^[0-9a-f]{40}$ ]] || fail "COMMIT '${COMMIT:-}' isn't a full commit hash; nothing was published"
 : "${GH_REPO:?}" "${PUBKEY:?}" "${SIGNING_KEY_FILE:?}" "${BUILT_SUMS:?}"
@@ -50,7 +51,7 @@ fi
 # The only file in the folder matching a pattern.
 one() {
   local found=("$dir"/$1)
-  [ "${#found[@]}" = 1 ] && [ -f "${found[0]}" ] || fail "expected exactly one $1 in the build's files; nothing was published" >&2
+  [ "${#found[@]}" = 1 ] && [ -f "${found[0]}" ] || fail "expected exactly one $1 in the build's files; nothing was published"
   echo "${found[0]}"
 }
 shopt -s nullglob
@@ -126,9 +127,18 @@ More: [the development channel](https://github.com/$GH_REPO/blob/master/docs/dev
 <!-- ghost-tv-dev-channel -->
 NOTES
 
+status=0
 TAG="$tag" TITLE="$version" NOTES_FILE="$work/notes.md" TARGET="$COMMIT" \
   OTHER_FILES_HINT="A published build never changes; the next merge publishes the next number" \
-  "$here/../release/prerelease.sh" "${files[@]}" "$dir/SHA256SUMS"
+  "$here/../release/prerelease.sh" "${files[@]}" "$dir/SHA256SUMS" || status=$?
+case $status in
+  0) ;;
+  3)
+    echo "publish: superseded: a later merge changed the workflows, so GitHub won't let this token publish $COMMIT. Nothing was published; the later merge's build carries this change."
+    exit 0
+    ;;
+  *) exit "$status" ;;
+esac
 # Only now: the release is complete and checked, so the pointer never names a missing file.
 BRANCH=dev-channel RELEASE="$tag" MESSAGE="dev-channel: build $NUMBER" "$here/../release/pointer.sh" "$NUMBER"
 "$here/prune.sh"

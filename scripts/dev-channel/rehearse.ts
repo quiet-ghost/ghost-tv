@@ -14,7 +14,7 @@ import { appendFileSync, copyFileSync, linkSync, mkdirSync, mkdtempSync, readFil
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
-import { REPO, type Release, type World, assetPath, github, stubBin } from "../release/stub-github.ts";
+import { REPO, type Release, type World, assetPath, github, patch, stubBin } from "../release/stub-github.ts";
 import { devTag, devVersion, parseDevVersion } from "./version.ts";
 
 const { values } = parseArgs({ options: { files: { type: "string" }, number: { type: "string" }, commit: { type: "string" }, change: { type: "string" }, "built-sums": { type: "string" } } });
@@ -211,6 +211,15 @@ function rehearse(build: Build): string[] {
   assert.deepEqual(writes(world.calls().slice(calls)), [], "nothing is created before the signature verifies");
   assert.equal(pointerCommit(), head);
   passed.push("with another public key it stops before creating anything");
+
+  patch(world, { workflows: "2".repeat(40) });
+  calls = world.calls().length;
+  const overtaken = publish(stage("overtaken", build.folder), number + 1, key.pub);
+  assert.equal(overtaken.status, 0, "a build overtaken by a change of the workflows fails");
+  assert.match(overtaken.output, /a later merge changed the workflows/);
+  assert.deepEqual(writes(world.calls().slice(calls)), [], "an overtaken build creates nothing");
+  assert.equal(pointerCommit(), head, "the pointer stays");
+  passed.push(`dev-${number + 1}, overtaken by a merge that changed the workflows, publishes nothing and succeeds`);
   return passed;
 }
 

@@ -11,12 +11,12 @@
 set -euo pipefail
 
 number=${1:?usage: pointer.sh <number>}
-[[ "$number" =~ ^[1-9][0-9]{0,11}$ ]] || { echo "::error::pointer: $number isn't a number"; exit 1; }
+[[ "$number" =~ ^[1-9][0-9]{0,11}$ ]] || { echo "::error::pointer: $number isn't a number" >&2; exit 1; }
 remote=${REMOTE:-https://github.com/$GH_REPO.git}
 branch=${BRANCH:?}
 release=${RELEASE:?}
 message=${MESSAGE:?}
-fail() { echo "::error::pointer: $*. The release $release is published; installs move to it once the pointer does: run this job again."; exit 1; }
+fail() { echo "::error::pointer: $*. The release $release is published; installs move to it once the pointer does: run this job again." >&2; exit 1; }
 
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
@@ -70,7 +70,7 @@ for attempt in $(seq "$attempts"); do
   sleep 1
 done
 pushed=$(git rev-parse HEAD)
-head=$(git ls-remote --heads "$remote" "$branch" | cut -f1)
+head=$(git ls-remote --heads "$remote" "$branch" | cut -f1) || fail "couldn't read $remote after the push"
 if [ "$head" != "$pushed" ]; then
   # Another publisher may have moved it on since.
   read_branch
