@@ -126,11 +126,16 @@ impl Playback {
         let options = mpv_options();
         let (tx, rx) = mpsc::channel();
         let (thread_surface, mut thread_options) = (surface.clone(), options.clone());
+        // Taken before the window opens: it stays on the CPU until mpv's start is out of the graphics
+        // driver, which the hand-over to the GPU would otherwise wait on, frozen.
+        let hold = rune::hold_gpu();
         std::thread::spawn(move || {
             if let Some(dir) = shader_cache {
                 cache_shaders(&mut thread_options, &dir);
             }
             let player = Player::with_native(thread_surface, &thread_options, waker.clone(), native);
+            // Before `waker`, which has the window look again.
+            drop(hold);
             tx.send(player).ok();
             waker();
         });

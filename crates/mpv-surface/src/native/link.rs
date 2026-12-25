@@ -1,7 +1,7 @@
 //! What the window's thread and the render thread know of each other ([`Link`]): where frames are wanted, what
 //! is shown and how many reached Rune. Its lock is never held together with the player's `ctl`.
 
-use super::{Moment, Native, Place};
+use super::{Moment, Native, OPEN_WAIT, Place};
 use crate::{Shared, lock};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
@@ -12,6 +12,11 @@ use std::time::Duration;
 pub(super) type Surface = super::wayland::VideoSurface;
 #[cfg(windows)]
 pub(super) type Surface = ();
+
+/// Why a window that was waited `limit` for isn't drawn on.
+fn not_opened(limit: Duration) -> String {
+    format!("the window didn't open within {} s", limit.as_secs())
+}
 
 /// What the UI and render threads know of each other. `S` is the window's video surface, `P` the player.
 pub(super) struct Link<S = Surface, P = Shared> {
@@ -188,6 +193,11 @@ impl<S, P> Link<S, P> {
         drop(self.changed.wait_timeout_while(self.state(), limit, |s| matches!(s.window, Window::Waiting)));
     }
 
+    /// Why native is given up, if the window still hasn't opened after the `limit` it was waited for.
+    pub(super) fn overdue(&self, limit: Duration) -> Option<String> {
+        self.waiting().then(|| not_opened(limit))
+    }
+
     pub(super) fn take(&self, timeout: Duration) -> Result<S, String> {
         let waited = self.changed.wait_timeout_while(self.state(), timeout, |s| matches!(s.window, Window::Waiting));
         let mut state = waited.unwrap_or_else(|e| e.into_inner()).0;
@@ -200,7 +210,7 @@ impl<S, P> Link<S, P> {
                 let why = match &other {
                     Window::Unusable(why) => why.clone(),
                     Window::Closed => "the window closed".into(),
-                    Window::Waiting => format!("the window didn't open within {} s", timeout.as_secs()),
+                    Window::Waiting => not_opened(timeout),
                     Window::Taken | Window::Attached(_) => "the window's video surface is already in use".into(),
                 };
                 state.window = other;
@@ -368,6 +378,32 @@ impl Native {
         self.0.holds_newest()
     }
 
+    /// Waits for the window, which doesn't count against the start's limit. False, with native given up, when it
+    /// still hasn't opened: the render thread would only wait for it again, inside that limit.
+    pub(crate) fn opened(&self) -> bool {
+        self.wait_opened();
+        let overdue = self.0.overdue(OPEN_WAIT);
+        if let Some(why) = &overdue {
+            self.give_up(why);
+        }
+        overdue.is_none()
+    }
+
+    /// The start on the window's surface didn't return within `limit`: native is unusable and the app is told.
+    pub(crate) fn hung(&self, limit: Duration) {
+        let secs = limit.as_secs();
+        let why = format!("it didn't start within {secs} s");
+        if cfg!(windows) {
+            self.give_up(&why);
+        } else {
+            // No start off the window follows, so not `give_up`'s line.
+            self.0.fail(&why);
+            eprintln!("mpv-surface: the video renderer didn't start within {secs} s; videos open in mpv's own window, and the app's window is drawn without the GPU until that start returns");
+            self.tell(Moment::Shown);
+        }
+        self.tell(Moment::Hung);
+    }
+
     /// Unusable from now on; the first call says why playback stays offscreen.
     pub(crate) fn give_up(&self, why: &str) {
         if self.0.fail(why) {
@@ -428,6 +464,19 @@ mod tests {
         assert!(!link.fail("too late"), "nothing to fall back from once closed");
         assert!(link.wanted().1);
         assert!(link.wait_released(Duration::ZERO), "nothing was handed over");
+    }
+
+    #[test]
+    fn a_window_still_not_open_after_the_wait_is_overdue() {
+        let ten = Duration::from_secs(10);
+        let link = Link::<u8>::new();
+        link.wait_opened(Duration::from_millis(1));
+        assert_eq!(link.overdue(ten), Some("the window didn't open within 10 s".to_owned()));
+        link.attach(1);
+        assert_eq!(link.overdue(ten), None);
+        let unusable = Link::<u8>::new();
+        unusable.fail("there is no Wayland window");
+        assert_eq!(unusable.overdue(ten), None, "given up already, with its own reason");
     }
 
     #[test]

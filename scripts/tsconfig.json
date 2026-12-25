@@ -19,5 +19,5 @@
     "noEmit": true,
     "skipLibCheck": true
   },
-  "include": ["*.ts", "lib/*.ts", "appimage/*.ts", "release/*.ts", "windows/*.ts", "tools/*.ts", "dev-channel/*.ts"]
+  "include": ["*.ts", "lib/*.ts", "appimage/*.ts", "release/*.ts", "windows/*.ts", "linux/*.ts", "tools/*.ts", "dev-channel/*.ts"]
 }

@@ -48,11 +48,9 @@ use std::path::Path;
 use std::rc::Rc;
 #[cfg(not(windows))]
 use std::sync::atomic::Ordering;
-#[cfg(not(windows))]
 use std::time::Duration;
 
-/// How long the render thread waits for the window to open.
-#[cfg(not(windows))]
+/// How long a start waits for the window to open.
 const OPEN_WAIT: Duration = Duration::from_secs(10);
 /// How long closing the display waits for the render thread to let go of it.
 #[cfg(not(windows))]

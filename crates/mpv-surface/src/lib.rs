@@ -43,6 +43,7 @@ mod gl;
 mod glance;
 mod native;
 mod readback;
+mod start_hold;
 #[cfg(not(windows))]
 mod vk_bridge;
 #[cfg(windows)]
@@ -77,6 +78,7 @@ pub use win::libmpv::load as load_libmpv;
 #[cfg(windows)]
 pub use win::libmpv::loaded as libmpv_loaded_from;
 use rune::NativeSurface;
+use start_hold::{OFFSCREEN_WAIT, StartHold, timed_out};
 use std::ffi::{c_char, c_int, c_void};
 use std::ptr;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, mpsc};
@@ -96,7 +98,7 @@ type Presenter = ();
 #[cfg(windows)]
 type Released = ();
 
-/// How long a start given a [`Native`] may take, on the window and then off it, before it's left behind.
+/// How long a start given a [`Native`] may take before it's left behind. Windows then tries off the window.
 const START_WAIT: Duration = Duration::from_secs(8);
 
 /// Called from player threads whenever [`Status`] changes in a way the UI shows. Not for what moves all
@@ -272,32 +274,43 @@ pub struct Player {
 
 impl Player {
     /// Starts mpv and its render thread. Fails when libmpv, the GL context (EGL or WGL) or the GL
-    /// render context can't start; the caller can fall back to mpv's own window.
+    /// render context can't start; the caller can fall back to mpv's own window. Except on Windows, it also
+    /// fails, leaving the render thread behind, when that hasn't started within `OFFSCREEN_WAIT`.
     pub fn new(surface: NativeSurface, options: &Options, notify: Notify) -> Result<Self, String> {
         Self::with_native(surface, options, notify, None)
     }
 
     /// [`Player::new`], drawing into the surface or layer `native` puts under the app's window while
     /// the app asks for it. On Linux it waits for that window, so it mustn't be called on the window's own
-    /// thread; without one, or when starting on it hangs, it plays as [`Player::new`] does, and fails if
-    /// that start hangs after the window's did.
+    /// thread; without one it plays as [`Player::new`] does. A start on it that takes longer than
+    /// `START_WAIT` is left behind: this then fails, except on Windows, where it plays as [`Player::new`]
+    /// does, failing if that start hangs too.
     pub fn with_native(surface: NativeSurface, options: &Options, notify: Notify, native: Option<Native>) -> Result<Self, String> {
-        if let Some(native) = native {
-            // Opening the window doesn't count against START_WAIT.
-            native.wait_opened();
+        // Opening the window doesn't count against START_WAIT.
+        if let Some(native) = native.filter(Native::opened) {
             let (player, ready) = Self::launch(surface.clone(), options, notify.clone(), Some(native.clone()))?;
-            if let Some(started) = player.answered_in_time(ready) {
+            if let Some(started) = player.answered_in_time(ready, START_WAIT) {
                 return started;
             }
-            native.give_up(&format!("it didn't start within {} s", START_WAIT.as_secs()));
-            native.tell(Moment::Hung);
-            // The stuck thread may hold a driver lock that this start needs too.
-            let (player, ready) = Self::launch(surface, options, notify, None)?;
-            let hung = || Err(format!("mpv's renderer didn't start within {} s", START_WAIT.as_secs()));
-            return player.answered_in_time(ready).unwrap_or_else(hung);
+            native.hung(START_WAIT);
+            let hung = || Err(timed_out(START_WAIT));
+            // A second player would draw with the window's GPU, held back while the first is stuck: it
+            // could show nothing, and its start could get stuck too.
+            #[cfg(not(windows))]
+            return hung();
+            #[cfg(windows)]
+            {
+                // The stuck thread may hold a driver lock that this start needs too.
+                let (player, ready) = Self::launch(surface, options, notify, None)?;
+                return player.answered_in_time(ready, START_WAIT).unwrap_or_else(hung);
+            }
         }
-        let (player, ready) = Self::launch(surface, options, notify, native)?;
-        player.answered(ready.recv().ok())
+        let (player, ready) = Self::launch(surface, options, notify, None)?;
+        if cfg!(windows) {
+            return player.answered(ready.recv().ok());
+        }
+        // A driver that hangs mustn't leave the caller starting for ever.
+        player.answered_in_time(ready, OFFSCREEN_WAIT).unwrap_or_else(|| Err(timed_out(OFFSCREEN_WAIT)))
     }
 
     /// Starts mpv and both threads. The receiver gets the render thread's word on whether it started.
@@ -360,7 +373,10 @@ impl Player {
         let (ready_tx, ready_rx) = mpsc::channel();
         let render = {
             let shared = shared.clone();
-            std::thread::Builder::new().name("mpv-render".into()).spawn(move || render_thread(&shared, ready_tx))
+            // Taken before the thread exists: the caller's own hold may be gone before it runs.
+            let gpu = rune::hold_gpu();
+            std::thread::Builder::new().name("mpv-render".into())
+                .spawn(move || render_thread(&shared, ready_tx, StartHold { held: Some(gpu), ctl: &shared.ctl, notify: &shared.notify }))
                 .map_err(|e| e.to_string())?
         };
         Ok((Self { shared, render: Some(render), events: Some(events) }, ready_rx))
@@ -377,10 +393,10 @@ impl Player {
         Err(why)
     }
 
-    /// [`Player::answered`], within [`START_WAIT`]. `None`: the render thread said nothing in time,
-    /// and the player is abandoned.
-    fn answered_in_time(self, ready: mpsc::Receiver<Result<(), String>>) -> Option<Result<Self, String>> {
-        match ready.recv_timeout(START_WAIT) {
+    /// [`Player::answered`], within `limit`. `None`: the render thread said nothing in time, and the
+    /// player is abandoned.
+    fn answered_in_time(self, ready: mpsc::Receiver<Result<(), String>>, limit: Duration) -> Option<Result<Self, String>> {
+        match ready.recv_timeout(limit) {
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 self.abandon();
                 None
@@ -795,7 +811,8 @@ fn start_renderer(shared: &Shared) -> Result<(Opened, Renderer), String> {
     }
 }
 
-fn render_thread(shared: &Arc<Shared>, ready: mpsc::Sender<Result<(), String>>) {
+/// `hold` is a parameter so that it outlives everything the thread has in the driver.
+fn render_thread(shared: &Arc<Shared>, ready: mpsc::Sender<Result<(), String>>, mut hold: StartHold<'_, rune::GpuHold>) {
     // With native on, Direct3D draws until it can't. No `ready`: it stopped while playing, long after
     // the player started.
     #[cfg(windows)]
@@ -810,6 +827,8 @@ fn render_thread(shared: &Arc<Shared>, ready: mpsc::Sender<Result<(), String>>) 
     };
     #[cfg(not(windows))]
     let (ready, started) = (Some(ready), start_renderer(shared));
+    // Before `ready` is told.
+    hold.start_returned();
     // Declared in this order so that, however the thread ends, the VA display goes first, then the
     // window's surface, then the context, and only then does the app hear that the display is free.
     #[cfg_attr(windows, allow(unused_variables, unused_mut))]

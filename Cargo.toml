@@ -45,20 +45,20 @@ disallowed_methods = "deny"
 
 [workspace.dependencies]
 # Rune with ghost-tv's own patches; docs/rune-fork.md says what they are and how to update.
-rune = { git = "https://github.com/quiet-ghost/rune", rev = "04610f1d8f82e68de0a0bba3d788b8b0c1f8432a" }
-rune-kit = { git = "https://github.com/quiet-ghost/rune", rev = "04610f1d8f82e68de0a0bba3d788b8b0c1f8432a" }
-rune-theme-opencode = { git = "https://github.com/quiet-ghost/rune", rev = "04610f1d8f82e68de0a0bba3d788b8b0c1f8432a" }
+rune = { git = "https://github.com/quiet-ghost/rune", rev = "ad0e15ebdccfe0839d9a80459e2aa9e8595f1b65" }
+rune-kit = { git = "https://github.com/quiet-ghost/rune", rev = "ad0e15ebdccfe0839d9a80459e2aa9e8595f1b65" }
+rune-theme-opencode = { git = "https://github.com/quiet-ghost/rune", rev = "ad0e15ebdccfe0839d9a80459e2aa9e8595f1b65" }
 
 # Rune patches: Cargo does not inherit them from a dependency. Keep every rev equal to the rune rev.
 [patch.crates-io]
-wgpu-hal = { git = "https://github.com/quiet-ghost/rune", rev = "04610f1d8f82e68de0a0bba3d788b8b0c1f8432a" }
-winit = { git = "https://github.com/quiet-ghost/rune", rev = "04610f1d8f82e68de0a0bba3d788b8b0c1f8432a" }
-sctk-adwaita = { git = "https://github.com/quiet-ghost/rune", rev = "04610f1d8f82e68de0a0bba3d788b8b0c1f8432a" }
-accesskit_windows = { git = "https://github.com/quiet-ghost/rune", rev = "04610f1d8f82e68de0a0bba3d788b8b0c1f8432a" }
-accesskit_macos = { git = "https://github.com/quiet-ghost/rune", rev = "04610f1d8f82e68de0a0bba3d788b8b0c1f8432a" }
-parley_engine = { git = "https://github.com/quiet-ghost/rune", rev = "04610f1d8f82e68de0a0bba3d788b8b0c1f8432a" }
-naga = { git = "https://github.com/quiet-ghost/rune", rev = "04610f1d8f82e68de0a0bba3d788b8b0c1f8432a" }
-accesskit_atspi_common = { git = "https://github.com/quiet-ghost/rune", rev = "04610f1d8f82e68de0a0bba3d788b8b0c1f8432a" }
+wgpu-hal = { git = "https://github.com/quiet-ghost/rune", rev = "ad0e15ebdccfe0839d9a80459e2aa9e8595f1b65" }
+winit = { git = "https://github.com/quiet-ghost/rune", rev = "ad0e15ebdccfe0839d9a80459e2aa9e8595f1b65" }
+sctk-adwaita = { git = "https://github.com/quiet-ghost/rune", rev = "ad0e15ebdccfe0839d9a80459e2aa9e8595f1b65" }
+accesskit_windows = { git = "https://github.com/quiet-ghost/rune", rev = "ad0e15ebdccfe0839d9a80459e2aa9e8595f1b65" }
+accesskit_macos = { git = "https://github.com/quiet-ghost/rune", rev = "ad0e15ebdccfe0839d9a80459e2aa9e8595f1b65" }
+parley_engine = { git = "https://github.com/quiet-ghost/rune", rev = "ad0e15ebdccfe0839d9a80459e2aa9e8595f1b65" }
+naga = { git = "https://github.com/quiet-ghost/rune", rev = "ad0e15ebdccfe0839d9a80459e2aa9e8595f1b65" }
+accesskit_atspi_common = { git = "https://github.com/quiet-ghost/rune", rev = "ad0e15ebdccfe0839d9a80459e2aa9e8595f1b65" }
 
 # Lean deps in dev, full -O3 on the crates that draw, shape text and decode images every frame
 # (opencode-rune's split), so debug builds still scroll smoothly.

@@ -2,6 +2,7 @@
 //! a small marker counts the starts native video didn't survive, and enough of them turn it off.
 //! The marker is `<build> <starts> <shows>`: runs that ended in a row before both native had started
 //! and the window's GPU had drawn, and while the first video was going to the window's surface.
+//! A run closed before native had started neither adds to the starts nor clears them: it may have hung.
 
 use ghost_player::Moment;
 use std::path::PathBuf;
@@ -37,7 +38,7 @@ pub fn started() {
     with(Guard::started);
 }
 
-/// The app is closing normally, so nothing still under way ended it. Cheap to call again.
+/// The app is closing normally, so this run isn't counted against native video. Cheap to call again.
 pub fn closing() {
     with(Guard::closing);
 }
@@ -163,8 +164,15 @@ impl Guard {
     }
 
     fn closing(&mut self) {
-        if !matches!(self.starting, Starting::Done | Starting::Hung) {
-            self.done();
+        match self.starting {
+            // The renderer may be hanging, so this run can't vouch for the driver: those before still count.
+            Starting::Counted | Starting::Drawn => {
+                self.starting = Starting::Done;
+                self.starts = self.counted - 1;
+                self.write();
+            }
+            Starting::Rendering => self.done(),
+            Starting::Done | Starting::Hung => {}
         }
         if self.showing && self.starting != Starting::Hung {
             self.tell(Moment::Shown);
@@ -309,6 +317,21 @@ mod tests {
             first(&mut guard);
             guard.closing();
             assert_eq!(dir.marker(), None, "{order}");
+        }
+    }
+
+    #[test]
+    fn closing_before_the_renderer_started_keeps_what_was_counted_before() {
+        let nothing: fn(&mut Guard) = |_| {};
+        let drew: fn(&mut Guard) = |guard| guard.tell(Moment::Drew);
+        for (order, first) in [nothing, drew].into_iter().enumerate() {
+            let dir = Temp::new(&format!("closed-early-{order}"));
+            dir.start().expect("native").tell(Moment::Hung);
+            let mut guard = dir.start().expect("native");
+            first(&mut guard);
+            guard.closing();
+            guard.closing();
+            assert_eq!(dir.marker().as_deref(), Some("1.0.0 1 0\n"), "{order}");
         }
     }
 
