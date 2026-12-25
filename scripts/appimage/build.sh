@@ -7,6 +7,9 @@
 #   --out      default target/appimage/dist: the AppImage, THIRD_PARTY_NOTICES.md, yt-dlp's
 #              source tarball, and for Sentry ghost-tv.debug, its sources ghost-tv.src.zip and
 #              worker-sourcemaps/ (the worker's bundle and maps, with their sources)
+# The build in Docker takes build-app.sh's compile-time settings from the environment. A
+# development version (0.0.0-dev-N) needs GHOST_TV_DEV_PUBKEY and GHOST_TV_DEV_PUBKEY_SPARE where a
+# stable one needs the update keys.
 # Needs node, npm, bun, cargo-about 0.9.3, curl, unzip and xz.
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/../.."
@@ -46,6 +49,7 @@ if [ -z "$app" ]; then
   docker run --rm -v "$repo:/w" -w /w -e HOST_UID="$(id -u)" -e HOST_GID="$(id -g)" \
     -e SENTRY_CLI="$sentry_cli" -e GHOST_TV_CHANNEL -e GHOST_TV_SENTRY_DSN_APP -e GHOST_TV_SENTRY_DSN_WORKER \
     -e GHOST_TV_UPDATE_PUBKEY -e GHOST_TV_UPDATE_PUBKEY_SPARE -e GHOST_TV_TOOLS_PUBKEY -e GHOST_TV_TOOLS_PUBKEY_SPARE \
+    -e GHOST_TV_DEV_PUBKEY -e GHOST_TV_DEV_PUBKEY_SPARE -e GHOST_TV_CHANGE \
     "$image" "$here/build-app.sh" "$work/runtime" "$app"
 fi
 
@@ -109,7 +113,13 @@ cp "$here/ghost-tv.desktop" "$appdir/usr/share/applications/ghost-tv.desktop"
 mkdir -p "$appdir/usr/share/icons" && cp -r assets/icons/hicolor "$appdir/usr/share/icons/"
 cp assets/icons/hicolor/256x256/apps/ghost-tv.png "$appdir/ghost-tv.png"
 ln -s ghost-tv.png "$appdir/.DirIcon"
-sed -e "s/@VERSION@/$version/g" -e "s/@DATE@/$(date -u +%F)/g" "$here/ghost-tv.metainfo.xml" \
+# A development build's release is tagged dev-N, not v<version>; a test build has no release.
+case "$version" in
+  0.0.0-dev-*-test) release_page=releases ;;
+  0.0.0-dev-*) release_page=releases/tag/dev-${version#0.0.0-dev-} ;;
+  *) release_page=releases/tag/v$version ;;
+esac
+sed -e "s|releases/tag/v@VERSION@|$release_page|" -e "s/@VERSION@/$version/g" -e "s/@DATE@/$(date -u +%F)/g" "$here/ghost-tv.metainfo.xml" \
   > "$appdir/usr/share/metainfo/dev.quietghost.ghost_tv.metainfo.xml"
 if command -v desktop-file-validate >/dev/null; then desktop-file-validate "$appdir/ghost-tv.desktop"; fi
 if command -v appstreamcli >/dev/null; then appstreamcli validate --no-net --explain "$appdir/usr/share/metainfo/dev.quietghost.ghost_tv.metainfo.xml"; fi
