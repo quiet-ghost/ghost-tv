@@ -411,7 +411,12 @@ at most once:
 | Direct3D doesn't answer within 8 s | OpenGL, from a second start (if that takes 8 s too, mpv's own window) | the same line |
 | While playing: the layer can't be made, resized or presented, or Rune can't show it | Direct3D, drawn by the window | the same line |
 | Sharing textures with Rune | Direct3D, read back for the window; the layer is still used | `mpv-surface: sharing frames with the window failed, copying them through the CPU from now on: <why>` |
-| While playing: the device is lost (a driver reset, a GPU removed), mpv can't draw, or the window moved to another adapter | OpenGL, in the same player | the offscreen line unless already said, then `mpv-surface: mpv's Direct3D renderer stopped; OpenGL draws the video from now on and playback goes on` |
+| While playing: the device is lost (a driver reset, a GPU removed) or mpv can't draw | OpenGL, in the same player | the offscreen line unless already said, then `mpv-surface: mpv's Direct3D renderer stopped; OpenGL draws the video from now on and playback goes on` |
+
+If Rune turns out to draw with another graphics adapter, or moves to one, Direct3D starts again on
+that one, in the same player and without a word; the fourth time, OpenGL takes over as above. A file
+that was loading while one renderer took over from another, and failed because it had none, is loaded
+again (not a piped one, whose data is gone).
 
 When the device goes, the window first gets the video's last picture (black if it can't be read back
 any more), which stays until OpenGL has a new one. If OpenGL doesn't start either (it's tried five

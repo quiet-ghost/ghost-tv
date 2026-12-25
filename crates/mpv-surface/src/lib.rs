@@ -278,8 +278,9 @@ impl Player {
     }
 
     /// [`Player::new`], drawing into the surface or layer `native` puts under the app's window while
-    /// the app asks for it. Waits for that window; without one, or when starting on it hangs, it plays
-    /// as [`Player::new`] does, and fails if that start hangs after the window's did.
+    /// the app asks for it. On Linux it waits for that window, so it mustn't be called on the window's own
+    /// thread; without one, or when starting on it hangs, it plays as [`Player::new`] does, and fails if
+    /// that start hangs after the window's did.
     pub fn with_native(surface: NativeSurface, options: &Options, notify: Notify, native: Option<Native>) -> Result<Self, String> {
         if let Some(native) = native {
             // Opening the window doesn't count against START_WAIT.

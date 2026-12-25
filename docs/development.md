@@ -413,16 +413,25 @@ driver crashes or hangs with it, unset the variable.
 **Forced failures.** In a build with mpv-surface's `faults` feature, which the app never enables,
 `MPV_SURFACE_FAULT=<name>` makes one thing fail: `device`, `renderer` or `hang` at the start,
 `layer` or `present` for the layer, `share` for the shared textures, `lost` for the device after 60
-frames.
+frames. `moved` starts Direct3D again after 60 frames, as when Rune draws with another adapter;
+`early` does so while the first file is loading.
 
 **The check.** `examples/native_check` plays a clip in a real window and reads it off the screen;
 the script makes the clip, runs it healthy and once per fault, and checks the logs. On a Windows PC
 (no Mesa needed with a GPU), leaving the window alone while it runs:
 
-    cargo build -p mpv-surface --features faults --example native_check
+    cargo build -p mpv-surface --features faults --example native_check --example playback_timing
     node scripts/fetch-libmpv-windows.ts
     cp target/libmpv-windows/libmpv-2.dll target/debug/examples/
-    node scripts/windows/native-video-check.ts --example target/debug/examples/native_check.exe --out target/native-video
+    node scripts/windows/native-video-check.ts --example target/debug/examples/native_check.exe --timing target/debug/examples/playback_timing.exe --out target/native-video
+
+**The time it takes.** The script then runs `examples/playback_timing` in turn with native video and
+with the window drawing, and fails if native starts later or loses more time: making the player (on
+its own thread, and on the window's), from loading to the first picture, what loops and resizes lose
+against the wall clock, seeking, and switching to another file. It works on Linux too; `--samples`
+keeps the player's clock every 5 ms. A player must not wait for the window while it starts: made on
+the window's thread, it would be waiting for itself. That is also why Direct3D starts on the adapter
+Rune is likely to pick, and starts again on the other if Rune picks another.
 
 CI runs the same on a runner with no GPU: WARP and one 1024x768 screen. That shows the layer, the
 hand-overs to the window and each fallback working there. Only a real PC shows:
@@ -433,6 +442,27 @@ hand-overs to the window and each fallback working there. Only a real PC shows:
 - hardware decoding (the check's clip is raw video);
 - a real driver reset or GPU removal;
 - the player's own fast transitions (full screen, theater, the mini-player) in the app.
+
+**What it costs**, measured on 25 December 2026 on Windows with an RTX 3080 Ti and nothing else
+running. Each value is the mean of four runs, two at 1920x1080 and two at 2543x1369, with six counter
+samples a run; the two sizes differ by less than the runs do:
+
+|                                    | Window draws | Native    |
+| ---------------------------------- | ------------ | --------- |
+| 3D engine, this process            | 4.8%         | 0.31%     |
+| Video decode engine                | 18%          | 28%       |
+| GPU clock                          | 1008 MHz     | 545 MHz   |
+| Graphics card's power              | 60 W         | 42 W      |
+| CPU, of one core                   | 12.9%        | 5.7%      |
+| Working set                        | 324 MB       | 230 MB    |
+| Private memory                     | 957 MB       | 472 MB    |
+| GPU memory                         | 634 MB       | 232 MB    |
+| Decoder                            | nvdec        | d3d11va   |
+
+Decoding takes a larger share because the card runs at about half the clock. No frame was dropped.
+Limits: a small program with one full-window video, not the app; one silent 15 s 1080p60 H.264 clip
+on a loop; one graphics card; no 4K display attached, so the larger size was cut to 2543x1369.
+Presents weren't recorded.
 
 ## Streamer tools
 
@@ -652,6 +682,7 @@ crates/mpv-surface/   libmpv → surfaceless EGL (Windows: hidden WGL) → rune:
   examples/zerocopy_probe.rs  checks the GPU-only path on this machine without mpv
   examples/play.rs    plays a local file and prints the frame path (`--headless`, `--libmpv`)
   examples/native_check.rs  checks Windows' native video in a real window
+  examples/playback_timing.rs  times starting, loops, resizes, seeks and switching, native or not
   examples/spike.rs   playback benchmark (`cargo run -p mpv-surface --example spike -- <url>`)
 sidecars/youtube-worker/  YouTube.js JSON-lines worker (TypeScript); `browser-session.ts` reads a
                       browser profile's session (`browser-cookies.ts` the databases,

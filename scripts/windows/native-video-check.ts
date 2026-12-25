@@ -140,16 +140,16 @@ function writeTimingClip(path: string, width: number, height: number): void {
 
 /** How much longer than with the window drawing each may take, in milliseconds: a runner's noise. */
 const SLACK = new Map([
-  ["start", 300],
-  ["first-picture", 300],
+  ["start", 150],
+  ["first-picture", 200],
   ["playing", 100],
-  ["behind", 300],
-  ["lost-at-first", 300],
+  ["behind", 150],
+  ["lost-at-first", 150],
   ["lost-in-loops", 200],
   ["lost-in-resizes", 200],
   ["longest-in-resizes", 100],
   ["seek", 200],
-  ["switch", 300],
+  ["switch", 200],
 ]);
 const ROUNDS = 3;
 const median = (of: readonly number[]): number => of.toSorted((a, b) => a - b)[Math.floor(of.length / 2)] ?? Number.NaN;
@@ -157,9 +157,10 @@ const median = (of: readonly number[]): number => of.toSorted((a, b) => a - b)[M
 /** Times native video and the window drawing in turn, prints both, and returns where native was slower. */
 function timings(program: string, out: string): string[] {
   const [clip, second, shaders] = [join(out, "timing.y4m"), join(out, "timing-2.y4m"), join(out, "shaders")];
-  // The window's size: with no GPU the old path reads back no more than the video's, and native draws the window's.
+  // No smaller than the window: without a GPU the old path reads back no more than the video's size, and native
+  // draws the window's.
   writeTimingClip(clip, 480, 270);
-  writeTimingClip(second, 320, 180);
+  writeTimingClip(second, 640, 360);
   const slower: string[] = [];
   const rows: string[] = [];
   // Made on the window's thread, a player that waits for the window waits for itself. Only the start differs.
