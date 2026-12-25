@@ -69,6 +69,8 @@ mod check {
     const STANDING_STILL: f64 = 3.0;
     /// How far a picture may fall behind one already shown: the bar's resolution, and a little.
     const BACK: f64 = 0.5;
+    /// How far ahead of the clock the bar may read before the read is taken for a wrong one.
+    const MISREAD: f64 = 0.1;
     /// How long the screen may be black, one read after another: while the window only changes its size or
     /// renderer, while Windows animates it back onto the screen, and while the device is lost and OpenGL starts.
     const BLINK: Duration = Duration::from_millis(150);
@@ -439,25 +441,26 @@ mod check {
                 Seen::Clip(shown) => {
                     self.dark = None;
                     self.first.get_or_insert(shown);
-                    // The clip loops.
-                    let back = self.newest.map_or(0.0, |newest| (newest - shown).rem_euclid(CLIP_SECS));
-                    if back > 0.0 && back < CLIP_SECS / 2.0 {
-                        self.back = self.back.max(back);
-                    } else {
-                        self.newest = Some(shown);
-                    }
-                    if self.back > BACK && self.stale.is_none() {
-                        self.stale = Some(shot.clone());
-                    }
                     if let Some(at) = at {
                         self.clips += 1;
+                        // The clip loops.
                         let mut lag = (at - shown).rem_euclid(CLIP_SECS);
                         if lag > CLIP_SECS / 2.0 {
                             lag -= CLIP_SECS;
                         }
                         self.behind = self.behind.max(lag);
                         self.ahead = self.ahead.max(-lag);
-                        if lag > LAG && self.stale.is_none() {
+                        // Nothing can be shown before its time: a bar ahead of the clock was read while the
+                        // picture was being stretched to a new size, and says nothing about the next one.
+                        if lag > -MISREAD {
+                            let back = self.newest.map_or(0.0, |newest| (newest - shown).rem_euclid(CLIP_SECS));
+                            if back > 0.0 && back < CLIP_SECS / 2.0 {
+                                self.back = self.back.max(back);
+                            } else {
+                                self.newest = Some(shown);
+                            }
+                        }
+                        if (lag > LAG || self.back > BACK) && self.stale.is_none() {
                             self.stale = Some(shot.clone());
                         }
                     }
@@ -477,9 +480,10 @@ mod check {
         fn detail(&self) -> String {
             let error = self.error.as_ref().map(|e| format!("; {e}")).unwrap_or_default();
             format!(
-                "{:.2} s behind the clock and {:.2} s behind an earlier picture at worst over {} reads; {} black, {} ms in a row; {} without the clip{error}",
+                "{:.2} s behind the clock and {:.2} s behind an earlier picture at worst ({:.2} s ahead) over {} reads; {} black, {} ms in a row; {} without the clip{error}",
                 self.behind,
                 self.back,
+                self.ahead,
                 self.clips,
                 self.black,
                 self.longest_dark.as_millis(),
@@ -1003,7 +1007,7 @@ mod check {
         report.check("(i) the next load presents", ok, seen);
         // Ahead of the clock too: that's the stopped video's picture under the new one's clock.
         let fresh = ages.first.is_some_and(|secs| secs <= 2.0) && ages.ahead <= LAG && ages.behind <= LAG;
-        report.check("(i) and starts clean", fresh, format!("first picture {:.1?} s in, {:.2} s ahead at worst; {}", ages.first, ages.ahead, ages.detail()));
+        report.check("(i) and starts clean", fresh, format!("first picture {:.1?} s in; {}", ages.first, ages.detail()));
     }
 
     /// Resizes in steps while reading one spot of the video, which must never show the hole or the
