@@ -85,6 +85,43 @@ pub fn gpu_start(rune_adapter: Option<(i32, u32)>, wgl_extensions: &str) -> GpuS
     }
 }
 
+/// A graphics adapter as DXGI lists it: its PCI vendor and device, and whether it carries the software flag.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Listed {
+    pub ids: (u32, u32),
+    pub flagged: bool,
+}
+
+impl Listed {
+    /// Draws on the CPU. Microsoft's basic render driver doesn't always carry the flag.
+    pub fn software(self) -> bool {
+        self.flagged || self.ids == (0x1414, 0x8c)
+    }
+}
+
+/// The adapter Rune picks for its window, before it has said so: the one driving a display (`displays`, the primary
+/// one's first), else Windows' low-power choice, else the first that isn't software. With only software, the first
+/// that carries the flag: without a display Windows lists it twice, and D3D12 takes only that entry.
+pub fn likely_adapter(listed: &[Listed], displays: &[(u32, u32)], low_power: Option<usize>) -> Option<usize> {
+    let hardware = |i: &usize| listed.get(*i).is_some_and(|a| !a.software());
+    let first = |fits: &dyn Fn(&Listed) -> bool| listed.iter().position(fits);
+    displays
+        .iter()
+        .find_map(|ids| first(&|a| a.ids == *ids && !a.software()))
+        .or(low_power.filter(hardware))
+        .or_else(|| first(&|a| !a.software()))
+        .or_else(|| first(&|a| a.flagged))
+        .or_else(|| first(&|_| true))
+}
+
+/// The vendor and device in a display adapter's hardware ID (`PCI\VEN_10DE&DEV_2208&SUBSYS_…`); None for a display
+/// that isn't on a PCI graphics card (a remote or virtual one).
+pub fn pci_ids(id: &str) -> Option<(u32, u32)> {
+    let rest = id.strip_prefix("PCI\\")?;
+    let field = |key: &str| rest.split('&').find_map(|part| u32::from_str_radix(part.strip_prefix(key)?, 16).ok());
+    Some((field("VEN_")?, field("DEV_")?))
+}
+
 /// The shared texture the next frame goes into: one never used, or the first whose last frame Rune
 /// has read (its release fence reached `completed`). A frame replaced before Rune drew it signals
 /// nothing, but the newer frame Rune does read signals a higher value, which frees it too. None
@@ -102,6 +139,28 @@ pub fn shared_name(pid: u32, player: u64, what: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_likely_adapter_is_the_one_rune_picks() {
+        let card = |device| Listed { ids: (0x10de, device), flagged: false };
+        let inside = Listed { ids: (0x8086, 0x9a49), flagged: false };
+        let [basic, warp] = [false, true].map(|flagged| Listed { ids: (0x1414, 0x8c), flagged });
+        let laptop = [card(1), inside, warp];
+        assert_eq!(likely_adapter(&laptop, &[inside.ids], Some(0)), Some(1), "the primary display's");
+        assert_eq!(likely_adapter(&laptop, &[(0x1002, 5), (0x10de, 1)], Some(1)), Some(0), "the first listed that drives one");
+        assert_eq!(likely_adapter(&laptop, &[], Some(1)), Some(1), "only a remote display: the low-power one");
+        assert_eq!(likely_adapter(&laptop, &[], Some(2)), Some(0), "never software beside a card");
+        assert_eq!(likely_adapter(&[basic, warp], &[], None), Some(1), "the entry D3D12 takes");
+        assert_eq!(likely_adapter(&[basic], &[], None), Some(0));
+        assert_eq!(likely_adapter(&[], &[], None), None);
+    }
+
+    #[test]
+    fn a_display_s_hardware_id_names_its_card() {
+        assert_eq!(pci_ids("PCI\\VEN_10DE&DEV_2208&SUBSYS_38971462&REV_A1"), Some((0x10de, 0x2208)));
+        assert_eq!(pci_ids("Root\\Parsec\\VDA"), None);
+        assert_eq!(pci_ids("PCI\\VEN_10DE"), None);
+    }
 
     fn paths(v: &[&str]) -> Vec<PathBuf> {
         v.iter().map(PathBuf::from).collect()

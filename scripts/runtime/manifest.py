@@ -27,6 +27,13 @@ ROLES = {
     "libdisplay-info": ("static, inside libmpv", "MIT"),
     "dav1d": ("static, inside libavcodec", "BSD-2-Clause"),
     "zlib": ("static, inside libavcodec, libavformat and libmpv", "Zlib"),
+    "shaderc": ("static, inside libmpv", "Apache-2.0"),
+    "glslang": ("static, inside libmpv",
+                "BSD-3-Clause AND BSD-2-Clause AND MIT-Khronos-old AND Apache-2.0 AND AML-glslang"
+                " AND GPL-3.0-or-later WITH Bison-exception-2.2"),
+    "spirv-tools": ("static, inside libmpv", "Apache-2.0"),
+    "spirv-headers": ("headers, and tables generated from them inside libmpv", "MIT"),
+    "spirv-cross": ("static, inside libmpv", "MIT"),
     "nv-codec-headers": ("headers only", "MIT"),
     "wayland-protocols": ("protocol code generated into libmpv", "MIT"),
     "wayland": ("linked against; the host's libwayland is used", "MIT"),
@@ -82,8 +89,12 @@ def mpv_config(work: Path) -> dict:
     text = (work / "build/mpv/config.h").read_text()
     features = re.findall(r"^#define HAVE_(\w+) 1$", text, re.M)
     configuration = re.search(r'^#define CONFIGURATION "(.*)"$', text, re.M).group(1)
+    licence = "LGPL-2.1-or-later" if "-Dgpl=false" in configuration else "GPL-2.0-or-later"
+    # shaderc and SPIRV-Tools are Apache-2.0, which combines with LGPL version 3 but not 2.1.
+    if licence == "LGPL-2.1-or-later" and "SHADERC" in features:
+        licence = "LGPL-3.0-or-later"
     return {
-        "license": "LGPL-2.1-or-later" if "-Dgpl=false" in configuration else "GPL-2.0-or-later",
+        "license": licence,
         "configuration": configuration,
         "features": sorted(f.lower().replace("_", "-") for f in features),
     }
@@ -120,11 +131,13 @@ def main() -> None:
             return ""
 
     env = os.environ
+    mpv = mpv_config(work)
     manifest = {
         "schema": 1,
         "name": a.name,
         "platform": f"{a.platform}-x64",
-        "license": "LGPL-2.1-or-later",
+        # The strictest of what's in the package: libmpv's (FFmpeg's libraries have their own below).
+        "license": mpv["license"],
         "build": {
             "date": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
             "commit": env.get("GITHUB_SHA") or run("git", "rev-parse", "HEAD"),
@@ -134,7 +147,7 @@ def main() -> None:
             "compiler": (run(env.get("CC", "cc").split()[-1], "--version").splitlines() or [""])[0],
         },
         "ffmpeg": ffmpeg_config(work),
-        "mpv": mpv_config(work),
+        "mpv": mpv,
         "configure_flags": flags(work),
         "sources": sources(Path(a.sources_txt), Path(a.sources), a.platform),
         "needs_from_system": needs(Path(a.deps), shipped),

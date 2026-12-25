@@ -17,11 +17,13 @@ and Windows x64, which keeps the shipped app MIT with replaceable LGPL libraries
 | Where | `manylinux_2_28` container (AlmaLinux 8, glibc 2.28, GCC 14) | Ubuntu 24.04, cross-compiled with llvm-mingw (Clang, UCRT) |
 | libmpv | `libmpv.so.2` | `libmpv-2.dll`, `libmpv.dll.a` (MinGW) and `mpv.lib` (MSVC) import libraries |
 | FFmpeg | `libavcodec`, `libavformat`, `libavfilter`, `libavutil`, `libswscale`, `libswresample` (`.so`) | the same as DLLs, with `.dll.a` and MSVC `.lib` import libraries |
-| Linked into them | libplacebo, libass, FreeType, HarfBuzz, FriBidi, libdisplay-info (libmpv); dav1d (libavcodec) | libplacebo, libass, FreeType, HarfBuzz, FriBidi (libmpv); dav1d (libavcodec); zlib |
+| Linked into them | libplacebo, libass, FreeType, HarfBuzz, FriBidi, libdisplay-info (libmpv); dav1d (libavcodec) | libplacebo, libass, FreeType, HarfBuzz, FriBidi, shaderc (with glslang and SPIRV-Tools), SPIRV-Cross (libmpv); dav1d (libavcodec); zlib |
 | Also | `ffmpeg`, `ffprobe` (for checks; not for shipping) | `ffmpeg.exe`, `ffprobe.exe` (the same) |
 
 Versions (`sources.txt`): mpv 0.42.0, FFmpeg 9.0.3, libplacebo 7.387.0, libass 0.17.5,
 FreeType 2.14.3, HarfBuzz 15.2.0, FriBidi 1.0.18, dav1d 1.5.5, nv-codec-headers 12.1.14.1.
+Windows only: shaderc 2026.5 with the commits its `DEPS` names (glslang 16.7.0, SPIRV-Tools
+`bae21b0`, SPIRV-Headers 1.4.370.0) and SPIRV-Cross 1.4.370.0.
 
 Each run uploads, per platform:
 
@@ -71,16 +73,31 @@ mpv (`lib.sh`, `mpv`), both platforms:
   It links with `-Wl,--exclude-libs,ALL` (libmpv exports only `mpv_*`) and `-Wl,-z,defs`.
   Native video uses the same render API and EGL, so `-Dx11=disabled` stays.
 - Windows adds `-Dgl-win32 -Dgl-dxinterop -Dd3d-hwaccel -Dd3d9-hwaccel -Dgl-dxinterop-d3d9
-  -Dwasapi -Dwin32-threads` (all `=enabled`) and `-Dd3d11=disabled -Degl-angle=disabled
-  -Diconv=disabled`.
-- Two patches (`scripts/runtime/patches/mpv/`, each explains itself):
-  - `0001`: mpv 0.42 fails to link with D3D11VA but without its D3D11 video output (an
-    upstream bug, still on master).
+  -Dwasapi -Dwin32-threads -Dd3d11 -Dshaderc -Dspirv-cross` (all `=enabled`) and
+  `-Degl-angle=disabled -Diconv=disabled`.
+- One patch (`scripts/runtime/patches/mpv/`, which explains itself):
   - `0002`: mpv's Wayland code drops the one libwayland 1.23 function it uses (it only names an
     event queue), so programs linking libmpv still link on Ubuntu 24.04 (wayland 1.22) and
     Debian 12.
-- libplacebo is built for OpenGL only: ghost-tv renders through libmpv's OpenGL render API, with
-  surfaceless EGL on Linux (`crates/mpv-surface`) and WGL on Windows (DEV-829).
+- libplacebo is built for OpenGL only: mpv's own renderers draw, through libmpv's OpenGL render
+  API (surfaceless EGL on Linux, `crates/mpv-surface`; WGL on Windows) and, on Windows, its
+  Direct3D 11 one.
+
+### Direct3D 11 on Windows
+
+With its Direct3D 11 render API (`mpv/render_d3d11.h`), libmpv draws on a Direct3D device of
+ghost-tv's into textures that can be presented straight to a DirectComposition layer, and D3D11VA
+decodes into the same device without copies. OpenGL stays built in as it was: it's the default
+and the fallback.
+
+mpv writes its shaders in GLSL, so for Direct3D it needs shaderc (GLSL to SPIR-V) and SPIRV-Cross
+(SPIR-V to HLSL). Windows' own `d3dcompiler_47.dll` compiles the HLSL and is loaded at run time.
+Both libraries are built with CMake and linked statically into `libmpv-2.dll`, which therefore
+needs no new DLL: shaderc without its HLSL front end, tests or programs, and SPIRV-Cross with
+its C interface and its GLSL and HLSL writers. `mpv` asks pkg-config for `shaderc` and
+`spirv-cross-c-shared`; `build-windows.sh` writes both files to name the static archives.
+
+Size: `libmpv-2.dll` is 17.0 MB with them and was 6.7 MB without; the download grows by 3.5 MB.
 
 **No Lua, so no OSC and no ytdl hook.** These are Lua scripts, and their options (`osc`,
 `ytdl`) don't exist in this libmpv. Setting one of them to its off value (`osc=no`, `ytdl=no`;
@@ -97,7 +114,7 @@ The exact flags of every component, including the static libraries, are in `mani
 
 | Component | Licence | In the package |
 |---|---|---|
-| mpv (`-Dgpl=false`) | LGPL-2.1-or-later | libmpv |
+| mpv (`-Dgpl=false`) | LGPL-2.1-or-later (Windows' DLL as a whole: LGPL-3.0-or-later, below) | libmpv |
 | FFmpeg | LGPL-2.1-or-later | libav*, libsw* |
 | libplacebo, FriBidi | LGPL-2.1-or-later | inside libmpv |
 | libass | ISC | inside libmpv |
@@ -105,6 +122,22 @@ The exact flags of every component, including the static libraries, are in `mani
 | HarfBuzz, libdisplay-info, wayland-protocols (generated code), nv-codec-headers | MIT | inside libmpv / libavcodec |
 | dav1d | BSD-2-Clause | inside libavcodec |
 | zlib (Windows) | Zlib | inside the FFmpeg DLLs and libmpv |
+| shaderc, SPIRV-Tools (Windows) | Apache-2.0 | inside libmpv |
+| glslang (Windows) | BSD-3-Clause, BSD-2-Clause, MIT (Khronos), Apache-2.0, NVIDIA's preprocessor licence; its generated parser GPL-3.0-or-later WITH Bison-exception-2.2 | inside libmpv |
+| SPIRV-Headers (Windows) | MIT | headers, and tables generated from them inside libmpv |
+| SPIRV-Cross (Windows) | MIT (chosen of Apache-2.0/MIT) | inside libmpv |
+
+**The Windows `libmpv-2.dll` as a whole is offered under LGPL-3.0-or-later.** shaderc and
+SPIRV-Tools are Apache-2.0, which combines with version 3 of the LGPL but not with 2.1; mpv,
+libplacebo and FriBidi are "2.1 or any later version", so version 3 is allowed. The package
+carries `licenses/mpv/COPYING.LGPLv3` and `COPYING.GPLv3` (LGPL 3 is written as additions to
+GPL 3). FFmpeg's DLLs and the whole Linux package stay LGPL-2.1-or-later.
+
+glslang's parser, `glslang_tab.cpp`, is generated by GNU Bison and is GPL-3.0-or-later WITH
+Bison-exception-2.2. The exception allows a larger work that contains the Bison parser skeleton
+to be distributed under terms of one's choice, as long as that work isn't itself a parser
+generator using the skeleton. libmpv isn't one, so the GPL's terms don't apply to it; no GPL
+part of mpv or FFmpeg is built. `licenses/glslang/LICENSE.txt` has the exact text.
 
 mpv's LGPL mode leaves out its GPL-only parts: X11 output, `vo_vaapi`, VDPAU, DVD, CD and
 others. None is used: ghost-tv renders through `vo=libmpv`.
@@ -133,10 +166,10 @@ others. None is used: ghost-tv renders through `vo=libmpv`.
 |---|---|---|---|
 | Linux, Intel/AMD | VA-API (FFmpeg `vaapi`, `libdrm`; mpv `vaapi`, `vaapi-drm`, `vaapi-wayland`, `dmabuf-interop-gl`) | `hwdec=vaapi`: dmabuf into EGL; mpv opens the DRM render node itself, since mpv-surface gives it no display | `vaapi-copy` |
 | Linux, NVIDIA | NVDEC (FFmpeg `nvdec`, `cuvid`, `cuda`; mpv `cuda-hwaccel`, `cuda-interop`) | `hwdec=nvdec`: CUDA–GL interop | `nvdec-copy` |
-| Windows | D3D11VA, DXVA2, D3D12VA, NVDEC (FFmpeg); mpv `d3d-hwaccel`, `d3d9-hwaccel`, `gl-dxinterop-d3d9`, `cuda-interop` | `hwdec=dxva2` (WGL_NV_DX_interop), `hwdec=nvdec` | `d3d11va-copy`, `dxva2-copy`, `nvdec-copy` |
+| Windows | D3D11VA, DXVA2, D3D12VA, NVDEC (FFmpeg); mpv `d3d-hwaccel`, `d3d9-hwaccel`, `gl-dxinterop-d3d9`, `cuda-interop` | OpenGL render: `hwdec=dxva2` (WGL_NV_DX_interop), `hwdec=nvdec`; Direct3D 11 render: `hwdec=d3d11va` | `d3d11va-copy`, `dxva2-copy`, `nvdec-copy` |
 
-`hwdec=auto-safe` (mpv-surface's default) picks from these. D3D11VA zero-copy would need ANGLE
-or mpv's D3D11 output; DEV-829 uses WGL, so `d3d11va-copy` or `dxva2` it is. Nothing of CUDA,
+`hwdec=auto-safe` (mpv-surface's default) picks from these. D3D11VA zero-copy works only with
+mpv's Direct3D 11 renderer; with OpenGL it's `d3d11va-copy` or `dxva2`. Nothing of CUDA,
 the VA-API drivers or NVIDIA's driver is linked or shipped: FFmpeg loads `libcuda`/`nvcuvid`
 at run time, and VA-API drivers come from the host.
 
@@ -177,8 +210,10 @@ own libraries find each other through `RUNPATH=$ORIGIN`. From the host, `manifes
     example above doesn't use: an option this libmpv lacks stops the player before its first
     frame. The release workflow runs it against the AppImage's own `usr/lib` too.
 - **Windows**, on `windows-latest`: the same `smoke.c` (built with llvm-mingw; `d3d11va`,
-  `dxva2`, `cuda` required), and `smoke/link_check.c` built with MSVC against `mpv.lib`, as
-  Rust's `#[link(name = "mpv")]` links on the MSVC target.
+  `dxva2`, `cuda` required), which there also plays the clip through libmpv's Direct3D 11 render
+  API (on WARP, as the runner has no GPU), reads at least 10 pictures back and fails if they're
+  black or never change; and `smoke/link_check.c` built with MSVC against `mpv.lib`, as Rust's
+  `#[link(name = "mpv")]` links on the MSVC target.
 
 The runners have no GPU, so CI proves the decoders are built in, not that hardware decoding runs.
 Check that on a real machine with the headless example (or the spike, which opens a window):
@@ -249,10 +284,12 @@ cores. `.runtime/` is ignored by git.
 2. Run `scripts/runtime/fetch-sources.sh --print-sha <platform> <dir>` and paste the printed
    digest (for `git` entries, the commit). Check upstream's signature where there is one (mpv,
    FFmpeg, libass and zlib sign their releases).
-3. meson and ninja are pinned by wheel SHA-256 in `build-tools.txt` (`pip --require-hashes`);
-   bump them as its header says. Only the Linux x86_64 ninja wheel is pinned, so the builds run
-   on Linux x86_64 hosts only.
-4. Run the workflow on the branch (`gh workflow run runtime.yml --ref <branch>`). A patch in
+3. meson, ninja and CMake are pinned by wheel SHA-256 in `build-tools.txt`
+   (`pip --require-hashes`); bump them as its header says. Only the Linux x86_64 ninja and CMake
+   wheels are pinned, so the builds run on Linux x86_64 hosts only.
+4. shaderc, glslang, SPIRV-Tools and SPIRV-Headers move together: take the commits from the new
+   shaderc's `DEPS`.
+5. Run the workflow on the branch (`gh workflow run runtime.yml --ref <branch>`). A patch in
    `patches/<name>/` that no longer applies fails the build: drop it if upstream fixed the bug.
 
 ## CI cost and caching

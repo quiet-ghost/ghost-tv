@@ -7,7 +7,7 @@
 #   DEPS    prefix for what is only linked against or linked in statically; never shipped
 #   PREFIX  prefix for what ships: FFmpeg's and mpv's shared libraries, headers, ffmpeg/ffprobe
 #   MESON_CROSS  extra `meson setup` arguments (the cross file on Windows), may be empty
-#   CXX_RUNTIME  linker flags for the C++ runtime that libplacebo's C++ parts need inside libmpv
+#   CXX_RUNTIME  linker flags for the C++ runtime that the static C++ libraries need inside libmpv
 
 runtime_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 
@@ -114,8 +114,8 @@ font_stack() {
     -Dvector=disabled -Dgpu=disabled -Dgpu_demo=disabled
 }
 
-# libplacebo for OpenGL only: ghost-tv renders through libmpv's OpenGL render API (mpv-surface on
-# Linux, WGL on Windows). Vulkan needs shaderc or glslang and isn't used.
+# libplacebo for OpenGL only: ghost-tv renders through libmpv's render API (OpenGL, and on Windows
+# also mpv's own Direct3D 11 renderer), which needs none of libplacebo's other GPU backends.
 # Its pkg-config file gets the C++ runtime, which a static link from C (libmpv) doesn't add itself.
 libplacebo() {
   static_dep libplacebo -Dvulkan=disabled -Dopengl=enabled -Dd3d11=disabled -Dglslang=disabled \
@@ -193,16 +193,27 @@ copy_licences() {
   local dir=$1 name src file
   mkdir -p "$dir"
   for name in ffmpeg mpv libplacebo libass freetype harfbuzz fribidi dav1d nv-codec-headers \
-              wayland-protocols libdisplay-info zlib; do
+              wayland-protocols libdisplay-info zlib shaderc glslang spirv-tools spirv-headers \
+              spirv-cross; do
     src=$WORK/src/$name
     [[ -d $src ]] || continue
     mkdir -p "$dir/$name"
-    for file in COPYING COPYING.LGPLv2.1 LICENSE LICENSE.LGPL Copyright LICENSE.md LICENSE.TXT \
+    for file in COPYING COPYING.LGPLv2.1 LICENSE LICENSE.LGPL Copyright LICENSE.md LICENSE.TXT LICENSE.txt \
                 docs/FTL.TXT docs/LICENSE.TXT 3rdparty/fast_float/LICENSE-MIT; do
       if [[ -f $src/$file ]]; then cp "$src/$file" "$dir/$name/"; fi
     done
     if [[ $name == nv-codec-headers ]]; then
       sed -n '1,/\*\//p' "$src/include/ffnvcodec/dynlink_loader.h" >"$dir/$name/LICENSE"
+    fi
+    # Its MIT text names no holder; the sources do.
+    if [[ $name == spirv-cross ]]; then
+      cp -R "$src/LICENSES" "$dir/$name/"
+      grep -h 'Copyright [0-9]' "$src"/spirv*.cpp "$src"/spirv*.hpp "$src"/spirv*.h "$src/GLSL.std.450.h" \
+        | sed 's/^[ *]*//' | sort -u >"$dir/$name/COPYRIGHT"
+    fi
+    # With shaderc inside, libmpv is under LGPL 3, which is written as additions to GPL 3.
+    if [[ $name == mpv && -d $WORK/src/shaderc ]]; then
+      cp "$WORK/src/ffmpeg/COPYING.LGPLv3" "$WORK/src/ffmpeg/COPYING.GPLv3" "$dir/$name/"
     fi
   done
 }

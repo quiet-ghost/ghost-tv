@@ -151,18 +151,26 @@ below are under `usr/share/licenses/ghost-tv/` unless another folder is given (e
 they are under `licenses\` beside `ghost-tv.exe`, and the tools' inside their own folders under
 `tools\`, as each entry below says.
 
-- **libmpv** (LGPL-2.1-or-later, built with `-Dgpl=false`) and **FFmpeg** (LGPL-2.1-or-later,
-  built without `--enable-gpl`, `--enable-nonfree` and `--enable-version3`), built in ghost-tv's
-  CI (`.github/workflows/runtime.yml`, `docs/runtime-builds.md`). Linked into them: libplacebo
-  and FriBidi (LGPL-2.1-or-later), libass (ISC), FreeType (FTL), HarfBuzz, libdisplay-info and
-  nv-codec-headers (MIT), dav1d (BSD-2-Clause) and, on Windows, zlib (Zlib). Licence texts:
-  `runtime/` (Windows: `licenses\runtime\`), with `runtime/manifest.json` (every version, source
-  and build flag).
+- **libmpv** (LGPL-2.1-or-later, built with `-Dgpl=false`; on Windows the library as a whole is
+  LGPL-3.0-or-later, see below) and **FFmpeg** (LGPL-2.1-or-later, built without `--enable-gpl`,
+  `--enable-nonfree` and `--enable-version3`), built in ghost-tv's CI
+  (`.github/workflows/runtime.yml`, `docs/runtime-builds.md`). Linked into them: libplacebo and
+  FriBidi (LGPL-2.1-or-later), libass (ISC), FreeType (FTL), HarfBuzz, libdisplay-info and
+  nv-codec-headers (MIT), dav1d (BSD-2-Clause) and, on Windows, zlib (Zlib), shaderc and
+  SPIRV-Tools (Apache-2.0), SPIRV-Headers and SPIRV-Cross (MIT; SPIRV-Cross is offered as
+  Apache-2.0 or MIT) and glslang (BSD-3-Clause, BSD-2-Clause, MIT, Apache-2.0 and NVIDIA's
+  preprocessor licence; its Bison-generated parser is GPL-3.0-or-later WITH Bison-exception-2.2,
+  and that exception lets it be part of libmpv under libmpv's licence, as libmpv is not a parser
+  generator). Apache-2.0 combines with version 3 of the LGPL but not with 2.1, so the Windows
+  `libmpv-2.dll` as a whole is offered under LGPL-3.0-or-later, which mpv's "or any later
+  version" allows; the LGPL 3.0 and GPL 3.0 texts are `licenses\runtime\mpv\COPYING.LGPLv3` and
+  `COPYING.GPLv3`. Licence texts: `runtime/` (Windows: `licenses\runtime\`), with
+  `runtime/manifest.json` (every version, source and build flag).
 
   > This release includes libmpv and FFmpeg, licensed under the GNU Lesser General Public
-  > License, version 2.1 or later. They are dynamically linked and can be replaced with
-  > compatible builds: on Windows, replace the DLLs next to `ghost-tv.exe`; on Linux, extract the
-  > AppImage (`--appimage-extract`) and replace the libraries in `usr/lib`, or set
+  > License, version 2.1 or later (the Windows `libmpv-2.dll`: version 3.0 or later). They are
+  > dynamically linked and can be replaced with compatible builds: on Windows, replace the DLLs
+  > next to `ghost-tv.exe`; on Linux, extract the AppImage (`--appimage-extract`) and replace the libraries in `usr/lib`, or set
   > `GHOST_TV_LIBMPV_DIR` (or `LD_LIBRARY_PATH`) to a folder with your own build. The complete
   > corresponding source code of the exact versions included, and the scripts used to build them,
   > is attached to this release on GitHub (`libmpv-<version>-ffmpeg-<version>-lgpl-<platform>-x64-sources.tar`,

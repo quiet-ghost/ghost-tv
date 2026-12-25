@@ -1,7 +1,8 @@
-//! The native video backend, the default on Linux Wayland (`GHOST_TV_VIDEO_BACKEND=offscreen`
-//! turns it off): whether it's on, the player element's slot for it, and how often the watch page
-//! redraws while the video bypasses the window's frames. Where it can't be used, mpv renders
-//! offscreen and the window draws each frame.
+//! The native video backend: whether it's on, the player element's slot for it, and how often the
+//! watch page redraws while the video bypasses the window's frames. It's the default on Linux
+//! Wayland (`GHOST_TV_VIDEO_BACKEND=offscreen` turns it off) and off on Windows
+//! (`GHOST_TV_VIDEO_BACKEND=native` turns it on). Where it isn't used, mpv renders offscreen and
+//! the window draws each frame.
 
 use crate::app::{App, Start};
 use crate::shell::native_guard;
@@ -9,7 +10,10 @@ use ghost_player::{Native, Phase};
 use rune::El;
 use std::sync::OnceLock;
 
-/// The native backend, unless it's switched off or this session can't have it.
+/// Off on Windows until its Direct3D path has run on enough graphics cards and drivers.
+const ON_BY_DEFAULT: bool = cfg!(not(windows));
+
+/// The native backend, unless it's off or this session can't have it.
 pub fn get() -> Option<&'static Native> {
     static NATIVE: OnceLock<Option<Native>> = OnceLock::new();
     NATIVE.get_or_init(start).as_ref()
@@ -26,25 +30,22 @@ fn start() -> Option<Native> {
         Asked::Unset
     });
     match asked {
-        Asked::Offscreen => {
-            eprintln!("ghost-tv: video backend requested: offscreen");
-            return None;
-        }
+        Asked::Offscreen => eprintln!("ghost-tv: video backend requested: offscreen"),
         Asked::Native => eprintln!("ghost-tv: video backend requested: native"),
         Asked::Unset => {}
     }
+    if !wanted(asked, ON_BY_DEFAULT) {
+        return None;
+    }
     let explicit = asked == Asked::Native;
-    match Native::for_session(announces(crate::channel(), asked), native_guard::tell) {
+    match Native::for_session(explicit, announces(crate::channel(), asked), native_guard::tell) {
         Ok(native) if native_guard::arm(explicit) => Some(native),
         Ok(_) => {
             offscreen("it didn't start or show cleanly here before; GHOST_TV_VIDEO_BACKEND=native tries again");
             None
         }
         Err(why) => {
-            // Windows has no native backend, so only an ask for it is worth an answer there.
-            if explicit || !cfg!(windows) {
-                offscreen(&why);
-            }
+            offscreen(&why);
             None
         }
     }
@@ -72,18 +73,31 @@ fn asked(value: Option<&str>) -> Result<Asked, ()> {
     }
 }
 
+/// Whether to try native video, on a platform where it's on or off `by_default`.
+fn wanted(asked: Asked, by_default: bool) -> bool {
+    match asked {
+        Asked::Native => true,
+        Asked::Offscreen => false,
+        Asked::Unset => by_default,
+    }
+}
+
 /// Whether to say that native video is in use: a shipped build does only when asked for it.
 fn announces(channel: Option<&str>, asked: Asked) -> bool {
     channel.is_some() || asked == Asked::Native
 }
 
-/// The player's element, with the native video's slot over its picture when the backend is on.
+/// The player's element, with the native video's slot over its picture when the backend is on and
+/// needs one (Windows doesn't: Rune punches the video's surface itself).
 /// Call before adding any child that has to show over the video.
 pub fn over(player: El, s: &App, corners: [f32; 4]) -> El {
     let Some(native) = get() else { return player };
     let picture = matches!(s.start(), Some(Start::Started { .. } | Start::Relayed(_)))
         && matches!(s.player_view.phase, Some(Phase::Playing | Phase::Paused | Phase::Buffering | Phase::Ended));
-    player.child(native.slot(picture).corners(corners))
+    match native.slot(picture) {
+        Some(slot) => player.child(slot.corners(corners)),
+        None => player,
+    }
 }
 
 /// Tenths of a second between redraws of the watch page's time. Every one while the window draws
@@ -116,6 +130,20 @@ mod tests {
         for value in ["Native", "native ", "1", "wayland"] {
             assert_eq!(asked(Some(value)), Err(()), "{value}");
         }
+    }
+
+    #[test]
+    fn an_ask_wins_over_the_platform_s_default() {
+        for by_default in [false, true] {
+            assert!(wanted(Asked::Native, by_default), "{by_default}");
+            assert!(!wanted(Asked::Offscreen, by_default), "{by_default}");
+            assert_eq!(wanted(Asked::Unset, by_default), by_default);
+        }
+    }
+
+    #[test]
+    fn unset_native_is_on_for_linux_and_off_for_windows() {
+        assert_eq!(wanted(Asked::Unset, ON_BY_DEFAULT), !cfg!(windows));
     }
 
     #[test]

@@ -5,6 +5,10 @@ edition.workspace = true
 license.workspace = true
 description = "libmpv rendering into a Rune NativeSurface (surfaceless EGL or hidden WGL, GPU sharing or readback)."
 
+[features]
+# Lets `MPV_SURFACE_FAULT` make one thing fail, for checking fallbacks by hand. The app never enables it.
+faults = []
+
 [dependencies]
 rune = { workspace = true }
 

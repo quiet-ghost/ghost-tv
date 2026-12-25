@@ -25,6 +25,14 @@ dav1d             1.5.5      src  linux,windows  ca96b1d0ba3f01f55de7231d775892b
 libdisplay-info   0.2.0      src  linux          5a2f002a16f42dd3540c8846f80a90b8f4bdcd067a94b9d2087bc2feae974176  https://gitlab.freedesktop.org/emersion/libdisplay-info/-/releases/0.2.0/downloads/libdisplay-info-0.2.0.tar.xz
 zlib              1.3.2      src  windows        d7a0654783a4da529d1bb793b7ad9c3318020af77667bcae35f95d0e42a792f3  https://github.com/madler/zlib/releases/download/v1.3.2/zlib-1.3.2.tar.xz
 
+# mpv's Direct3D 11 renderer (Windows only): shaderc with the glslang, SPIRV-Tools and SPIRV-Headers
+# commits its DEPS file names (bump the four together), and SPIRV-Cross.
+shaderc           2026.5     src  windows        3fc77a44b18ab866009575675fb0cfd0c2953677d78d78e99b787f898c8b0d4b  https://github.com/google/shaderc/archive/v2026.5/shaderc-2026.5.tar.gz
+glslang           16.7.0     src  windows        74806a9792383a064bff66be49fa205aaef241a13b4fb517ccb3a41b0a089413  https://github.com/KhronosGroup/glslang/archive/d1af4663be4afac702c852479b233a93272165b9/glslang-d1af4663be4afac702c852479b233a93272165b9.tar.gz
+spirv-tools       2026.5-bae21b0 src windows     a8dc95612d2d8f75b3b5a71030043f3bfb72e5038c446d6ca49a997b50482521  https://github.com/KhronosGroup/SPIRV-Tools/archive/bae21b0eccf2959ae63addd37723403a30eb1070/spirv-tools-bae21b0eccf2959ae63addd37723403a30eb1070.tar.gz
+spirv-headers     1.4.370.0  src  windows        392a1bdee677e72186fa1bebca50231bc66a3c266ea3288a8aec5f2ff61e0074  https://github.com/KhronosGroup/SPIRV-Headers/archive/fb1379425b16e58dcbdda7be0f8604a7f5cdce78/spirv-headers-fb1379425b16e58dcbdda7be0f8604a7f5cdce78.tar.gz
+spirv-cross       1.4.370.0  src  windows        b18cbcbc564ba21853e2d77956de949157cf70cf50928a7f97a5287e70494093  https://github.com/KhronosGroup/SPIRV-Cross/archive/vulkan-sdk-1.4.370.0/spirv-cross-vulkan-sdk-1.4.370.0.tar.gz
+
 # ---- headers / code generators only (nothing of them is shipped except generated protocol code) ----
 nv-codec-headers  12.1.14.1  src  linux,windows  043e46265517855f13bcb98b3a225b2761b2a83983b1645fa1d05876f1c3a781  https://github.com/FFmpeg/nv-codec-headers/releases/download/n12.1.14.1/nv-codec-headers-12.1.14.1.tar.gz
 wayland-protocols 1.50       src  linux          4460c20cfcf68b994a5ee206ed15fc19ad312f16c96075186e83b0e3f4aa48a5  https://gitlab.freedesktop.org/wayland/wayland-protocols/-/releases/1.50/downloads/wayland-protocols-1.50.tar.xz

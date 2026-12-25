@@ -100,6 +100,7 @@ pub struct mpv_node_list {
 }
 
 pub const MPV_EVENT_SHUTDOWN: c_int = 1;
+pub const MPV_EVENT_COMMAND_REPLY: c_int = 5;
 pub const MPV_EVENT_START_FILE: c_int = 6;
 pub const MPV_EVENT_END_FILE: c_int = 7;
 pub const MPV_EVENT_FILE_LOADED: c_int = 8;
@@ -123,6 +124,12 @@ pub const MPV_RENDER_PARAM_NEXT_FRAME_INFO: c_int = 11;
 pub const MPV_RENDER_PARAM_BLOCK_FOR_TARGET_TIME: c_int = 12;
 pub const MPV_RENDER_PARAM_SKIP_RENDERING: c_int = 13;
 pub const MPV_RENDER_PARAM_DRM_DISPLAY_V2: c_int = 16;
+/// `render_d3d11.h`; a libmpv built without Direct3D 11 refuses the API type.
+#[cfg(windows)]
+pub const MPV_RENDER_PARAM_D3D11_INIT_PARAMS: c_int = 21;
+#[cfg(windows)]
+pub const MPV_RENDER_PARAM_D3D11_FBO: c_int = 22;
+pub const MPV_ERROR_NOT_IMPLEMENTED: c_int = -19;
 pub const MPV_RENDER_UPDATE_FRAME: u64 = 1;
 
 /// `mpv_render_frame_info` (render.h): the next frame's flags and display time, in
@@ -135,6 +142,22 @@ pub struct mpv_render_frame_info {
 }
 
 pub const MPV_RENDER_API_TYPE_OPENGL: &std::ffi::CStr = c"opengl";
+#[cfg(windows)]
+pub const MPV_RENDER_API_TYPE_D3D11: &std::ffi::CStr = c"d3d11";
+
+/// `mpv_d3d11_init_params` (render_d3d11.h): the `ID3D11Device` mpv renders on, which it references itself.
+#[cfg(windows)]
+#[repr(C)]
+pub struct mpv_d3d11_init_params {
+    pub device: *mut c_void,
+}
+
+/// `mpv_d3d11_fbo` (render_d3d11.h): the `ID3D11Texture2D` to render into, used only during the call.
+#[cfg(windows)]
+#[repr(C)]
+pub struct mpv_d3d11_fbo {
+    pub tex: *mut c_void,
+}
 
 /// `mpv_opengl_drm_params_v2` (render_gl.h). mpv's VA-API interop reads only `render_fd`.
 #[cfg(not(windows))]

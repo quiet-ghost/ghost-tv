@@ -10,8 +10,8 @@ import sys
 WATCHED = [
     "gl", "egl", "wayland", "egl-wayland", "drm", "egl-drm", "dmabuf-interop-gl",
     "vaapi", "vaapi-drm", "vaapi-wayland", "cuda-hwaccel", "cuda-interop", "gl-win32",
-    "gl-dxinterop", "d3d-hwaccel", "d3d9-hwaccel", "gl-dxinterop-d3d9", "pipewire", "pulse", "alsa",
-    "wasapi", "x11", "lua", "javascript", "gpl",
+    "gl-dxinterop", "d3d-hwaccel", "d3d9-hwaccel", "gl-dxinterop-d3d9", "d3d11", "shaderc",
+    "spirv-cross", "pipewire", "pulse", "alsa", "wasapi", "x11", "lua", "javascript", "gpl",
 ]
 
 for path in sys.argv[1:]:
