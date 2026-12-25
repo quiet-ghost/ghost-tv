@@ -371,6 +371,45 @@ jobs:
             apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends $LIBS binutils >/dev/null &&
             scripts/appimage/smoke.sh dist/ghost-tv-*-x86_64.AppImage "$VERSION"'
 
+  # A dev build is published whether or not the update tests ran, so this always opens the shipped
+  # AppImage's window on a headless desktop. A failure fails Build, so nothing is published.
+  start-linux:
+    name: The app opens its window on Linux
+    needs: appimage
+    if: inputs.dev-version != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: actions/download-artifact@v4
+        with:
+          name: appimage
+          path: dist
+      - name: The artifact is what the build made (its digests)
+        env:
+          EXPECTED: ${{ needs.appimage.outputs.sums }}
+        run: scripts/release/sums.sh check dist
+      # As update-linux installs them.
+      - name: A headless desktop's libraries
+        run: |
+          sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends \
+            libegl1 libgbm1 libdrm2 libasound2t64 libwayland-client0 libwayland-cursor0 libwayland-egl1 libfontconfig1 libxkbcommon0 \
+            libpulse0 libpipewire-0.3-0t64 libgnutls30t64 zlib1g libva2 libva-drm2 libva-wayland2 \
+            sway grim dbus libegl-mesa0 libgl1-mesa-dri libvulkan1 mesa-vulkan-drivers
+      - name: The shipped AppImage opens its window, draws its page and quits (scripts/appimage/start-check.ts)
+        run: |
+          chmod +x dist/*.AppImage
+          node scripts/appimage/start-check.ts --image "$(ls dist/ghost-tv-*-x86_64.AppImage)" --out "$RUNNER_TEMP/start-check"
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: start-linux-logs
+          path: ${{ runner.temp }}/start-check/
+          retention-days: 7
+
   # The test builds replace each other from a loopback feed, on a headless desktop.
   update-linux:
     name: The in-app update on Linux
