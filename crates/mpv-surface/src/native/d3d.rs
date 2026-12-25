@@ -47,7 +47,12 @@ pub(crate) enum Ended {
 /// Draws with Direct3D until the player quits, native is turned off or Direct3D stops. `ready` hears that it
 /// started; when it doesn't start, `ready` is left for what starts instead. None: it takes over while playing.
 pub(crate) fn run(shared: &Arc<Shared>, ready: Option<&mpsc::Sender<Result<(), String>>>) -> Ended {
-    let Some(native) = shared.native.clone().filter(|native| native.0.usable()) else { return Ended::Unused };
+    let Some(native) = shared.native.clone() else { return Ended::Unused };
+    if !native.0.usable() {
+        // Nothing starts, so nothing can go wrong with it.
+        native.tell(Moment::Started);
+        return Ended::Unused;
+    }
     if fault::hit("hang") {
         loop {
             std::thread::park();
@@ -62,6 +67,7 @@ pub(crate) fn run(shared: &Arc<Shared>, ready: Option<&mpsc::Sender<Result<(), S
             Err(refusal) => {
                 native.give_up(refusal);
                 native.tell(Moment::Started);
+                (shared.notify)();
                 return if moves == 0 { Ended::Unused } else { Ended::Lost };
             }
         };

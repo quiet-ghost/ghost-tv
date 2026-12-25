@@ -37,6 +37,9 @@ pub(super) struct State<S, P> {
     /// Off, nothing is shown on the surface or asked of it, whatever its state.
     on: bool,
     window: Window<S>,
+    /// How often native was turned on while playing, on Windows, and how many of those the renderer has answered.
+    turned_on: u64,
+    answered: u64,
     /// A render thread has the surface, so the display connection must outlive it.
     held: bool,
     /// The last ask, for a player that connects after it.
@@ -71,6 +74,8 @@ impl<S, P> Link<S, P> {
         let state = State {
             on: true,
             window: Window::Waiting,
+            turned_on: 0,
+            answered: 0,
             held: false,
             ask: None,
             shown: None,
@@ -106,7 +111,12 @@ impl<S, P> Link<S, P> {
             Moment::FirstShow if told.is_none() && self.usable() => *told = Some(moment),
             Moment::Shown if *told == Some(Moment::FirstShow) => *told = Some(moment),
             Moment::FirstShow | Moment::Shown => return false,
-            Moment::Hung | Moment::Software | Moment::Drew | Moment::Started => {}
+            Moment::Started => {
+                let mut state = self.state();
+                state.answered = state.turned_on;
+                self.changed.notify_all();
+            }
+            Moment::Hung | Moment::Software | Moment::Drew => {}
         }
         (self.app)(moment);
         true
@@ -126,6 +136,12 @@ impl<S, P> Link<S, P> {
             Window::Unusable(refusal) => Some(refusal.reason),
             Window::Waiting | Window::Attached(_) | Window::Taken | Window::Closed => None,
         }
+    }
+
+    /// Turned on, and the renderer hasn't said yet whether it started.
+    pub(super) fn starting(&self) -> bool {
+        let state = self.state();
+        state.answered != state.turned_on && !matches!(state.window, Window::Unusable(_))
     }
 
     pub(super) fn turn(&self, on: bool) {
@@ -276,9 +292,21 @@ impl<S, P> Link<S, P> {
     pub(super) fn try_again(&self, surface: S) {
         *lock(&self.told) = None;
         let mut state = self.state();
-        if matches!(&state.window, Window::Unusable(refusal) if refusal.reason != Unusable::Window) {
-            state.window = Window::Attached(surface);
+        match &state.window {
+            Window::Unusable(refusal) if refusal.reason.lasts() => return,
+            Window::Unusable(_) => state.window = Window::Attached(surface),
+            Window::Waiting | Window::Attached(_) | Window::Taken | Window::Closed => {}
         }
+        state.turned_on += 1;
+    }
+
+    /// Waits up to `limit` for the renderer to answer every time native was turned on. False: it hasn't, or it's
+    /// already known that it won't.
+    pub(super) fn wait_answered(&self, limit: Duration) -> bool {
+        let stuck = |s: &State<S, P>| matches!(&s.window, Window::Unusable(refusal) if refusal.reason == Unusable::Stuck);
+        let waited = self.changed.wait_timeout_while(self.state(), limit, |s| s.answered != s.turned_on && !stuck(s));
+        let state = waited.unwrap_or_else(|e| e.into_inner()).0;
+        state.answered == state.turned_on
     }
 
     /// [`Link::ask`] for an ask that differs from the last: an ask repeated every frame must not forget what
@@ -417,6 +445,11 @@ impl Native {
             self.tell(Moment::Shown);
         }
         self.0.turn(on);
+    }
+
+    /// Windows: it was turned on while playing, and whether it works isn't known yet.
+    pub fn starting(&self) -> bool {
+        self.0.starting()
     }
 
     pub fn is_on(&self) -> bool {
@@ -692,9 +725,34 @@ mod tests {
         link.try_again(2);
         assert!(link.usable());
         assert!(link.tell(Moment::FirstShow), "the next show counts as a first one");
-        link.fail(Refusal::new(Unusable::Window, "no premultiplied alpha"));
-        link.try_again(3);
-        assert_eq!(link.unusable(), Some(Unusable::Window));
+        for lasting in [Unusable::Window, Unusable::Hung, Unusable::Stuck] {
+            let link = Link::<u8>::new();
+            link.attach(1);
+            link.fail(Refusal::new(lasting, "only another run changes it"));
+            link.try_again(3);
+            assert_eq!(link.unusable(), Some(lasting));
+            assert!(!link.starting(), "nothing is under way");
+        }
+    }
+
+    #[test]
+    fn turning_on_waits_for_the_renderer_s_answer() {
+        let link = Arc::new(Link::<u8>::new());
+        link.attach(1);
+        assert!(link.wait_answered(Duration::ZERO), "nobody asked");
+        link.try_again(1);
+        link.try_again(1);
+        assert!(link.starting() && !link.wait_answered(Duration::from_millis(1)));
+        let answering = link.clone();
+        let answered = std::thread::spawn(move || answering.tell(Moment::Started));
+        assert!(link.wait_answered(LONG), "one answer is for both");
+        assert!(answered.join().is_ok() && !link.starting());
+        link.try_again(1);
+        link.fail(Refusal::new(Unusable::Stuck, "it didn't start in time"));
+        assert!(!link.starting());
+        assert!(!link.wait_answered(LONG), "known at once, without the wait");
+        link.tell(Moment::Started);
+        assert!(link.wait_answered(LONG), "it came back after all");
     }
 
     #[test]

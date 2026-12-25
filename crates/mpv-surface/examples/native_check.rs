@@ -15,7 +15,8 @@
 //! says which renderer). `end`: the clip's end still has to be reported. `quit`: the player has to
 //! drop, and the app quit, while the window is closed to the tray. `switch`: native starts turned off, as
 //! where nobody chose it, and is turned on and off while the clip plays; with `--expect opengl` turning
-//! it on fails and playback has to go on. Exits 1 if a check failed, 3 if it
+//! it on fails and playback has to go on, and with `--expect drawn` it hangs, which has to be said, and the app has
+//! to quit all the same. Exits 1 if a check failed, 3 if it
 //! ran too long.
 
 // Allowlisted with the crate: reading the screen and moving the window are Win32 calls. Every block says why it holds.
@@ -826,10 +827,10 @@ mod check {
             Scenario::Quit => quit(run, window, player, report),
             Scenario::Switch => {
                 let watch = Watch::start(player.clone(), 1.0);
-                if run.args.expect == Expect::OpenGl {
-                    switch_fails(run, window, &player, report);
-                } else {
-                    switch(run, window, &player, report);
+                match run.args.expect {
+                    Expect::Native => switch(run, window, &player, report),
+                    Expect::OpenGl => switch_fails(run, window, &player, report),
+                    Expect::Drawn => switch_hangs(run, window, &player, &watch, report),
                 }
                 watch.finish(report);
             }
@@ -1205,6 +1206,24 @@ mod check {
             picture(run, window, report, &format!("{name}, the picture"), true);
             player.turn_native(false);
         }
+    }
+
+    /// Direct3D never answers when it's turned on: the thread that draws is gone with it.
+    fn switch_hangs(run: &Run, window: Window, player: &Player, watch: &Watch, report: &mut Report) {
+        settles(run, window, player, false, &mut Ages::default());
+        player.turn_native(true);
+        report.check("turned on, it's starting", run.native.starting(), "asked at once");
+        let at = watch.time();
+        let started = Instant::now();
+        let said = wait(Duration::from_secs(20), || run.native.unusable() == Some(Unusable::Stuck));
+        report.check("it says it's stuck", said && !run.native.starting(), format!("{:?} after {:.1} s", run.native.unusable(), started.elapsed().as_secs_f32()));
+        let moved = (watch.time() - at).rem_euclid(CLIP_SECS);
+        report.check("the clock went on meanwhile", moved > 4.0, format!("{moved:.1} s"));
+        picture(run, window, report, "the last picture stays", true);
+        for on in [false, true] {
+            player.turn_native(on);
+        }
+        report.check("turning it off and on doesn't pretend to help", run.native.unusable() == Some(Unusable::Stuck) && !run.native.starting(), format!("{:?}", run.native.unusable()));
     }
 
     /// The clip's end after the fault, with no loop and no seek that would bring a lost one back.

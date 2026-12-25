@@ -5,7 +5,8 @@ use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
 use super::d3d::{self, Ended};
-use crate::{Opened, Renderer, Shared, lock};
+use super::{Moment, Refusal, Unusable};
+use crate::{Opened, Renderer, START_WAIT, Shared, lock};
 
 /// How often OpenGL is tried once Direct3D has stopped, and how far apart: a driver may be restarting.
 const RESTARTS: u32 = 5;
@@ -33,6 +34,29 @@ pub(crate) fn take_turns(shared: &Arc<Shared>, ready: mpsc::Sender<Result<(), St
             return;
         }
     }
+}
+
+/// Native was turned on: says so if Direct3D doesn't answer, as nobody waits for it once the player has started.
+/// Its thread is stuck in the driver then, and nothing else may use mpv's renderer.
+pub(crate) fn watch_start(shared: &Arc<Shared>) {
+    let Some(native) = shared.native.clone().filter(super::Native::starting) else { return };
+    let shared = shared.clone();
+    let watch = move || {
+        if native.0.wait_answered(START_WAIT) {
+            return;
+        }
+        native.give_up(Refusal::new(Unusable::Stuck, format!("it didn't start within {} s of being turned on", START_WAIT.as_secs())));
+        native.tell(Moment::Hung);
+        (shared.notify)();
+    };
+    if let Err(e) = std::thread::Builder::new().name("mpv-native-start".into()).spawn(watch) {
+        eprintln!("mpv-surface: nothing watches whether Direct3D starts: {e}");
+    }
+}
+
+/// Before the render thread is joined: false when it's stuck in a start that will never end.
+pub(crate) fn can_join(shared: &Shared) -> bool {
+    shared.native.as_ref().is_none_or(|native| native.0.wait_answered(START_WAIT))
 }
 
 /// OpenGL's renderer, taking over from Direct3D's. None: the player quits.

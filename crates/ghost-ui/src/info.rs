@@ -40,7 +40,7 @@ pub fn info_icon<S: 'static>(key: &str, label: &str, words: &str, open: bool, on
         .on_focus_change(move |s: &mut S, on, tx: &mut Tx| focused(s, InfoBy::Focus, on && tx.focus_visible()))
         // A touch screen has neither hover nor keys.
         .on_press(move |s: &mut S| pressed(s, InfoBy::Focus, true))
-        .child(icon(&icons::INFO, ICON).color(if open { t.accent } else { k.c.icon_muted }));
+        .child(icon(&icons::INFO, ICON).color(if open { t.accent } else { k.c.text_muted }));
     let look = TooltipStyle::from_kit(k, TooltipAppearance::Compact)
         .max_width(300.0)
         .padding(12.0, 9.0)
@@ -49,4 +49,24 @@ pub fn info_icon<S: 'static>(key: &str, label: &str, words: &str, open: bool, on
         .font(ty::detail(k))
         .ink(k.c.text_base);
     Tooltip::new(key).trigger(button).label(words).open(open).placement(Placement::Top).render(&look, layer)
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::theme::{all, contrast, kit_for};
+
+    #[test]
+    fn the_tooltip_and_the_icon_are_readable_in_every_theme() {
+        let mut hard = Vec::new();
+        for theme in all() {
+            for dark in [false, true] {
+                let c = &kit_for(&theme.id, dark).c;
+                let (words, icon) = (contrast(c.text_base, c.layer_01), contrast(c.text_muted, c.layer_01));
+                if words < 4.5 || icon < 3.0 {
+                    hard.push(format!("{} (dark {dark}): words {words:.1}, icon {icon:.1}", theme.id));
+                }
+            }
+        }
+        assert!(hard.is_empty(), "{hard:#?}");
+    }
 }

@@ -44,6 +44,7 @@ const CASES: readonly Case[] = [
   // Off at first and pressed while playing. Each time it's on long enough to say so, or not on a loaded runner.
   { name: "switch", scenario: "switch", fault: null, end: "native", native: [1, 2, 3], fallback: 0, stopped: 0 },
   { name: "switch-fails", scenario: "switch", fault: "renderer", end: "opengl", native: [0], fallback: 2, stopped: 0 },
+  { name: "switch-hangs", scenario: "switch", fault: "hang", end: "drawn", native: [0], fallback: 1, stopped: 0 },
   // The renderer is swapped while the clip, which has no sound, is loading.
   { name: "early", fault: "early", end: "native", native: [1], fallback: 0, stopped: 0 },
   { name: "moved", fault: "moved", end: "native", native: [1], fallback: 0, stopped: 0 },

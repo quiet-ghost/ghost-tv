@@ -282,7 +282,9 @@ The row adds a line when the switch alone would mislead: the variable decides, a
 the standard method is used and why (`Unusable` in mpv-surface: not Wayland, the desktop, the graphics
 card, Remote Desktop, a failure). When the crash guard (below) stopped it, the switch shows off;
 turning it on clears the guard's count and tries again. Turning it on under Windows counts as a start
-for the guard, as Direct3D starts then.
+for the guard, as Direct3D starts then. If Direct3D doesn't answer within 8 s of that, its thread is
+stuck in the driver with the player's only renderer: the picture stops, sound goes on, the run counts as
+a bad one, and the row (or a toast) says that a restart brings the picture back.
 
 ### Native video (Linux Wayland)
 
@@ -335,7 +337,7 @@ GPU had drawn, or while the first video was going to the window's surface. After
 build starts offscreen. While an update is on trial one is enough, of any build: the updater takes
 back a version that didn't start cleanly. Where Vulkan runs in software the window stays on Rune's
 CPU painter until the first video, which goes offscreen and moves it to that driver; the next launch
-is offscreen from the start, so its window is opaque. Drawing a see-through one with that driver takes
+is offscreen from the start (the marker's last number is 3), so its window is opaque. Drawing a see-through one with that driver takes
 over 20 times the CPU while scrolling.
 Turning Direct video on in Settings, or `GHOST_TV_VIDEO_BACKEND=native`, tries again.
 
@@ -438,7 +440,7 @@ window; decoder <d>), <w>x<h>`. `RUNE_VIDEO_LOG=1` prints each step to and from 
 `layer` or `present` for the layer, `share` for the shared textures, `lost` for the device after 60
 frames. `moved` starts Direct3D again after 60 frames, as when Rune draws with another adapter;
 `early` does so while the first file is loading. The `switch` runs turn native on and off while the
-clip plays and while it's paused, and once with Direct3D failing to start.
+clip plays and while it's paused, once with Direct3D failing to start and once with it hanging.
 
 **The check.** `examples/native_check` plays a clip in a real window and reads it off the screen;
 the script makes the clip, runs it healthy and once per fault, and checks the logs. On a Windows PC

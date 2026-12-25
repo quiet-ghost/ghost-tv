@@ -42,6 +42,7 @@ mod ffi;
 mod gl;
 mod glance;
 mod native;
+mod pacing;
 mod readback;
 #[cfg(not(windows))]
 mod vk_bridge;
@@ -63,6 +64,7 @@ use gl::{Context, Gl, Target, cstr, from_cstr};
 pub use native::{Moment, Native, Refusal, Unusable};
 #[cfg(not(windows))]
 use native::render::{Presenter, Released};
+use pacing::{in_micros, paced_frame_shows};
 use zero_copy::ZeroCopy;
 
 /// Checks the GPU-only frame path on this machine without mpv, and says what it found. Linux: the
@@ -291,7 +293,7 @@ impl Player {
             if let Some(started) = player.answered_in_time(ready) {
                 return started;
             }
-            native.give_up(format!("it didn't start within {} s", START_WAIT.as_secs()));
+            native.give_up(Refusal::new(Unusable::Hung, format!("it didn't start within {} s", START_WAIT.as_secs())));
             native.tell(Moment::Hung);
             // The stuck thread may hold a driver lock that this start needs too.
             let (player, ready) = Self::launch(surface, options, notify, None)?;
@@ -475,8 +477,11 @@ impl Player {
         let Some(native) = &self.shared.native else { return };
         eprintln!("mpv-surface: native video turned {}", if on { "on" } else { "off" });
         native.turn(on);
-        lock(&self.shared.ctl).turn = Some(on);
+        // What can't work again in this run leaves the renderer that draws now alone.
+        lock(&self.shared.ctl).turn = Some(on && native.unusable().is_none());
         self.shared.wake.notify_all();
+        #[cfg(windows)]
+        native::turns::watch_start(&self.shared);
     }
 
     pub fn status(&self) -> Status {
@@ -492,6 +497,12 @@ impl Player {
             let mut ctl = lock(&self.shared.ctl);
             ctl.quit = true;
             self.shared.wake.notify_one();
+        }
+        #[cfg(windows)]
+        if !native::turns::can_join(&self.shared) {
+            // What the stuck thread holds goes with the process.
+            (self.render, self.events) = (None, None);
+            return;
         }
         if let Some(t) = self.render.take() {
             t.join().ok();
@@ -888,7 +899,7 @@ fn draw_with_opengl(shared: &Arc<Shared>, started: Result<(Opened, Renderer), St
         };
         #[cfg(not(windows))]
         let place;
-        let (update, element, video, max_fps) = {
+        let (update, turn, element, video, max_fps) = {
             let mut ctl = lock(&shared.ctl);
             while !ctl.update && !ctl.quit && idle(&ctl) {
                 if !reader.pending() {
@@ -906,15 +917,18 @@ fn draw_with_opengl(shared: &Arc<Shared>, started: Result<(Opened, Renderer), St
             if ctl.quit {
                 break false;
             }
-            if ctl.turn.take() == Some(true) && cfg!(windows) {
-                break true;
-            }
             #[cfg(not(windows))]
             {
                 place = ctl.native;
             }
-            (std::mem::take(&mut ctl.update), ctl.size, ctl.video, ctl.max_fps)
+            (std::mem::take(&mut ctl.update), ctl.turn.take(), ctl.size, ctl.video, ctl.max_fps)
         };
+        match (turn, &shared.native) {
+            (Some(true), _) if cfg!(windows) => break true,
+            // Nothing starts, so nothing can go wrong with it.
+            (Some(false), Some(native)) => drop(native.tell(Moment::Started)),
+            _ => {}
+        }
         #[cfg(not(windows))]
         if unsaid.is_some() && !presenter.as_ref().is_some_and(Presenter::in_use) && let Some(text) = unsaid.take() {
             eprintln!("mpv-surface: {text}");
@@ -1117,24 +1131,6 @@ fn next_frame_time(rctx: *mut mpv_render_context, mpv: &Handle) -> Option<i64> {
     // SAFETY: a live handle.
     let now_us = unsafe { mpv_get_time_us(mpv.0) };
     (rc >= 0 && info.target_time > 0).then(|| in_micros(info.target_time, now_us))
-}
-
-/// A frame's display time in microseconds. render.h says `target_time` is in `mpv_get_time_us`
-/// units, but mpv 0.37 and later (whose clock went to nanoseconds) give nanoseconds; a time
-/// within a minute of `now_us` is microseconds, anything else nanoseconds.
-fn in_micros(target: i64, now_us: i64) -> i64 {
-    if (target - now_us).abs() < 60_000_000 { target } else { target / 1000 }
-}
-
-/// Whether a frame showing at `shows_at` is drawn under a cap of `fps`, the last one drawn
-/// having shown at `last`. Frames come at the video's own rate: one at least three quarters of
-/// the cap's interval after the last is drawn, so a 60 fps video shows every other frame at a
-/// 30 cap while a 30 fps one, its frames a little early or late, keeps them all. A frame mpv
-/// can't place in time (a redraw) is always drawn, as is one earlier than the last (a seek).
-fn paced_frame_shows(fps: u32, last: Option<i64>, shows_at: Option<i64>) -> bool {
-    let (Some(last), Some(at)) = (last, shows_at) else { return true };
-    let interval = 1_000_000 / i64::from(fps.max(1));
-    at < last || at - last >= interval * 3 / 4
 }
 
 /// What `MPV_SURFACE_READBACK` asks for.

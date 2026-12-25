@@ -33,20 +33,37 @@ struct Run {
     guarded: AtomicBool,
     /// How the player last had it.
     turned_on: AtomicBool,
+    /// Turned on from the palette, which closed before it was known whether it works.
+    owes_word: AtomicBool,
 }
 
 impl Run {
-    /// `external`: videos open in mpv's own window.
-    fn standing(&self, external: bool) -> DirectVideo {
-        let unusable = self.missing.or_else(|| self.native.as_ref().and_then(Native::unusable));
-        let standing = match unusable.or(external.then_some(Unusable::Failed)) {
-            _ if self.guarded.load(Ordering::Relaxed) => Standing::Guarded,
-            Some(reason) => Standing::Unusable(reason),
-            None if self.native.is_none() => Standing::NeedsRestart,
-            None => Standing::Ready,
-        };
-        DirectVideo { asked: self.asked, standing }
+    /// `own_window`: videos open in mpv's own window.
+    fn standing(&self, own_window: bool) -> DirectVideo {
+        let native = self.native.as_ref().map(Native::unusable);
+        DirectVideo { asked: self.asked, standing: standing(self.guarded.load(Ordering::Relaxed), own_window, self.missing, native) }
     }
+
+    /// Turned on, and not yet known whether it works.
+    fn starting(&self) -> bool {
+        self.native.as_ref().is_some_and(Native::starting)
+    }
+}
+
+/// `missing`: why there's no backend. `native`: why the backend can't be used; None without one.
+fn standing(guarded: bool, own_window: bool, missing: Option<Unusable>, native: Option<Option<Unusable>>) -> Standing {
+    match (missing, native) {
+        _ if own_window => Standing::OwnWindow,
+        _ if guarded => Standing::Guarded,
+        (Some(reason), _) | (None, Some(Some(reason))) => Standing::Unusable(reason),
+        (None, None) => Standing::NeedsRestart,
+        (None, Some(None)) => Standing::Ready,
+    }
+}
+
+/// Whether turning it on now starts Direct3D, which the crash guard has to count.
+fn starts_now(on: bool, windows: bool, unusable: Option<Unusable>) -> bool {
+    on && windows && !unusable.is_some_and(Unusable::lasts)
 }
 
 fn run() -> Option<&'static Run> {
@@ -74,7 +91,7 @@ fn start() -> Run {
     }
     let wanted = wanted(asked, crate::settings::load_direct_video(), on_by_default(cfg!(windows)));
     let explicit = asked == Asked::Native;
-    let run = |native, missing, guarded, on| Run { asked, native, missing, guarded: AtomicBool::new(guarded), turned_on: AtomicBool::new(on) };
+    let run = |native, missing, guarded, on| Run { asked, native, missing, guarded: AtomicBool::new(guarded), turned_on: AtomicBool::new(on), owes_word: AtomicBool::new(false) };
     let native = match Native::for_session(explicit, announces(crate::channel(), asked), native_guard::tell) {
         Ok(native) => native,
         Err(refusal) => {
@@ -85,6 +102,10 @@ fn start() -> Run {
         }
     };
     let guarded = wanted && !native_guard::arm(explicit);
+    if guarded && native_guard::stopped_by_software() {
+        offscreen("Vulkan ran in software here before");
+        return run(None, Some(Unusable::GraphicsCard), false, false);
+    }
     if guarded {
         offscreen("it didn't start or show cleanly here before; turning Direct video on in Settings tries again, as does GHOST_TV_VIDEO_BACKEND=native");
     }
@@ -148,6 +169,8 @@ pub enum Standing {
     NeedsRestart,
     /// The crash guard turned it off.
     Guarded,
+    /// The player couldn't start here, so videos open in mpv's own window.
+    OwnWindow,
     Unusable(Unusable),
 }
 
@@ -162,6 +185,7 @@ pub struct DirectVideoRow {
 }
 
 const RESTART: &str = "Restart ghost-tv to try again.";
+const STUCK: &str = "Direct video stopped responding, and the picture with it. Restart ghost-tv to get it back.";
 
 impl DirectVideo {
     /// `choice`: the person's, None while they never made one.
@@ -173,10 +197,13 @@ impl DirectVideo {
         let wanted = wanted(self.asked, choice, by_default);
         let locked = self.asked != Asked::Unset;
         let (note, restart) = match self.standing {
+            // Turning it off doesn't bring the picture back.
+            Standing::Unusable(Unusable::Stuck) => (Some(STUCK.to_owned()), true),
             _ if !wanted => (None, false),
             Standing::Ready => (None, false),
             Standing::NeedsRestart => (Some("Restart ghost-tv to start using direct video. Until then it uses the standard method.".to_owned()), true),
             Standing::Guarded => (Some("Turned off because it didn't work properly here before. Turn it on to try again.".to_owned()), false),
+            Standing::OwnWindow => (Some("Videos open in mpv's own window here, so this changes nothing for now.".to_owned()), false),
             Standing::Unusable(reason) => {
                 let (why, again) = match reason {
                     Unusable::NotWayland => ("direct video needs a Wayland session.", None),
@@ -185,7 +212,7 @@ impl DirectVideo {
                     Unusable::RemoteDesktop => ("direct video isn't used over Remote Desktop.", None),
                     // Windows starts it again at once; elsewhere the window has to open for it.
                     Unusable::Failed if windows && !locked => ("direct video ran into a problem.", Some("Turn it off and on to try again.")),
-                    Unusable::Failed | Unusable::Window => ("direct video ran into a problem.", Some(RESTART)),
+                    Unusable::Failed | Unusable::Window | Unusable::Hung | Unusable::Stuck => ("direct video ran into a problem.", Some(RESTART)),
                 };
                 let again_words = again.map_or(String::new(), |words| format!(" {words}"));
                 (Some(format!("Using the standard method: {why}{again_words}")), again == Some(RESTART))
@@ -229,9 +256,8 @@ pub fn toggle(s: &mut App) {
     if on {
         s.direct_video = s.direct_video.turned_on(cfg!(windows));
         if let Some(run) = run() {
-            run.guarded.store(false, Ordering::Relaxed);
-            // The next start is the fresh try. With a backend here, turning it on is.
-            if run.native.is_none() {
+            // The next start is the fresh try too, should this run end before it had one.
+            if run.guarded.swap(false, Ordering::Relaxed) || run.native.is_none() {
                 native_guard::forget();
             }
         }
@@ -242,6 +268,14 @@ pub fn toggle(s: &mut App) {
 /// [`toggle`] from the palette, which closes: what the row's line would say comes as a toast.
 pub fn toggle_from_palette(s: &mut App) {
     toggle(s);
+    match run() {
+        // The renderer's answer comes later, and [`follow`] passes it on.
+        Some(run) if run.starting() => run.owes_word.store(true, Ordering::Relaxed),
+        _ => say_note(s),
+    }
+}
+
+fn say_note(s: &mut App) {
     if let Some(note) = row(s).note {
         s.show_toast(note);
     }
@@ -251,23 +285,27 @@ pub fn toggle_from_palette(s: &mut App) {
 /// Settings row goes by changed.
 pub fn follow(s: &mut App) -> bool {
     let Some(run) = run() else { return false };
-    // With videos in mpv's own window nothing can be shown here.
-    let external = s.playback.as_ref().is_some_and(|playback| playback.external_reason().is_some());
-    let before = std::mem::replace(&mut s.direct_video, run.standing(external));
+    let own_window = s.playback.as_ref().is_some_and(|playback| playback.external_reason().is_some());
+    let before = std::mem::replace(&mut s.direct_video, run.standing(own_window));
     let on = row(s).on;
     let player = s.playback.as_ref().filter(|playback| playback.player().is_some());
-    if let (Some(_), Some(playback)) = (&run.native, player)
+    if let (Some(native), Some(playback)) = (&run.native, player)
         && run.turned_on.swap(on, Ordering::Relaxed) != on
     {
-        if on && cfg!(windows) {
-            // Direct3D starts now, so a driver that ends the app here is counted. The window has long drawn.
+        if starts_now(on, cfg!(windows), native.unusable()) {
+            // A driver that ends the app here is counted. The window has long drawn.
             native_guard::arm(true);
             native_guard::tell(Moment::Drew);
         }
         playback.turn_native(on);
-        s.direct_video = run.standing(external);
+        s.direct_video = run.standing(own_window);
     }
-    s.direct_video != before
+    let changed = s.direct_video != before;
+    let stuck = changed && s.direct_video.standing == Standing::Unusable(Unusable::Stuck) && s.settings_page.is_none();
+    if !run.starting() && (run.owes_word.swap(false, Ordering::Relaxed) || stuck) {
+        say_note(s);
+    }
+    changed
 }
 
 /// The player's element, with the native video's slot over its picture when the backend is on and
@@ -301,8 +339,8 @@ fn presenting_step(duration: Option<f64>, player_px: Option<u32>) -> i64 {
 mod tests {
     use super::*;
 
-    const ALL: [Unusable; 6] =
-        [Unusable::NotWayland, Unusable::Desktop, Unusable::GraphicsCard, Unusable::RemoteDesktop, Unusable::Window, Unusable::Failed];
+    const ALL: [Unusable; 7] =
+        [Unusable::NotWayland, Unusable::Desktop, Unusable::GraphicsCard, Unusable::RemoteDesktop, Unusable::Window, Unusable::Hung, Unusable::Failed];
 
     fn standing(standing: Standing) -> DirectVideo {
         DirectVideo { standing, ..DirectVideo::default() }
@@ -381,6 +419,44 @@ mod tests {
             }
             let failed = standing(Standing::Unusable(Unusable::Failed)).row_on(windows, None, true);
             assert_eq!(failed.restart, !windows, "Windows tries again without one");
+        }
+    }
+
+    #[test]
+    fn a_picture_that_stopped_with_it_is_said_even_once_it_s_turned_off() {
+        for choice in [None, Some(false), Some(true)] {
+            let row = standing(Standing::Unusable(Unusable::Stuck)).row_on(true, choice, false);
+            assert_eq!((row.note.as_deref(), row.restart), (Some(STUCK), true), "{choice:?}");
+        }
+    }
+
+    #[test]
+    fn with_videos_in_mpv_s_own_window_the_row_doesn_t_claim_a_method() {
+        let row = standing(Standing::OwnWindow).row_on(true, Some(true), false);
+        assert!(!row.restart && row.note.is_some_and(|note| note.contains("mpv's own window") && !note.contains("method")));
+        assert_eq!(standing(Standing::OwnWindow).row_on(true, None, false).note, None, "nobody asked for it");
+    }
+
+    #[test]
+    fn where_it_stands_in_order() {
+        use super::standing as stands;
+        assert_eq!(stands(false, false, None, Some(None)), Standing::Ready);
+        assert_eq!(stands(false, false, None, None), Standing::NeedsRestart, "the window opened without it");
+        assert_eq!(stands(true, false, None, Some(None)), Standing::Guarded);
+        assert_eq!(stands(false, false, Some(Unusable::NotWayland), None), Standing::Unusable(Unusable::NotWayland));
+        assert_eq!(stands(false, false, None, Some(Some(Unusable::Hung))), Standing::Unusable(Unusable::Hung), "a start that hung");
+        for native in [None, Some(None), Some(Some(Unusable::Hung))] {
+            assert_eq!(stands(true, true, None, native), Standing::OwnWindow, "no player here, whatever else");
+        }
+    }
+
+    #[test]
+    fn only_a_start_that_happens_now_is_counted() {
+        assert!(starts_now(true, true, None) && starts_now(true, true, Some(Unusable::Failed)));
+        assert!(!starts_now(false, true, None), "turned off");
+        assert!(!starts_now(true, false, None), "Linux's renderer goes on");
+        for lasting in [Unusable::Window, Unusable::Hung, Unusable::Stuck] {
+            assert!(!starts_now(true, true, Some(lasting)), "a hung start stays counted: {lasting:?}");
         }
     }
 

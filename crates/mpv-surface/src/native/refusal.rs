@@ -14,8 +14,19 @@ pub enum Unusable {
     RemoteDesktop,
     /// Windows: this window can't show a layer, which only another window changes.
     Window,
+    /// It didn't answer while the player started, which then went on without it.
+    Hung,
+    /// Windows: it didn't answer when it was turned on while playing, and the picture stopped with it.
+    Stuck,
     /// It didn't start, or failed while playing.
     Failed,
+}
+
+impl Unusable {
+    /// Only another run changes it: turning native on again doesn't.
+    pub fn lasts(self) -> bool {
+        matches!(self, Self::Window | Self::Hung | Self::Stuck)
+    }
 }
 
 /// [`Unusable`], with the words for the log. From plain words it's a failure.
