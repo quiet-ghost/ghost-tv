@@ -361,8 +361,11 @@ The job also runs `scripts/windows/native-video-check.ts`: `examples/native_chec
 window on the runner's desktop, with Windows' software adapter (WARP) for Direct3D and llvmpipe for
 OpenGL, and reads what's on the screen. It checks that the layer shows the picture while the window
 draws nothing, through a resize, minimising, pausing and seeking, and, with each part forced to
-fail, that playback goes on and the expected lines are logged. Its clip, logs and screenshots are
-the `native-video` artifact. What it can't show, and how to run it on a PC, is in
+fail, that playback goes on and the expected lines are logged. The clip carries its own time as a
+bar, so every hand-over is also checked for a picture older than the player's clock or than one
+already shown. It closes the window to the tray and reopens it, quits from there, starts another
+video, and plays a file to its end after the device is lost. Its clip, logs and screenshots are the
+`native-video` artifact. What it can't show, and how to run it on a PC, is in
 [development.md](development.md#native-video-windows).
 
 To check playback on a Windows machine:
@@ -410,8 +413,9 @@ at most once:
 | Sharing textures with Rune | Direct3D, read back for the window; the layer is still used | `mpv-surface: sharing frames with the window failed, copying them through the CPU from now on: <why>` |
 | While playing: the device is lost (a driver reset, a GPU removed), mpv can't draw, or the window moved to another adapter | OpenGL, in the same player | the offscreen line unless already said, then `mpv-surface: mpv's Direct3D renderer stopped; OpenGL draws the video from now on and playback goes on` |
 
-If OpenGL doesn't start after that last one either (it's tried five times), the sound plays on and
-the player says to restart the app for the picture.
+When the device goes, the window first gets the video's last picture (black if it can't be read back
+any more), which stays until OpenGL has a new one. If OpenGL doesn't start either (it's tried five
+times), the sound plays on and the player says to restart the app for the picture.
 
 ### Piped streams
 
