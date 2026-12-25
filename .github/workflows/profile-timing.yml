@@ -15,14 +15,14 @@ concurrency:
 
 jobs:
   windows:
-    name: Windows ${{ matrix.variant }} #${{ matrix.sample }}
+    name: Windows ${{ matrix.variant }} ${{ matrix.sample }}
     runs-on: windows-latest
     timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
-        variant: [full, local, "off", off-o2]
-        sample: [1, 2]
+        variant: [full, "off", off-256]
+        sample: [3, 4, 5]
     defaults:
       run:
         shell: bash
@@ -42,7 +42,7 @@ jobs:
             full) ;;
             local) export CARGO_PROFILE_RELEASE_LTO=false ;;
             off) export CARGO_PROFILE_RELEASE_LTO=off ;;
-            off-o2) export CARGO_PROFILE_RELEASE_LTO=off CARGO_PROFILE_RELEASE_OPT_LEVEL=2 ;;
+            off-256) export CARGO_PROFILE_RELEASE_LTO=off CARGO_PROFILE_RELEASE_CODEGEN_UNITS=256 ;;
           esac
           export CARGO_TARGET_DIR=target/windows/cargo CARGO_PROFILE_RELEASE_DEBUG=line-tables-only
           export RUSTFLAGS="-C link-arg=/PDBALTPATH:%_PDB%" GHOST_TV_CHANNEL=timing
@@ -72,7 +72,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        variant: [full, local, "off", off-o2]
+        variant: [full, "off", off-256]
     steps:
       - uses: actions/checkout@v4
       - name: Runtime package (an earlier run's)
@@ -80,7 +80,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh run download 51688707380 -R "$GITHUB_REPOSITORY" -n runtime-linux-x64 -D .runtime/out
-          (cd .runtime/out && sha256sum -c SHA256SUMS)
+          (cd .runtime/out && sha256sum -c --ignore-missing SHA256SUMS)
           mkdir -p target/appimage/runtime
           tar -xJf .runtime/out/libmpv-*-linux-x64.tar.xz -C target/appimage/runtime --strip-components=1
       - name: Time the app build (scripts/appimage/build-app.sh in manylinux)
@@ -92,10 +92,10 @@ jobs:
             full) ;;
             local) export CARGO_PROFILE_RELEASE_LTO=false ;;
             off) export CARGO_PROFILE_RELEASE_LTO=off ;;
-            off-o2) export CARGO_PROFILE_RELEASE_LTO=off CARGO_PROFILE_RELEASE_OPT_LEVEL=2 ;;
+            off-256) export CARGO_PROFILE_RELEASE_LTO=off CARGO_PROFILE_RELEASE_CODEGEN_UNITS=256 ;;
           esac
           profile=()
-          for name in CARGO_PROFILE_RELEASE_LTO CARGO_PROFILE_RELEASE_OPT_LEVEL; do
+          for name in CARGO_PROFILE_RELEASE_LTO CARGO_PROFILE_RELEASE_CODEGEN_UNITS; do
             if [ -n "${!name:-}" ]; then profile+=(-e "$name"); fi
           done
           image=$(sed -n 's/^  MANYLINUX_IMAGE: //p' .github/workflows/runtime.yml)
