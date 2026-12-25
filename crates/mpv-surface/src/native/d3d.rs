@@ -27,6 +27,10 @@ const ADAPTER_WAIT: Duration = Duration::from_secs(2);
 const ADAPTER_POLL: Duration = Duration::from_millis(20);
 /// How long a layer that failed stays up while the window hasn't taken the video back.
 const RETIRE_WAIT: Duration = Duration::from_secs(1);
+/// How long the layer stays up once Direct3D has stopped, for the window to draw the video itself.
+const HAND_OVER_WAIT: Duration = Duration::from_millis(250);
+/// The reply id of the command that selects mpv's video track again.
+const VIDEO_BACK: u64 = 1;
 
 /// How the renderer ended.
 pub(crate) enum Ended {
@@ -67,7 +71,7 @@ pub(crate) fn run(shared: &Arc<Shared>, ready: &mpsc::Sender<Result<(), String>>
     let mut renderer = Renderer::new(shared, native, d3d, rctx);
     let ended = renderer.draw();
     if let Err(why) = &ended {
-        renderer.native.give_up(why);
+        renderer.hand_over(why);
     }
     renderer.close(ended.is_err());
     match ended {
@@ -235,6 +239,10 @@ struct Renderer<'a> {
     plain_size: [u32; 2],
     /// The newest picture went to the layer: Rune hasn't had it.
     window_only: bool,
+    /// The size of the picture last read back and pushed, which the window places the layer by.
+    pushed: [u32; 2],
+    /// A new frame came that a blank surface hasn't had yet.
+    owed: bool,
     /// When the last frame drawn under a frame-rate cap shows (`mpv_get_time_us` microseconds).
     last_shown: Option<i64>,
     frame_id: u64,
@@ -260,6 +268,8 @@ impl<'a> Renderer<'a> {
             plain: None,
             plain_size: [0, 0],
             window_only: false,
+            pushed: [0, 0],
+            owed: false,
             last_shown: None,
             frame_id: 0,
             rendered: 0,
@@ -278,9 +288,9 @@ impl<'a> Renderer<'a> {
             let (update, asked, element, video, max_fps, place) = {
                 let current = self.drawn_size();
                 let shown = self.presenter.as_ref().and_then(Presenter::shown);
-                let (shared_textures, window_only) = (matches!(self.path, Path::Shared(_)), self.window_only);
+                let (shared_textures, window_only, pushed) = (matches!(self.path, Path::Shared(_)), self.window_only, self.pushed);
                 let idle = |ctl: &Ctl| match ctl.native {
-                    Some(place) if usable => shown == Some(place),
+                    Some(place) if usable => shown == Some(place) && (shared_textures || reshaped(pushed, ctl.size, ctl.video).is_none()),
                     _ => !window_only && wanted(shared_textures, ctl.size, ctl.video) == current,
                 };
                 let mut ctl = lock(&shared.ctl);
@@ -308,14 +318,19 @@ impl<'a> Renderer<'a> {
                 presenter.rest();
             }
             match place.filter(|_| usable) {
-                Some(place) => self.on_layer(place, update, max_fps)?,
-                None => self.for_window(update, element, video, max_fps)?,
+                Some(place) => {
+                    self.on_layer(place, update, max_fps)?;
+                    self.follow_shape(element, video)?;
+                }
+                None => self.for_window(update, element, video, max_fps, false)?,
             }
         }
     }
 
     fn on_layer(&mut self, place: Place, update: bool, max_fps: Option<u32>) -> Result<(), String> {
         let shared = self.shared;
+        // Before anything that can fail: every update is answered.
+        let fresh = update_flags(self.rctx, update) & MPV_RENDER_UPDATE_FRAME != 0;
         if self.presenter.is_none() {
             match LayerTarget::new(&self.d3d, place.pixels) {
                 Ok(target) => {
@@ -327,7 +342,6 @@ impl<'a> Renderer<'a> {
             }
         }
         let Some(presenter) = self.presenter.as_mut() else { return Ok(()) };
-        let fresh = update_flags(self.rctx, update) & MPV_RENDER_UPDATE_FRAME != 0;
         let moved = presenter.shown() != Some(place);
         if (!fresh && !moved) || capped(self.rctx, shared, max_fps.filter(|_| !moved), &mut self.last_shown) {
             return Ok(());
@@ -341,6 +355,56 @@ impl<'a> Renderer<'a> {
             self.free_drawn();
         }
         self.check_device()
+    }
+
+    /// While layered the window places the layer by the last picture pushed: when the video's shape has changed
+    /// since, on the read-back path, pushes one at the new size.
+    fn follow_shape(&mut self, element: [u32; 2], video: [u32; 2]) -> Result<(), String> {
+        if self.presenter.is_none() || matches!(self.path, Path::Shared(_)) {
+            return Ok(());
+        }
+        let Some(size) = reshaped(self.pushed, element, video) else { return Ok(()) };
+        // Whether or not a picture can be made, so that this size isn't tried again and again.
+        self.pushed = size;
+        if self.shared.surface.latest().is_none() {
+            return Ok(());
+        }
+        self.window_only = true;
+        self.for_window(false, element, video, None, true)?;
+        // The surface still hasn't had whatever the layer shows next.
+        self.window_only = true;
+        self.free_drawn();
+        // The redraw may have taken a frame the layer hasn't had, so it's drawn there again.
+        if let Some(presenter) = self.presenter.as_mut() {
+            presenter.rest();
+        }
+        Ok(())
+    }
+
+    /// Direct3D can't go on. A picture only the layer has is pushed first, and the layer stays until the window has
+    /// stopped asking for it, so the video's place is never empty or showing an old frame.
+    fn hand_over(&mut self, why: &str) {
+        let shared = self.shared;
+        let layer = self.presenter.as_ref().map(|presenter| &presenter.target.layer).or(self.retiring.as_ref().map(|(layer, _)| layer));
+        let layered = layer.is_some();
+        if let Some(layer) = layer
+            && !self.native.holds_newest()
+            && shared.surface.latest().is_some()
+        {
+            let [width, height] = layer.size();
+            let pixels = last_picture(&self.d3d, layer);
+            self.frame_id += 1;
+            let frame = ByteFrame { width, height, format: Format::Bgra, color: ColorInfo::default(), planes: [pixels, Vec::new()] };
+            match shared.surface.push_bytes(frame, self.frame_id) {
+                Ok(()) => drew(shared),
+                Err(e) => eprintln!("mpv-surface: the window keeps an older picture until the next frame: {e}"),
+            }
+        }
+        self.native.give_up(why);
+        (shared.notify)();
+        if layered {
+            drop(shared.wake.wait_timeout_while(lock(&shared.ctl), HAND_OVER_WAIT, |ctl| !ctl.quit && ctl.native.is_some()));
+        }
     }
 
     /// The layer can't be used: native is given up and the window draws the frames, unless the device itself
@@ -421,13 +485,16 @@ impl<'a> Renderer<'a> {
         }
     }
 
-    /// One frame for Rune to draw, when there is one to make.
-    fn for_window(&mut self, update: bool, element: [u32; 2], video: [u32; 2], max_fps: Option<u32>) -> Result<(), String> {
+    /// One frame for Rune to draw, when there is one to make. `under`: the layer goes on showing the video, and
+    /// the window only needs a read-back picture's new shape.
+    fn for_window(&mut self, update: bool, element: [u32; 2], video: [u32; 2], max_fps: Option<u32>, under: bool) -> Result<(), String> {
         let shared = self.shared;
-        if let Some(presenter) = self.presenter.as_mut() {
-            presenter.rest();
+        if !under {
+            if let Some(presenter) = self.presenter.as_mut() {
+                presenter.rest();
+            }
+            self.try_sharing(element);
         }
-        self.try_sharing(element);
         let mut size = wanted(matches!(self.path, Path::Shared(_)), element, video);
         let resized = self.drawn_size() != size;
         if resized {
@@ -453,7 +520,14 @@ impl<'a> Renderer<'a> {
         let flags = update_flags(self.rctx, update);
         // A picture only the layer had is drawn again for Rune, at once: the window's frame waits for it.
         let redraw = std::mem::take(&mut self.window_only);
-        if size.contains(&0) || (flags & MPV_RENDER_UPDATE_FRAME == 0 && !resized && !redraw) {
+        // A cleared surface stays blank until mpv has a new frame: a redraw could bring back the last video's.
+        let blank = shared.surface.latest().is_none();
+        let fresh = std::mem::take(&mut self.owed) || flags & MPV_RENDER_UPDATE_FRAME != 0;
+        if size.contains(&0) {
+            self.owed = blank && fresh;
+            return Ok(());
+        }
+        if !fresh && (blank || (!resized && !redraw)) {
             return Ok(());
         }
         if capped(self.rctx, shared, max_fps.filter(|_| !resized && !redraw), &mut self.last_shown) {
@@ -473,6 +547,7 @@ impl<'a> Renderer<'a> {
                     Err(e) => {
                         self.copy_instead(&e);
                         self.window_only = true;
+                        self.owed = blank;
                         return Ok(());
                     }
                 };
@@ -492,6 +567,7 @@ impl<'a> Renderer<'a> {
                         }
                         self.copy_instead(&e);
                         self.window_only = true;
+                        self.owed = blank;
                         return Ok(());
                     }
                 };
@@ -511,17 +587,25 @@ impl<'a> Renderer<'a> {
                 render(self.rctx, texture, !redraw)?;
                 let t1 = Instant::now();
                 self.frame_id += 1;
+                self.pushed = size;
                 match self.d3d.read_bgra(texture, size) {
                     Ok(pixels) => {
-                        {
-                            let mut stats = lock(&shared.stats);
-                            stats.zero_copy = false;
-                            stats.native = false;
-                            stats.size = size;
-                        }
                         let [width, height] = size;
                         let frame = ByteFrame { width, height, format: Format::Bgra, color: ColorInfo::default(), planes: [pixels, Vec::new()] };
-                        deliver(shared, frame, self.frame_id, ms(t1 - t0), ms(t1.elapsed()));
+                        if under {
+                            // Not `drew`: that would say the layer no longer shows the video.
+                            if let Err(e) = shared.surface.push_bytes(frame, self.frame_id) {
+                                self.failed(e)?;
+                            }
+                        } else {
+                            {
+                                let mut stats = lock(&shared.stats);
+                                stats.zero_copy = false;
+                                stats.native = false;
+                                stats.size = size;
+                            }
+                            deliver(shared, frame, self.frame_id, ms(t1 - t0), ms(t1.elapsed()));
+                        }
                     }
                     Err(e) => self.failed(e)?,
                 }
@@ -558,7 +642,7 @@ impl<'a> Renderer<'a> {
         // With no video track selected, freeing the renderer can't end a file that has no audio.
         if lost {
             self.shared.swapping.store(true, Ordering::Release);
-            set_video(&self.shared.mpv, c"no");
+            set_video(self.shared, c"no");
         }
         // SAFETY: freed once, before the mpv handle is destroyed (render.h).
         unsafe { mpv_render_context_free(self.rctx) };
@@ -573,6 +657,26 @@ impl<'a> Renderer<'a> {
             (self.shared.notify)();
         }
     }
+}
+
+/// The size to push a picture at while layered, when the video's differs from that of the last one pushed.
+/// None while mpv doesn't say the video's size.
+fn reshaped(pushed: [u32; 2], element: [u32; 2], video: [u32; 2]) -> Option<[u32; 2]> {
+    let size = readback_size(element, video);
+    (!video.contains(&0) && !size.contains(&0) && size != pushed).then_some(size)
+}
+
+/// The layer's last picture as BGRA, or black of the same size when it can't be read, so the shape stays.
+fn last_picture(d3d: &D3d, layer: &Layer) -> Vec<u8> {
+    let size = layer.size();
+    let read = match d3d.removed() {
+        Some(gone) => Err(gone),
+        None => layer.last_presented().and_then(|texture| d3d.read_bgra(&texture, size)),
+    };
+    read.unwrap_or_else(|why| {
+        eprintln!("mpv-surface: the video's last picture couldn't be read back, so it's black until the next frame: {why}");
+        [0, 0, 0, 255].repeat(size[0] as usize * size[1] as usize)
+    })
 }
 
 /// How often OpenGL is tried once Direct3D has stopped, and how far apart: a driver may be restarting.
@@ -597,12 +701,53 @@ pub(crate) fn restart_as_opengl(shared: &Shared) -> Option<Result<(crate::Opened
 
 /// Selects mpv's video track (`no` or `auto`). Queued, not waited for: a render thread must not wait for
 /// mpv's core (render.h).
-pub(crate) fn set_video(mpv: &Handle, track: &CStr) {
+pub(crate) fn set_video(shared: &Shared, track: &CStr) {
     let mut args = [c"set".as_ptr(), c"vid".as_ptr(), track.as_ptr(), ptr::null()];
+    // Only selecting it again is waited for.
+    let reply = if track == c"auto" { VIDEO_BACK } else { 0 };
     // SAFETY: a live handle and a NULL-terminated array of NUL-terminated strings, which mpv copies
     // before returning.
-    let rc = unsafe { mpv_command_async(mpv.0, 0, args.as_mut_ptr()) };
+    let rc = unsafe { mpv_command_async(shared.mpv.0, reply, args.as_mut_ptr()) };
     if rc < 0 {
+        // No reply will come to end the swap.
+        shared.swapping.store(false, Ordering::Release);
         eprintln!("mpv-surface: mpv didn't take `set vid {}`: {}", track.to_string_lossy(), error_string(rc));
+    }
+}
+
+/// For the event thread, with `status` unlocked. Once mpv has taken the video track back, an end it reports is
+/// real. One that fell inside the swap was dropped and isn't sent again, so it's asked for here.
+pub(crate) fn on_reply(shared: &Shared, event: &mpv_event) {
+    if event.event_id != MPV_EVENT_COMMAND_REPLY || event.reply_userdata != VIDEO_BACK {
+        return;
+    }
+    shared.swapping.store(false, Ordering::Release);
+    // SAFETY: a live handle and a NUL-terminated name; a returned string is read, then freed with mpv_free.
+    let ended = unsafe {
+        let value = mpv_get_property_string(shared.mpv.0, c"eof-reached".as_ptr());
+        let ended = !value.is_null() && CStr::from_ptr(value) == c"yes";
+        if !value.is_null() {
+            mpv_free(value.cast());
+        }
+        ended
+    };
+    if ended {
+        lock(&shared.status).phase = Phase::Ended;
+        (shared.notify)();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::reshaped;
+
+    #[test]
+    fn a_layered_video_of_a_new_shape_needs_one_picture() {
+        let element = [800, 800];
+        assert_eq!(reshaped([800, 450], element, [1920, 1080]), None);
+        assert_eq!(reshaped([800, 450], element, [1440, 1080]), Some([800, 600]));
+        assert_eq!(reshaped([800, 600], element, [1440, 1080]), None, "once pushed");
+        assert_eq!(reshaped([800, 450], element, [0, 0]), None, "between files");
+        assert_eq!(reshaped([800, 450], [0, 0], [1440, 1080]), None, "no place for it");
     }
 }

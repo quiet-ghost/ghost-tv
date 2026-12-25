@@ -1,6 +1,7 @@
 /**
  * Native video on Windows, proved in a real window: runs mpv-surface's `native_check` example for
- * the healthy path and with each part forced to fail, and checks what each run logged.
+ * the healthy path, for quitting while closed to the tray and with each part forced to fail, and
+ * checks what each run logged.
  *
  * Usage: node scripts/windows/native-video-check.ts --example <native_check.exe> --out <folder>
  *
@@ -18,7 +19,9 @@ type End = "native" | "drawn" | "opengl";
 
 interface Case {
   readonly name: string;
-  /** `MPV_SURFACE_FAULT`; null for the healthy run. */
+  /** The example's `--scenario` where it isn't `layer` for no fault and `fault` for one. */
+  readonly scenario?: "end" | "quit";
+  /** `MPV_SURFACE_FAULT`; null for a healthy run. */
   readonly fault: string | null;
   readonly end: End;
   /** How often each log line is expected; the playback line's may be one of two. */
@@ -35,6 +38,8 @@ const CASES: readonly Case[] = [
   { name: "present", fault: "present", end: "drawn", native: [1], fallback: 1, stopped: 0 },
   // The playback line comes with the 30th frame on the layer, which a loaded runner may not reach before the device goes.
   { name: "lost", fault: "lost", end: "opengl", native: [0, 1], fallback: 1, stopped: 1 },
+  { name: "lost-end", scenario: "end", fault: "lost", end: "opengl", native: [0, 1], fallback: 1, stopped: 1 },
+  { name: "quit", scenario: "quit", fault: null, end: "native", native: [1], fallback: 0, stopped: 0 },
   { name: "share", fault: "share", end: "native", native: [1], fallback: 0, stopped: 0 },
   { name: "hang", fault: "hang", end: "opengl", native: [0], fallback: 1, stopped: 0 },
 ];
@@ -45,7 +50,10 @@ const STOPPED_LINE = "mpv-surface: mpv's Direct3D renderer stopped; OpenGL draws
 
 const [WIDTH, HEIGHT, FPS, SECONDS, BLOCK] = [160, 90, 30, 40, 16] as const;
 
-/** Raw video, as the runner has no ffmpeg: green over blue, and a white block moving right across the middle. */
+/**
+ * Raw video, as the runner has no ffmpeg: green over blue, a white block moving right across the
+ * middle, and a white bar near the bottom whose length is the time, the full width at the end.
+ */
 function writeClip(path: string): void {
   const [chromaWidth, chromaHeight] = [WIDTH / 2, HEIGHT / 2];
   const luma = WIDTH * HEIGHT;
@@ -59,6 +67,7 @@ function writeClip(path: string): void {
   still.fill(21, luma + chroma, luma + chroma + split);
   still.fill(110, luma + chroma + split);
   const top = (HEIGHT - BLOCK) / 2 - 1;
+  const [barTop, barEnd] = [76, 84];
   const out = openSync(path, "w");
   try {
     writeSync(out, `YUV4MPEG2 W${WIDTH} H${HEIGHT} F${FPS}:1 Ip A1:1 C420jpeg\n`);
@@ -71,6 +80,13 @@ function writeClip(path: string): void {
         const at = y * chromaWidth + left / 2;
         frame.fill(128, luma + at, luma + at + BLOCK / 2);
         frame.fill(128, luma + chroma + at, luma + chroma + at + BLOCK / 2);
+      }
+      const bar = Math.floor((i * WIDTH) / (FPS * SECONDS));
+      for (let y = barTop; y < barEnd; y++) frame.fill(235, y * WIDTH, y * WIDTH + bar);
+      for (let y = barTop / 2; y < barEnd / 2; y++) {
+        const at = y * chromaWidth;
+        frame.fill(128, luma + at, luma + at + Math.ceil(bar / 2));
+        frame.fill(128, luma + chroma + at, luma + chroma + at + Math.ceil(bar / 2));
       }
       writeSync(out, "FRAME\n");
       writeSync(out, frame);
@@ -113,7 +129,7 @@ await runCheck(async () => {
   const rows: string[] = [];
   const failed: string[] = [];
   for (const test of CASES) {
-    const scenario = test.fault === null ? "layer" : "fault";
+    const scenario = test.scenario ?? (test.fault === null ? "layer" : "fault");
     const env = { ...process.env };
     delete env["MPV_SURFACE_FAULT"];
     delete env["MPV_SURFACE_READBACK"];

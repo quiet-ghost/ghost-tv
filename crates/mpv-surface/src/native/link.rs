@@ -41,9 +41,9 @@ pub(super) struct State<S, P> {
     ask: Option<Place>,
     shown: Option<Place>,
     drawn: u64,
-    /// `drawn` when the ask last changed.
+    /// Rune's surface holds the newest picture, not only the layer.
     #[cfg(any(windows, test))]
-    asked_at: u64,
+    surface_newest: bool,
     pub(super) player: Weak<P>,
 }
 
@@ -66,7 +66,7 @@ impl<S, P> Link<S, P> {
             shown: None,
             drawn: 0,
             #[cfg(any(windows, test))]
-            asked_at: 0,
+            surface_newest: false,
             player: Weak::new(),
         };
         Self {
@@ -135,10 +135,6 @@ impl<S, P> Link<S, P> {
         let mut state = self.state();
         state.ask = ask;
         state.shown = None;
-        #[cfg(any(windows, test))]
-        {
-            state.asked_at = state.drawn;
-        }
         state.player.upgrade()
     }
 
@@ -149,25 +145,23 @@ impl<S, P> Link<S, P> {
     }
 
     pub(super) fn presented(&self, place: Place) {
-        self.state().shown = Some(place);
+        let mut state = self.state();
+        state.shown = Some(place);
+        #[cfg(any(windows, test))]
+        {
+            state.surface_newest = false;
+        }
     }
 
     pub(super) fn drew(&self) {
         let mut state = self.state();
         state.drawn += 1;
         state.shown = None;
-        self.changed.notify_all();
-    }
-
-    /// True once more than `after` frames have been handed to Rune, waiting up to `limit`. False at
-    /// once without a player, as nothing would draw one.
-    pub(super) fn wait_drawn(&self, after: u64, limit: Duration) -> bool {
-        let state = self.state();
-        if state.player.strong_count() == 0 {
-            return false;
+        #[cfg(any(windows, test))]
+        {
+            state.surface_newest = true;
         }
-        let waited = self.changed.wait_timeout_while(state, limit, |s| s.drawn <= after && s.player.strong_count() > 0);
-        waited.unwrap_or_else(|e| e.into_inner()).0.drawn > after
+        self.changed.notify_all();
     }
 
     pub(super) fn release(&self) {
@@ -212,6 +206,17 @@ impl<S, P> Link<S, P> {
                 Err(why)
             }
         }
+    }
+
+    /// True once more than `after` frames have been handed to Rune, waiting up to `limit`. False at
+    /// once without a player, as nothing would draw one.
+    pub(super) fn wait_drawn(&self, after: u64, limit: Duration) -> bool {
+        let state = self.state();
+        if state.player.strong_count() == 0 {
+            return false;
+        }
+        let waited = self.changed.wait_timeout_while(state, limit, |s| s.drawn <= after && s.player.strong_count() > 0);
+        waited.unwrap_or_else(|e| e.into_inner()).0.drawn > after
     }
 
     pub(super) fn seen(&self) -> (bool, Option<Place>, u64) {
@@ -263,16 +268,23 @@ impl<S, P> Link<S, P> {
         (showing, state.player.strong_count() > 0, !usable)
     }
 
-    /// Once the window has asked for no layer: waits up to `limit` for a frame handed to Rune since it did.
+    /// Whether Rune's surface holds the newest picture.
+    pub(super) fn holds_newest(&self) -> bool {
+        self.state().surface_newest
+    }
+
+    /// Once the window has asked for no layer: waits up to `limit` until its surface holds the newest picture.
+    /// False at once without a player, as nothing would push one.
     pub(super) fn wait_taken_back(&self, limit: Duration) -> bool {
-        let after = {
-            let state = self.state();
-            if state.ask.is_some() {
-                return false;
-            }
-            state.asked_at
-        };
-        self.wait_drawn(after, limit)
+        let state = self.state();
+        if state.surface_newest {
+            return true;
+        }
+        if state.ask.is_some() || state.player.strong_count() == 0 {
+            return false;
+        }
+        let waited = self.changed.wait_timeout_while(state, limit, |s| !s.surface_newest && s.player.strong_count() > 0);
+        waited.unwrap_or_else(|e| e.into_inner()).0.surface_newest
     }
 }
 
@@ -347,6 +359,11 @@ impl Native {
 
     pub(crate) fn drew(&self) {
         self.0.drew();
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn holds_newest(&self) -> bool {
+        self.0.holds_newest()
     }
 
     /// Unusable from now on; the first call says why playback stays offscreen.
@@ -481,21 +498,38 @@ mod tests {
     }
 
     #[test]
-    fn taking_back_waits_for_a_frame_drawn_since_the_ask_changed() {
-        let link = Link::<u8, u8>::new();
+    fn taking_back_waits_until_the_surface_holds_the_newest_picture() {
+        let link = Arc::new(Link::<u8, u8>::new());
         link.attach(1);
         link.ask_changed(Some(place(160)));
-        assert!(!link.wait_taken_back(LONG), "no player to draw one");
+        link.ask_changed(None);
+        assert!(!link.wait_taken_back(LONG), "no player to push one");
         let player = Arc::new(0);
         link.state().player = Arc::downgrade(&player);
-        link.drew();
+        link.ask_changed(Some(place(160)));
+        link.presented(place(160));
+        assert!(!link.holds_newest());
         assert!(!link.wait_taken_back(LONG), "the layer is still wanted");
         link.ask_changed(None);
-        assert!(!link.wait_taken_back(Duration::from_millis(1)), "the frame before the ask doesn't count");
+        assert!(!link.wait_taken_back(Duration::from_millis(1)), "only the layer has it");
+        let drawing = link.clone();
+        let drawn = std::thread::spawn(move || drawing.drew());
+        assert!(link.wait_taken_back(LONG));
+        assert!(drawn.join().is_ok());
+    }
+
+    #[test]
+    fn a_picture_pushed_before_the_ask_changed_is_not_waited_for() {
+        let link = Link::<u8, u8>::new();
+        link.attach(1);
+        let player = Arc::new(0);
+        link.state().player = Arc::downgrade(&player);
+        link.ask_changed(Some(place(160)));
+        link.presented(place(160));
         link.drew();
-        assert!(link.wait_taken_back(LONG), "already pushed");
         link.ask_changed(None);
-        assert!(link.wait_taken_back(LONG), "a repeated ask doesn't move the count");
+        assert!(link.holds_newest());
+        assert!(link.wait_taken_back(LONG));
     }
 
     #[test]

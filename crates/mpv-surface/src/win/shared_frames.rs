@@ -52,6 +52,8 @@ pub(crate) struct SharedFrames {
     generation: u64,
     /// Where Rune reports a frame it couldn't read.
     surface: NativeSurface,
+    /// The error the surface already held, which is about another renderer's frame.
+    stale: Option<String>,
     size: [u32; 2],
     slots: Vec<Slot>,
     /// Textures of earlier sizes that Rune may still open by name: it does so when it next draws, which can
@@ -81,6 +83,7 @@ impl SharedFrames {
             value: 0,
             player,
             generation: 0,
+            stale: surface.last_error(),
             surface,
             size: [0, 0],
             slots: Vec::new(),
@@ -135,6 +138,7 @@ impl SharedFrames {
     pub fn free(&self) -> Result<Option<usize>, String> {
         if self.value > 0
             && let Some(why) = self.surface.last_error()
+            && self.stale.as_ref() != Some(&why)
         {
             return Err(format!("Rune couldn't read the shared frame: {why}"));
         }

@@ -1,16 +1,20 @@
 //! Proves native video in a real Rune window on Windows, from what's on the screen: the layer shows
-//! the picture while the window draws nothing, and playback goes on through resizing, minimising
-//! and forced failures. CI runs it (`scripts/windows/native-video-check.ts`) on a runner with no
+//! the picture while the window draws nothing, playback goes on through resizing, minimising,
+//! closing to the tray and forced failures, and no hand-over puts an old picture up. CI runs it (`scripts/windows/native-video-check.ts`) on a runner with no
 //! GPU, so on D3D12's and D3D11's software adapter (WARP).
 //!
 //!     cargo run -p mpv-surface --features faults --example native_check -- <clip>
-//!         [--scenario layer|fault] [--expect native|drawn|opengl] [--secs N] [--shot <path.bmp>] [--libmpv <path>]
+//!         [--scenario layer|fault|end|quit] [--expect native|drawn|opengl] [--secs N] [--shot <path.bmp>]
+//!         [--libmpv <path>]
 //!
-//! `<clip>` is 16:9 with a green top half, a blue bottom half and a white block moving sideways
-//! across the middle. `layer` checks the healthy path. `fault` is run with `MPV_SURFACE_FAULT` set:
-//! playback has to go on for `--secs` seconds and end up as `--expect` says (`drawn` and `opengl`
-//! both mean the window draws the video; the log says which renderer). Exits 1 if a check failed,
-//! 3 if it ran too long.
+//! `<clip>` is 40 s of 16:9 with a green top half, a blue bottom half, a white block moving sideways
+//! across the middle and, near the bottom, a white bar that grows from nothing to the full width:
+//! read off the screen, it tells how old the picture is. `layer` checks the healthy path. The others
+//! but `quit` are run with `MPV_SURFACE_FAULT` set. `fault`: playback has to go on for `--secs` seconds
+//! and end up as `--expect` says (`drawn` and `opengl` both mean the window draws the video; the log
+//! says which renderer). `end`: the clip's end still has to be reported. `quit`: the player has to
+//! drop, and the app quit, while the window is closed to the tray. Exits 1 if a check failed, 3 if it
+//! ran too long.
 
 // Allowlisted with the crate: reading the screen and moving the window are Win32 calls. Every block says why it holds.
 #![allow(unsafe_code)]
@@ -28,11 +32,11 @@ fn main() -> std::process::ExitCode {
 #[cfg(windows)]
 mod check {
     use mpv_surface::{Moment, Native, Options, Phase, Player};
-    use rune::{App, AppSpec, Color, Cx, El, FrameOutcome, NativeSurface, SurfaceFit, Tx, Waker, col, el};
+    use rune::{App, AppHandle, AppSpec, Color, Cx, El, FrameOutcome, NativeSurface, SurfaceFit, Tx, Waker, col, el};
     use std::path::{Path, PathBuf};
     use std::process::ExitCode;
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-    use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+    use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, mpsc};
     use std::time::{Duration, Instant};
     use windows::Win32::Foundation::{HWND, POINT, RECT};
     use windows::Win32::Graphics::Gdi::{
@@ -40,9 +44,9 @@ mod check {
         DIB_RGB_COLORS, DeleteDC, DeleteObject, GdiFlush, GetDC, ReleaseDC, SRCCOPY, SelectObject,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        FindWindowW, GetClientRect, GetWindowRect, HWND_TOPMOST, IsIconic, SET_WINDOW_POS_FLAGS, SW_MINIMIZE,
-        SW_RESTORE, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow,
-        SetWindowPos, ShowWindowAsync,
+        FindWindowW, GetClientRect, GetWindowRect, HWND_TOPMOST, IsIconic, IsWindowVisible, SET_WINDOW_POS_FLAGS,
+        SW_MINIMIZE, SW_RESTORE, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+        SetForegroundWindow, SetWindowPos, ShowWindowAsync,
     };
     use windows::core::{HSTRING, PCWSTR};
 
@@ -55,11 +59,26 @@ mod check {
     const BACKGROUND_HEX: &str = "#7a3c96";
     const BUTTON_HEX: &str = "#e01010";
     const WATCHDOG: Duration = Duration::from_secs(90);
+    /// How long the clip is, and so what its full bar stands for.
+    const CLIP_SECS: f64 = 40.0;
+    /// How far behind the player's clock a picture on the screen may be.
+    const LAG: f64 = 1.0;
+    /// How long the screen may be black, one read after another: while the window only changes its size or
+    /// renderer, while Windows animates it back onto the screen, and while the device is lost and OpenGL starts.
+    const BLINK: Duration = Duration::from_millis(150);
+    const APPEARING: Duration = Duration::from_millis(400);
+    const RESTARTING: Duration = Duration::from_secs(2);
+    /// How often the screen is read while the video changes hands.
+    const SAMPLE: Duration = Duration::from_millis(15);
+    /// Where `end` starts the clip.
+    const END_FROM: &str = "start=28";
 
     #[derive(Clone, Copy, PartialEq)]
     enum Scenario {
         Layer,
         Fault,
+        End,
+        Quit,
     }
 
     #[derive(Clone, Copy, PartialEq, Debug)]
@@ -87,6 +106,8 @@ mod check {
                 "--scenario" => out.scenario = match value()?.as_str() {
                     "layer" => Scenario::Layer,
                     "fault" => Scenario::Fault,
+                    "end" => Scenario::End,
+                    "quit" => Scenario::Quit,
                     other => return Err(format!("unknown scenario {other}")),
                 },
                 "--expect" => out.expect = match value()?.as_str() {
@@ -103,7 +124,7 @@ mod check {
             }
         }
         if out.clip.is_empty() {
-            return Err("usage: native_check <clip> [--scenario layer|fault] [--expect native|drawn|opengl] [--secs N] [--shot <path.bmp>] [--libmpv <path>]".into());
+            return Err("usage: native_check <clip> [--scenario layer|fault|end|quit] [--expect native|drawn|opengl] [--secs N] [--shot <path.bmp>] [--libmpv <path>]".into());
         }
         Ok(out)
     }
@@ -133,6 +154,8 @@ mod check {
     }
 
     static RUN: OnceLock<Run> = OnceLock::new();
+    /// Closes and reopens the window as ghost-tv's close button and tray do.
+    static HANDLE: OnceLock<AppHandle<()>> = OnceLock::new();
 
     fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
         m.lock().unwrap_or_else(PoisonError::into_inner)
@@ -169,14 +192,17 @@ mod check {
             std::process::exit(3);
         });
         let app = App::new(AppSpec { setup: Some(setup), poll: Some(poll), ..AppSpec::new(TITLE, SIZE, init, view) });
-        installer
+        let app = installer
             .install(app)
             .on_frame_encoded(|frame| {
                 if frame.outcome() == FrameOutcome::Drawn && let Some(run) = RUN.get() {
                     run.drawn.fetch_add(1, Ordering::Relaxed);
                 }
             })
-            .run();
+            // As ghost-tv does, so that closing the window hides it and the player goes on.
+            .keep_running();
+        HANDLE.set(app.handle()).ok();
+        app.run();
         match RUN.get().and_then(|run| run.passed.get()) {
             Some(true) => ExitCode::SUCCESS,
             Some(false) => ExitCode::FAILURE,
@@ -199,6 +225,13 @@ mod check {
             println!("{}", if report.failed == 0 { "native_check: OK".to_owned() } else { format!("native_check: {} checks failed", report.failed) });
             run.passed.set(report.failed == 0).ok();
             waker();
+            if let Some(handle) = HANDLE.get() {
+                handle.wake();
+            }
+            // Only reached if the app stays.
+            std::thread::sleep(Duration::from_secs(10));
+            println!("FAIL quit: still running 10 s after the checks");
+            std::process::exit(1);
         });
     }
 
@@ -215,7 +248,8 @@ mod check {
     fn view(_: &(), _: &mut Cx<()>) -> El {
         let Some(run) = RUN.get() else { return col() };
         let colour = |hex| rune::color::hex(hex).unwrap_or(Color::BLACK);
-        let button = el().pin(Some(20.0), None, None, Some(20.0)).size(80.0, 32.0).radius(8.0).fill(colour(BUTTON_HEX));
+        // At the top: the clip's bar is read along the bottom.
+        let button = el().pin(Some(20.0), Some(20.0), None, None).size(80.0, 32.0).radius(8.0).fill(colour(BUTTON_HEX));
         let video = el()
             .key("video")
             .aspect_fit(16.0 / 9.0)
@@ -241,6 +275,7 @@ mod check {
     }
 
     /// Pixels read from the screen, top row first.
+    #[derive(Clone)]
     struct Shot {
         width: i32,
         height: i32,
@@ -300,6 +335,140 @@ mod check {
         p.iter().zip(BACKGROUND).all(|(&a, b)| a.abs_diff(b) <= 12)
     }
 
+    /// What a read of the whole window shows where the video is.
+    enum Seen {
+        /// The clip, this far into it by its bar.
+        Clip(f64),
+        Black,
+        /// The window's background, or anything else.
+        Other,
+    }
+
+    /// `rect`: the video as last laid out. The picture is measured from its own edges, as the screen can be a
+    /// frame behind the layout.
+    fn seen(shot: &Shot, rect: [i32; 4]) -> Seen {
+        let [x, y, w, h] = rect;
+        let middle = x + w / 2;
+        if black(shot.at(middle, y + h * 3 / 10)) {
+            return Seen::Black;
+        }
+        let top = (0..shot.height).find(|&j| green(shot.at(middle, j)));
+        let bottom = (0..shot.height).rev().find(|&j| blue(shot.at(middle, j)));
+        let Some((top, bottom)) = top.zip(bottom).filter(|(top, bottom)| bottom > top) else { return Seen::Other };
+        let high = bottom - top + 1;
+        let row = top + high * 3 / 10;
+        if !green(shot.at(middle, row)) {
+            return Seen::Other;
+        }
+        let left = (0..middle).rev().find(|&i| !green(shot.at(i, row))).map_or(0, |i| i + 1);
+        let right = (middle..shot.width).find(|&i| !green(shot.at(i, row))).unwrap_or(shot.width);
+        // The bar's middle is row 80 of the clip's 90. Its first pixels may be blurred by the scaling.
+        let bar = top + high * 8 / 9;
+        let mut end = left;
+        for i in left..right {
+            if white(shot.at(i, bar)) {
+                end = i + 1;
+            } else if i > left + 2 {
+                break;
+            }
+        }
+        Seen::Clip(f64::from(end - left) / f64::from((right - left).max(1)) * CLIP_SECS)
+    }
+
+    fn clock(player: &Player) -> Option<f64> {
+        player.property("time-pos").and_then(|t| t.parse().ok())
+    }
+
+    /// How old the pictures on the screen were over one hand-over.
+    #[derive(Default)]
+    struct Ages {
+        /// Reads that showed the clip and could be timed.
+        clips: u32,
+        black: u32,
+        other: u32,
+        /// Since when every read has been black.
+        dark: Option<Instant>,
+        longest_dark: Duration,
+        /// Seconds behind the player's clock at worst, and ahead of it.
+        behind: f64,
+        ahead: f64,
+        /// The bar's time in the first picture of the clip.
+        first: Option<f64>,
+        /// The first picture that was too old.
+        stale: Option<Shot>,
+        error: Option<String>,
+    }
+
+    impl Ages {
+        /// Reads the window's inside and judges it; None while the window isn't on screen.
+        fn look(&mut self, run: &Run, window: Window, player: &Player) -> Option<Shot> {
+            if !window.on_screen() {
+                self.dark = None;
+                return None;
+            }
+            // Before the read, so the picture is never timed against a later clock.
+            let at = clock(player);
+            let [width, height] = window.inside();
+            let shot = match window.capture([0, 0, width, height]) {
+                Ok(shot) => shot,
+                Err(e) => {
+                    self.error = Some(e);
+                    return None;
+                }
+            };
+            let rect = lock(&run.laid).rect;
+            match seen(&shot, rect) {
+                Seen::Black => {
+                    self.black += 1;
+                    let since = *self.dark.get_or_insert_with(Instant::now);
+                    self.longest_dark = self.longest_dark.max(since.elapsed());
+                }
+                Seen::Other => {
+                    self.other += 1;
+                    self.dark = None;
+                }
+                Seen::Clip(shown) => {
+                    self.dark = None;
+                    self.first.get_or_insert(shown);
+                    if let Some(at) = at {
+                        self.clips += 1;
+                        // The clip loops.
+                        let mut lag = (at - shown).rem_euclid(CLIP_SECS);
+                        if lag > CLIP_SECS / 2.0 {
+                            lag -= CLIP_SECS;
+                        }
+                        self.behind = self.behind.max(lag);
+                        self.ahead = self.ahead.max(-lag);
+                        if lag > LAG && self.stale.is_none() {
+                            self.stale = Some(shot.clone());
+                        }
+                    }
+                }
+            }
+            Some(shot)
+        }
+
+        fn follow(&mut self, run: &Run, window: Window, player: &Player, time: Duration) {
+            let until = Instant::now() + time;
+            while Instant::now() < until {
+                self.look(run, window, player);
+                std::thread::sleep(SAMPLE);
+            }
+        }
+
+        fn detail(&self) -> String {
+            let error = self.error.as_ref().map(|e| format!("; {e}")).unwrap_or_default();
+            format!(
+                "{:.2} s behind at worst over {} reads; {} black, {} ms in a row; {} without the clip{error}",
+                self.behind,
+                self.clips,
+                self.black,
+                self.longest_dark.as_millis(),
+                self.other,
+            )
+        }
+    }
+
     #[derive(Clone, Copy)]
     struct Window(HWND);
 
@@ -327,6 +496,20 @@ mod check {
             self.place(Some(HWND_TOPMOST), [40, 30], [0, 0], SWP_NOSIZE);
             // SAFETY: as above. Refusal is fine: topmost is what matters.
             unsafe { SetForegroundWindow(self.0) }.ok().ok();
+        }
+
+        fn minimised(self) -> bool {
+            // SAFETY: a window of this process; the call takes no pointers.
+            unsafe { IsIconic(self.0) }.as_bool()
+        }
+
+        fn visible(self) -> bool {
+            // SAFETY: as above.
+            unsafe { IsWindowVisible(self.0) }.as_bool()
+        }
+
+        fn on_screen(self) -> bool {
+            self.visible() && !self.minimised()
         }
 
         /// The outer size.
@@ -422,6 +605,8 @@ mod check {
         failed: u32,
         /// The newest picture of the whole window.
         last: Option<Shot>,
+        /// The first too-old picture of a failed check, saved rather than the newest.
+        bad: Option<Shot>,
     }
 
     impl Report {
@@ -439,8 +624,16 @@ mod check {
             Ok(self.last.insert(shot))
         }
 
+        /// `dark`: how long the screen may have been black in one go.
+        fn ages(&mut self, name: &str, ages: Ages, dark: Duration) {
+            let ok = ages.clips >= 5 && ages.behind <= LAG && ages.longest_dark <= dark;
+            if !self.check(name, ok, ages.detail()) && self.bad.is_none() {
+                self.bad = ages.stale;
+            }
+        }
+
         fn save(&self, path: &Path) {
-            let Some(shot) = &self.last else { return };
+            let Some(shot) = self.bad.as_ref().or(self.last.as_ref()) else { return };
             if let Err(e) = std::fs::write(path, shot.bmp()) {
                 println!("note: {} couldn't be written: {e}", path.display());
             }
@@ -456,7 +649,7 @@ mod check {
         let mut ok = green(top) && blue(bottom);
         let mut detail = format!("top {top:?} bottom {bottom:?}");
         if button {
-            let over = shot.at(x + px(40.0), y + h - px(36.0));
+            let over = shot.at(x + px(40.0), y + px(36.0));
             let corner = shot.at(x + px(2.0), y + px(2.0));
             // Proves the corner differs because it's rounded, not because the video is narrower.
             let edge = shot.at(x + px(2.0), y + h * 3 / 10);
@@ -513,7 +706,7 @@ mod check {
             let (seen, stopping) = (trail.clone(), stop.clone());
             let thread = std::thread::spawn(move || {
                 while !stopping.load(Ordering::Acquire) {
-                    let now = player.property("time-pos").and_then(|t| t.parse::<f64>().ok());
+                    let now = clock(&player);
                     let phase = player.status().phase;
                     let mut trail = lock(&seen);
                     if matches!(phase, Phase::Failed(_) | Phase::Ended) {
@@ -549,19 +742,27 @@ mod check {
     }
 
     fn start(run: &Run, notify: Waker) -> Result<Arc<Player>, String> {
-        let options = [("mute", "yes"), ("ao", "null"), ("loop-file", "inf"), ("hwdec", "auto-safe")];
-        let options = Options { options: options.map(|(k, v)| (k.to_owned(), v.to_owned())).to_vec() };
+        let looped = run.args.scenario != Scenario::End;
+        let mut options = vec![("mute", "yes"), ("ao", "null"), ("hwdec", "auto-safe")];
+        if looped {
+            options.push(("loop-file", "inf"));
+        }
+        let options = Options { options: options.into_iter().map(|(k, v)| (k.to_owned(), v.to_owned())).collect() };
         let player = Arc::new(Player::with_native(run.surface.clone(), &options, notify, Some(run.native.clone()))?);
         {
             let mut laid = lock(&run.laid);
             player.set_size(laid.size());
             laid.player = Some(player.clone());
         }
-        player.load(&run.args.clip)?;
+        if looped {
+            player.load(&run.args.clip)?;
+        } else {
+            player.command(&["loadfile", &run.args.clip, "replace", "-1", END_FROM])?;
+        }
         Ok(player)
     }
 
-    fn check(run: &Run, notify: Waker, report: &mut Report) {
+    fn check(run: &'static Run, notify: Waker, report: &mut Report) {
         let player = match start(run, notify) {
             Ok(player) => player,
             Err(e) => {
@@ -569,44 +770,65 @@ mod check {
                 return;
             }
         };
-        let slack = if run.args.scenario == Scenario::Layer { 0.25 } else { 1.0 };
-        let watch = Watch::start(player.clone(), slack);
         let Some(window) = Window::find(Duration::from_secs(20)) else {
             report.check("the window opens", false, "no window with the check's title");
-            return watch.finish(report);
+            return;
         };
         window.front();
         match run.args.scenario {
-            Scenario::Layer => layer(run, window, &player, report),
-            Scenario::Fault => fault(run, window, &player, &watch, report),
+            Scenario::Layer => {
+                let watch = Watch::start(player.clone(), 0.25);
+                let presented = layer(run, window, &player, report);
+                if presented {
+                    tray(run, window, &player, &watch, report);
+                }
+                watch.finish(report);
+                // After the watch: the clock starts over.
+                if presented {
+                    next_video(run, window, &player, report);
+                }
+            }
+            Scenario::Fault => {
+                let watch = Watch::start(player.clone(), 1.0);
+                fault(run, window, &player, &watch, report);
+                watch.finish(report);
+            }
+            Scenario::End => end(&player, report),
+            Scenario::Quit => quit(run, window, player, report),
         }
         if let Some(why) = run.surface.last_error() {
             println!("note: the surface reports: {why}");
         }
-        watch.finish(report);
     }
 
-    /// Frames are on the layer again, at the size the element has now.
-    fn presents(run: &Run, player: &Player, not: Option<[u32; 2]>) -> (bool, String) {
-        let mut seen = String::new();
+    /// Frames are on the layer again, at the size the element has now; then watched a little longer.
+    fn presents(run: &Run, window: Window, player: &Player, not: Option<[u32; 2]>, limit: Duration, ages: &mut Ages) -> (bool, String) {
         player.take_stats();
-        let ok = wait(Duration::from_secs(5), || {
-            std::thread::sleep(Duration::from_millis(200));
+        let until = Instant::now() + limit;
+        let (ok, seen) = loop {
+            ages.follow(run, window, player, Duration::from_millis(200));
             let stats = player.take_stats();
             let size = lock(&run.laid).size();
-            seen = format!("presenting {}, {} native frames {} at {:?}, the element is {size:?}", run.native.presenting(), stats.frames, stats.native, stats.size);
+            let seen = format!("presenting {}, {} native frames {} at {:?}, the element is {size:?}", run.native.presenting(), stats.frames, stats.native, stats.size);
             let fits = stats.size[0].abs_diff(size[0]) <= 2 && stats.size[1].abs_diff(size[1]) <= 2;
-            not != Some(size) && run.native.presenting() && stats.native && stats.frames > 0 && fits
-        });
+            if window.on_screen() && not != Some(size) && run.native.presenting() && stats.native && stats.frames > 0 && fits {
+                break (true, seen);
+            }
+            if Instant::now() >= until {
+                break (false, seen);
+            }
+        };
+        ages.follow(run, window, player, Duration::from_millis(500));
         (ok, seen)
     }
 
-    fn layer(run: &Run, window: Window, player: &Player, report: &mut Report) {
+    /// False when the layer never presented.
+    fn layer(run: &Run, window: Window, player: &Player, report: &mut Report) -> bool {
         let started = Instant::now();
         let presenting = wait(Duration::from_secs(20), || run.native.presenting());
         if !report.check("(a) the layer presents", presenting, format!("after {:.1} s", started.elapsed().as_secs_f32())) {
             report.see(window).ok();
-            return;
+            return false;
         }
 
         std::thread::sleep(Duration::from_millis(500));
@@ -624,31 +846,42 @@ mod check {
         let second = block(run, window, report);
         let moved = first.zip(second).is_some_and(|(a, b)| a.abs_diff(b) > 4);
         report.check("(c) the picture moves", moved, format!("the block at {first:?}, then {second:?}"));
+        let at = clock(player);
+        let bar = report.see(window).ok().map(|shot| seen(shot, lock(&run.laid).rect));
+        let bar = match bar {
+            Some(Seen::Clip(secs)) => Some(secs),
+            _ => None,
+        };
+        let timed = at.zip(bar).is_some_and(|(at, bar)| (at - bar).abs() <= LAG);
+        report.check("(c) the bar keeps the clock's time", timed, format!("bar {bar:.1?} s, clock {at:.1?} s"));
 
         let original = window.size();
         let was = lock(&run.laid).size();
-        window.resize([original[0] + 160, original[1] + 90], SET_WINDOW_POS_FLAGS(0));
-        let (ok, seen) = presents(run, player, Some(was));
+        let mut ages = Ages::default();
+        window.resize([original[0] + 160, original[1] + 90], SWP_ASYNCWINDOWPOS);
+        let (ok, seen) = presents(run, window, player, Some(was), Duration::from_secs(5), &mut ages);
         report.check("(d) presents again at the new size", ok, seen);
+        report.ages("(d) never an old picture on the way", ages, BLINK);
         picture(run, window, report, "(d) the picture at the new size", true);
 
-        // Read first: the window's thread takes the lock while it resizes.
-        let scale = lock(&run.laid).scale;
-        churn(window, original, scale, report);
-        let (ok, seen) = presents(run, player, None);
+        let mut ages = Ages::default();
+        churn(run, window, player, original, &mut ages, report);
+        let (ok, seen) = presents(run, window, player, None, Duration::from_secs(5), &mut ages);
         report.check("(e) presents again once the size holds", ok, seen);
+        report.ages("(e) never an old picture while resizing", ages, BLINK);
 
         // SAFETY: a window of this process; the call takes no pointers.
         unsafe { ShowWindowAsync(window.0, SW_MINIMIZE) }.ok().ok();
         std::thread::sleep(Duration::from_secs(1));
-        // SAFETY: as above.
-        let minimised = unsafe { IsIconic(window.0) }.as_bool();
+        let minimised = window.minimised();
+        let mut ages = Ages::default();
         // SAFETY: as above.
         unsafe { ShowWindowAsync(window.0, SW_RESTORE) }.ok().ok();
-        std::thread::sleep(Duration::from_millis(200));
+        ages.follow(run, window, player, Duration::from_millis(200));
         window.front();
-        let (ok, seen) = presents(run, player, None);
+        let (ok, seen) = presents(run, window, player, None, Duration::from_secs(5), &mut ages);
         report.check("(f) presents again after being minimised", minimised && ok, format!("minimised {minimised}; {seen}"));
+        report.ages("(f) never an old picture on the way back", ages, APPEARING);
         picture(run, window, report, "(f) the picture after being restored", true);
 
         if let Err(e) = player.set_property("pause", "yes") {
@@ -672,17 +905,96 @@ mod check {
         report.check("(g) a seek while paused shows a new frame", changed, format!("the block at {still:?}, then {now:?}"));
         player.set_property("pause", "no").ok();
         std::thread::sleep(Duration::from_millis(500));
+        true
+    }
+
+    /// Closes the window as its close button does. With ghost-tv's tray showing, Rune hides it and the app
+    /// keeps running.
+    fn close_to_tray(window: Window, report: &mut Report, name: &str) -> bool {
+        let Some(handle) = HANDLE.get() else { return report.check(name, false, "no handle to the app") };
+        handle.close();
+        let hidden = wait(Duration::from_secs(3), || !window.visible());
+        report.check(name, hidden, format!("the window is visible: {}", window.visible()))
+    }
+
+    /// Unlike ghost-tv, which stops the video then, playback goes on while closed here.
+    fn tray(run: &Run, window: Window, player: &Player, watch: &Watch, report: &mut Report) {
+        if !close_to_tray(window, report, "(h) closes to the tray") {
+            return;
+        }
+        let at = watch.time();
+        std::thread::sleep(Duration::from_secs(2));
+        let moved = (watch.time() - at).rem_euclid(CLIP_SECS);
+        report.check("(h) playback goes on while closed", (1.0..10.0).contains(&moved), format!("the clock moved {moved:.2} s in 2 s"));
+        let Some(handle) = HANDLE.get() else { return };
+        let mut ages = Ages::default();
+        let opened = Instant::now();
+        // As the tray's Open does.
+        handle.open();
+        while !window.on_screen() && opened.elapsed() < Duration::from_secs(8) {
+            std::thread::sleep(SAMPLE);
+        }
+        window.front();
+        let (ok, seen) = presents(run, window, player, None, Duration::from_secs(8).saturating_sub(opened.elapsed()), &mut ages);
+        report.check("(h) presents again when reopened", ok, seen);
+        report.ages("(h) never an old picture on reopening", ages, APPEARING);
+        picture(run, window, report, "(h) the reopened picture", true);
+    }
+
+    /// Stops and loads as ghost-player's `stop()` and `play()` do: the stopped video must stay off the screen.
+    fn next_video(run: &Run, window: Window, player: &Player, report: &mut Report) {
+        if let Err(e) = player.command(&["stop"]) {
+            report.check("(i) stop", false, e);
+            return;
+        }
+        run.surface.clear();
+        // The window needs a frame of its own to take the picture off.
+        let stopped = Instant::now();
+        let (mut gone, mut reads, mut back) = (None, 0, 0);
+        while match gone {
+            None => stopped.elapsed() < Duration::from_millis(500),
+            Some(at) => stopped.elapsed() < at + Duration::from_millis(500),
+        } {
+            let [x, y, w, h] = lock(&run.laid).rect;
+            if let Ok(shot) = report.see(window) {
+                let shows = green(shot.at(x + w / 2, y + h * 3 / 10)) || blue(shot.at(x + w / 2, y + h * 7 / 10));
+                if gone.is_some() {
+                    reads += 1;
+                    back += u32::from(shows);
+                } else if !shows {
+                    gone = Some(stopped.elapsed());
+                }
+                if back == 1 {
+                    break;
+                }
+            }
+            std::thread::sleep(SAMPLE);
+        }
+        let ok = gone.is_some() && back == 0 && reads > 5;
+        report.check("(i) a stopped video stays off the screen", ok, format!("gone after {:?}; back in {back} of {reads} reads after that", gone.map(|g| g.as_millis())));
+
+        let mut ages = Ages::default();
+        player.set_property("pause", "no").ok();
+        if let Err(e) = player.load(&run.args.clip) {
+            report.check("(i) load", false, e);
+            return;
+        }
+        let (ok, seen) = presents(run, window, player, None, Duration::from_secs(10), &mut ages);
+        report.check("(i) the next load presents", ok, seen);
+        // Ahead of the clock too: that's the stopped video's picture under the new one's clock.
+        let fresh = ages.first.is_some_and(|secs| secs <= 2.0) && ages.ahead <= LAG && ages.behind <= LAG;
+        report.check("(i) and starts clean", fresh, format!("first picture {:.1?} s in, {:.2} s ahead at worst; {}", ages.first, ages.ahead, ages.detail()));
     }
 
     /// Resizes in steps while reading one spot of the video, which must never show the hole or the
     /// window behind it for long.
-    fn churn(window: Window, original: [i32; 2], scale: f32, report: &mut Report) {
+    fn churn(run: &Run, window: Window, player: &Player, original: [i32; 2], ages: &mut Ages, report: &mut Report) {
         const STEPS: i32 = 24;
+        let scale = lock(&run.laid).scale;
         // Within the video's green half at every size, clear of the block.
         let y = (130.0 * scale).round() as i32;
-        let (mut step, mut reads, mut bad, mut run, mut longest) = (0, 0, 0, 0, 0);
+        let (mut step, mut reads, mut bad, mut in_a_row, mut longest) = (0, 0, 0, 0, 0);
         let mut next = Instant::now();
-        let mut failure = None;
         while step <= STEPS || Instant::now() < next {
             if step <= STEPS && Instant::now() >= next {
                 // Down from the larger size to the first one, and up again.
@@ -691,27 +1003,23 @@ mod check {
                 step += 1;
                 next = Instant::now() + Duration::from_millis(90);
             }
-            let x = window.inside()[0] / 2;
-            match window.capture([x, y, 1, 1]) {
-                Ok(shot) => {
-                    let p = shot.at(0, 0);
-                    reads += 1;
-                    if black(p) || background(p) || white(p) {
-                        bad += 1;
-                        run += 1;
-                        if run == 3 {
-                            report.see(window).ok();
-                        }
-                        longest = longest.max(run);
-                    } else {
-                        run = 0;
+            if let Some(shot) = ages.look(run, window, player) {
+                let p = shot.at(shot.width / 2, y);
+                reads += 1;
+                if black(p) || background(p) || white(p) {
+                    bad += 1;
+                    in_a_row += 1;
+                    longest = longest.max(in_a_row);
+                    if in_a_row == 3 {
+                        report.last = Some(shot);
                     }
+                } else {
+                    in_a_row = 0;
                 }
-                Err(e) => failure = Some(e),
             }
-            std::thread::sleep(Duration::from_millis(15));
+            std::thread::sleep(SAMPLE);
         }
-        let detail = format!("{bad} of {reads} reads were black, background or white, {longest} in a row at most{}", failure.map(|e| format!("; {e}")).unwrap_or_default());
+        let detail = format!("{bad} of {reads} reads were black, background or white, {longest} in a row at most{}", ages.error.as_ref().map(|e| format!("; {e}")).unwrap_or_default());
         report.check("(e) no flash while resizing", reads > 20 && longest <= 2, detail);
     }
 
@@ -727,10 +1035,31 @@ mod check {
             return;
         }
 
+        // With these two a layer that shows the video stops doing so; the others never have one, or keep it.
+        let fault = std::env::var("MPV_SURFACE_FAULT").unwrap_or_default();
+        let lost = fault == "lost";
+        let mut ages = (lost || fault == "present").then(Ages::default);
+        let (mut armed, mut switched) = (false, None::<Instant>);
         let until = Instant::now() + Duration::from_secs(run.args.secs);
+        // A slow runner may reach the fault late: the switch is watched for a while past it.
+        let latest = Instant::now() + Duration::from_secs(20);
         let (mut last_frame, mut longest, mut since, mut skipped) = (Instant::now(), Duration::ZERO, Duration::ZERO, 0);
-        while Instant::now() < until {
-            std::thread::sleep(Duration::from_millis(50));
+        while Instant::now() < until || (ages.is_some() && Instant::now() < latest && switched.is_none_or(|at| at.elapsed() < Duration::from_secs(3))) {
+            std::thread::sleep(if ages.is_some() { SAMPLE } else { Duration::from_millis(50) });
+            if let Some(ages) = &mut ages {
+                let presenting = run.native.presenting();
+                if armed {
+                    ages.look(run, window, player);
+                    if !presenting {
+                        switched.get_or_insert_with(Instant::now);
+                    }
+                } else if presenting {
+                    // Judged from the first current picture on the layer: before the layer it's start-up.
+                    let mut now = Ages::default();
+                    now.look(run, window, player);
+                    armed = now.clips > 0 && now.behind <= LAG / 2.0;
+                }
+            }
             let stats = player.take_stats();
             skipped += stats.skipped;
             if stats.frames > 0 {
@@ -742,6 +1071,10 @@ mod check {
         }
         let detail = format!("{:.1} s at most, {:.1} s in; {skipped} skipped as the window hadn't read the ones before", longest.as_secs_f32(), since.as_secs_f32());
         report.check("frames never stopped for long", longest < Duration::from_secs(5), detail);
+        if let Some(ages) = ages {
+            report.check("the switch from the layer was watched", switched.is_some(), format!("a current picture on the layer first {armed}, then off it {}", switched.is_some()));
+            report.ages("never an old picture through the switch", ages, if lost { RESTARTING } else { BLINK });
+        }
 
         let at = watch.time();
         player.take_stats();
@@ -759,5 +1092,51 @@ mod check {
         let ends_native = run.args.expect == Expect::Native;
         let ok = presenting == ends_native && stats.native == ends_native;
         report.check("the end state", ok, format!("expected {:?}; presenting {presenting}, frames on the layer {}", run.args.expect, stats.native));
+    }
+
+    /// The clip's end after the fault, with no loop and no seek that would bring a lost one back.
+    fn end(player: &Player, report: &mut Report) {
+        let started = Instant::now();
+        let (mut phase, mut reached) = (Phase::Idle, 0.0_f64);
+        wait(Duration::from_secs(25), || {
+            reached = clock(player).map_or(reached, |t| reached.max(t));
+            phase = player.status().phase;
+            matches!(phase, Phase::Ended | Phase::Failed(_))
+        });
+        let detail = format!("{phase:?} {:.1} s after the start, the clock reached {reached:.1} s", started.elapsed().as_secs_f32());
+        report.check("the end is reported, and not early", phase == Phase::Ended && reached >= 38.0, detail);
+    }
+
+    /// Drops the player on the window's thread while the window is closed, as quitting from the tray does.
+    fn quit(run: &'static Run, window: Window, player: Arc<Player>, report: &mut Report) {
+        let presenting = wait(Duration::from_secs(20), || run.native.presenting());
+        if !report.check("the layer presents", presenting, format!("presenting {presenting}")) {
+            report.see(window).ok();
+            return;
+        }
+        // Past the 30th frame on the layer, when the player says native is in use.
+        std::thread::sleep(Duration::from_secs(2));
+        report.see(window).ok();
+        if !close_to_tray(window, report, "closes to the tray") {
+            return;
+        }
+        std::thread::sleep(Duration::from_secs(1));
+        drop(player);
+        let Some(handle) = HANDLE.get() else { return };
+        let (done, dropped) = mpsc::channel();
+        handle.update(move |_: &mut (), _| {
+            let player = lock(&run.laid).player.take();
+            let last = player.as_ref().is_some_and(|p| Arc::strong_count(p) == 1);
+            let started = Instant::now();
+            drop(player);
+            done.send((started.elapsed(), last)).ok();
+        });
+        let Ok((took, last)) = dropped.recv_timeout(Duration::from_secs(10)) else {
+            // The window's thread is stuck, so the app can't be asked to quit.
+            println!("FAIL dropping the player while closed: not back after 10 s");
+            std::process::exit(1);
+        };
+        let detail = format!("{:.2} s, the last owner {last}", took.as_secs_f32());
+        report.check("dropping the player while closed returns", last && took < Duration::from_secs(3), detail);
     }
 }

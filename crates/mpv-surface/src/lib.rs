@@ -556,18 +556,20 @@ fn event_loop(shared: &Shared) {
     loop {
         // SAFETY: a live handle; the event stays valid until the next wait on this thread.
         let ev = unsafe { &*mpv_wait_event(shared.mpv.0, -1.0) };
+        #[cfg(windows)]
+        native::d3d::on_reply(shared, ev); // before `status` is locked: it asks mpv
         let mut visible = true;
         {
             let mut st = lock(&shared.status);
             match ev.event_id {
                 MPV_EVENT_SHUTDOWN => return,
                 MPV_EVENT_START_FILE => {
+                    #[cfg(windows)]
+                    shared.swapping.store(false, Ordering::Release);
                     st.phase = Phase::Loading;
                     st.buffered = Buffered::default();
                 }
                 MPV_EVENT_FILE_LOADED | MPV_EVENT_PLAYBACK_RESTART => {
-                    #[cfg(windows)]
-                    shared.swapping.store(false, Ordering::Release);
                     if matches!(st.phase, Phase::Loading | Phase::Buffering) {
                         st.phase = Phase::Playing;
                     }
@@ -862,7 +864,7 @@ fn render_thread(shared: &Arc<Shared>, ready: mpsc::Sender<Result<(), String>>) 
     // Direct3D dropped the video track on its way out: the picture comes back on this renderer.
     #[cfg(windows)]
     if ready.is_none() {
-        native::d3d::set_video(&shared.mpv, c"auto");
+        native::d3d::set_video(shared, c"auto");
     }
 
     // Not tried now: Rune's GPU (which says whether it imports dmabufs) may not exist yet when
