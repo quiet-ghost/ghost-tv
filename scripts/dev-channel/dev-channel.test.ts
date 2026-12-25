@@ -25,7 +25,7 @@ const sha = (path: string) => createHash("sha256").update(readFileSync(path)).di
 const bin = stubBin(join(scratch, "bin"));
 const github = (options: Options = {}): World => stubGithub(join(scratch, `gh-${counter++}`), options);
 /** Nothing of the machine's git settings or token, and not the CI step's output files. */
-const clean: NodeJS.ProcessEnv = { ...process.env, PATH: `${bin}:${process.env["PATH"] ?? ""}`, GH_REPO: REPO, GH_TOKEN: "", GITHUB_OUTPUT: "", GITHUB_STEP_SUMMARY: "", GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1", CHANGE: "", SIGNING_PASSWORD: "" };
+const clean: NodeJS.ProcessEnv = { ...process.env, PATH: `${bin}:${process.env["PATH"] ?? ""}`, GH_REPO: REPO, GH_TOKEN: "", GITHUB_OUTPUT: "", GITHUB_STEP_SUMMARY: "", GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1", CHANGE: "", SIGNING_PASSWORD: "", GITHUB_LAG_WAITS: "0 0 0 0 0" };
 
 interface Ran {
   readonly status: number | null;
@@ -475,6 +475,171 @@ test("publish.sh: whatever step fails, running it again finishes the job", { ski
   assert.equal(pointed(w.remote), "7\n");
 });
 
+/** GitHub's reads after a write, each kind behind for this many of them; prerelease.sh reads up to 6 times. */
+const LAGS = { listing: 99, tag: 3, id: 3 };
+
+test("publish.sh: a list of releases that doesn't show the new draft yet is no obstacle", { skip: !publishing }, () => {
+  const w = world({ lag: { listing: 99 } });
+  const r = w.publish();
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  assert.equal(r.stderr.includes("jq:"), false, r.stderr);
+  assert.equal(dev7(w.gh).length, 1, "one draft, and it's the one published");
+  assert.equal(dev7(w.gh)[0]?.draft, false);
+  assert.deepEqual(assetNames(w.gh), ASSETS);
+  assert.equal(pointed(w.remote), "7\n");
+});
+
+test("publish.sh: reads that lag every write are read again until they show it", { skip: !publishing }, () => {
+  const w = world({ lag: LAGS });
+  const r = w.publish();
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  assert.deepEqual(assetNames(w.gh), ASSETS);
+  assert.equal(pointed(w.remote), "7\n");
+  const calls = w.gh.calls();
+  assert.equal(calls.filter((c) => c.endsWith("releases/tags/dev-7")).length, 1 + LAGS.tag + 1, "once before, then until it shows");
+  assert.equal(calls.filter((c) => /^api repos\/.*\/releases\/\d+$/.test(c)).length, LAGS.id + 1);
+});
+
+test("publish.sh: files the draft doesn't show yet are waited for", { skip: !publishing }, () => {
+  // An earlier attempt's draft: the reads after the uploads still show it with only its old file.
+  const w = world({ releases: [{ tag: "dev-7", draft: true, assets: [{ name: "old.zip", body: "old" }] }], lag: { id: 3 } });
+  const r = w.publish();
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  assert.equal(w.gh.calls().filter((c) => /^api repos\/.*\/releases\/\d+$/.test(c)).length, 1 + 3 + 1, "once before, then until it shows them");
+  assert.equal(dev7(w.gh).length, 1);
+  assert.deepEqual(assetNames(w.gh), ASSETS);
+  assert.equal(pointed(w.remote), "7\n");
+});
+
+test("publish.sh: a read that never catches up stops, says what is left, and a later run finishes", { skip: !publishing }, () => {
+  const cases = [
+    [{ id: 99 }, /no longer shows the draft dev-7 \(release \d+\).*nothing was published/, true],
+    [{ tag: 99 }, /dev-7 was published \(release \d+\), but GitHub doesn't show it under its tag yet\. Nothing points at it yet/, false],
+  ] as const;
+  for (const [lag, why, draft] of cases) {
+    const w = world({ lag });
+    let r = w.publish();
+    assert.equal(r.status, 1, r.stdout);
+    assert.match(r.stderr, why);
+    assert.equal(dev7(w.gh)[0]?.draft, draft);
+    assert.equal(pointed(w.remote), "", "the pointer doesn't move");
+    patch(w.gh, { lag: {} });
+    r = w.publish();
+    assert.equal(r.status, 0, r.stdout + r.stderr);
+    assert.equal(dev7(w.gh).length, 1);
+    assert.deepEqual(assetNames(w.gh), ASSETS);
+    assert.equal(pointed(w.remote), "7\n");
+  }
+});
+
+test("publish.sh: an answer without a release or an id stops it, saying what is left", { skip: !publishing }, () => {
+  const create = `POST repos/${REPO}/releases`;
+  const draft: Release = { tag: "dev-7", draft: true };
+  const cases: ReadonlyArray<readonly [string, string, string, RegExp, (readonly Release[])?]> = [
+    ["creating: null", create, "null", /answer to creating the draft isn't the release dev-7 \(it begins 'null'\)\. An empty draft dev-7 may be left/],
+    ["creating: nothing", create, "", /An empty draft dev-7 may be left; nothing was published/],
+    ["creating: no id", create, '{"tag_name":"dev-7","draft":true,"assets":[]}', /An empty draft dev-7 may be left/],
+    ["creating: another release", create, '{"id":5,"tag_name":"dev-8","draft":true,"assets":[]}', /isn't the release dev-7/],
+    ["the list: null", "releases?per_page", "null", /list of releases can't be read .*nothing was changed/],
+    ["the list: nothing", "releases?per_page", "", /list of releases can't be read .*nothing was changed/],
+    ["the list: an id of null", "releases?per_page", '[{"id":null,"tag_name":"dev-7"}]', /list of releases can't be read .*nothing was changed/],
+    ["the tags: null", "git/matching-refs", "null", /list of tags can't be read, so nothing was published/],
+    ["the tags: nothing", "git/matching-refs", "", /list of tags can't be read, so nothing was published/],
+    ["the draft found: null", `GET repos/${REPO}/releases/2`, "null", /answer for release 2 isn't the release dev-7.*Nothing was changed/, [draft]],
+    ["reading the draft back: null", `GET repos/${REPO}/releases/2`, "null", /isn't the release dev-7.*dev-7 stays a draft, nothing was published/],
+  ];
+  for (const [what, call, answer, why, releases = []] of cases) {
+    const w = world({ answers: { [call]: answer }, releases });
+    const r = w.publish();
+    assert.equal(r.status, 1, `${what}: ${r.stdout}`);
+    assert.match(r.stderr, why, what);
+    assert.ok(!r.stderr.includes("jq: error"), `${what}: ${r.stderr}`);
+    assert.ok(!w.gh.calls().some((c) => c.includes("/null")), `${what}: no call names a null id`);
+    assert.equal(pointed(w.remote), "", `${what}: the pointer doesn't move`);
+    assert.ok(!w.gh.state().tags.includes("dev-7"), `${what}: nothing is published`);
+    patch(w.gh, { answers: {} });
+    assert.equal(w.publish().status, 0, `${what}: a later run finishes`);
+    assert.equal(dev7(w.gh).length, 1, what);
+  }
+});
+
+test("publish.sh: a published build whose tag gives a broken answer isn't pointed at", { skip: !publishing }, () => {
+  // There is no such release to answer for until it's published.
+  const w = world({ answers: { "releases/tags/dev-7": "null" } });
+  let r = w.publish();
+  assert.equal(r.status, 1, r.stdout);
+  assert.match(r.stderr, /answer for the tag dev-7 isn't the release dev-7.*It was published as release \d+, but couldn't be checked\. Nothing points at it yet/);
+  assert.equal(pointed(w.remote), "");
+
+  const calls = w.gh.calls().length;
+  r = w.publish();
+  assert.equal(r.status, 1, r.stdout);
+  assert.match(r.stderr, /answer for the published dev-7 lists no files; nothing was changed/);
+  patch(w.gh, { answers: { "commits/tags/dev-7": "{}" } });
+  r = w.publish();
+  assert.equal(r.status, 1, r.stdout);
+  assert.match(r.stderr, /answer for the tag dev-7 names no commit, so nothing was published/);
+  assert.deepEqual(writes(w.gh.calls().slice(calls)), []);
+
+  patch(w.gh, { answers: {} });
+  r = w.publish();
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  assert.equal(pointed(w.remote), "7\n");
+});
+
+test("pointer.sh: a branch that doesn't show the push yet is read again, and one that never does fails", { skip: !has("git") }, () => {
+  const real = run("sh", ["-c", "command -v git"]).stdout.trim();
+  // A git whose first <behind> looks at the remote after a push still see it as it was.
+  const lagging = (behind: number, remote: string) => {
+    const shim = fresh("git-lag");
+    const left = join(shim, "left");
+    const before = join(shim, "before");
+    writeFileSync(
+      join(shim, "git"),
+      `#!/bin/sh
+case " $* " in
+  *" push "*) '${real}' ls-remote --heads '${remote}' dev-channel > '${before}'; '${real}' "$@" || exit; echo ${behind} > '${left}'; exit 0 ;;
+  *" ls-remote "*) n=$(cat '${left}' 2>/dev/null || echo 0); if [ "$n" -gt 0 ]; then echo $((n - 1)) > '${left}'; cat '${before}'; exit 0; fi ;;
+  *" fetch "*) if [ "$(cat '${left}' 2>/dev/null || echo 0)" -gt 0 ]; then exit 1; fi ;;
+esac
+exec '${real}' "$@"
+`,
+    );
+    chmodSync(join(shim, "git"), 0o755);
+    return `${shim}:${clean["PATH"] ?? ""}`;
+  };
+  const move = (remote: string, n: number, behind: number) =>
+    run(join(here, "..", "release", "pointer.sh"), [String(n)], { BRANCH: "dev-channel", RELEASE: `dev-${n}`, MESSAGE: `build ${n}`, REMOTE: remote, PATH: lagging(behind, remote) });
+  const remote = bare();
+  for (const n of [5, 6]) {
+    const r = move(remote, n, 3);
+    assert.equal(r.status, 0, `${n === 5 ? "a new branch" : "one that moves"}: ${r.stdout}${r.stderr}`);
+    assert.equal(pointed(remote), `${n}\n`);
+  }
+  const never = move(remote, 7, 99);
+  assert.equal(never.status, 1);
+  assert.match(never.stderr, /GitHub took the push of [0-9a-f]{40} to dev-channel, but still shows the branch at [0-9a-f]{40}\. The release dev-7 is published/);
+
+  // A remote that can't be read is no lag: said as it is, and not tried again.
+  const broken = fresh("git-broken");
+  const log = join(broken, "reads");
+  writeFileSync(
+    join(broken, "git"),
+    `#!/bin/sh
+case " $* " in
+  *" push "*) '${real}' "$@" || exit; : > '${log}'; exit 0 ;;
+  *" ls-remote "*) if [ -f '${log}' ]; then echo read >> '${log}'; echo "fatal: Authentication failed" >&2; exit 128; fi ;;
+esac
+exec '${real}' "$@"
+`,
+  );
+  chmodSync(join(broken, "git"), 0o755);
+  const refused = run(join(here, "..", "release", "pointer.sh"), ["8"], { BRANCH: "dev-channel", RELEASE: "dev-8", MESSAGE: "build 8", REMOTE: remote, PATH: `${broken}:${clean["PATH"] ?? ""}` });
+  assert.equal(refused.status, 1);
+  assert.match(refused.stderr, /couldn't read .* after the push of [0-9a-f]{40} to dev-channel/);
+  assert.equal(readFileSync(log, "utf8"), "read\n");
+});
+
 /** Master's workflows after a merge changed them. */
 const MOVED = "2".repeat(40);
 
@@ -617,6 +782,16 @@ const MARKER = "<!-- ghost-tv-dev-channel -->";
 
 /** What's on the stand-in, by tag. */
 const left = (gh: World) => gh.state().releases.map((r) => `${r.tag_name}${r.draft ? " draft" : ""}`).toSorted();
+
+test("publish.sh: old builds deleted from a list and tags that lag are the right ones", { skip: !publishing }, () => {
+  const old = Array.from({ length: 13 }, (_, i): Release => ({ tag: `dev-${i + 20}`, notes: MARKER, commit: OTHER }));
+  const w = world({ releases: old, lag: { listing: 99, tag: 3, id: 3 } });
+  movePointer(w.remote, 32);
+  const r = w.publish({ NUMBER: "40" });
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  const kept = [23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 40].map((n) => `dev-${n}`);
+  assert.deepEqual(left(w.gh), [...kept, "v0.1.0"], "one too many, as the list doesn't show dev-40 yet; never one too few");
+});
 
 test("prune.sh: only old dev builds this made, never the pointed-at one or newer", { skip: !has("jq") }, () => {
   const mine = (n: number, extra: Partial<Release> = {}): Release => ({ tag: `dev-${n}`, notes: MARKER, ...extra });

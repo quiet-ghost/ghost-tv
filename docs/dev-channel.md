@@ -209,6 +209,9 @@ Not "Restrict updates" or "Require a pull request": they'd stop the workflow's o
 
 ## When something fails
 
+GitHub can take some seconds to show what was just written to it. The scripts allow for that: a read
+that checks a write is tried again for up to 30 seconds before it counts as a failure.
+
 Nothing a machine reads changes until the pointer moves, which is the last step but one.
 
 | Where it stopped | What's left | What to do |

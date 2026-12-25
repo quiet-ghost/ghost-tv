@@ -5,7 +5,8 @@
  * Drafts have no tag until published; a published release is immutable when the repository
  * setting is on (its assets can't change, its tag can't be deleted while it exists); digests are
  * computed from the bytes stored, unless a test overrides one. As for GITHUB_TOKEN, no release is
- * created or published on a commit whose workflows aren't master's. With `GH_STUB=<folder>`.
+ * created or published on a commit whose workflows aren't master's. As GitHub's, its reads can lag
+ * its writes (`lag`). With `GH_STUB=<folder>`.
  */
 import { chmodSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -22,6 +23,20 @@ const args = process.argv.slice(2);
 fs.appendFileSync(path.join(dir, "calls.log"), args.join(" ") + "\n");
 const s = JSON.parse(fs.readFileSync(file, "utf8"));
 const save = () => fs.writeFileSync(file, JSON.stringify(s));
+// What releases and tags were before this call, which reads that lag still show.
+const { releases, tags, commits } = JSON.parse(JSON.stringify(s));
+const wrote = () => {
+  for (const kind of Object.keys(s.lag)) if (s.lag[kind] > 0) s.stale[kind] ??= { left: s.lag[kind], releases, tags, commits };
+  save();
+};
+// What a read of this kind sees: the state, or while it lags the one before the first write it missed.
+const seen = (kind) => {
+  const stale = s.stale[kind];
+  if (stale === undefined) return s;
+  if (--stale.left === 0) delete s.stale[kind];
+  save();
+  return stale;
+};
 const die = (message) => { process.stderr.write("gh: " + message + "\n"); process.exit(1); };
 const bytes = (r, name) => path.join(dir, "assets", String(r.id), name);
 const hash = (from) => {
@@ -33,9 +48,9 @@ const hash = (from) => {
 const view = (r) => ({ id: r.id, tag_name: r.tag_name, name: r.name, body: r.body, author: r.author, created_at: r.created_at, target_commitish: r.target_commitish,
   draft: r.draft, prerelease: r.prerelease, immutable: r.immutable,
   assets: r.assets.map((a) => ({ id: a.id, name: a.name, state: a.state, digest: a.digest ?? "sha256:" + (a.sha ?? hash(bytes(r, a.name))) })) });
-const out = (v) => process.stdout.write(JSON.stringify(v));
+const out = (v) => process.stdout.write(Object.entries(s.answers).find(([part]) => key.includes(part))?.[1] ?? JSON.stringify(v));
 const locked = (r) => !r.draft && r.immutable;
-const sha = (tag) => s.commits[tag] ?? "0".repeat(40);
+const sha = (tag, from) => from.commits[tag] ?? "0".repeat(40);
 const treeOf = (commit) => commit in s.commitWorkflows ? s.commitWorkflows[commit] : "${WORKFLOWS}";
 const allowed = (commit) => { if (treeOf(commit) !== s.workflows) die("Not Found (HTTP 404)"); };
 if (args[0] === "release" && args[1] === "download") {
@@ -68,7 +83,7 @@ if (s.merge && key.includes(s.merge.before)) { s.workflows = s.merge.workflows; 
 for (const [part, message] of Object.entries(s.failures)) if (key.includes(part)) die(message);
 const R = "repos/${REPO}/";
 const route = endpoint.replace("https://uploads.github.com/", "").replace(R, "");
-const release = (id) => s.releases.find((r) => r.id === Number(id)) ?? die("Not Found (HTTP 404)");
+const release = (id, from = s) => from.releases.find((r) => r.id === Number(id)) ?? die("Not Found (HTTP 404)");
 const content = (text) => { if (text === null) die("Not Found (HTTP 404)"); out({ content: Buffer.from(text, "latin1").toString("base64") }); };
 let m;
 if (method === "GET" && route === "contents/latest?ref=tools-list") content(s.pointer);
@@ -90,18 +105,18 @@ else if (method === "GET" && route === "contents/latest?ref=dev-channel") {
   if (typeof now === "string") die(now);
   const found = now.filter((r) => r.head_sha === query.get("head_sha") && r.event === query.get("event") && r.head_branch === query.get("branch"));
   out({ total_count: found.length, workflow_runs: found });
-} else if (method === "GET" && route === "releases?per_page=100") out(s.releases.map(view));
+} else if (method === "GET" && route === "releases?per_page=100") out(seen("listing").releases.map(view));
 else if (method === "GET" && route === "releases/latest") { const r = s.releases.find((x) => x.tag_name === s.latest && !x.draft); r ? out(view(r)) : die("Not Found (HTTP 404)"); }
-else if (method === "GET" && (m = /^releases\/tags\/(.+)$/.exec(route))) { const r = s.releases.find((x) => x.tag_name === m[1] && !x.draft); r ? out(view(r)) : die("Not Found (HTTP 404)"); }
-else if (method === "GET" && (m = /^releases\/(\d+)$/.exec(route))) out(view(release(m[1])));
-else if (method === "GET" && (m = /^git\/matching-refs\/tags\/(.*)$/.exec(route))) out(s.tags.filter((t) => t.startsWith(m[1])).map((t) => ({ ref: "refs/tags/" + t, object: { type: "commit", sha: sha(t) } })));
-else if (method === "GET" && (m = /^commits\/tags\/(.+)$/.exec(route))) s.tags.includes(m[1]) ? out({ sha: sha(m[1]) }) : die("No commit found for SHA (HTTP 422)");
+else if (method === "GET" && (m = /^releases\/tags\/(.+)$/.exec(route))) { const r = seen("tag").releases.find((x) => x.tag_name === m[1] && !x.draft); r ? out(view(r)) : die("Not Found (HTTP 404)"); }
+else if (method === "GET" && (m = /^releases\/(\d+)$/.exec(route))) out(view(release(m[1], seen("id"))));
+else if (method === "GET" && (m = /^git\/matching-refs\/tags\/(.*)$/.exec(route))) { const now = seen("tag"); out(now.tags.filter((t) => t.startsWith(m[1])).map((t) => ({ ref: "refs/tags/" + t, object: { type: "commit", sha: sha(t, now) } }))); }
+else if (method === "GET" && (m = /^commits\/tags\/(.+)$/.exec(route))) { const now = seen("tag"); now.tags.includes(m[1]) ? out({ sha: sha(m[1], now) }) : die("No commit found for SHA (HTTP 422)"); }
 else if (method === "GET" && route === "immutable-releases") { s.setting === "forbidden" ? die("Resource not accessible by integration (HTTP 403)") : out({ enabled: s.setting, enforced_by_owner: false }); }
 else if (method === "POST" && route === "releases") {
   allowed(fields.target_commitish);
   const r = { id: s.next++, tag_name: fields.tag_name, name: fields.name, body: fields.body, author: { login: "${BOT}" }, created_at: new Date().toISOString().replace(/\.\d+/, ""),
     draft: fields.draft, prerelease: fields.prerelease, immutable: false, assets: [], target_commitish: fields.target_commitish, make_latest: fields.make_latest };
-  s.releases.push(r); save(); out(view(r));
+  s.releases.push(r); wrote(); out(view(r));
 } else if (method === "PATCH" && (m = /^releases\/(\d+)$/.exec(route))) {
   const r = release(m[1]);
   if (fields.draft === false && r.draft) allowed(fields.target_commitish ?? r.target_commitish);
@@ -111,7 +126,7 @@ else if (method === "POST" && route === "releases") {
     if (!s.tags.includes(r.tag_name)) { s.tags.push(r.tag_name); s.commits[r.tag_name] = r.target_commitish; }
     if (s.becomesLatest) s.latest = r.tag_name;
   }
-  save(); out(view(r));
+  wrote(); out(view(r));
 } else if (method === "POST" && (m = /^releases\/(\d+)\/assets\?name=(.+)$/.exec(route))) {
   const r = release(m[1]);
   if (locked(r)) die("Cannot upload assets to an immutable release (HTTP 422)");
@@ -123,17 +138,17 @@ else if (method === "POST" && route === "releases") {
   // Large files are linked, not copied, when the caller's are on the same disk and stay put.
   else if (s.link && fs.statSync(input).size > 1 << 20) fs.linkSync(input, to);
   else fs.copyFileSync(input, to);
-  r.assets.push({ id: s.next++, name: m[2], state: "uploaded", sha: hash(to) }); save(); out({});
+  r.assets.push({ id: s.next++, name: m[2], state: "uploaded", sha: hash(to) }); wrote(); out({});
 } else if (method === "DELETE" && (m = /^releases\/assets\/(\d+)$/.exec(route))) {
   const r = s.releases.find((x) => x.assets.some((a) => a.id === Number(m[1]))) ?? die("Not Found (HTTP 404)");
   if (locked(r)) die("Cannot delete assets of an immutable release (HTTP 422)");
-  r.assets = r.assets.filter((a) => a.id !== Number(m[1])); save();
+  r.assets = r.assets.filter((a) => a.id !== Number(m[1])); wrote();
 } else if (method === "DELETE" && (m = /^releases\/(\d+)$/.exec(route))) {
-  release(m[1]); s.releases = s.releases.filter((r) => r.id !== Number(m[1])); save();
+  release(m[1]); s.releases = s.releases.filter((r) => r.id !== Number(m[1])); wrote();
 } else if (method === "DELETE" && (m = /^git\/refs\/tags\/(.+)$/.exec(route))) {
   if (!s.tags.includes(m[1])) die("Reference does not exist (HTTP 422)");
   if (s.releases.some((r) => r.tag_name === m[1] && locked(r))) die("Cannot delete the tag of an immutable release (HTTP 422)");
-  s.tags = s.tags.filter((t) => t !== m[1]); delete s.commits[m[1]]; save();
+  s.tags = s.tags.filter((t) => t !== m[1]); delete s.commits[m[1]]; wrote();
 } else die("stub gh: unexpected " + key);
 `;
 
@@ -191,6 +206,11 @@ export interface Options {
   readonly workflows?: string | null;
   /** Commits whose workflows differ from `WORKFLOWS`. */
   readonly commitWorkflows?: Record<string, string | null>;
+  /** How many reads of each kind still show what was there before a write: the list of releases, a
+   * release or commit by its tag, a release by its id. */
+  readonly lag?: { readonly listing?: number; readonly tag?: number; readonly id?: number };
+  /** The answer to a call whose "METHOD path" contains a key is this text instead; what the call does stays. */
+  readonly answers?: Record<string, string>;
   /** A merge landing just before the first call whose "METHOD path" contains `before`. */
   readonly merge?: { readonly before: string; readonly workflows: string | null };
 }
@@ -286,6 +306,9 @@ export function github(dir: string, options: Options = {}): World {
       workflows: options.workflows === undefined ? WORKFLOWS : options.workflows,
       commitWorkflows: options.commitWorkflows ?? {},
       merge: options.merge ?? null,
+      lag: options.lag ?? {},
+      stale: {},
+      answers: options.answers ?? {},
       next,
     }),
   );
@@ -298,9 +321,11 @@ export function github(dir: string, options: Options = {}): World {
 }
 
 /** Changes a running stub, as time passing on GitHub would. */
-export function patch(world: World, edit: Pick<Options, "corruptUpload" | "failures" | "devPointer" | "workflows">): void {
+export function patch(world: World, edit: Pick<Options, "corruptUpload" | "failures" | "devPointer" | "workflows" | "lag" | "answers">): void {
   const file = join(world.dir, "state.json");
-  writeFileSync(file, JSON.stringify({ ...JSON.parse(readFileSync(file, "utf8")), ...edit }));
+  // Without lag, reads catch up at once.
+  const caughtUp = edit.lag === undefined ? {} : { stale: {} };
+  writeFileSync(file, JSON.stringify({ ...JSON.parse(readFileSync(file, "utf8")), ...edit, ...caughtUp }));
 }
 
 /** Where the stub keeps an asset's bytes. */

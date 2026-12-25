@@ -13,6 +13,10 @@
 # later merge has changed them, this exits with status 3: nothing is published and no draft is left.
 # Any other failure is status 1 (2 for bad usage).
 #
+# GitHub's reads can lag its writes by some seconds. So the draft is the one the creating call
+# answers with, never looked up again, and a read that checks a write is tried again after each of
+# GITHUB_LAG_WAITS (seconds) before it counts.
+#
 # Usage: GH_REPO=<owner/name> TAG=<kind>-<n> TITLE=<title> NOTES_FILE=<file> TARGET=<commit> \
 #          [OTHER_FILES_HINT=<what to do about a release with other files>] \
 #          scripts/release/prerelease.sh <file>...
@@ -27,8 +31,10 @@ kind=${tag%-*}-
 # To stderr: callers capture or discard stdout.
 fail() { echo "::error::publish: $*" >&2; exit 1; }
 sha() { sha256sum "$1" | cut -d' ' -f1; }
-err=$(mktemp)
-trap 'rm -f "$err"' EXIT
+read -ra waits <<< "${GITHUB_LAG_WAITS:-1 2 4 8 15}"
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+err=$work/err answer=$work/answer
 api() { gh api "$@" 2>"$err" || fail "GitHub refused $*: $(cat "$err")"; }
 
 [ -f "$notes" ] || fail "there are no release notes at $notes"
@@ -61,46 +67,85 @@ stop_if_overtaken() {
   echo "publish: .github/workflows on the default branch differ from those of $TARGET, so GitHub refuses this token a release on it; $tag isn't published and no draft of it is left"
   exit 3
 }
-# A call that creates or publishes the release. A merge can land between the check and the call, so
-# a refusal that may be about the workflows is checked again.
+# A call that creates or publishes the release; its answer goes to $answer. A merge can land between
+# the check and the call, so a refusal that may be about the workflows is checked again.
 release_call() {
-  if gh api "$@" >/dev/null 2>"$err"; then return 0; fi
+  if gh api "$@" >"$answer" 2>"$err"; then return 0; fi
   local refusal
   refusal=$(cat "$err")
   if grep -qE "HTTP (403|404)" <<< "$refusal"; then stop_if_overtaken; fi
   fail "GitHub refused $*: $refusal"
 }
 
-# Drafts have no tag yet, so they're found by listing (this token sees them).
-find_release() {
+# Drafts have no tag yet, so an earlier attempt's is found by listing (this token sees them): the
+# ids of the releases for $tag, one a line.
+find_releases() {
   local listed
   listed=$(api --paginate "repos/$GH_REPO/releases?per_page=100") || exit 1
-  jq -s --arg tag "$tag" '[add[] | select(.tag_name == $tag)]' <<< "$listed"
+  # Not a list, or no id: stop, rather than take it for "none yet" and make a second draft.
+  jq -rs --arg tag "$tag" 'add | if type == "array" then .[] else error("not a list") end | select(.tag_name == $tag)
+    | .id | if type == "number" then . else error("no id") end' <<< "$listed" 2>"$err" ||
+    fail "GitHub's list of releases can't be read ($(sed -E 's/^jq: error \(at [^)]*\): //' "$err")), so nothing was changed. Run this job again"
+}
+# Whether $answer is the release $tag, with every id the calls below use.
+is_release() {
+  jq -e --arg tag "$tag" '(.id | type) == "number" and .tag_name == $tag and (.draft | type) == "boolean"
+    and (.assets | type) == "array" and all(.assets[]; (.id | type) == "number" and (.name | type) == "string")' "$answer" >/dev/null 2>&1
+}
+# Makes $answer the release in hand. <what> gave it; <left> says what is on GitHub if it isn't one.
+take_release() {
+  is_release || fail "$1 isn't the release $tag (it begins '$(head -c 120 "$answer" | tr -d '\n')'). $2"
+  release=$(cat "$answer")
+  id=$(jq -r .id <<< "$release")
 }
 have() { jq -r '.assets[] | "\(.name) \(.digest // "none") \(.state)"' <<< "$1" | sort; }
 expected() { echo "$want"; }
+is_complete() { is_release && [ "$(have "$(cat "$answer")")" = "$want" ]; }
+is_published() { is_complete && jq -e '.draft == false and .prerelease' "$answer" >/dev/null; }
+# Reads a release into $answer until <check> accepts it. Status 1 when the waits run out first,
+# with the last answer in $answer (empty for a 404). Only a 404 can be a lag; another refusal stops.
+settles() {
+  local wait
+  for wait in 0 "${waits[@]}"; do
+    sleep "$wait"
+    if gh api "$1" >"$answer" 2>"$err"; then
+      if "$2"; then return 0; fi
+    else
+      grep -q "HTTP 404" "$err" || fail "GitHub refused $1: $(cat "$err"). $3"
+      : >"$answer"
+    fi
+  done
+  return 1
+}
 
 id=
-found=$(find_release)
-count=$(jq length <<< "$found")
+found=$(find_releases)
+count=$(grep -c . <<< "$found" || true)
 case $count in
   0)
     stop_if_overtaken
     echo "publish: creating the draft $tag"
     release_call -X POST "repos/$GH_REPO/releases" -f tag_name="$tag" -f target_commitish="${TARGET:?}" -f name="$title" \
       -F body="@$notes" -F draft=true -F prerelease=true -f make_latest=false
-    found=$(find_release)
+    take_release "GitHub's answer to creating the draft" "An empty draft $tag may be left; nothing was published. Run this job again, which uses that draft"
     ;;
-  1) ;;
+  1)
+    api "repos/$GH_REPO/releases/$found" >"$answer"
+    take_release "GitHub's answer for release $found" "Nothing was changed. Run this job again"
+    ;;
   *) fail "there are $count releases for $tag; delete the drafts among them and run this job again" ;;
 esac
-id=$(jq -r '.[0].id' <<< "$found")
-release=$(jq '.[0]' <<< "$found")
 
 if [ "$(jq -r .draft <<< "$release")" = false ]; then
   [ "$(have "$release")" = "$(expected)" ] || fail "$tag is already published with other files than this run's; nothing was changed.${OTHER_FILES_HINT:+ $OTHER_FILES_HINT}"
   echo "publish: $tag is already published with exactly these files (an earlier attempt of this run)"
 else
+  unfinished="$tag stays a draft, nothing was published. Run this job again, which finishes it"
+  for extra in $(jq -r '.assets[] | "\(.id)/\(.name)"' <<< "$release"); do
+    grep -q "^${extra#*/} " <<< "$want" && continue
+    echo "publish: deleting ${extra#*/} from the draft: no file of this run"
+    api -X DELETE "repos/$GH_REPO/releases/assets/${extra%%/*}" >/dev/null
+  done
   for i in "${!files[@]}"; do
     file=${files[i]} digest=${digests[i]}
     name=$(basename "$file")
@@ -116,16 +161,11 @@ else
     api -X POST -H "Content-Type: application/octet-stream" "https://uploads.github.com/repos/$GH_REPO/releases/$id/assets?name=$name" --input "$file" >/dev/null
     echo "publish: uploaded $name"
   done
-  release=$(api "repos/$GH_REPO/releases/$id")
-  for extra in $(jq -r '.assets[] | "\(.id)/\(.name)"' <<< "$release"); do
-    grep -q "^${extra#*/} " <<< "$want" && continue
-    echo "publish: deleting ${extra#*/} from the draft: no file of this run"
-    api -X DELETE "repos/$GH_REPO/releases/assets/${extra%%/*}" >/dev/null
-  done
-  release=$(api "repos/$GH_REPO/releases/$id")
-  if [ "$(have "$release")" != "$(expected)" ]; then
-    echo "GitHub has:"; have "$release"; echo "This run uploaded:"; expected
-    fail "the draft $tag's digests aren't the files uploaded; it stays a draft, nothing was published. Run this job again"
+  if ! settles "repos/$GH_REPO/releases/$id" is_complete "$unfinished"; then
+    [ -s "$answer" ] || fail "GitHub no longer shows the draft $tag (release $id) it was given files for; nothing was published. Look for it on the Releases page, then run this job again"
+    is_release || take_release "GitHub's answer for the draft" "$unfinished"
+    echo "GitHub has:"; have "$(cat "$answer")"; echo "This run uploaded:"; expected
+    fail "the draft $tag's digests aren't the files uploaded; $unfinished"
   fi
   echo "publish: every digest read back matches; publishing $tag"
   stop_if_overtaken
@@ -134,7 +174,11 @@ else
     -f target_commitish="${TARGET:?}" -f name="$title" -F body="@$notes"
 fi
 
-release=$(api "repos/$GH_REPO/releases/tags/$tag")
+finish="Nothing points at it yet. Run this job again, which finishes it"
+if ! settles "repos/$GH_REPO/releases/tags/$tag" is_published "$tag was published, but couldn't be checked. $finish"; then
+  [ -s "$answer" ] || fail "$tag was published (release $id), but GitHub doesn't show it under its tag yet. $finish"
+fi
+take_release "GitHub's answer for the tag $tag" "It was published as release $id, but couldn't be checked. $finish"
 [ "$(jq -r .draft <<< "$release")" = false ] || fail "$tag isn't published"
 [ "$(jq -r .prerelease <<< "$release")" = true ] || fail "$tag isn't a prerelease; mark it one (Releases › $tag › Edit) before the pointer moves"
 [ "$(have "$release")" = "$(expected)" ] || fail "$tag's published files aren't this run's"
