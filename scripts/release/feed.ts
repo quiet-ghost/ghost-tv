@@ -1,18 +1,21 @@
 /**
- * Writes the stable update feed, `stable.json`, in the shape the updater reads: the version, its
- * notes and one target per platform. The release workflow signs and attaches it. A platform whose
- * people download something else than the updater does (on Windows the setup) names that file with
+ * Writes a channel's update feed (`stable.json`, or a dev build's `dev.json`) in the shape the
+ * updater reads: the version, its notes and one target per platform. The release workflow signs
+ * and attaches it, as scripts/dev-channel/publish.sh does a dev build's. A platform whose people
+ * download something else than the updater does (on Windows the setup) names that file with
  * --download, which the site's download links are built from (scripts/release/site.ts).
  *
  * Usage:
- *   node scripts/release/feed.ts --repo <owner/name> --tag <vX.Y.Z> --version <X.Y.Z> \
+ *   node scripts/release/feed.ts [--channel stable|dev] --repo <owner/name> --tag <tag> --version <version> \
  *     --target linux-x86_64=<file> [--target windows-x86_64=<file> --download windows-x86_64=<setup.exe>] \
- *     --out <stable.json>
+ *     --out <feed.json>
+ * Stable (the default) is vX.Y.Z and X.Y.Z; dev is dev-N and 0.0.0-dev-N.
  */
 import { createHash } from "node:crypto";
 import { readFileSync, statSync, writeFileSync } from "node:fs";
 import { basename } from "node:path";
 import { parseArgs } from "node:util";
+import { devTag, parseDevVersion } from "../dev-channel/version.ts";
 import { FEED, NEEDS_DOWNLOAD, TARGETS, type File, type Target } from "./protocol.ts";
 
 function fail(message: string): never {
@@ -22,6 +25,7 @@ function fail(message: string): never {
 
 const { values } = parseArgs({
   options: {
+    channel: { type: "string" },
     repo: { type: "string" },
     tag: { type: "string" },
     version: { type: "string" },
@@ -30,11 +34,21 @@ const { values } = parseArgs({
     out: { type: "string" },
   },
 });
+const channel = values.channel ?? FEED.channel;
+if (channel !== "stable" && channel !== "dev") fail(`--channel ${channel}: expected stable or dev`);
 const repo = values.repo ?? fail("--repo <owner/name> is required");
-const tag = values.tag ?? fail("--tag <vX.Y.Z> is required");
-const version = values.version ?? fail("--version <X.Y.Z> is required");
-const out = values.out ?? fail("--out <stable.json> is required");
-if (!/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.]+)?$/.test(version)) fail(`--version ${version} isn't a semantic version`);
+const tag = values.tag ?? fail("--tag <tag> is required");
+const version = values.version ?? fail("--version <version> is required");
+const out = values.out ?? fail("--out <feed.json> is required");
+// Each channel refuses the other's builds: an app takes what its channel's signed feed names.
+if (channel === "dev") {
+  const dev = parseDevVersion(version);
+  if (dev === null || dev.test) fail(`--version ${version} isn't a dev channel build (0.0.0-dev-N; a test build is never published)`);
+  if (tag !== devTag(dev.number)) fail(`--tag ${tag} isn't ${devTag(dev.number)}, the release of ${version}`);
+} else {
+  if (version.startsWith("0.0.0-dev-") || tag.startsWith("dev-")) fail(`--version ${version} with --tag ${tag} is a dev build's, which the stable feed never offers (--channel dev writes a dev feed)`);
+  if (!/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.]+)?$/.test(version)) fail(`--version ${version} isn't a semantic version`);
+}
 
 /** `<target>=<file>` options, by target. */
 function specs(option: string, given: readonly string[] | undefined): Map<string, string> {
@@ -82,6 +96,7 @@ for (const name of NEEDS_DOWNLOAD) {
 
 const feed = {
   ...FEED,
+  channel,
   version,
   notes_url: `https://github.com/${repo}/releases/tag/${tag}`,
   targets,

@@ -1,4 +1,7 @@
-/** The update feed's fixed values, as the updater checks them; feed.ts writes them, site.ts reads them. */
+/**
+ * The stable feed's fixed values, as the updater checks them; feed.ts writes them, site.ts reads
+ * them. A dev build's feed differs only in its `channel`.
+ */
 export const FEED = { schema: 1, app: "ghost-tv", channel: "stable" } as const;
 
 /** One target per platform the release ships, `<os>-<arch>` as Rust names them. */
