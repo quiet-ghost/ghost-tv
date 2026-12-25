@@ -136,17 +136,17 @@ function writeTimingClip(path: string, width: number, height: number): void {
 }
 
 /** How much longer than with the window drawing each may take, in milliseconds: a runner's noise. */
-const SLACK: Readonly<Record<string, number>> = {
-  start: 300,
-  "first-frame": 300,
-  playing: 100,
-  behind: 300,
-  "lost-at-first": 300,
-  "lost-in-loops": 200,
-  "lost-in-resizes": 200,
-  seek: 200,
-  switch: 300,
-};
+const SLACK = new Map([
+  ["start", 300],
+  ["first-frame", 300],
+  ["playing", 100],
+  ["behind", 300],
+  ["lost-at-first", 300],
+  ["lost-in-loops", 200],
+  ["lost-in-resizes", 200],
+  ["seek", 200],
+  ["switch", 300],
+]);
 const ROUNDS = 3;
 const median = (of: readonly number[]): number => of.toSorted((a, b) => a - b)[Math.floor(of.length / 2)] ?? Number.NaN;
 
@@ -164,8 +164,8 @@ function timings(program: string, out: string): string[] {
       for (const mode of round % 2 === 1 ? (["old", "native"] as const) : (["native", "old"] as const)) {
         const name = `timing-${thread}-${mode}-${round}`;
         step(name);
-        const native = mode === "native" ? ["--native", "--shader-cache", shaders] : [];
-        const r = run(program, [clip, "--thread", thread, "--trace", join(out, `${name}.csv`), ...more, ...native], { timeoutMs: 120_000 });
+        const native = mode === "native" ? ["--backend", "native", "--shader-cache", shaders] : [];
+        const r = run(program, [clip, "--thread", thread, "--samples", join(out, `${name}.csv`), ...more, ...native], { timeoutMs: 120_000 });
         const log = `${r.stdout}\n--- stderr ---\n${r.stderr}\n--- exit ${r.status} ---\n`;
         writeFileSync(join(out, `${name}.log`), log);
         console.log(log);
@@ -179,7 +179,7 @@ function timings(program: string, out: string): string[] {
       }
     }
     for (const [what, { old, native }] of took) {
-      const slack = SLACK[what] ?? 0;
+      const slack = SLACK.get(what) ?? 0;
       const ok = median(native) <= median(old) + slack;
       if (!ok) slower.push(`${what} ${median(native)} ms against ${median(old)} ms (player made on ${thread === "own" ? "its own" : "the window's"} thread)`);
       rows.push(`| ${what} | ${thread} | ${old.join(", ")} | ${native.join(", ")} | ${slack} | ${ok ? "ok" : "SLOWER"} |`);

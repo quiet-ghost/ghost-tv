@@ -1,15 +1,15 @@
 //! How long a player takes to start, and how much time it loses while it plays, to compare native video
 //! with the window drawing every frame:
 //!
-//!     cargo run --release -p mpv-surface --example playback_timing -- <clip> [--native] [--thread window|own]
-//!         [--start-only] [--second <clip of another size>] [--shader-cache <folder>] [--trace <file.csv>] [--libmpv <path>]
+//!     cargo run --release -p mpv-surface --example playback_timing -- <clip> [--backend native|window] [--thread window|own]
+//!         [--start-only] [--second <clip of another size>] [--shader-cache <folder>] [--samples <file.csv>] [--libmpv <path>]
 //!
 //! Plays the clip on a loop in a window and prints one `timing <what> <milliseconds>` line each for: making the
 //! player (`start`), from loading to the first frame (`first-frame`), to `Playing` (`playing`) and to where the
 //! clock would have been without any delay (`behind`); what three loops, twelve resizes of the video and nothing
 //! at all lose against the wall clock (`lost-*`); and seeking and switching to `--second` (as a change of quality
 //! does), until the clock moves on. `--thread window` makes the player on the window's own thread, which can't
-//! open its window meanwhile; the app makes it on a thread of its own. `--trace` keeps every sample.
+//! open its window meanwhile; the app makes it on a thread of its own. `--samples` keeps every sample.
 
 use mpv_surface::{Moment, Native, Options, Phase, Player};
 use rune::{App, AppSpec, Color, Cx, El, NativeSurface, SurfaceFit, Tx, Waker, col, el};
@@ -28,17 +28,21 @@ struct Args {
     on_window: bool,
     start_only: bool,
     shader_cache: Option<String>,
-    trace: Option<String>,
+    samples: Option<String>,
     libmpv: Option<String>,
 }
 
 fn args() -> Result<Args, String> {
-    let mut out = Args { clip: String::new(), second: None, native: false, on_window: false, start_only: false, shader_cache: None, trace: None, libmpv: None };
+    let mut out = Args { clip: String::new(), second: None, native: false, on_window: false, start_only: false, shader_cache: None, samples: None, libmpv: None };
     let mut it = rune::extra_args().iter();
     while let Some(a) = it.next() {
         let mut value = || it.next().cloned().ok_or_else(|| format!("{a} takes a value"));
         match a.as_str() {
-            "--native" => out.native = true,
+            "--backend" => out.native = match value()?.as_str() {
+                "native" => true,
+                "window" => false,
+                other => return Err(format!("--backend takes native or window, not {other}")),
+            },
             "--thread" => out.on_window = match value()?.as_str() {
                 "window" => true,
                 "own" => false,
@@ -47,7 +51,7 @@ fn args() -> Result<Args, String> {
             "--start-only" => out.start_only = true,
             "--second" => out.second = Some(value()?),
             "--shader-cache" => out.shader_cache = Some(value()?),
-            "--trace" => out.trace = Some(value()?),
+            "--samples" => out.samples = Some(value()?),
             "--libmpv" => out.libmpv = Some(value()?),
             flag if flag.starts_with("--") => return Err(format!("unknown option {flag}")),
             clip => out.clip = clip.to_owned(),
@@ -162,7 +166,7 @@ fn start(run: &Run, waker: Waker) -> Result<Arc<Player>, String> {
 fn measure(run: &Run, player: &Player) -> Result<(), String> {
     let mut watch = Watch { run, player, seen: Vec::new() };
     let measured = steps(run, player, &mut watch);
-    if let Some(path) = &run.args.trace {
+    if let Some(path) = &run.args.samples {
         let mut text = String::from("at,time,playing,frames\n");
         for s in &watch.seen {
             writeln!(text, "{:.3},{:.3},{},{}", s.at, s.time, u8::from(s.playing), s.frames).ok();
