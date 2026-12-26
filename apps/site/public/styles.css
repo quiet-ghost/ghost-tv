@@ -606,8 +606,10 @@ h1 em {
   display: grid;
   place-items: center;
   align-content: center;
-  gap: 14px;
+  gap: clamp(6px, 1.2vw, 14px);
   width: 100%;
+  /* Percent padding follows the width: this is two thirds of the 16:9 height, below the poster's tagline. */
+  padding: 37.5% 0 0;
   border: 0;
   background: color-mix(in srgb, var(--sunk) 20%, transparent);
   color: var(--ink-strong);
@@ -622,10 +624,11 @@ h1 em {
 }
 
 .film button svg {
-  box-sizing: content-box;
-  width: 30px;
-  height: 30px;
-  padding: 21px 19px 21px 23px;
+  box-sizing: border-box;
+  font-size: clamp(40px, 8vw, 72px);
+  width: 1em;
+  height: 1em;
+  padding: 0.29em 0.26em 0.29em 0.32em;
   border-radius: 50%;
   background: var(--accent);
   color: var(--on-accent);
@@ -1162,6 +1165,13 @@ h1 em {
 
   .film {
     border-inline: 0;
+  }
+
+  /* A phone's band under the tagline is too short to stack the icon on the label. */
+  .film button {
+    grid-auto-flow: column;
+    justify-content: center;
+    gap: 10px;
   }
 
   .lede {
