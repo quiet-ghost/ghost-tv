@@ -1,0 +1,780 @@
+namespace player
+
+// The saved profile as bounded, versioned text, and the resume progress stored in it. Records are
+// one per line in a fixed order; the closing `end` line proves nothing was cut off. Clips,
+// channels, themes and hues are stored by stable name, never by position. Nothing here does IO.
+
+priv const PROFILE_LIMIT: u64 = 32768
+priv const PROFILE_ITEMS: i32 = 12
+priv const PROFILE_ENTRIES: u64 = 64
+priv const PROFILE_RECENT: u64 = 6
+// Progress outside this window of a 15 s clip is not worth returning to.
+priv const PROFILE_FIRST_MS: i32 = 1000
+priv const PROFILE_END_MS: i32 = 14000
+
+/// What a profile holds, gathered in full before any of it reaches the shell.
+priv struct ProfileSaved {
+    scheme: i32 = 0
+    theme: i32 = 0
+    accents: Vec<i32> = []
+    looping: bool = false
+    compact: bool = false
+    collapsed: bool = false
+    hidden: bool = false
+    theater: bool = false
+    corner: i32 = 3
+    volume: i32 = 100
+    resume: bool = true
+    positions: Vec<i32> = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    catalog: Catalog = Catalog {}
+    queue: Vec<i32> = []
+}
+
+priv struct ProfileLines {
+    lines: Vec<str>
+    at: u64 = 0
+}
+
+priv fn profile_clip_key(item: i32) -> str {
+    match item {
+        0 => "big-buck-bunny-meadow",
+        1 => "artemis-i-night",
+        2 => "iss-over-earth",
+        3 => "sintel-dragon",
+        4 => "caminandes-llamigos",
+        5 => "earthrise-apollo-8",
+        6 => "cosmos-laundromat",
+        7 => "charge",
+        8 => "aurora-australis",
+        9 => "tears-of-steel-city",
+        10 => "sprite-fright-concept-art",
+        11 => "blue-marble",
+        _ => "",
+    }
+}
+
+/// Keyed by the channel's representative clip.
+priv fn profile_channel_key(item: i32) -> str {
+    match item {
+        0 => "open-movie-studio",
+        4 => "llama-lab",
+        5 => "space-archive",
+        6 => "short-film-vault",
+        9 => "render-club",
+        11 => "orbital-views",
+        _ => "",
+    }
+}
+
+priv fn profile_key(item: i32, channels: bool) -> str {
+    if channels { profile_channel_key(item) } else { profile_clip_key(item) }
+}
+
+/// The clip or channel a stored name stands for, or -1 for one this library does not have.
+priv fn profile_item(key: str, channels: bool) -> i32 {
+    for item in 0i32..PROFILE_ITEMS {
+        if profile_key(item, channels) == key {
+            return item
+        }
+    }
+    -1
+}
+
+priv fn profile_resumable(ms: i32) -> bool { ms >= PROFILE_FIRST_MS && ms < PROFILE_END_MS }
+
+/// Records how far a clip got; its end, or a position too close to either edge, forgets it.
+pub fn remember_position(mut s: Shell, item: i32, ms: i32, ended: bool) {
+    // Turning resume off keeps what was stored; only clearing removes it.
+    if !s.prefs.resume || s.prefs.blocked || item < 0 || item >= PROFILE_ITEMS {
+        return
+    }
+    let at = item.to_u64()
+    if at >= s.prefs.positions.len() {
+        return
+    }
+    s.prefs.positions[at] = if !ended && profile_resumable(ms) { ms } else { 0 }
+}
+
+/// Where to start a clip, in milliseconds; 0 is the beginning.
+pub fn resume_position(s: Shell, item: i32) -> i32 {
+    if !s.prefs.resume || item < 0 || item >= PROFILE_ITEMS {
+        return 0
+    }
+    let ms = s.prefs.positions.get_cloned(item.to_u64()) ?? 0
+    if profile_resumable(ms) { ms } else { 0 }
+}
+
+/// What the search field accepts, trimmed and not empty; it can never break a record's line.
+priv fn profile_term(term: str) -> bool {
+    !term.is_empty() && edit_valid(term) && term.trim() == term
+}
+
+priv fn profile_bit(on: bool) -> i32 { if on { 1 } else { 0 } }
+
+/// Each known id once, in list order.
+priv fn profile_ids(items: [i32], channels: bool) -> str {
+    let names: Vec<str> = []
+    for at in 0..items.len() {
+        let name = profile_key(items[at], channels)
+        if !name.is_empty() && !names.contains(name) {
+            names.push(move name)
+        }
+    }
+    std.text.join(names, ",")
+}
+
+priv fn profile_accents(accents: Vec<i32>) -> str {
+    // Picking order must not look like a change.
+    let sorted = accents.clone()
+    sorted.sort()
+    let names: Vec<str> = []
+    let last: i32 = -1
+    for packed in sorted {
+        let theme = packed / 10
+        let hue = packed % 10
+        if packed > 0 && theme < THEME_COUNT && hue > 0 && theme != last {
+            names.push("${theme_key(theme)}:${hue_key(hue)}")
+            last = theme
+        }
+    }
+    std.text.join(names, ",")
+}
+
+priv fn profile_positions(positions: Vec<i32>) -> str {
+    let names: Vec<str> = []
+    for item in 0i32..PROFILE_ITEMS {
+        let ms = positions.get_cloned(item.to_u64()) ?? 0
+        if profile_resumable(ms) {
+            names.push("${profile_clip_key(item)}:$ms")
+        }
+    }
+    std.text.join(names, ",")
+}
+
+/// The text to store. It holds preferences and the library, never what is playing or open, and
+/// only the viewer's own loop setting rather than a launch flag.
+pub fn encode_profile(s: Shell) -> str {
+    let theme = if s.prefs.theme >= 0 && s.prefs.theme < THEME_COUNT { s.prefs.theme } else { INITIAL_THEME }
+    let scheme = if s.prefs.scheme == 1 { "light" } else if s.prefs.scheme == 2 { "dark" } else { "system" }
+    let corner = std.num.clamp(s.corner, 0, 3)
+    let volume = std.num.clamp(s.prefs.volume, 0, 100)
+    let out: str = "ghost-tv-blood-profile 1\n"
+    out.push("scheme=$scheme\n")
+    out.push("theme=${theme_key(theme)}\n")
+    out.push("accents=${profile_accents(s.prefs.accents)}\n")
+    out.push("loop=${profile_bit(s.looping)}\n")
+    out.push("compact=${profile_bit(s.compact)}\n")
+    out.push("collapsed=${profile_bit(s.collapsed)}\n")
+    out.push("hidden=${profile_bit(s.hidden)}\n")
+    // Written only when on, so a profile without it keeps the same text.
+    if s.theater {
+        out.push("theater=1\n")
+    }
+    out.push("corner=$corner\n")
+    let mode = if s.catalog.twitch { "twitch" } else { "youtube" }
+    out.push("mode=$mode\n")
+    out.push("volume=$volume\n")
+    out.push("resume=${profile_bit(s.prefs.resume)}\n")
+    out.push("history=${profile_ids(s.catalog.history, false)}\n")
+    out.push("positions=${profile_positions(s.prefs.positions)}\n")
+    out.push("saved=${profile_ids(s.catalog.saved, false)}\n")
+    out.push("liked=${profile_ids(s.catalog.liked, false)}\n")
+    out.push("followed=${profile_ids(s.catalog.followed, true)}\n")
+    let terms: Vec<str> = []
+    for term in s.catalog.recent {
+        let repeated = terms.len() >= PROFILE_RECENT || profile_listed(terms, term)
+        if !repeated && profile_term(term) {
+            terms.push(term.clone())
+            out.push("recent=$term\n")
+        }
+    }
+    out.push("queue=${profile_ids(s.queue, false)}\n")
+    out.push("end\n")
+    out
+}
+
+/// Recent searches differ by more than letter case.
+priv fn profile_listed(terms: Vec<str>, term: str) -> bool {
+    for old in terms {
+        if std.text.eq_fold(old, term) {
+            return true
+        }
+    }
+    false
+}
+
+/// The value of the next line when it is the `key` record.
+priv fn profile_take(mut r: ProfileLines, key: str) -> Option<str> {
+    if r.at >= r.lines.len() {
+        return .None
+    }
+    let prefix = "$key="
+    if !r.lines[r.at].starts_with(prefix) {
+        return .None
+    }
+    let value: str = r.lines[r.at][prefix.len()..r.lines[r.at].len()].clone()
+    r.at += 1
+    .Some(value)
+}
+
+/// A plain decimal from 0 to `most`, else -1.
+priv fn profile_number(text: str, most: i32) -> i32 {
+    if text.is_empty() || text.len() > 6 {
+        return -1
+    }
+    let value: i32 = 0
+    for at in 0..text.len() {
+        let byte = text.byte(at)
+        if byte < 48 || byte > 57 {
+            return -1
+        }
+        value = value * 10 + (byte - 48).to_i32()
+    }
+    if value > most { -1 } else { value }
+}
+
+priv fn profile_small(mut r: ProfileLines, key: str, most: i32) -> i32 {
+    let .Some(value) = profile_take(mut r, key) else { return -1 }
+    profile_number(value, most)
+}
+
+/// The entries of a comma list, which may be empty.
+priv fn profile_parts(value: str) -> Option<Vec<str>> {
+    if value.is_empty() {
+        return .Some([])
+    }
+    if value.ends_with(",") {
+        return .None
+    }
+    let parts = value.split(",")
+    if parts.len() > PROFILE_ENTRIES {
+        return .None
+    }
+    .Some(parts)
+}
+
+/// Lowercase letters, digits and dashes, as stored clip and channel names are written.
+priv fn profile_name(key: str) -> bool {
+    if key.is_empty() || key.len() > 48 {
+        return false
+    }
+    for at in 0..key.len() {
+        let byte = key.byte(at)
+        let allowed = (byte >= 97 && byte <= 122) || (byte >= 48 && byte <= 57) || byte == 45
+        if !allowed {
+            return false
+        }
+    }
+    true
+}
+
+/// The next record as a list of clips or channels. A retired name is skipped; a malformed or
+/// repeated one spoils the profile.
+priv fn profile_list(mut r: ProfileLines, key: str, channels: bool) -> Option<Vec<i32>> {
+    let .Some(value) = profile_take(mut r, key) else { return .None }
+    let .Some(parts) = profile_parts(value) else { return .None }
+    let seen: Vec<str> = []
+    let items: Vec<i32> = []
+    for part in parts {
+        if !profile_name(part) || seen.contains(part) {
+            return .None
+        }
+        seen.push(part.clone())
+        let item = profile_item(part, channels)
+        if item >= 0 {
+            items.push(item)
+        }
+    }
+    .Some(items)
+}
+
+/// Themes and hues ship with the app, so an unknown one means the profile is not ours to read.
+priv fn profile_picks(value: str) -> Option<Vec<i32>> {
+    let .Some(parts) = profile_parts(value) else { return .None }
+    let themes: Vec<i32> = []
+    let picks: Vec<i32> = []
+    for part in parts {
+        let pair = part.split(":")
+        if part.ends_with(":") || pair.len() != 2 {
+            return .None
+        }
+        let theme = theme_index(pair[0])
+        let hue = hue_index(pair[1])
+        if theme < 0 || hue < 1 || hue > 9 || themes.contains(theme) {
+            return .None
+        }
+        themes.push(theme)
+        picks.push(theme * 10 + hue)
+    }
+    .Some(picks)
+}
+
+priv fn profile_progress(value: str) -> Option<Vec<i32>> {
+    let .Some(parts) = profile_parts(value) else { return .None }
+    let seen: Vec<str> = []
+    let positions: Vec<i32> = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    for part in parts {
+        let pair = part.split(":")
+        if part.ends_with(":") || pair.len() != 2 || !profile_name(pair[0]) || seen.contains(pair[0]) {
+            return .None
+        }
+        let ms = profile_number(pair[1], PROFILE_END_MS)
+        if !profile_resumable(ms) {
+            return .None
+        }
+        seen.push(pair[0].clone())
+        let item = profile_item(pair[0], false)
+        if item >= 0 {
+            positions[item.to_u64()] = ms
+        }
+    }
+    .Some(positions)
+}
+
+priv fn profile_parse(text: str) -> Option<ProfileSaved> {
+    if text.len() > PROFILE_LIMIT || !text.ends_with("\nend\n") {
+        return .None
+    }
+    // Owned, so the split lines have a lender; the cut before "\nend\n" is an ASCII boundary.
+    let body: str = text[0..text.len() - 5].clone()
+    if body.ends_with("\n") {
+        return .None
+    }
+    let r = ProfileLines { lines: body.split("\n") }
+    if r.lines.is_empty() || r.lines[0] != "ghost-tv-blood-profile 1" {
+        return .None
+    }
+    r.at = 1
+    let saved = ProfileSaved {}
+
+    let .Some(scheme) = profile_take(mut r, "scheme") else { return .None }
+    saved.scheme = if scheme == "system" {
+        0
+    } else if scheme == "light" {
+        1
+    } else if scheme == "dark" {
+        2
+    } else {
+        return .None
+    }
+    let .Some(theme) = profile_take(mut r, "theme") else { return .None }
+    saved.theme = theme_index(theme)
+    let .Some(accents) = profile_take(mut r, "accents") else { return .None }
+    let .Some(picks) = profile_picks(accents) else { return .None }
+    saved.accents = move picks
+
+    let looping = profile_small(mut r, "loop", 1)
+    let compact = profile_small(mut r, "compact", 1)
+    let collapsed = profile_small(mut r, "collapsed", 1)
+    let hidden = profile_small(mut r, "hidden", 1)
+    if profile_take(mut r, "theater") is .Some(bit) {
+        let theater = profile_number(bit, 1)
+        if theater < 0 {
+            return .None
+        }
+        saved.theater = theater == 1
+    }
+    saved.corner = profile_small(mut r, "corner", 3)
+    let .Some(mode) = profile_take(mut r, "mode") else { return .None }
+    if mode != "youtube" && mode != "twitch" {
+        return .None
+    }
+    saved.volume = profile_small(mut r, "volume", 100)
+    let resumes = profile_small(mut r, "resume", 1)
+    if looping < 0 || compact < 0 || collapsed < 0 || hidden < 0 || resumes < 0 {
+        return .None
+    }
+    if saved.theme < 0 || saved.corner < 0 || saved.volume < 0 {
+        return .None
+    }
+    saved.looping = looping == 1
+    saved.compact = compact == 1
+    saved.collapsed = collapsed == 1
+    saved.hidden = hidden == 1
+    saved.resume = resumes == 1
+
+    let .Some(history) = profile_list(mut r, "history", false) else { return .None }
+    saved.catalog.history = move history
+    let .Some(progress) = profile_take(mut r, "positions") else { return .None }
+    let .Some(positions) = profile_progress(progress) else { return .None }
+    saved.positions = move positions
+    let .Some(later) = profile_list(mut r, "saved", false) else { return .None }
+    saved.catalog.saved = move later
+    let .Some(liked) = profile_list(mut r, "liked", false) else { return .None }
+    saved.catalog.liked = move liked
+    let .Some(followed) = profile_list(mut r, "followed", true) else { return .None }
+    saved.catalog.followed = move followed
+
+    let terms: Vec<str> = []
+    for _ in 0..PROFILE_RECENT {
+        let .Some(term) = profile_take(mut r, "recent") else { break }
+        if !profile_term(term) || profile_listed(terms, term) {
+            return .None
+        }
+        terms.push(move term)
+    }
+    saved.catalog.recent = move terms
+
+    let .Some(queue) = profile_list(mut r, "queue", false) else { return .None }
+    saved.queue = move queue
+    if r.at != r.lines.len() {
+        return .None
+    }
+    // Opened after the lists are in place, so the landing page's cards reflect them.
+    let page: Page = if mode == "twitch" { .Following } else { .Home }
+    catalog_open(mut saved.catalog, page, "", -1)
+    saved.catalog.back.clear()
+    .Some(saved)
+}
+
+/// Applies stored text to a fresh shell. False, with the shell untouched, when the text is
+/// truncated, malformed or from another version. Nothing starts playing.
+pub fn restore_profile(mut s: Shell, text: str) -> bool {
+    let .Some(saved) = profile_parse(text) else { return false }
+    s.prefs.scheme = saved.scheme
+    s.prefs.theme = saved.theme
+    s.prefs.accents = saved.accents.clone()
+    s.prefs.volume = saved.volume
+    s.prefs.resume = saved.resume
+    s.prefs.positions = saved.positions.clone()
+    s.looping = saved.looping
+    s.compact = saved.compact
+    s.collapsed = saved.collapsed
+    s.hidden = saved.hidden
+    s.theater = saved.theater
+    s.corner = saved.corner
+    s.catalog = saved.catalog.clone()
+    s.queue = saved.queue.clone()
+    s.scroll = 0
+    let first = s.catalog.cards.get_cloned(0) ?? -1
+    s.focus = first
+    true
+}
+
+priv fn profile_sample() -> Shell {
+    let s = Shell {
+        prefs: Prefs {
+            theme: 12,
+            scheme: 1,
+            accents: [368, 121],
+            resume: false,
+            volume: 35,
+            positions: [0, 0, 0, 2500, 0, 0, 0, 13999, 0, 0, 0, 1000],
+        },
+        looping: true,
+        compact: true,
+        collapsed: true,
+        hidden: true,
+        theater: true,
+        corner: 0,
+        queue: [7, 3],
+    }
+    s.catalog.history = [3, 7]
+    s.catalog.saved = [6, 0]
+    s.catalog.liked = [11]
+    s.catalog.followed = [9, 4]
+    s.catalog.recent = ["apollo space", "dragon, sintel = 1"]
+    s.catalog.twitch = true
+    s
+}
+
+test "profile of a fresh shell is the documented text" {
+    let text = encode_profile(Shell {})
+    assert text == "ghost-tv-blood-profile 1\nscheme=system\ntheme=rosepine\naccents=\nloop=0\ncompact=0\ncollapsed=0\nhidden=0\ncorner=3\nmode=youtube\nvolume=100\nresume=1\nhistory=\npositions=\nsaved=\nliked=\nfollowed=open-movie-studio,space-archive\nqueue=\nend\n"
+    let s = Shell {}
+    let restored = restore_profile(mut s, text)
+    assert restored
+    assert encode_profile(s) == text
+    assert s.catalog.page == .Home && !s.catalog.twitch && s.catalog.cards.len() == 12
+}
+
+test "profile round trips preferences and the library without playing" {
+    let text = encode_profile(profile_sample())
+    assert text == "ghost-tv-blood-profile 1\nscheme=light\ntheme=dracula\naccents=dracula:red,rosepine:purple\nloop=1\ncompact=1\ncollapsed=1\nhidden=1\ntheater=1\ncorner=0\nmode=twitch\nvolume=35\nresume=0\nhistory=sintel-dragon,charge\npositions=sintel-dragon:2500,charge:13999,blue-marble:1000\nsaved=cosmos-laundromat,big-buck-bunny-meadow\nliked=blue-marble\nfollowed=render-club,llama-lab\nrecent=apollo space\nrecent=dragon, sintel = 1\nqueue=charge,sintel-dragon\nend\n"
+    let s = Shell {}
+    let restored = restore_profile(mut s, text)
+    assert restored
+    assert s.prefs.theme == 12 && s.prefs.scheme == 1 && s.prefs.accents == [121, 368]
+    assert s.prefs.volume == 35 && !s.prefs.resume && s.prefs.positions[7] == 13999
+    assert s.looping && s.compact && s.collapsed && s.hidden && s.theater && s.corner == 0
+    assert s.queue == [7, 3] && s.catalog.history == [3, 7] && s.catalog.saved == [6, 0]
+    assert s.catalog.liked == [11] && s.catalog.followed == [9, 4] && s.catalog.recent.len() == 2
+    assert s.scene == .Browse && s.item == -1 && s.panel.kind == .Closed
+    assert s.catalog.twitch && s.catalog.page == .Following
+    assert s.catalog.cards == [4, 9, 10] && s.focus == 4
+    assert !catalog_can(s.catalog, false) && !catalog_can(s.catalog, true)
+    assert encode_profile(s) == text
+}
+
+test "profile records theater mode only while it is on" {
+    let plain = encode_profile(Shell {})
+    assert !plain.contains("theater")
+    let on = encode_profile(Shell { theater: true })
+    assert on == plain.replace("hidden=0\n", "hidden=0\ntheater=1\n")
+    let s = Shell {}
+    let entered = restore_profile(mut s, on)
+    assert entered && s.theater && encode_profile(s) == on
+    let left = restore_profile(mut s, plain)
+    assert left && !s.theater && encode_profile(s) == plain
+    let explicit = restore_profile(mut s, on.replace("theater=1\n", "theater=0\n"))
+    assert explicit && !s.theater && encode_profile(s) == plain
+}
+
+test "profile rejects a malformed, repeated or misplaced theater record" {
+    let good = encode_profile(Shell { theater: true })
+    let moved = good.replace("theater=1\n", "")
+    let bad: Vec<str> = [
+        good.replace("theater=1\n", "theater=2\n"),
+        good.replace("theater=1\n", "theater=\n"),
+        good.replace("theater=1\n", "theater=true\n"),
+        good.replace("theater=1\n", "theater=1\ntheater=1\n"),
+        good.replace("theater=1\n", "cinema=1\n"),
+        moved.replace("queue=\n", "theater=1\nqueue=\n"),
+    ]
+    let s = Shell {}
+    let before = encode_profile(s)
+    for text in bad {
+        let restored = restore_profile(mut s, text)
+        assert !restored
+    }
+    assert encode_profile(s) == before
+}
+
+test "profile names every clip and channel apart" {
+    let s = Shell { queue: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11] }
+    s.catalog.followed = [0, 4, 5, 6, 9, 11]
+    let text = encode_profile(s)
+    let back = Shell {}
+    let restored = restore_profile(mut back, text)
+    assert restored
+    assert back.queue == s.queue && back.catalog.followed == s.catalog.followed
+}
+
+test "profile keeps a viewer who follows nothing that way" {
+    let s = Shell {}
+    s.catalog.followed.clear()
+    s.catalog.twitch = true
+    let back = Shell {}
+    let restored = restore_profile(mut back, encode_profile(s))
+    assert restored
+    assert back.catalog.followed.is_empty() && back.catalog.cards.is_empty() && back.focus == -1
+}
+
+test "profile leaves launch and system settings alone" {
+    let s = Shell { prefs: Prefs { forced_loop: true, system_dark: false, storage: 1 } }
+    let text = encode_profile(s)
+    assert text.contains("\nloop=0\n")
+    let restored = restore_profile(mut s, text)
+    assert restored
+    assert s.prefs.forced_loop && !s.prefs.system_dark && s.prefs.storage == 1
+}
+
+test "profile cut off anywhere changes nothing" {
+    let text = encode_profile(profile_sample())
+    let s = Shell {}
+    let before = encode_profile(s)
+    for cut in 0..text.len() {
+        let restored = restore_profile(mut s, text[0..cut])
+        assert !restored
+    }
+    assert encode_profile(s) == before
+}
+
+test "profile rejects other versions and missing, repeated, extra or bad records" {
+    let good = encode_profile(profile_sample())
+    let bad: Vec<str> = [
+        good.replace("profile 1\n", "profile 2\n"),
+        good.replace("scheme=light\n", ""),
+        good.replace("scheme=light\n", "scheme=light\nscheme=light\n"),
+        good.replace("scheme=light\n", "scheme=sepia\n"),
+        good.replace("theme=dracula\n", "theme=no-such-theme\n"),
+        good.replace("dracula:red", "dracula:default"),
+        good.replace("dracula:red", "dracula:mauve"),
+        good.replace("rosepine:purple", "dracula:purple"),
+        good.replace("loop=1\n", "loop=2\n"),
+        good.replace("corner=0\n", "corner=4\n"),
+        good.replace("mode=twitch\n", "mode=other\n"),
+        good.replace("volume=35\n", "volume=101\n"),
+        good.replace("volume=35\n", "volume=-1\n"),
+        good.replace("volume=35\n", "volume=99999999999\n"),
+        good.replace("charge:13999", "charge:14000"),
+        good.replace("charge:13999", "charge:999"),
+        good.replace("charge:13999", "charge"),
+        good.replace("charge:13999", "sintel-dragon:3000"),
+        good.replace("liked=blue-marble\n", "liked=blue-marble,blue-marble\n"),
+        good.replace("liked=blue-marble\n", "liked=blue-marble,\n"),
+        good.replace("liked=blue-marble\n", "liked=../secret\n"),
+        good.replace("liked=blue-marble\n", "liked=blue-marble\ntoken=x\n"),
+        good.replace("recent=apollo space\n", "recent= apollo space\n"),
+        good.replace("recent=apollo space\n", "recent=apollo space\nrecent=APOLLO SPACE\n"),
+        good.replace("queue=charge,sintel-dragon\n", "queue=charge,sintel-dragon\n\n"),
+        good.replace("\n", "\r\n"),
+        "${good}end\n",
+        "${good}x",
+        "",
+        "\nend\n",
+    ]
+    let s = Shell {}
+    let before = encode_profile(s)
+    for text in bad {
+        let restored = restore_profile(mut s, text)
+        assert !restored
+    }
+    assert encode_profile(s) == before
+}
+
+test "profile refuses oversized text and more searches than it keeps" {
+    let good = encode_profile(Shell {})
+    let many = good.replace("queue=\n", "recent=a\nrecent=b\nrecent=c\nrecent=d\nrecent=e\nrecent=f\nrecent=g\nqueue=\n")
+    let huge: str = "ghost-tv-blood-profile 1\n"
+    for _ in 0i32..3300 {
+        huge.push("xxxxxxxxx\n")
+    }
+    huge.push("end\n")
+    let s = Shell {}
+    let crowded = restore_profile(mut s, many)
+    let oversized = restore_profile(mut s, huge)
+    assert !crowded && !oversized
+}
+
+test "profile round trips Unicode searches unchanged" {
+    let s = Shell {}
+    s.catalog.recent = ["café crème", "日本語　検索", "👩‍🚀 orbit", "Ελληνικά עברית"]
+    let text = encode_profile(s)
+    assert text.contains("\nrecent=café crème\nrecent=日本語　検索\nrecent=👩‍🚀 orbit\nrecent=Ελληνικά עברית\n")
+    let back = Shell {}
+    let restored = restore_profile(mut back, text)
+    assert restored
+    assert back.catalog.recent == s.catalog.recent
+    assert encode_profile(back) == text
+}
+
+test "profile with Unicode searches cut at any character changes nothing" {
+    let s = Shell {}
+    s.catalog.recent = ["café", "日本語", "👩‍🚀"]
+    let text = encode_profile(s)
+    let back = Shell {}
+    let before = encode_profile(back)
+    for cut in 0..text.len() {
+        if text.is_char_boundary(cut) {
+            let restored = restore_profile(mut back, text[0..cut])
+            assert !restored
+        }
+    }
+    assert encode_profile(back) == before
+}
+
+test "profile keeps a full set of searches at the 1024 byte bound" {
+    let s = Shell {}
+    let terms: Vec<str> = []
+    for at in 0i32..6 {
+        let tail = std.text.repeat("x", 1023)
+        terms.push("$at$tail")
+    }
+    s.catalog.recent = terms
+    let text = encode_profile(s)
+    assert text.len() <= PROFILE_LIMIT
+    let back = Shell {}
+    let restored = restore_profile(mut back, text)
+    assert restored
+    assert back.catalog.recent == s.catalog.recent
+
+    let wide = std.text.repeat("é", 512)
+    assert wide.len() == 1024 && profile_term(wide)
+    assert !profile_term(std.text.repeat("é", 513))
+    assert !profile_term("${wide}a")
+}
+
+test "profile drops unusable searches when saving and rejects them when reading" {
+    let breaks: str = std.text.from_utf8_slice(b"a\xE2\x80\xA8b")?
+    let control: str = std.text.from_utf8_slice(b"a\xC2\x85b")?
+    let bad: Vec<str> = [
+        "",
+        " café",
+        "café ",
+        "a\tb",
+        "a\rb",
+        breaks,
+        control,
+        std.text.repeat("a", 1025),
+    ]
+    let s = Shell {}
+    let before = encode_profile(s)
+    for term in bad {
+        let writer = Shell {}
+        writer.catalog.recent = [term.clone()]
+        assert encode_profile(writer) == before
+        let text = before.replace("queue=\n", "recent=$term\nqueue=\n")
+        let restored = restore_profile(mut s, text)
+        assert !restored
+    }
+    let repeated = before.replace("queue=\n", "recent=Éclair\nrecent=éCLAIR\nqueue=\n")
+    let restored = restore_profile(mut s, repeated)
+    assert !restored && encode_profile(s) == before
+}
+
+test "profile rejects non-ASCII text outside searches" {
+    let good = encode_profile(profile_sample())
+    let bad: Vec<str> = [
+        good.replace("scheme=light", "schemé=light"),
+        good.replace("theme=dracula", "theme=drácula"),
+        good.replace("dracula:red", "dracula:réd"),
+        good.replace("volume=35", "volume=3é"),
+        good.replace("corner=0", "corner=０"),
+        good.replace("charge:13999", "charge:１３９９９"),
+        good.replace("liked=blue-marble", "liked=blue-marblé"),
+        good.replace("recent=apollo space", "recené=apollo space"),
+        "${good}é",
+    ]
+    let s = Shell {}
+    let before = encode_profile(s)
+    for text in bad {
+        let restored = restore_profile(mut s, text)
+        assert !restored
+    }
+    assert encode_profile(s) == before
+}
+
+test "profile skips retired clips and channels" {
+    let good = encode_profile(profile_sample())
+    let queued = good.replace("queue=charge", "queue=retired-clip,charge")
+    let placed = queued.replace("charge:13999", "retired-clip:5000")
+    let text = placed.replace("followed=render-club", "followed=retired-channel,render-club")
+    let s = Shell {}
+    let restored = restore_profile(mut s, text)
+    assert restored
+    assert s.queue == [7, 3] && s.catalog.followed == [9, 4] && s.prefs.positions[7] == 0
+}
+
+test "profile progress is kept only well inside a clip" {
+    let s = Shell {}
+    remember_position(mut s, 2, 999, false)
+    assert resume_position(s, 2) == 0
+    remember_position(mut s, 2, 1000, false)
+    assert resume_position(s, 2) == 1000
+    remember_position(mut s, 2, 13999, false)
+    assert resume_position(s, 2) == 13999
+    remember_position(mut s, 2, 14000, false)
+    assert resume_position(s, 2) == 0
+    remember_position(mut s, 2, 5000, false)
+    remember_position(mut s, 2, 5000, true)
+    assert resume_position(s, 2) == 0
+    remember_position(mut s, -1, 5000, false)
+    remember_position(mut s, 12, 5000, false)
+    assert resume_position(s, -1) == 0 && resume_position(s, 12) == 0
+}
+
+test "profile progress survives resume being off and stays cleared while blocked" {
+    let s = Shell {}
+    remember_position(mut s, 4, 6000, false)
+    s.prefs.resume = false
+    remember_position(mut s, 4, 8000, false)
+    remember_position(mut s, 4, 0, true)
+    assert resume_position(s, 4) == 0 && s.prefs.positions[4] == 6000
+    s.prefs.resume = true
+    assert resume_position(s, 4) == 6000
+    s.prefs.positions[4] = 0
+    s.prefs.blocked = true
+    remember_position(mut s, 4, 8000, false)
+    assert resume_position(s, 4) == 0
+}

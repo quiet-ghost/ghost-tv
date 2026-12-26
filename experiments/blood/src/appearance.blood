@@ -1,0 +1,374 @@
+namespace player
+
+// Preferences and the colours they resolve to. Theme data is generated; nothing is read at runtime.
+
+pub struct Prefs {
+    /// The committed theme; a live preview never changes it.
+    pub theme: i32 = INITIAL_THEME
+    /// 0 System, 1 Light, 2 Dark.
+    pub scheme: i32 = 0
+    pub system_dark: bool = true
+    /// Picked accents as `theme * 10 + hue`; a theme without an entry keeps its own.
+    pub accents: Vec<i32> = []
+    pub resume: bool = true
+    pub volume: i32 = 100
+    /// Resume points in milliseconds, by clip.
+    pub positions: Vec<i32> = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    /// Set by clearing, so the open media cannot write its progress back.
+    pub blocked: bool = false
+    /// Loop asked for on the command line; never saved.
+    pub forced_loop: bool = false
+    /// 0 private and ephemeral, 1 writable, 2 read-only.
+    pub storage: i32 = 0
+}
+
+/// One theme's colours in one appearance, each `0xRRGGBB`.
+@derive(Copy, Eq)
+pub struct Ink {
+    pub chrome: i32
+    pub panel: i32
+    pub hover: i32
+    pub raised: i32
+    pub pressable: i32
+    pub text: i32
+    pub subtle: i32
+    pub faint: i32
+    pub accent: i32
+    pub edge: i32
+    /// Text and icons on a solid accent.
+    pub on_accent: i32
+}
+
+/// The index of a theme by its id, or -1.
+pub fn theme_index(key: str) -> i32 {
+    for index in 0i32..THEME_COUNT {
+        if theme_key(index) == key {
+            return index
+        }
+    }
+    -1
+}
+
+pub fn hue_key(hue: i32) -> str {
+    match hue {
+        1 => "red",
+        2 => "orange",
+        3 => "yellow",
+        4 => "green",
+        5 => "teal",
+        6 => "cyan",
+        7 => "blue",
+        8 => "purple",
+        9 => "pink",
+        _ => "default",
+    }
+}
+
+pub fn hue_name(hue: i32) -> str {
+    match hue {
+        1 => "Red",
+        2 => "Orange",
+        3 => "Yellow",
+        4 => "Green",
+        5 => "Teal",
+        6 => "Cyan",
+        7 => "Blue",
+        8 => "Purple",
+        9 => "Pink",
+        _ => "Default",
+    }
+}
+
+/// The hue with this id, 0 for "default", or -1.
+pub fn hue_index(key: str) -> i32 {
+    for hue in 0i32..10 {
+        if hue_key(hue) == key {
+            return hue
+        }
+    }
+    -1
+}
+
+pub fn scheme_name(scheme: i32) -> str {
+    match scheme {
+        1 => "Light",
+        2 => "Dark",
+        _ => "System",
+    }
+}
+
+pub fn is_dark(p: Prefs) -> bool {
+    match p.scheme {
+        1 => false,
+        2 => true,
+        _ => p.system_dark,
+    }
+}
+
+/// The hue picked for `theme`, or 0 for its own accent.
+pub fn accent_for(p: Prefs, theme: i32) -> i32 {
+    for pick in p.accents {
+        if pick / 10 == theme {
+            return pick % 10
+        }
+    }
+    0
+}
+
+/// Picks an accent for the committed theme. A pick the current appearance lacks is kept, since
+/// the other appearance may have it.
+pub fn set_accent(mut p: Prefs, hue: i32) {
+    let theme = p.theme
+    if theme < 0 || theme >= THEME_COUNT || hue < 0 || hue > 9 {
+        return
+    }
+    p.accents.retain { pick => pick / 10 != theme }
+    if hue > 0 {
+        p.accents.push(theme * 10 + hue)
+    }
+}
+
+priv fn appearance_theme(theme: i32) -> i32 {
+    if theme >= 0 && theme < THEME_COUNT { theme } else { INITIAL_THEME }
+}
+
+/// The accents on offer: the theme's own (0), then each other hue its palette has.
+pub fn accent_options(theme: i32, dark: bool) -> Vec<i32> {
+    let tokens = theme_tokens(appearance_theme(theme), dark)
+    let options: Vec<i32> = [0]
+    for hue in 1i32..10 {
+        if tokens[(9 + hue).to_u64()] >= 0 {
+            options.push(hue)
+        }
+    }
+    options
+}
+
+/// The theme to draw with: the highlighted one while the theme list previews it.
+pub fn effective_theme(s: Shell) -> i32 {
+    let preview = s.panel.preview
+    if s.panel.kind == .Themes && preview >= 0 && preview < THEME_COUNT { preview } else { s.prefs.theme }
+}
+
+priv fn appearance_linear(channel: i32) -> f64 {
+    let v = channel.to_f64() / 255.0
+    if v <= 0.04045 { v / 12.92 } else { std.f64.pow((v + 0.055) / 1.055, 2.4) }
+}
+
+/// Black or white, whichever has the higher WCAG contrast on `rgb`.
+priv fn appearance_on(rgb: i32) -> i32 {
+    let red = appearance_linear(rgb / 65536 % 256)
+    let green = appearance_linear(rgb / 256 % 256)
+    let blue = appearance_linear(rgb % 256)
+    // The luminance at which the two contrast ratios are equal.
+    if 0.2126 * red + 0.7152 * green + 0.0722 * blue > 0.179 { 0x000000 } else { 0xFFFFFF }
+}
+
+/// `accent` laid translucently over `panel`, mixed in sRGB at the generator's edge strength.
+priv fn appearance_edge(accent: i32, panel: i32, dark: bool) -> i32 {
+    let share: i32 = if dark { 32 } else { 28 }
+    let out: i32 = 0
+    let shifts: Vec<i32> = [65536, 256, 1]
+    for shift in shifts {
+        let over = accent / shift % 256
+        let under = panel / shift % 256
+        out = out + (over * share + under * (100 - share) + 50) / 100 * shift
+    }
+    out
+}
+
+/// A theme's colours; a hue it has no colour for leaves its own accent.
+pub fn theme_ink(theme: i32, dark: bool, hue: i32) -> Ink {
+    let tokens = theme_tokens(appearance_theme(theme), dark)
+    let accent = tokens[8]
+    // The generated edge may mix from a muted accent, so only a picked hue replaces it.
+    let edge = tokens[9]
+    if hue >= 1 && hue <= 9 {
+        let picked = tokens[(9 + hue).to_u64()]
+        if picked >= 0 {
+            accent = picked
+            edge = appearance_edge(picked, tokens[1], dark)
+        }
+    }
+    Ink {
+        chrome: tokens[0],
+        panel: tokens[1],
+        hover: tokens[2],
+        raised: tokens[3],
+        pressable: tokens[4],
+        text: tokens[5],
+        subtle: tokens[6],
+        faint: tokens[7],
+        accent,
+        edge,
+        on_accent: appearance_on(accent),
+    }
+}
+
+pub fn shell_ink(s: Shell) -> Ink {
+    let theme = effective_theme(s)
+    theme_ink(theme, is_dark(s.prefs), accent_for(s.prefs, theme))
+}
+
+/// An `0xRRGGBB` colour as ASS writes it, blue first.
+pub fn ass_color(rgb: i32) -> str {
+    let digits = "0123456789ABCDEF"
+    let out: str = "&H"
+    let shifts: Vec<i32> = [1, 256, 65536]
+    for shift in shifts {
+        let byte = std.num.max(rgb, 0) / shift % 256
+        let high = (byte / 16).to_u64()
+        let low = (byte % 16).to_u64()
+        out.push(digits[high..high + 1])
+        out.push(digits[low..low + 1])
+    }
+    out.push("&")
+    out
+}
+
+/// The appearance, settings and library counts for the status line; never text a person typed.
+pub fn look_status(s: Shell) -> str {
+    let theme = effective_theme(s)
+    let dark: i32 = if is_dark(s.prefs) { 1 } else { 0 }
+    let resume: i32 = if s.prefs.resume { 1 } else { 0 }
+    let look = "${theme_key(s.prefs.theme)}:${theme_key(theme)}:${s.prefs.scheme}:$dark:${accent_for(s.prefs, theme)}"
+    let panel = "${s.panel.tab}:${s.panel.confirm}:${s.prefs.storage}"
+    let library = "${s.catalog.history.len()}:${s.catalog.saved.len()}:${s.catalog.liked.len()}"
+    let kept = "${s.catalog.followed.len()}:${s.catalog.recent.len()}:${s.prefs.volume}:$resume"
+    "$look:$panel:$library:$kept"
+}
+
+test "appearance ids map both ways" {
+    assert THEME_COUNT == 47
+    for index in 0i32..THEME_COUNT {
+        assert theme_index(theme_key(index)) == index
+        assert !theme_name(index).is_empty()
+    }
+    assert theme_index("oc-2") == 0 && theme_index("catppuccin") == 6 && theme_index("dracula") == 12
+    assert theme_index("nord") == 28 && theme_index("rosepine") == INITIAL_THEME
+    assert theme_index("tokyonight") == 41
+    assert theme_index("no-such-theme") == -1 && theme_index("") == -1
+    for hue in 0i32..10 {
+        assert hue_index(hue_key(hue)) == hue
+    }
+    assert hue_key(0) == "default" && hue_name(8) == "Purple"
+    assert hue_index("chartreuse") == -1
+    assert scheme_name(0) == "System" && scheme_name(1) == "Light" && scheme_name(2) == "Dark"
+}
+
+test "appearance follows the system unless a scheme is picked" {
+    let p = Prefs {}
+    assert p.theme == INITIAL_THEME && p.scheme == 0 && p.storage == 0
+    assert p.resume && p.volume == 100 && p.positions.len() == 12 && p.accents.is_empty()
+    assert is_dark(p)
+    p.system_dark = false
+    assert !is_dark(p)
+    p.scheme = 2
+    assert is_dark(p)
+    p.system_dark = true
+    p.scheme = 1
+    assert !is_dark(p)
+}
+
+test "appearance keeps one accent per theme" {
+    let p = Prefs {}
+    set_accent(mut p, 8)
+    assert p.accents == [368] && accent_for(p, INITIAL_THEME) == 8
+    p.theme = 28
+    assert accent_for(p, p.theme) == 0
+    set_accent(mut p, 4)
+    set_accent(mut p, 6)
+    assert accent_for(p, 28) == 6 && accent_for(p, INITIAL_THEME) == 8 && p.accents.len() == 2
+    set_accent(mut p, 10)
+    set_accent(mut p, -1)
+    assert accent_for(p, 28) == 6
+    set_accent(mut p, 0)
+    assert p.accents == [368]
+}
+
+test "appearance offers only hues a theme has beside its own" {
+    for theme in 0i32..THEME_COUNT {
+        for scheme in 1i32..3 {
+            let dark = scheme == 2
+            let tokens = theme_tokens(theme, dark)
+            assert tokens.len() == 19
+            let options = accent_options(theme, dark)
+            assert options.len() > 0 && options[0] == 0
+            let own = theme_ink(theme, dark, 0)
+            assert own.accent == tokens[8]
+            for hue in 1i32..10 {
+                let picked = tokens[(9 + hue).to_u64()]
+                let ink = theme_ink(theme, dark, hue)
+                assert options.contains(hue) == (picked >= 0)
+                assert ink.accent == if picked >= 0 { picked } else { own.accent }
+                assert ink.on_accent == 0x000000 || ink.on_accent == 0xFFFFFF
+                assert ink.chrome == own.chrome && ink.text == own.text
+            }
+        }
+    }
+    // Rosé Pine's own accent is in the red family.
+    let rose = accent_options(INITIAL_THEME, true)
+    assert !rose.contains(1) && rose.contains(6) && rose.contains(8)
+    assert theme_ink(INITIAL_THEME, true, 0).chrome != theme_ink(INITIAL_THEME, false, 0).chrome
+}
+
+test "appearance edge follows a picked accent" {
+    assert appearance_edge(0xFFFFFF, 0x000000, true) == 0x525252
+    assert appearance_edge(0xFFFFFF, 0x000000, false) == 0x474747
+    assert appearance_edge(0x000000, 0xFFFFFF, true) == 0xADADAD
+    assert appearance_edge(0xFF8000, 0x0000FF, false) == 0x4724B8
+    for theme in 0i32..THEME_COUNT {
+        for scheme in 1i32..3 {
+            let dark = scheme == 2
+            let tokens = theme_tokens(theme, dark)
+            assert theme_ink(theme, dark, 0).edge == tokens[9]
+            for hue in 1i32..10 {
+                let picked = tokens[(9 + hue).to_u64()]
+                let edge = if picked >= 0 { appearance_edge(picked, tokens[1], dark) } else { tokens[9] }
+                assert theme_ink(theme, dark, hue).edge == edge
+            }
+        }
+    }
+}
+
+test "appearance previews without committing" {
+    let s = Shell {}
+    s.panel.preview = 12
+    assert effective_theme(s) == INITIAL_THEME
+    s.panel.kind = .Themes
+    assert effective_theme(s) == 12 && s.prefs.theme == INITIAL_THEME
+    assert shell_ink(s) == theme_ink(12, true, 0)
+    s.panel.preview = THEME_COUNT
+    assert effective_theme(s) == INITIAL_THEME
+    s.panel.preview = -1
+    assert effective_theme(s) == INITIAL_THEME
+    set_accent(mut s.prefs, 8)
+    s.prefs.scheme = 1
+    assert shell_ink(s) == theme_ink(INITIAL_THEME, false, 8)
+}
+
+test "appearance writes ASS colours blue first" {
+    assert ass_color(0x112233) == "&H332211&"
+    assert ass_color(0xA7C4E7) == "&HE7C4A7&"
+    assert ass_color(0x000000) == "&H000000&"
+    assert ass_color(0xFFFFFF) == "&HFFFFFF&"
+}
+
+test "appearance status reports the look and counts only" {
+    let s = Shell {}
+    assert look_status(s) == "rosepine:rosepine:0:1:0:0:0:0:0:0:0:2:0:100:1"
+    set_accent(mut s.prefs, 8)
+    s.prefs.scheme = 1
+    s.prefs.storage = 1
+    s.prefs.volume = 35
+    s.prefs.resume = false
+    s.catalog.history.push(2)
+    s.catalog.saved.push(3)
+    s.catalog.liked.push(4)
+    s.catalog.recent.push("typed words stay private")
+    assert look_status(s) == "rosepine:rosepine:1:0:8:0:0:1:1:1:1:2:1:35:0"
+    s.panel.kind = .Themes
+    s.panel.preview = 28
+    s.panel.tab = 1
+    assert look_status(s) == "rosepine:nord:1:0:0:1:0:1:1:1:1:2:1:35:0"
+}

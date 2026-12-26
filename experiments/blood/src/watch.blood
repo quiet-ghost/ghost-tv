@@ -1,0 +1,699 @@
+namespace player
+
+// The control strip under the watch picture: geometry, slider input and drawing. Boxes are
+// physical client pixels. Full screen keeps the video's own overlay instead.
+
+/// Where each control sits; `w` is 0 for one that is unavailable or does not fit.
+priv struct WatchFit {
+    play: BoxPx = BoxPx {}
+    next: BoxPx = BoxPx {}
+    mute: BoxPx = BoxPx {}
+    volume: BoxPx = BoxPx {}
+    mini: BoxPx = BoxPx {}
+    theater: BoxPx = BoxPx {}
+    full: BoxPx = BoxPx {}
+    seek: BoxPx = BoxPx {}
+    clock: BoxPx = BoxPx {}
+}
+
+/// Everything that changes a pixel of the strip, so a clock tick that moves nothing costs nothing.
+@derive(Eq)
+priv struct WatchDrawn {
+    bar: BoxPx = BoxPx {}
+    live: bool = false
+    next: bool = false
+    theater: bool = false
+    paused: bool = false
+    muted: bool = false
+    level: i32 = 0
+    // Played width of the seek track, or -1 without one.
+    played: i32 = -1
+    handle: bool = false
+    // Whole seconds; `total` is 0 while there is no clock to show.
+    at: i64 = 0
+    total: i64 = 0
+    // `watch_waiting`; anything but 0 takes the place of LIVE and the clock.
+    wait: i32 = 0
+    focus: i32 = -1
+    mini_back: i32 = 0
+    theater_back: i32 = 0
+    full_back: i32 = 0
+    play_back: i32 = 0
+    mute_back: i32 = 0
+    next_back: i32 = 0
+}
+
+pub struct WatchBar {
+    // The slider a press started on, or -1.
+    press: i32 = -1
+    // The previewed position in milliseconds, or the last volume sent.
+    drag: i64 = 0
+    // A released seek target, shown until the position moves so the track does not snap back.
+    held: i64 = -1
+    held_from: i64 = 0
+    drawn: WatchDrawn = WatchDrawn {}
+}
+
+priv const WATCH_LIVE: i32 = 0xAB3B5E
+// Seeking onto the very end would finish playback under the pointer.
+priv const WATCH_END_GUARD_MS: i64 = 500
+priv const WATCH_CANCEL: i32 = 24
+
+priv fn watch_px(l: ShellLayout, units: i32) -> i32 { units * l.scale / 100 }
+
+priv fn watch_inside(b: BoxPx, x: i32, y: i32) -> bool {
+    x >= b.x && x < b.x + b.w && y >= b.y && y < b.y + b.h
+}
+
+priv fn watch_fit(l: ShellLayout) -> WatchFit {
+    let f = WatchFit {}
+    let bar = l.bar
+    if l.full || bar.w <= 0 || bar.h <= 0 {
+        return f
+    }
+    let size = std.num.min(watch_px(l, 26), bar.h)
+    let cy = bar.y + bar.h - watch_px(l, 20)
+    let top = std.num.max(cy - size / 2, bar.y)
+    let left_pitch = watch_px(l, 28)
+    let right_pitch = watch_px(l, 30)
+    let gap = watch_px(l, 4)
+
+    // A narrow strip gives up the controls that have keys first; play and full screen go last.
+    let next = l.next
+    let theater = true
+    let mini = true
+    let mute = true
+    for dropped in 0i32..4 {
+        let lefts: i32 = 1 + if next { 1 } else { 0 } + if mute { 1 } else { 0 }
+        let rights: i32 = 1 + if theater { 1 } else { 0 } + if mini { 1 } else { 0 }
+        if size + (lefts - 1) * left_pitch + gap + size + (rights - 1) * right_pitch <= bar.w {
+            break
+        }
+        match dropped {
+            0 => { next = false }
+            1 => { theater = false }
+            2 => { mini = false }
+            _ => { mute = false }
+        }
+    }
+
+    let square = BoxPx { x: bar.x, y: top, w: size, h: size }
+    if size <= bar.w {
+        f.play = square
+    }
+    if next {
+        f.next = BoxPx { x: bar.x + left_pitch, ..square }
+    }
+    if mute {
+        f.mute = BoxPx { x: bar.x + left_pitch * if next { 2 } else { 1 }, ..square }
+    }
+    let right = bar.x + bar.w - size
+    let edge = right
+    if size * 2 + gap <= bar.w {
+        f.full = BoxPx { x: right, ..square }
+    }
+    if theater {
+        edge = right - right_pitch
+        f.theater = BoxPx { x: edge, ..square }
+    }
+    if mini {
+        edge = right - right_pitch * if theater { 2 } else { 1 }
+        f.mini = BoxPx { x: edge, ..square }
+    }
+
+    let after = if f.mute.w > 0 { f.mute.x + f.mute.w } else { f.play.x + f.play.w }
+    if f.mute.w > 0 {
+        let x = after + gap
+        let width = std.num.min(watch_px(l, 96), edge - gap - x)
+        if width >= watch_px(l, 40) {
+            f.volume = BoxPx { x, w: width, ..square }
+            after = x + width
+        }
+    }
+    let clock = after + watch_px(l, 16)
+    let room = edge - watch_px(l, 8) - clock
+    if room > 0 {
+        f.clock = BoxPx { x: clock, y: cy - watch_px(l, 8), w: room, h: watch_px(l, 17) }
+    }
+    // A live stream has one short row and nothing to seek.
+    if !l.live && bar.h >= watch_px(l, 49) {
+        f.seek = BoxPx { x: bar.x, y: bar.y, w: bar.w, h: watch_px(l, 16) }
+    }
+    f
+}
+
+/// The box of a strip control: 30 mini, 34 theater, 35 full screen, 36 pause, 37 mute, 38 next,
+/// 39 volume, 43 seek.
+pub fn watch_button(l: ShellLayout, id: i32) -> BoxPx {
+    let f = watch_fit(l)
+    match id {
+        30 => f.mini,
+        34 => f.theater,
+        35 => f.full,
+        36 => f.play,
+        37 => f.mute,
+        38 => f.next,
+        39 => f.volume,
+        43 => f.seek,
+        _ => BoxPx {},
+    }
+}
+
+/// The strip control under a point, or -1.
+pub fn watch_hit(l: ShellLayout, x: i32, y: i32) -> i32 {
+    for id in [30i32, 34, 35, 36, 37, 38, 39, 43] {
+        if watch_inside(watch_button(l, id), x, y) {
+            return id
+        }
+    }
+    -1
+}
+
+/// The tooltip and accessible name of a strip control.
+pub fn watch_label(id: i32, theater: bool) -> str {
+    match id {
+        30 => "Mini player (i)",
+        34 => if theater { "Default view (t)" } else { "Theater mode (t)" },
+        35 => "Full screen (f)",
+        36 => "Play or pause (k)",
+        37 => "Mute (m)",
+        38 => "Next in queue (Shift+N)",
+        39 => "Volume",
+        43 => "Seek",
+        _ => "",
+    }
+}
+
+priv fn watch_knob(l: ShellLayout, box: BoxPx) -> i32 {
+    std.num.min(watch_px(l, 9), box.w / 4)
+}
+
+priv fn watch_volume_at(l: ShellLayout, x: i32) -> i64 {
+    let box = watch_fit(l).volume
+    let knob = watch_knob(l, box)
+    let span = std.num.max(box.w - knob * 2, 1)
+    let along = std.num.clamp(x - box.x - knob, 0, span)
+    ((along * 100 + span / 2) / span).to_i64()
+}
+
+priv fn watch_seek_at(l: ShellLayout, p: Playback, x: i32) -> i64 {
+    let width = std.num.max(l.bar.w, 1)
+    let along = std.num.clamp(x - l.bar.x, 0, width)
+    let target = along.to_i64() * p.duration_ms / width.to_i64()
+    std.num.clamp(target, 0, std.num.max(p.duration_ms - WATCH_END_GUARD_MS, 0))
+}
+
+/// Slider input. Returns "" or an mpv command made only of fixed words and numbers; buttons are
+/// the shell's. Code 10 moves, 11 presses, 12 releases and 24 cancels.
+pub fn watch_command(mut bar: WatchBar, l: ShellLayout, p: Playback, code: i32, x: i32, y: i32) -> str {
+    if code == WATCH_CANCEL || l.full || l.bar.w <= 0 {
+        bar.press = -1
+        return ""
+    }
+    let seekable = !l.live && p.duration_ms > 0
+    if code == 11 {
+        bar.press = -1
+        let target = watch_hit(l, x, y)
+        if target == 43 && seekable {
+            bar.press = target
+            bar.drag = watch_seek_at(l, p, x)
+        } else if target == 39 {
+            bar.press = target
+            bar.drag = watch_volume_at(l, x)
+            if bar.drag != p.volume.to_i64() {
+                return "set volume ${bar.drag}"
+            }
+        }
+        return ""
+    }
+    if code != 10 && code != 12 {
+        return ""
+    }
+    let press = bar.press
+    if code == 12 {
+        bar.press = -1
+    }
+    if press == 39 {
+        let volume = watch_volume_at(l, x)
+        if volume == bar.drag {
+            return ""
+        }
+        bar.drag = volume
+        return "set volume $volume"
+    }
+    if press != 43 || !seekable {
+        return ""
+    }
+    let ms = watch_seek_at(l, p, x)
+    bar.drag = ms
+    if code == 10 {
+        return ""
+    }
+    bar.held = ms
+    bar.held_from = p.position_ms
+    "seek ${ms / 1000}.${ms % 1000 / 100}${ms % 100 / 10}${ms % 10} absolute+exact"
+}
+
+/// 1 while the current provider item has no picture yet, 3 while it rebuffers, otherwise 0.
+pub fn watch_waiting(s: Shell) -> i32 {
+    if !s.provider.enabled || s.item < 0 || s.provider.video == 2 {
+        0
+    } else if s.provider.video == 3 {
+        3
+    } else {
+        1
+    }
+}
+
+/// The words for a `watch_waiting` state, using the short form where the long one would not fit.
+pub fn watch_wait_words(wait: i32, width: i32, font: i32) -> str {
+    let long = "Waiting for video…"
+    if wait == 3 {
+        "Buffering…"
+    } else if long.len().to_i32() * font * 55 / 100 <= width {
+        long
+    } else {
+        "Loading…"
+    }
+}
+
+priv fn watch_sample(bar: WatchBar, s: Shell, l: ShellLayout, p: Playback) -> WatchDrawn {
+    let live = l.live || p.duration_ms < 0
+    let seeking = bar.press == 43
+    let position = if seeking {
+        bar.drag
+    } else if bar.held >= 0 && p.position_ms == bar.held_from {
+        bar.held
+    } else {
+        p.position_ms
+    }
+    let known = !live && p.duration_ms > 0
+    let wait = watch_waiting(s)
+    // Audio alone advances the position, so the track stays still until there is a picture.
+    let shown = if known && (wait != 1 || seeking) { std.num.clamp(position, 0, p.duration_ms) } else { 0 }
+    let level = if bar.press == 39 { bar.drag.to_i32() } else { std.num.clamp(p.volume, 0, 100) }
+    let base = l.ink.raised
+    let hot = l.ink.pressable
+    WatchDrawn {
+        bar: l.bar,
+        live,
+        next: l.next,
+        theater: l.theater,
+        paused: p.paused,
+        muted: p.muted || level == 0,
+        level,
+        played: if known { (l.bar.w.to_i64() * shown / p.duration_ms).to_i32() } else { -1 },
+        handle: known && (seeking || s.hover == 43),
+        at: if wait == 0 { shown / 1000 } else { 0 },
+        total: if known && wait == 0 { p.duration_ms / 1000 } else { 0 },
+        wait,
+        focus: s.key_focus,
+        mini_back: motion_hover(s, 30, base, hot),
+        theater_back: motion_hover(s, 34, base, hot),
+        full_back: motion_hover(s, 35, base, hot),
+        play_back: motion_hover(s, 36, base, hot),
+        mute_back: motion_hover(s, 37, base, hot),
+        next_back: motion_hover(s, 38, base, hot),
+    }
+}
+
+priv fn watch_clock(seconds: i64) -> str {
+    let hours = seconds / 3600
+    let minutes = seconds / 60 % 60
+    let rest = seconds % 60
+    if hours > 0 {
+        "$hours:${minutes / 10}${minutes % 10}:${rest / 10}${rest % 10}"
+    } else {
+        "$minutes:${rest / 10}${rest % 10}"
+    }
+}
+
+priv fn watch_local(l: ShellLayout, b: BoxPx) -> BoxPx {
+    BoxPx { x: b.x - l.bar.x, y: b.y - l.bar.y, ..b }
+}
+
+priv fn watch_ring(l: ShellLayout, box: BoxPx) needs { Canvas } {
+    let ring = std.num.max(watch_px(l, 2), 1)
+    Canvas.rect(box.x - ring, box.y - ring, box.w + ring * 2, box.h + ring * 2, watch_px(l, 8), l.ink.accent)
+}
+
+priv fn watch_plate(l: ShellLayout, box: BoxPx, back: i32, focused: bool) needs { Canvas } {
+    if focused {
+        watch_ring(l, box)
+    }
+    Canvas.rect(box.x, box.y, box.w, box.h, watch_px(l, 7), l.ink.edge)
+    Canvas.rect(box.x + 1, box.y + 1, box.w - 2, box.h - 2, watch_px(l, 6), back)
+}
+
+/// A right-pointing triangle built from rows, as the canvas has no polygons.
+priv fn watch_triangle(left: i32, cy: i32, width: i32, half: i32, color: i32) needs { Canvas } {
+    for row in 0..half * 2 {
+        let from_middle = if row < half { half - row } else { row - half + 1 }
+        Canvas.rect(left, cy - half + row, std.num.max(width * (half - from_middle + 1) / half, 1), 1, 0, color)
+    }
+}
+
+priv fn watch_outline(x: i32, y: i32, w: i32, h: i32, stroke: i32, color: i32) needs { Canvas } {
+    Canvas.line(x, y, x + w, y, stroke, color)
+    Canvas.line(x + w, y, x + w, y + h, stroke, color)
+    Canvas.line(x + w, y + h, x, y + h, stroke, color)
+    Canvas.line(x, y + h, x, y, stroke, color)
+}
+
+priv fn watch_speaker(l: ShellLayout, cx: i32, cy: i32, muted: bool, color: i32) needs { Canvas } {
+    let stroke = std.num.max(watch_px(l, 3) / 2, 1)
+    let two = watch_px(l, 2)
+    Canvas.rect(cx - watch_px(l, 7), cy - two, watch_px(l, 3), two * 2 + 1, 0, color)
+    for column in 0..watch_px(l, 4) {
+        let half = two + column
+        Canvas.rect(cx - watch_px(l, 4) + column, cy - half, 1, half * 2 + 1, 0, color)
+    }
+    let three = watch_px(l, 3)
+    let five = watch_px(l, 5)
+    if muted {
+        Canvas.line(cx + two, cy - three, cx + watch_px(l, 7), cy + two, stroke, color)
+        Canvas.line(cx + watch_px(l, 7), cy - three, cx + two, cy + two, stroke, color)
+        return
+    }
+    Canvas.line(cx + two, cy - three, cx + three, cy, stroke, color)
+    Canvas.line(cx + three, cy, cx + two, cy + three, stroke, color)
+    Canvas.line(cx + watch_px(l, 4), cy - five, cx + watch_px(l, 6), cy, stroke, color)
+    Canvas.line(cx + watch_px(l, 6), cy, cx + watch_px(l, 4), cy + five, stroke, color)
+}
+
+priv fn watch_icon(l: ShellLayout, id: i32, box: BoxPx, d: WatchDrawn) needs { Canvas } {
+    let cx = box.x + box.w / 2
+    let cy = box.y + box.h / 2
+    let color = l.ink.text
+    let stroke = std.num.max(watch_px(l, 3) / 2, 1)
+    let seven = watch_px(l, 7)
+    let five = watch_px(l, 5)
+    match id {
+        30 => {
+            watch_outline(cx - seven, cy - five, seven * 2, five * 2, stroke, color)
+            Canvas.rect(cx, cy, five, watch_px(l, 3), 0, color)
+        }
+        34 => if d.theater {
+            watch_outline(cx - seven, cy - five, seven * 2, five * 2, stroke, color)
+            watch_outline(cx - watch_px(l, 3), cy - watch_px(l, 2), watch_px(l, 6), watch_px(l, 4), stroke, color)
+        } else {
+            watch_outline(cx - seven, cy - watch_px(l, 4), seven * 2, watch_px(l, 8), stroke, color)
+        },
+        35 => {
+            let inner = watch_px(l, 3)
+            let tip = watch_px(l, 2)
+            for side in [-1i32, 1] {
+                for end in [-1i32, 1] {
+                    let x = cx + side * seven
+                    let y = cy + end * watch_px(l, 6)
+                    Canvas.line(x, y, cx + side * inner, y, stroke, color)
+                    Canvas.line(x, y, x, cy + end * tip, stroke, color)
+                }
+            }
+        }
+        36 => if d.paused {
+            watch_triangle(cx - watch_px(l, 3), cy, watch_px(l, 9), std.num.max(five, 1), color)
+        } else {
+            Canvas.rect(cx - watch_px(l, 4), cy - five, watch_px(l, 3), five * 2, watch_px(l, 1), color)
+            Canvas.rect(cx + watch_px(l, 1), cy - five, watch_px(l, 3), five * 2, watch_px(l, 1), color)
+        },
+        37 => watch_speaker(l, cx, cy, d.muted, color),
+        38 => {
+            let half = std.num.max(watch_px(l, 4), 1)
+            watch_triangle(cx - five, cy, seven, half, color)
+            Canvas.rect(cx + watch_px(l, 3), cy - half, std.num.max(watch_px(l, 2), 1), half * 2, 0, color)
+        }
+        _ => {}
+    }
+}
+
+priv fn watch_seek_draw(l: ShellLayout, box: BoxPx, d: WatchDrawn) needs { Canvas } {
+    if box.w <= 0 || d.played < 0 {
+        return
+    }
+    if d.focus == 43 {
+        watch_ring(l, box)
+        Canvas.rect(box.x, box.y, box.w, box.h, watch_px(l, 6), l.ink.panel)
+    }
+    let thick = std.num.max(watch_px(l, 4), 2)
+    let y = box.y + box.h / 2 - thick / 2
+    Canvas.rect(box.x, y, box.w, thick, thick / 2, l.ink.pressable)
+    if d.played > 0 {
+        Canvas.rect(box.x, y, d.played, thick, thick / 2, l.ink.accent)
+    }
+    if d.handle {
+        let knob = watch_px(l, 6)
+        let x = std.num.clamp(box.x + d.played, box.x + knob, std.num.max(box.x + box.w - knob, box.x + knob))
+        Canvas.rect(x - knob, box.y + box.h / 2 - knob, knob * 2, knob * 2, knob, l.ink.accent)
+    }
+}
+
+priv fn watch_volume_draw(l: ShellLayout, box: BoxPx, d: WatchDrawn) needs { Canvas } {
+    if box.w <= 0 {
+        return
+    }
+    if d.focus == 39 {
+        watch_ring(l, box)
+        Canvas.rect(box.x, box.y, box.w, box.h, watch_px(l, 6), l.ink.panel)
+    }
+    let knob = watch_knob(l, box)
+    let cy = box.y + box.h / 2
+    let at = box.x + knob + (box.w - knob * 2) * d.level / 100
+    let thick = std.num.max(watch_px(l, 4), 2)
+    // Muting keeps the level readable, dimmed, since the slider still sets it.
+    let fill = if d.muted { l.ink.faint } else { l.ink.accent }
+    Canvas.rect(box.x, cy - thick / 2, box.w, thick, thick / 2, l.ink.pressable)
+    Canvas.rect(box.x, cy - thick / 2, at - box.x, thick, thick / 2, fill)
+    Canvas.rect(at - knob, cy - knob, knob * 2, knob * 2, knob, if d.muted { l.ink.subtle } else { l.ink.text })
+}
+
+priv fn watch_time_draw(l: ShellLayout, box: BoxPx, d: WatchDrawn) needs { Canvas } {
+    if box.w <= 0 {
+        return
+    }
+    let font = watch_px(l, 12)
+    if d.wait != 0 {
+        if box.w >= watch_px(l, 44) {
+            ui_text(box.x, box.y, box.w, font, 1, l.ink.text, watch_wait_words(d.wait, box.w, font))
+        }
+    } else if d.live {
+        if box.w >= watch_px(l, 44) {
+            let dot = watch_px(l, 8)
+            Canvas.rect(box.x, box.y + (box.h - dot) / 2, dot, dot, dot / 2, WATCH_LIVE)
+            Canvas.text(box.x + watch_px(l, 14), box.y, box.w - watch_px(l, 14), font, 1, l.ink.text, c"LIVE")
+        }
+    } else if d.total > 0 {
+        let label = "${watch_clock(d.at)} / ${watch_clock(d.total)}"
+        if label.len().to_i32() * font * 55 / 100 <= box.w {
+            ui_text(box.x, box.y, box.w, font, 1, l.ink.text, label)
+        }
+    }
+}
+
+priv fn watch_draw(l: ShellLayout, d: WatchDrawn) needs { Canvas } {
+    let f = watch_fit(l)
+    Canvas.rect(0, 0, l.bar.w, l.bar.h, 0, l.ink.panel)
+    watch_seek_draw(l, watch_local(l, f.seek), d)
+    for id in [30i32, 34, 35, 36, 37, 38] {
+        let box = watch_button(l, id)
+        if box.w <= 0 {
+            continue
+        }
+        let back = match id {
+            30 => d.mini_back,
+            34 => d.theater_back,
+            35 => d.full_back,
+            36 => d.play_back,
+            37 => d.mute_back,
+            _ => d.next_back,
+        }
+        let local = watch_local(l, box)
+        watch_plate(l, local, back, d.focus == id)
+        watch_icon(l, id, local, d)
+    }
+    watch_volume_draw(l, watch_local(l, f.volume), d)
+    watch_time_draw(l, watch_local(l, f.clock), d)
+}
+
+/// Repaints the strip alone, and only when it would look different. `force` after a new root
+/// picture or theme. False if the host could not paint; true when there is nothing to do.
+pub fn watch_paint(mut bar: WatchBar, s: Shell, l: ShellLayout, p: Playback, force: bool) -> bool needs { Canvas } {
+    if l.full || l.bar.w <= 0 || l.bar.h <= 0 {
+        bar.drawn = WatchDrawn {}
+        return true
+    }
+    if p.position_ms != bar.held_from {
+        bar.held = -1
+    }
+    let sample = watch_sample(bar, s, l, p)
+    if !force && sample == bar.drawn {
+        return true
+    }
+    bar.drawn = WatchDrawn {}
+    if Canvas.patch(l.bar.x, l.bar.y, l.bar.w, l.bar.h) != 0 {
+        return false
+    }
+    watch_draw(l, sample)
+    if Canvas.paint_end() != 0 {
+        return false
+    }
+    bar.drawn = sample
+    true
+}
+
+priv fn watch_fixture() -> ShellLayout {
+    let l = shell_layout(Shell { scene: .Watch, item: 0 }, 1280, 720, 100, false)
+    l.bar = BoxPx { x: 256, y: 398, w: 566, h: 60 }
+    l.scale = 100
+    l.full = false
+    l.live = false
+    l.next = false
+    l.theater = false
+    l
+}
+
+priv fn watch_playback() -> Playback {
+    Playback {
+        width: 1280,
+        height: 720,
+        position_ms: 3000,
+        duration_ms: 15000,
+        paused: false,
+        muted: false,
+        volume: 50,
+        fullscreen: false,
+    }
+}
+
+/// Whether every shown control stays inside the strip and clear of the others.
+priv fn watch_tidy(l: ShellLayout) -> bool {
+    let ids: Vec<i32> = [30, 34, 35, 36, 37, 38, 39, 43]
+    for i in 0..ids.len() {
+        let a = watch_button(l, ids[i])
+        if a.w <= 0 {
+            continue
+        }
+        if a.x < l.bar.x || a.y < l.bar.y || a.x + a.w > l.bar.x + l.bar.w || a.y + a.h > l.bar.y + l.bar.h {
+            return false
+        }
+        for j in i + 1..ids.len() {
+            let b = watch_button(l, ids[j])
+            if b.w > 0 && a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h {
+                return false
+            }
+        }
+    }
+    true
+}
+
+test "watch strip controls keep their anchors and are hit where they sit" {
+    let l = watch_fixture()
+    assert watch_button(l, 35) == BoxPx { x: 796, y: 425, w: 26, h: 26 }
+    assert watch_button(l, 34).x == 766 && watch_button(l, 30).x == 736
+    assert watch_button(l, 36).x == 256 && watch_button(l, 37).x == 284
+    assert watch_button(l, 39).x == 314 && watch_button(l, 39).w == 96
+    assert watch_button(l, 38).w == 0
+    assert watch_button(l, 43) == BoxPx { x: 256, y: 398, w: 566, h: 16 }
+    assert watch_hit(l, 269, 438) == 36
+    assert watch_hit(l, 809, 438) == 35
+    assert watch_hit(l, 539, 406) == 43
+    assert watch_hit(l, 600, 438) == -1
+    assert watch_tidy(l)
+
+    l.next = true
+    assert watch_button(l, 38).x == 284 && watch_button(l, 37).x == 312
+    assert watch_tidy(l)
+}
+
+test "watch strip stays without overlap when long, narrow or scaled" {
+    let l = watch_fixture()
+    l.next = true
+    l.bar = BoxPx { x: 256, y: 398, w: 1672, h: 60 }
+    assert watch_button(l, 39).w == 96 && watch_tidy(l)
+    l.bar = BoxPx { x: 0, y: 0, w: 210, h: 60 }
+    assert watch_button(l, 39).w == 0 && watch_button(l, 38).w > 0 && watch_tidy(l)
+    l.bar = BoxPx { x: 0, y: 0, w: 120, h: 60 }
+    assert watch_button(l, 36).w > 0 && watch_button(l, 35).w > 0
+    assert watch_button(l, 38).w == 0 && watch_tidy(l)
+    l.bar = BoxPx { x: 0, y: 0, w: 56, h: 60 }
+    assert watch_button(l, 36).w > 0 && watch_button(l, 35).w > 0 && watch_tidy(l)
+    l.scale = 150
+    l.bar = BoxPx { x: 3, y: 5, w: 849, h: 90 }
+    assert watch_button(l, 30).w == 39 && watch_tidy(l)
+    l.full = true
+    assert watch_button(l, 36).w == 0 && watch_hit(l, 10, 60) == -1
+}
+
+test "watch strip drops the seek bar for a live stream" {
+    let l = watch_fixture()
+    l.live = true
+    l.bar = BoxPx { x: 256, y: 398, w: 566, h: 40 }
+    assert watch_button(l, 43).w == 0
+    assert watch_button(l, 36).y == 405
+    assert watch_tidy(l)
+
+    let live = Playback { duration_ms: -1, ..watch_playback() }
+    let bar = WatchBar {}
+    let down = watch_command(mut bar, l, live, 11, 539, 406)
+    let up = watch_command(mut bar, l, live, 12, 539, 406)
+    assert down == "" && up == "" && bar.press == -1
+}
+
+test "watch seek previews and sends one clamped seek on release" {
+    let l = watch_fixture()
+    let p = watch_playback()
+    let bar = WatchBar {}
+    let down = watch_command(mut bar, l, p, 11, 539, 406)
+    assert down == "" && bar.press == 43 && bar.drag == 7500
+    let moved = watch_command(mut bar, l, p, 10, 5000, 0)
+    assert moved == "" && bar.drag == 14500
+    let up = watch_command(mut bar, l, p, 12, 539, 700)
+    assert up == "seek 7.500 absolute+exact"
+    assert bar.press == -1 && bar.held == 7500
+    let again = watch_command(mut bar, l, p, 12, 539, 406)
+    assert again == ""
+}
+
+test "watch volume sends each new level once and cancel drops the press" {
+    let l = watch_fixture()
+    let p = watch_playback()
+    let bar = WatchBar {}
+    let down = watch_command(mut bar, l, p, 11, 401, 438)
+    let still = watch_command(mut bar, l, p, 10, 405, 438)
+    let low = watch_command(mut bar, l, p, 10, 0, 0)
+    assert down == "set volume 100" && still == "" && low == "set volume 0"
+    let cancelled = watch_command(mut bar, l, p, 24, 0, 0)
+    let after = watch_command(mut bar, l, p, 10, 401, 438)
+    assert cancelled == "" && after == "" && bar.press == -1
+
+    let elsewhere = watch_command(mut bar, l, p, 11, 269, 438)
+    assert elsewhere == "" && bar.press == -1
+}
+
+test "watch strip shows no clock until a provider picture is ready" {
+    let l = watch_fixture()
+    let p = watch_playback()
+    let bar = WatchBar {}
+    let s = Shell { scene: .Watch, item: 0, provider: Provider { enabled: true, video: 1 } }
+    let waiting = watch_sample(bar, s, l, p)
+    assert waiting.wait == 1 && waiting.total == 0 && waiting.played == 0
+    assert watch_sample(bar, s, l, Playback { position_ms: 9000, ..p }) == waiting
+    s.provider.video = 3
+    let buffering = watch_sample(bar, s, l, p)
+    assert buffering.wait == 3 && buffering.total == 0 && buffering.played > 0
+    s.provider.video = 2
+    let ready = watch_sample(bar, s, l, p)
+    assert ready.wait == 0 && ready.at == 3 && ready.total == 15
+    assert watch_waiting(Shell { scene: .Watch, item: 0 }) == 0
+    assert watch_wait_words(1, 302, 12) == "Waiting for video…"
+    assert watch_wait_words(1, 80, 12) == "Loading…"
+    assert watch_wait_words(3, 80, 12) == "Buffering…"
+}
+
+test "watch strip names its controls" {
+    assert watch_label(34, false) == "Theater mode (t)"
+    assert watch_label(34, true) == "Default view (t)"
+    assert watch_label(38, false) == "Next in queue (Shift+N)"
+    assert watch_label(31, false) == ""
+    assert watch_clock(65) == "1:05" && watch_clock(3725) == "1:02:05"
+}

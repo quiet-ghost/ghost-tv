@@ -1,0 +1,903 @@
+namespace player
+
+// Context menus, tooltips and short notices. A menu takes the popup layer and every input until it
+// closes. Tips and notices are part of the root picture, so they never take a click.
+
+pub struct Feedback {
+    /// 0 none, 1 clip actions, 2 text field actions.
+    pub menu: i32 = 0
+    /// The clip a clip menu acts on, or -1.
+    pub item: i32 = -1
+    /// Which online clip that was; a later page can reuse its slot.
+    key: str = ""
+    pub selected: i32 = 0
+    /// The control whose tooltip is showing, or -1.
+    pub tip: i32 = -1
+    pub toast: str = ""
+    pub reduced: bool = false
+    /// The host clock at the latest event.
+    pub now: u64 = 0
+    /// Where the menu was asked for; the box is clamped to the window when used.
+    x: i32 = 0
+    y: i32 = 0
+    /// The menu row a held button went down on, or -1.
+    press: i32 = -1
+    /// The hovered control still waiting for its tooltip, or -1.
+    pending: i32 = -1
+    tip_due: u64 = 0
+    since: u64 = 0
+    until: u64 = 0
+    frame_due: u64 = 0
+    /// How far below its place the notice still is, in design pixels.
+    slide: i32 = 0
+    /// The clip last seen, to tell a queue edit from the queue feeding the player.
+    seen: i32 = -1
+}
+
+// Menu actions.
+priv const CONTEXT_QUEUE: i32 = 0
+priv const CONTEXT_SAVE: i32 = 1
+priv const CONTEXT_LIKE: i32 = 2
+priv const CONTEXT_FOLLOW: i32 = 3
+priv const CONTEXT_COPY: i32 = 10
+priv const CONTEXT_CUT: i32 = 11
+priv const CONTEXT_PASTE: i32 = 12
+priv const CONTEXT_ALL: i32 = 13
+
+priv const FEEDBACK_NEVER: u64 = std.u64.MAX
+priv const FEEDBACK_TIP_MS: u64 = 500
+priv const FEEDBACK_TOAST_MS: u64 = 2200
+priv const FEEDBACK_SLIDE_MS: u64 = 120
+priv const FEEDBACK_FRAME_MS: u64 = 30
+priv const FEEDBACK_SLIDE: i32 = 12
+
+priv fn feedback_px(l: ShellLayout, units: i32) -> i32 { units * l.scale / 100 }
+
+priv fn feedback_inside(b: BoxPx, x: i32, y: i32) -> bool {
+    x >= b.x && x < b.x + b.w && y >= b.y && y < b.y + b.h
+}
+
+priv fn context_typing(s: Shell) -> bool { s.panel.kind is .Search | .Palette | .Themes }
+
+priv fn context_key(s: Shell, item: i32) -> str {
+    if !s.provider.enabled || item < 0 || item.to_u64() >= s.provider.slots.len() {
+        return ""
+    }
+    s.provider.slots[item.to_u64()].key.clone()
+}
+
+/// An online clip menu outlives its clip when a reply reuses the slot or starts playing it.
+priv fn context_stale(s: Shell) -> bool {
+    let item = s.feedback.item
+    s.provider.enabled && s.feedback.menu == 1 && (item == s.item || context_key(s, item) != s.feedback.key)
+}
+
+priv fn context_actions(s: Shell) -> Vec<i32> {
+    let actions: Vec<i32> = []
+    if s.feedback.menu == 1 {
+        // The playing clip cannot be queued.
+        if s.feedback.item != s.item {
+            actions.push(CONTEXT_QUEUE)
+        }
+        // Library lists belong to the offline collection.
+        if !s.provider.enabled {
+            actions.push(CONTEXT_SAVE)
+            actions.push(CONTEXT_LIKE)
+            actions.push(CONTEXT_FOLLOW)
+        }
+    } else if s.feedback.menu == 2 {
+        actions.push(CONTEXT_COPY)
+        actions.push(CONTEXT_CUT)
+        actions.push(CONTEXT_PASTE)
+        actions.push(CONTEXT_ALL)
+    }
+    actions
+}
+
+priv fn context_label(s: Shell, action: i32) -> str {
+    let item = s.feedback.item
+    match action {
+        0 => if s.queue.contains(item) { "Remove from queue" } else { "Add to queue" },
+        1 => if s.catalog.saved.contains(item) { "Remove from Watch later" } else { "Save to Watch later" },
+        2 => if s.catalog.liked.contains(item) { "Remove like" } else { "Like" },
+        3 => if s.catalog.followed.contains(clip_avatar(item)) { "Unfollow creator" } else { "Follow creator" },
+        10 => "Copy",
+        11 => "Cut",
+        12 => "Paste",
+        _ => "Select all",
+    }
+}
+
+/// The open menu's rows, in order; empty without a menu.
+pub fn context_labels(s: Shell) -> Vec<str> {
+    let labels: Vec<str> = []
+    for action in context_actions(s) {
+        labels.push(context_label(s, action))
+    }
+    labels
+}
+
+priv fn context_enabled(s: Shell, action: i32) -> bool {
+    if action == CONTEXT_COPY || action == CONTEXT_CUT {
+        !edit_selected(s.panel).is_empty()
+    } else if action == CONTEXT_ALL {
+        !s.panel.text.is_empty()
+    } else {
+        true
+    }
+}
+
+@derive(Copy)
+priv struct ContextFrame {
+    box: BoxPx
+    /// Height of the clip's name above the rows, or 0.
+    head: i32
+    row: i32
+    pad: i32
+    count: i32
+}
+
+priv fn context_frame(s: Shell, l: ShellLayout) -> ContextFrame {
+    let count = context_actions(s).len().to_i32()
+    let pad = feedback_px(l, 6)
+    let head = if s.feedback.menu == 1 { feedback_px(l, 30) } else { 0 }
+    let fits = (l.h - head - 2 * pad) / std.num.max(count, 1)
+    let row = std.num.max(std.num.min(feedback_px(l, 34), fits), 1)
+    let w = std.num.max(std.num.min(feedback_px(l, 232), l.w), 1)
+    let h = head + 2 * pad + count * row
+    let x = std.num.clamp(s.feedback.x, 0, std.num.max(l.w - w, 0))
+    let y = std.num.clamp(s.feedback.y, 0, std.num.max(l.h - h, 0))
+    ContextFrame { box: BoxPx { x, y, w, h }, head, row, pad, count }
+}
+
+/// The row under a client point, or -1.
+priv fn context_row(f: ContextFrame, x: i32, y: i32) -> i32 {
+    if !feedback_inside(f.box, x, y) {
+        return -1
+    }
+    let top = y - f.box.y - f.pad - f.head
+    if top < 0 || top >= f.count * f.row { -1 } else { top / f.row }
+}
+
+priv fn context_close(mut s: Shell) {
+    s.feedback.menu = 0
+    s.feedback.item = -1
+    s.feedback.key = ""
+    s.feedback.selected = 0
+    s.feedback.press = -1
+}
+
+/// Shows a menu and takes over whatever the pointer was doing underneath it.
+priv fn context_show(mut s: Shell, menu: i32, item: i32, x: i32, y: i32) -> ShellAction {
+    let erase = s.feedback.tip >= 0
+    s.feedback.tip = -1
+    s.feedback.pending = -1
+    s.feedback.menu = menu
+    s.feedback.item = item
+    let key = context_key(s, item)
+    s.feedback.key = key
+    s.feedback.selected = 0
+    s.feedback.press = -1
+    s.feedback.x = x
+    s.feedback.y = y
+    s.press = -1
+    s.panel.press = -1
+    s.panel.hover = -1
+    s.panel.selecting = false
+    if erase { .Paint } else { .Popup }
+}
+
+/// A right click (43) or the menu key (44) with no menu open.
+priv fn context_open(mut s: Shell, l: ShellLayout, code: i32, x: i32, y: i32) -> ShellAction {
+    // A held drag still owes its release, and an input method owns the field while composing.
+    if s.dragging || !s.panel.preedit.is_empty() || (s.provider.enabled && s.provider.dialog != 0) {
+        return .None
+    }
+    if context_typing(s) {
+        if code == 43 {
+            return if popup_in_field(s, l, x, y) { context_show(mut s, 2, -1, x, y) } else { .None }
+        }
+        let field = search_field(l)
+        if s.panel.kind == .Search && field.w > 0 {
+            return context_show(mut s, 2, -1, field.x, field.y + field.h)
+        }
+        return context_show(mut s, 2, -1, (l.w - feedback_px(l, 232)) / 2, l.h / 4)
+    }
+    if s.panel.kind != .Closed || l.full {
+        return .None
+    }
+    // Category and channel tiles are not clips.
+    let tiles = s.scene != .Watch && (s.catalog.page == .Browse || s.catalog.page == .Channels)
+    if code == 43 {
+        let target = shell_hit(s, l, x, y)
+        let item = if target >= 60 && target < 72 { target - 60 } else { target }
+        // Online, the playing clip has no action left to offer.
+        let empty = s.provider.enabled && item == s.item
+        return if tiles || item < 0 || item >= 12 || empty { .None } else { context_show(mut s, 1, item, x, y) }
+    }
+    if s.key_focus >= 0 || tiles {
+        return .None
+    }
+    let item = if s.scene == .Watch {
+        s.item
+    } else if s.catalog.cards.contains(s.focus) {
+        s.focus
+    } else {
+        s.catalog.cards.get_cloned(0) ?? -1
+    }
+    let near = if s.scene == .Watch { l.video } else { shell_card(s, l, item) }
+    if item < 0 || near.w <= 0 || (s.provider.enabled && item == s.item) {
+        return .None
+    }
+    let inset = feedback_px(l, 16)
+    context_show(mut s, 1, item, near.x + inset, near.y + inset)
+}
+
+/// Closes the menu and applies one of its rows. A disabled row keeps the menu open.
+priv fn context_run(mut s: Shell, action: i32) -> ShellAction {
+    if !context_enabled(s, action) {
+        return .None
+    }
+    if context_stale(s) {
+        context_close(mut s)
+        return .Popup
+    }
+    let item = s.feedback.item
+    context_close(mut s)
+    if action >= CONTEXT_COPY {
+        let code: i32 = match action {
+            10 => 39,
+            11 => 40,
+            12 => 41,
+            _ => 34,
+        }
+        panel_edit(mut s.panel, code)
+        return .Popup
+    }
+    if action == CONTEXT_QUEUE {
+        let done = navigate(mut s, .Enqueue(item))
+        return if done == .None { .Popup } else { done }
+    }
+    let page: Page = match action {
+        1 => .Later,
+        2 => .Liked,
+        _ => .Following,
+    }
+    catalog_mark(mut s.catalog, item, page)
+    // The page may have lost a card, so positions under the pointer and the focus are stale.
+    s.hover = -1
+    if !s.catalog.cards.contains(s.focus) {
+        let first = s.catalog.cards.get_cloned(0) ?? -1
+        s.focus = first
+    }
+    .Paint
+}
+
+priv fn context_step(mut s: Shell, step: i32) -> ShellAction {
+    let count = context_actions(s).len().to_i32()
+    if count == 0 {
+        return .None
+    }
+    s.feedback.selected = (s.feedback.selected + step + count) % count
+    .Popup
+}
+
+priv fn context_choose(mut s: Shell, index: i32) -> ShellAction {
+    let actions = context_actions(s)
+    if index < 0 || index >= actions.len().to_i32() {
+        return .None
+    }
+    let action = actions[index.to_u64()]
+    context_run(mut s, action)
+}
+
+/// The sole handler of codes 43 and 44, and of all input while a menu is open. `.Popup` changes only
+/// the menu layer; `.Paint` also needs the root.
+pub fn context_event(mut s: Shell, l: ShellLayout, code: i32, x: i32, y: i32) -> ShellAction {
+    if s.feedback.menu == 0 {
+        return if code == 43 || code == 44 { context_open(mut s, l, code, x, y) } else { .None }
+    }
+    let text = s.feedback.menu == 2
+    let f = context_frame(s, l)
+    match code {
+        4 => .Quit,
+        5 | 44 => {
+            context_close(mut s)
+            .Popup
+        },
+        8 | 45 => context_step(mut s, -1),
+        9 | 19 => context_step(mut s, 1),
+        10 => {
+            let row = context_row(f, x, y)
+            if row < 0 || row == s.feedback.selected {
+                .None
+            } else {
+                s.feedback.selected = row
+                .Popup
+            }
+        },
+        11 | 58 => {
+            if feedback_inside(f.box, x, y) {
+                s.feedback.press = context_row(f, x, y)
+                return .None
+            }
+            // Spent on the way down, so the release finds nothing held underneath.
+            context_close(mut s)
+            s.press = -1
+            s.panel.press = -1
+            .Popup
+        },
+        12 => {
+            let press = s.feedback.press
+            s.feedback.press = -1
+            if press < 0 || context_row(f, x, y) != press { .None } else { context_choose(mut s, press) }
+        },
+        13 => .Paint,
+        18 => {
+            let selected = s.feedback.selected
+            context_choose(mut s, selected)
+        },
+        22 => {
+            context_close(mut s)
+            .None
+        },
+        24 => {
+            s.feedback.press = -1
+            .None
+        },
+        32 => {
+            s.feedback.selected = 0
+            .Popup
+        },
+        33 => {
+            s.feedback.selected = f.count - 1
+            .Popup
+        },
+        34 => if text { context_run(mut s, CONTEXT_ALL) } else { .None },
+        39 => if text { context_run(mut s, CONTEXT_COPY) } else { .None },
+        40 => if text { context_run(mut s, CONTEXT_CUT) } else { .None },
+        41 => if text { context_run(mut s, CONTEXT_PASTE) } else { .None },
+        43 => {
+            context_close(mut s)
+            let again = context_open(mut s, l, code, x, y)
+            if again == .None { .Popup } else { again }
+        },
+        _ => .None,
+    }
+}
+
+/// Draws the menu on layer 2 in place of the popup, or takes the layer down; false if the host
+/// could not.
+pub fn paint_context(s: Shell, l: ShellLayout) -> bool needs { Canvas } {
+    if s.feedback.menu == 0 {
+        return Canvas.popup(0, 0, 0, 0) == 0
+    }
+    let f = context_frame(s, l)
+    let box = f.box
+    if Canvas.paint_begin(2, box.w, box.h) != 0 {
+        return false
+    }
+    Canvas.rect(0, 0, box.w, box.h, 0, l.ink.chrome)
+    Canvas.rect(0, 0, box.w, box.h, feedback_px(l, 10), l.ink.edge)
+    Canvas.rect(1, 1, box.w - 2, box.h - 2, feedback_px(l, 9), l.ink.panel)
+    let inset = f.pad + feedback_px(l, 10)
+    if f.head > 0 {
+        ui_text(inset, f.pad + feedback_px(l, 6), box.w - 2 * inset, feedback_px(l, 12), 1, l.ink.subtle, media_title(s, s.feedback.item))
+        Canvas.rect(1, f.pad + f.head - feedback_px(l, 3), box.w - 2, 1, 0, l.ink.raised)
+    }
+    let index: i32 = 0
+    for action in context_actions(s) {
+        let y = f.pad + f.head + index * f.row
+        let lit = index == s.feedback.selected
+        if lit {
+            let radius = feedback_px(l, 7)
+            Canvas.rect(f.pad, y, box.w - 2 * f.pad, f.row, radius, l.ink.accent)
+            Canvas.rect(f.pad + 2, y + 2, box.w - 2 * f.pad - 4, f.row - 4, radius - 2, l.ink.raised)
+        }
+        let color = if context_enabled(s, action) { l.ink.text } else { l.ink.faint }
+        let top = y + (f.row - feedback_px(l, 17)) / 2
+        ui_text(inset, top, box.w - 2 * inset, feedback_px(l, 13), if lit { 1 } else { 0 }, color, context_label(s, action))
+        index += 1
+    }
+    if Canvas.paint_end() != 0 {
+        return false
+    }
+    Canvas.popup(box.x, box.y, box.w, box.h) == 0
+}
+
+/// Shows a short notice. It must be safe to read aloud: never typed text, paths or queries.
+pub fn toast(mut s: Shell, message: str) {
+    let now = s.feedback.now
+    s.feedback.toast = message.clone()
+    s.feedback.since = now
+    s.feedback.until = now + FEEDBACK_TOAST_MS
+    s.feedback.frame_due = now + FEEDBACK_FRAME_MS
+    s.feedback.slide = if s.feedback.reduced { 0 } else { FEEDBACK_SLIDE }
+}
+
+/// When `feedback_tick` next has work; `std.u64.MAX` once everything has settled.
+pub fn feedback_due(s: Shell) -> u64 {
+    let due = if s.feedback.pending >= 0 { s.feedback.tip_due } else { FEEDBACK_NEVER }
+    if !s.feedback.toast.is_empty() {
+        due = std.num.min(due, s.feedback.until)
+        if s.feedback.slide > 0 {
+            due = std.num.min(due, s.feedback.frame_due)
+        }
+    }
+    due
+}
+
+/// Advances the timers; true when the root needs repainting.
+pub fn feedback_tick(mut s: Shell, now: u64) -> bool {
+    s.feedback.now = now
+    let changed = false
+    if s.feedback.pending >= 0 && now >= s.feedback.tip_due {
+        s.feedback.tip = s.feedback.pending
+        s.feedback.pending = -1
+        changed = true
+    }
+    if s.feedback.toast.is_empty() {
+        return changed
+    }
+    if now >= s.feedback.until {
+        s.feedback.toast = ""
+        s.feedback.slide = 0
+        return true
+    }
+    if s.feedback.slide > 0 && now >= s.feedback.frame_due {
+        let elapsed = std.num.min(now - s.feedback.since, FEEDBACK_SLIDE_MS)
+        s.feedback.slide = FEEDBACK_SLIDE * (FEEDBACK_SLIDE_MS - elapsed).to_i32() / FEEDBACK_SLIDE_MS.to_i32()
+        s.feedback.frame_due = now + FEEDBACK_FRAME_MS
+        changed = true
+    }
+    changed
+}
+
+/// The tooltip for a shell target, or "" where the target says enough itself.
+priv fn feedback_name(s: Shell, target: i32) -> str {
+    if target >= 100 {
+        chrome_name(s, target)
+    } else if target >= 60 && target < 72 {
+        if s.queue.contains(target - 60) { "Remove from queue" } else { "Add to queue" }
+    } else {
+        match target {
+            31 => "Play or pause",
+            32 => "Expand player",
+            33 => "Stop playback",
+            30 | 34 | 35 | 36 | 37 | 38 | 39 | 43 => watch_label(target, s.theater),
+            _ => "",
+        }
+    }
+}
+
+/// Call after each event and before painting, with what the shell held before it. True when what
+/// is visible changed.
+pub fn feedback_after(mut s: Shell, code: i32, old_hover: i32, old_queue: i32, old_saved: i32, old_liked: i32, old_followed: i32) -> bool {
+    let changed = false
+    // A composition that starts under the text menu takes the field back.
+    if s.feedback.menu == 2 && !s.panel.preedit.is_empty() {
+        context_close(mut s)
+        changed = true
+    }
+    if context_stale(s) {
+        context_close(mut s)
+        changed = true
+    }
+    let quiet = s.panel.kind != .Closed || s.feedback.menu != 0 || s.dragging || s.provider.dialog != 0
+    // Theater mode (63) moves the controls out from under a tip.
+    if quiet || code == 11 || code == 12 || code == 63 || s.hover != old_hover {
+        changed = changed || s.feedback.tip >= 0
+        s.feedback.tip = -1
+        s.feedback.pending = -1
+        if !quiet && s.hover != old_hover && !feedback_name(s, s.hover).is_empty() {
+            s.feedback.pending = s.hover
+            s.feedback.tip_due = s.feedback.now + FEEDBACK_TIP_MS
+        }
+    }
+
+    let replaced = s.item != s.feedback.seen
+    s.feedback.seen = s.item
+    // Playback taking a clip off the queue is not the viewer's edit.
+    if replaced || code == 22 {
+        return changed
+    }
+    let queued = s.queue.len().to_i32() - old_queue
+    let saved = s.catalog.saved.len().to_i32() - old_saved
+    let liked = s.catalog.liked.len().to_i32() - old_liked
+    let followed = s.catalog.followed.len().to_i32() - old_followed
+    let lists: i32 = 0
+    for delta in [queued, saved, liked, followed] {
+        if delta != 0 {
+            lists += 1
+        }
+    }
+    // Several lists moving at once is a reset, which shows for itself.
+    if lists != 1 {
+        return changed
+    }
+    let message = if queued > 0 {
+        "Added to queue"
+    } else if queued < -1 {
+        "Queue cleared"
+    } else if queued < 0 {
+        "Removed from queue"
+    } else if saved > 0 {
+        "Saved to Watch later"
+    } else if saved < 0 {
+        "Removed from Watch later"
+    } else if liked > 0 {
+        "Added to Liked videos"
+    } else if liked < 0 {
+        "Removed from Liked videos"
+    } else if followed > 0 {
+        "Following creator"
+    } else {
+        "Unfollowed creator"
+    }
+    toast(mut s, message)
+    true
+}
+
+priv fn feedback_overlaps(a: BoxPx, b: BoxPx) -> bool {
+    a.w > 0 && b.x < a.x + a.w && b.x + b.w > a.x && b.y < a.y + a.h && b.y + b.h > a.y
+}
+
+/// The video and its header are a child window and the control bar repaints on its own, so either
+/// would hide what the root draws there.
+priv fn feedback_covered(l: ShellLayout, b: BoxPx) -> bool {
+    let v = l.video
+    let picture = BoxPx { y: v.y - l.header, h: v.h + l.header, ..v }
+    feedback_overlaps(picture, b) || feedback_overlaps(l.bar, b)
+}
+
+/// Room for one line; generous, since the canvas cannot measure text.
+priv fn feedback_width(l: ShellLayout, text: str, size: i32) -> i32 {
+    std.num.min(text.len().to_i32() * feedback_px(l, size) * 62 / 100 + feedback_px(l, 24), l.w - feedback_px(l, 8))
+}
+
+/// Bottom centre, else a bottom corner clear of the video, else over the top bar.
+priv fn feedback_toast_box(s: Shell, l: ShellLayout) -> BoxPx {
+    let w = feedback_width(l, s.feedback.toast, 13)
+    let h = feedback_px(l, 36)
+    let edge = feedback_px(l, 14)
+    let y = l.h - h - edge
+    for x in [l.rail + (l.w - l.rail - w) / 2, edge, l.w - w - edge] {
+        let box = BoxPx { x: std.num.max(x, 0), y, w, h }
+        if !feedback_covered(l, box) {
+            return box
+        }
+    }
+    BoxPx { x: std.num.max((l.w - w) / 2, 0), y: std.num.max((l.top - h) / 2, 0), w, h }
+}
+
+/// Below its control or the whole control bar, else above it, else above the video frame; `w` is 0
+/// where none is clear.
+priv fn feedback_tip_box(s: Shell, l: ShellLayout) -> BoxPx {
+    let target = s.feedback.tip
+    let name = feedback_name(s, target)
+    let anchor = if target >= 100 {
+        // Labelled rail rows and the search field already say what they are.
+        if target == 104 || (target >= 120 && l.rail >= feedback_px(l, 130)) {
+            return BoxPx {}
+        }
+        chrome_box(s, l, target)
+    } else if target >= 60 {
+        queue_button(l, shell_card(s, l, target - 60))
+    } else {
+        shell_button(l, target)
+    }
+    if name.is_empty() || anchor.w <= 0 {
+        return BoxPx {}
+    }
+    let w = feedback_width(l, name, 12)
+    let h = feedback_px(l, 26)
+    let gap = feedback_px(l, 5)
+    let x = std.num.clamp(anchor.x + (anchor.w - w) / 2, gap, std.num.max(l.w - w - gap, gap))
+    let barred = feedback_inside(l.bar, anchor.x + anchor.w / 2, anchor.y + anchor.h / 2)
+    let under = if barred { l.bar.y + l.bar.h } else { anchor.y + anchor.h }
+    for y in [under + gap, anchor.y - h - gap, l.video.y - l.header - h - gap] {
+        let box = BoxPx { x, y, w, h }
+        if y >= 0 && y + h <= l.h && !feedback_covered(l, box) {
+            return box
+        }
+    }
+    BoxPx {}
+}
+
+priv fn feedback_plate(l: ShellLayout, box: BoxPx, size: i32, text: str) needs { Canvas } {
+    let radius = feedback_px(l, 8)
+    Canvas.rect(box.x, box.y, box.w, box.h, radius, l.ink.edge)
+    Canvas.rect(box.x + 1, box.y + 1, box.w - 2, box.h - 2, radius - 1, l.ink.raised)
+    let inset = feedback_px(l, 12)
+    let top = box.y + (box.h - feedback_px(l, size + 4)) / 2
+    ui_text(box.x + inset, top, box.w - inset - feedback_px(l, 6), feedback_px(l, size), 1, l.ink.text, text)
+}
+
+/// Draws the notice and tooltip over the root; call last, within its paint.
+pub fn paint_feedback(s: Shell, l: ShellLayout) needs { Canvas } {
+    if l.full {
+        return
+    }
+    if !s.feedback.toast.is_empty() {
+        let place = feedback_toast_box(s, l)
+        let box = BoxPx { y: place.y + feedback_px(l, s.feedback.slide), ..place }
+        feedback_plate(l, box, 13, s.feedback.toast)
+    }
+    if s.feedback.tip >= 0 && s.feedback.menu == 0 && s.panel.kind == .Closed && s.provider.dialog == 0 {
+        let box = feedback_tip_box(s, l)
+        if box.w > 0 {
+            feedback_plate(l, box, 12, feedback_name(s, s.feedback.tip))
+        }
+    }
+}
+
+priv fn context_sample(s: Shell) -> ShellLayout {
+    shell_layout(s, 1280, 720, 100, false)
+}
+
+priv fn context_send(mut s: Shell, code: i32, x: i32, y: i32) -> ShellAction {
+    let l = context_sample(s)
+    context_event(mut s, l, code, x, y)
+}
+
+priv fn context_after(mut s: Shell, code: i32) -> bool {
+    let hover = s.hover
+    feedback_after(mut s, code, hover, 0, 0, 0, 2)
+}
+
+test "context menu queues the clip that was right clicked" {
+    let s = Shell {}
+    let opened = context_send(mut s, 43, 300, 130)
+    assert opened is .Popup
+    assert s.feedback.menu == 1 && s.feedback.item == 0 && s.feedback.selected == 0
+    assert context_labels(s) == ["Add to queue", "Save to Watch later", "Like", "Unfollow creator"]
+    let chosen = context_send(mut s, 18, -1, -1)
+    assert chosen is .Paint
+    assert s.queue == [0] && s.feedback.menu == 0 && s.item == -1
+}
+
+test "context menu marks the chosen clip, not the playing one" {
+    let s = Shell { item: 3 }
+    context_send(mut s, 43, 300, 130)
+    context_send(mut s, 9, -1, -1)
+    let chosen = context_send(mut s, 18, -1, -1)
+    assert chosen is .Paint
+    assert s.catalog.saved == [0] && s.item == 3
+}
+
+test "context menu offers no queue row for the playing clip" {
+    let s = Shell { scene: .Watch, item: 2 }
+    let opened = context_send(mut s, 44, -1, -1)
+    assert opened is .Popup
+    assert s.feedback.item == 2
+    assert context_labels(s) == ["Save to Watch later", "Like", "Follow creator"]
+}
+
+test "context menu ignores empty space, tiles and a focused control" {
+    let s = Shell {}
+    // The gap between the first two columns.
+    let empty = context_send(mut s, 43, 586, 715)
+    assert empty is .None
+    s.key_focus = 107
+    let control = context_send(mut s, 44, -1, -1)
+    assert control is .None
+    s.key_focus = -1
+    catalog_open(mut s.catalog, .Channels, "", -1)
+    let tile = context_send(mut s, 43, 300, 130)
+    let keyed = context_send(mut s, 44, -1, -1)
+    assert tile is .None
+    assert keyed is .None
+    assert s.feedback.menu == 0
+}
+
+test "context menu spends the click that dismisses it" {
+    let s = Shell {}
+    context_send(mut s, 43, 300, 130)
+    let down = context_send(mut s, 11, 900, 130)
+    assert down is .Popup
+    assert s.feedback.menu == 0 && s.press == -1
+    let up = shell_event(mut s, context_sample(s), 12, 900, 130)
+    assert up is .None
+    assert s.scene == .Browse && s.item == -1
+}
+
+test "context menu runs a row only when press and release agree" {
+    let s = Shell {}
+    context_send(mut s, 43, 300, 130)
+    let f = context_frame(s, context_sample(s))
+    let x = f.box.x + 20
+    let first = f.box.y + f.pad + f.head + f.row / 2
+    let down = context_send(mut s, 11, x, first)
+    let strayed = context_send(mut s, 12, x, first + f.row)
+    assert down is .None
+    assert strayed is .None
+    assert s.feedback.menu == 1 && s.queue.is_empty()
+    context_send(mut s, 11, x, first)
+    let clicked = context_send(mut s, 12, x, first)
+    assert clicked is .Paint
+    assert s.queue == [0]
+}
+
+test "context menu wraps its highlight, keeps playback notices and closes on Escape" {
+    let s = Shell {}
+    context_send(mut s, 43, 300, 130)
+    context_send(mut s, 8, -1, -1)
+    assert s.feedback.selected == 3
+    context_send(mut s, 19, -1, -1)
+    assert s.feedback.selected == 0
+    let state = context_send(mut s, 14, -1, -1)
+    let restarted = context_send(mut s, 16, -1, -1)
+    assert state is .None
+    assert restarted is .None
+    assert s.feedback.menu == 1
+    let closed = context_send(mut s, 5, -1, -1)
+    assert closed is .Popup
+    assert s.feedback.menu == 0
+}
+
+test "context menu stays inside a window that shrank" {
+    let s = Shell {}
+    context_send(mut s, 43, 300, 130)
+    s.feedback.x = 1270
+    s.feedback.y = 710
+    for l in [context_sample(s), shell_layout(s, 360, 300, 100, false)] {
+        let box = context_frame(s, l).box
+        assert box.x >= 0 && box.x + box.w <= l.w
+        assert box.y >= 0 && box.y + box.h <= l.h
+    }
+}
+
+test "context text menu requests the clipboard without moving the caret" {
+    let s = Shell { panel: Panel { kind: .Search, text: "ab", caret: 2, anchor: 2 } }
+    let opened = context_send(mut s, 44, -1, -1)
+    assert opened is .Popup
+    assert context_labels(s) == ["Copy", "Cut", "Paste", "Select all"]
+    let disabled = context_send(mut s, 18, -1, -1)
+    assert disabled is .None
+    assert s.feedback.menu == 2
+    context_send(mut s, 9, -1, -1)
+    context_send(mut s, 9, -1, -1)
+    let pasted = context_send(mut s, 18, -1, -1)
+    assert pasted is .Popup
+    assert s.panel.clipboard == 41 && s.panel.kind == .Search
+    assert s.panel.text == "ab" && s.panel.caret == 2 && s.panel.anchor == 2
+}
+
+test "context text menu takes a shifted click inside and outside it" {
+    let s = Shell { panel: Panel { kind: .Search, text: "ab", caret: 2, anchor: 2 } }
+    let l = context_sample(s)
+    context_send(mut s, 44, -1, -1)
+    let f = context_frame(s, l)
+    let x = f.box.x + 20
+    let last = f.box.y + f.pad + f.head + 3 * f.row + f.row / 2
+    let down = shell_event(mut s, l, 58, x, last)
+    let up = shell_event(mut s, l, 12, x, last)
+    assert down is .None
+    assert up is .Popup
+    assert s.feedback.menu == 0 && s.panel.anchor == 0 && s.panel.caret == 2
+
+    context_send(mut s, 44, -1, -1)
+    let outside = shell_event(mut s, l, 58, 5, 715)
+    assert outside is .Popup
+    assert s.feedback.menu == 0 && s.panel.press == -1
+    let released = shell_event(mut s, l, 12, 5, 715)
+    assert released is .None
+    assert s.panel.kind == .Search && s.panel.text == "ab" && s.panel.anchor == 0 && s.panel.caret == 2
+}
+
+test "context text menu stays shut while an input method composes" {
+    let s = Shell { panel: Panel { kind: .Palette, preedit: "a" } }
+    let refused = context_send(mut s, 44, -1, -1)
+    assert refused is .None
+    assert s.feedback.menu == 0
+}
+
+test "feedback announces a queue edit, then settles" {
+    let s = Shell { queue: [3] }
+    s.feedback.now = 1000
+    assert feedback_due(s) == FEEDBACK_NEVER
+    assert context_after(mut s, 36)
+    assert s.feedback.toast == "Added to queue" && s.feedback.slide == FEEDBACK_SLIDE
+    assert feedback_due(s) == 1000 + FEEDBACK_FRAME_MS
+    assert feedback_tick(mut s, 1000 + FEEDBACK_SLIDE_MS)
+    assert s.feedback.slide == 0
+    assert feedback_due(s) == 1000 + FEEDBACK_TOAST_MS
+    assert !feedback_tick(mut s, 2000)
+    assert feedback_tick(mut s, 1000 + FEEDBACK_TOAST_MS)
+    assert s.feedback.toast == "" && feedback_due(s) == FEEDBACK_NEVER
+}
+
+test "feedback does not slide with reduced motion but still expires" {
+    let s = Shell {}
+    s.feedback.reduced = true
+    toast(mut s, "Added to queue")
+    assert s.feedback.slide == 0 && feedback_due(s) == FEEDBACK_TOAST_MS
+    assert feedback_tick(mut s, FEEDBACK_TOAST_MS)
+}
+
+test "feedback is silent when playback takes from the queue" {
+    let s = Shell { item: 3 }
+    assert !feedback_after(mut s, 30, -1, 1, 0, 0, 2)
+    assert !feedback_after(mut s, 22, -1, 1, 0, 0, 2)
+    assert s.feedback.toast == ""
+}
+
+test "feedback shows a tooltip after a rest and drops it on a press" {
+    let s = Shell { hover: 60 }
+    s.feedback.now = 100
+    assert !feedback_after(mut s, 10, -1, 0, 0, 0, 2)
+    assert feedback_due(s) == 100 + FEEDBACK_TIP_MS
+    assert feedback_tick(mut s, 100 + FEEDBACK_TIP_MS)
+    assert s.feedback.tip == 60 && feedback_due(s) == FEEDBACK_NEVER
+    let l = context_sample(s)
+    assert feedback_tip_box(s, l).w > 0
+    assert context_after(mut s, 11)
+    assert s.feedback.tip == -1
+}
+
+test "feedback keeps notices and tips clear of the video" {
+    for corner in 0i32..4 {
+        let s = Shell { scene: .Mini, item: 0, corner }
+        toast(mut s, "Removed from Watch later")
+        let l = context_sample(s)
+        assert !feedback_covered(l, feedback_toast_box(s, l))
+        for id in 31i32..34 {
+            s.feedback.tip = id
+            let tip = feedback_tip_box(s, l)
+            assert tip.w == 0 || !feedback_covered(l, tip)
+        }
+    }
+}
+
+test "feedback names the watch controls and keeps their tips below the bar" {
+    let s = Shell { scene: .Watch, item: 0, queue: [1] }
+    let l = context_sample(s)
+    for id in [30i32, 34, 35, 36, 37, 38, 39, 43] {
+        s.feedback.tip = id
+        assert feedback_name(s, id) == watch_label(id, false)
+        let tip = feedback_tip_box(s, l)
+        assert tip.w > 0 && tip.y >= l.bar.y + l.bar.h
+        assert !feedback_covered(l, tip)
+    }
+}
+
+test "feedback keeps notices off the control bar and drops a tip on theater mode" {
+    let s = Shell { scene: .Watch, item: 0, hover: 34 }
+    toast(mut s, "Added to queue")
+    for l in [context_sample(s), shell_layout(s, 960, 540, 100, false)] {
+        assert !feedback_covered(l, feedback_toast_box(s, l))
+    }
+    s.feedback.tip = 34
+    let hover = s.hover
+    assert feedback_after(mut s, 63, hover, 0, 0, 0, 2)
+    assert s.feedback.tip == -1
+}
+
+priv fn context_online() -> Shell {
+    let s = Shell { provider: Provider { enabled: true, slots: [Media { key: "youtube:DemoClip001" }] } }
+    s.catalog.cards = [0]
+    s
+}
+
+test "context menu offers only the queue for an online clip and nothing for the playing one" {
+    let s = context_online()
+    let opened = context_send(mut s, 43, 300, 130)
+    assert opened is .Popup
+    assert context_labels(s) == ["Add to queue"]
+
+    let playing = context_online()
+    playing.scene = .Watch
+    playing.item = 0
+    let refused = context_send(mut playing, 44, -1, -1)
+    assert refused is .None
+    assert playing.feedback.menu == 0
+}
+
+test "context menu drops a clip whose slot was reused" {
+    let s = context_online()
+    context_send(mut s, 43, 300, 130)
+    s.provider.slots[0].key = "youtube:DemoClip002"
+    let chosen = context_send(mut s, 18, -1, -1)
+    assert chosen is .Popup
+    assert s.feedback.menu == 0 && s.queue.is_empty()
+}

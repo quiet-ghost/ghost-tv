@@ -1,0 +1,1161 @@
+namespace player
+
+/// What a key or click in the demo meant. `navigate` applies it to the shell; nothing here draws
+/// or loads. `Play`, `Enqueue` and `Channel` carry clip ids, `Take`, `Remove` and `Raise` carry
+/// queue positions. `ApplyTheme` carries a theme index, `SetScheme` a scheme, `SetAccent` a hue
+/// and `Volume` a percentage.
+@derive(Copy, Eq)
+pub enum Pick {
+    Ignore,
+    Redraw,
+    Dismiss,
+    Search,
+    Palette,
+    Queue,
+    Settings,
+    Results,
+    Recent { index: i32 },
+    Route { page: Page },
+    Channel { item: i32 },
+    Play { item: i32 },
+    Enqueue { item: i32 },
+    Take { index: i32 },
+    Remove { index: i32 },
+    Raise { index: i32 },
+    Clear,
+    Next,
+    Fold,
+    Hide,
+    Loop,
+    Compact,
+    Pause,
+    Mute,
+    ToggleMini,
+    Stop,
+    Switch,
+    Save,
+    Like,
+    Follow,
+    Back,
+    Forward,
+    Forget,
+    ThemeMenu,
+    ApplyTheme { index: i32 },
+    SetScheme { value: i32 },
+    SetAccent { value: i32 },
+    Resume,
+    Volume { value: i32 },
+    EraseHistory,
+    ResetProfile,
+    Confirm,
+    CancelConfirm,
+    /// Sign in, or the signed-in account's menu; only online sources have one.
+    Account,
+}
+
+priv const NAV_ITEMS: i32 = 12
+
+priv fn nav_clip(item: i32) -> bool { item >= 0 && item < NAV_ITEMS }
+
+/// A shell pointer target naming a card, or (from 60) a card's queue button.
+priv fn nav_card(target: i32) -> bool { nav_clip(target) || nav_clip(target - 60) }
+
+/// Cards moved, so a hover or held button may name one that is no longer under the pointer. Chrome
+/// (from 100) is held by position too; mini player and video holds are left to finish.
+priv fn nav_release_cards(mut s: Shell) {
+    if nav_card(s.hover) {
+        s.hover = -1
+    }
+    if nav_card(s.press) || s.press >= 100 {
+        s.press = -1
+    }
+}
+
+/// Popup rows are targeted by position, so a hold cannot survive them changing.
+priv fn nav_release_rows(mut s: Shell) {
+    s.panel.press = -1
+    s.panel.hover = -1
+}
+
+/// The cards a shell target can name, in screen order.
+priv fn nav_shown(s: Shell) -> Vec<i32> {
+    if s.scene == .Watch { queue_order(s) } else { s.catalog.cards.clone() }
+}
+
+priv fn nav_settle(mut s: Shell, shown: Vec<i32>) {
+    if nav_shown(s) != shown {
+        nav_release_cards(mut s)
+    }
+}
+
+priv fn nav_close(mut s: Shell) -> ShellAction {
+    if s.panel.kind == .Closed {
+        return .None
+    }
+    s.panel = Panel {}
+    .Popup
+}
+
+priv fn nav_panel(mut s: Shell, kind: PanelKind) -> ShellAction {
+    // A panel would swallow the release and strand a dragged mini player.
+    if s.dragging {
+        return .None
+    }
+    s.press = -1
+    s.inside = false
+    s.panel = Panel { kind: kind }
+    .Popup
+}
+
+priv fn nav_minimize(mut s: Shell) {
+    if s.scene == .Watch {
+        shell_show(mut s, .Mini)
+    }
+}
+
+/// Keyboard focus must stay on a card the page still shows.
+priv fn nav_refocus(mut s: Shell) {
+    if !s.catalog.cards.contains(s.focus) {
+        let first = s.catalog.cards.get_cloned(0) ?? -1
+        s.focus = first
+    }
+}
+
+/// A different page starts at its top.
+priv fn nav_top(mut s: Shell) {
+    // Even a page listing the same cards is a new one.
+    nav_release_cards(mut s)
+    s.scroll = 0
+    s.focus = -1
+    nav_refocus(mut s)
+}
+
+priv fn nav_page(mut s: Shell, page: Page, term: str, channel: i32) -> ShellAction {
+    // A repeated search is still recorded as the latest one.
+    let same = page != .Search && page == s.catalog.page && channel == s.catalog.channel && term == s.catalog.term
+    let unchanged = same && s.scene != .Watch && s.panel.kind == .Closed
+    s.panel = Panel {}
+    s.return_watch = false
+    nav_minimize(mut s)
+    if !same {
+        catalog_open(mut s.catalog, page, term, channel)
+        nav_top(mut s)
+    }
+    if unchanged { .None } else { .Paint }
+}
+
+/// Back leaves the watch page before it leaves the route under it.
+priv fn nav_back(mut s: Shell) -> ShellAction {
+    if s.scene == .Watch {
+        s.panel = Panel {}
+        shell_show(mut s, .Mini)
+        s.return_watch = true
+        return .Paint
+    }
+    let closed = nav_close(mut s)
+    if !catalog_travel(mut s.catalog, false) {
+        return closed
+    }
+    nav_top(mut s)
+    .Paint
+}
+
+/// Undoes Back in reverse: routes first, then the watch page.
+priv fn nav_forward(mut s: Shell) -> ShellAction {
+    let closed = nav_close(mut s)
+    if catalog_travel(mut s.catalog, true) {
+        nav_minimize(mut s)
+        nav_top(mut s)
+        .Paint
+    } else if s.return_watch && s.scene == .Mini {
+        s.return_watch = false
+        shell_show(mut s, .Watch)
+        .Paint
+    } else {
+        closed
+    }
+}
+
+priv fn nav_queued(s: Shell, index: i32) -> Option<i32> {
+    if index < 0 {
+        return .None
+    }
+    s.queue.get_cloned(index.to_u64())
+}
+
+priv fn nav_unqueue(mut s: Shell, item: i32) -> bool {
+    let kept: Vec<i32> = []
+    for queued in s.queue {
+        if queued != item {
+            kept.push(queued)
+        }
+    }
+    let found = kept.len() != s.queue.len()
+    s.queue = kept
+    found
+}
+
+/// Keeps the queue popup's highlight on a row that still exists.
+priv fn nav_clamp(mut s: Shell) {
+    if s.panel.kind != .Queue {
+        return
+    }
+    let last = std.num.max(s.queue.len().to_i32() - 1, 0)
+    s.panel.selected = std.num.clamp(s.panel.selected, 0, last)
+    s.panel.offset = std.num.clamp(s.panel.offset, 0, last)
+}
+
+/// Queue edits leave the queue popup open so several can be made in a row.
+priv fn nav_edited(mut s: Shell) -> ShellAction {
+    if s.panel.kind != .Queue {
+        s.panel = Panel {}
+    }
+    nav_release_rows(mut s)
+    nav_clamp(mut s)
+    .Paint
+}
+
+priv fn nav_enqueue(mut s: Shell, item: i32) -> ShellAction {
+    if !nav_clip(item) {
+        return .None
+    }
+    let closed = nav_close(mut s)
+    if nav_unqueue(mut s, item) {
+        return .Paint
+    }
+    if item == s.item {
+        return closed
+    }
+    s.queue.push(item)
+    .Paint
+}
+
+priv fn nav_remove(mut s: Shell, index: i32) -> ShellAction {
+    let .Some(item) = nav_queued(s, index) else { return .None }
+    nav_unqueue(mut s, item)
+    nav_edited(mut s)
+}
+
+/// Moves a queued clip one place up; the highlight stays with the clip it was on.
+priv fn nav_raise(mut s: Shell, index: i32) -> ShellAction {
+    if index <= 0 {
+        return .None
+    }
+    let .Some(item) = nav_queued(s, index) else { return .None }
+    let .Some(other) = nav_queued(s, index - 1) else { return .None }
+    let at = index.to_u64()
+    s.queue[at - 1] = item
+    s.queue[at] = other
+    if s.panel.kind == .Queue {
+        if s.panel.selected == index {
+            s.panel.selected = index - 1
+        } else if s.panel.selected == index - 1 {
+            s.panel.selected = index
+        }
+    }
+    nav_edited(mut s)
+}
+
+/// A chosen clip opens on the watch page; the one already playing is not loaded again.
+priv fn nav_play(mut s: Shell, item: i32) -> ShellAction {
+    if !nav_clip(item) {
+        return .None
+    }
+    s.panel = Panel {}
+    s.return_watch = false
+    // Otherwise Forward would reach an older route before this video's watch page.
+    s.catalog.forward.clear()
+    nav_unqueue(mut s, item)
+    let same = s.item == item
+    if !same {
+        s.item = item
+        catalog_visit(mut s.catalog, item)
+    }
+    if s.catalog.cards.contains(item) {
+        s.focus = item
+    }
+    shell_show(mut s, .Watch)
+    if same { .Paint } else { .Load }
+}
+
+/// Plays the head of the queue where playback already shows, so the mini player stays mini.
+priv fn nav_advance(mut s: Shell, item: i32) -> ShellAction {
+    nav_unqueue(mut s, item)
+    s.item = item
+    catalog_visit(mut s.catalog, item)
+    nav_refocus(mut s)
+    nav_clamp(mut s)
+    // Showing the same view again would drop a held mini player drag.
+    if s.scene == .Browse {
+        shell_show(mut s, .Watch)
+    }
+    .Load
+}
+
+priv fn nav_next(mut s: Shell) -> ShellAction {
+    let closed = nav_close(mut s)
+    let .Some(item) = s.queue.get_cloned(0) else { return closed }
+    nav_advance(mut s, item)
+}
+
+priv fn nav_halt(mut s: Shell) -> ShellAction {
+    s.item = -1
+    s.return_watch = false
+    shell_show(mut s, .Browse)
+    .Stop
+}
+
+priv fn nav_stop(mut s: Shell) -> ShellAction {
+    if s.item < 0 {
+        return nav_close(mut s)
+    }
+    s.panel = Panel {}
+    nav_halt(mut s)
+}
+
+/// Pause and mute only make sense while something plays.
+priv fn nav_transport(mut s: Shell, action: ShellAction) -> ShellAction {
+    if s.item < 0 {
+        return nav_close(mut s)
+    }
+    s.panel = Panel {}
+    action
+}
+
+priv fn nav_toggle_mini(mut s: Shell) -> ShellAction {
+    let closed = nav_close(mut s)
+    match s.scene {
+        .Browse => closed,
+        .Watch => {
+            s.return_watch = false
+            shell_show(mut s, .Mini)
+            .Paint
+        },
+        .Mini => {
+            s.return_watch = false
+            shell_show(mut s, .Watch)
+            .Paint
+        },
+    }
+}
+
+/// Saves, likes or follows what is playing; `page` names the library list it toggles.
+priv fn nav_mark(mut s: Shell, page: Page) -> ShellAction {
+    let closed = nav_close(mut s)
+    let item = s.item
+    if item < 0 {
+        return closed
+    }
+    catalog_mark(mut s.catalog, item, page)
+    nav_refocus(mut s)
+    .Paint
+}
+
+/// The settings popup stays open so a change can be seen and undone there.
+priv fn nav_changed(mut s: Shell) -> ShellAction {
+    if s.panel.kind != .Settings {
+        s.panel = Panel {}
+    }
+    .Paint
+}
+
+priv fn nav_theme_menu(mut s: Shell) -> ShellAction {
+    let from_settings = s.panel.kind == .Settings
+    let action = nav_panel(mut s, .Themes)
+    if action == .Popup {
+        let current = s.prefs.theme
+        s.panel.return_settings = from_settings
+        s.panel.preview = current
+        panel_select_theme(mut s.panel, current)
+    }
+    action
+}
+
+/// Back to the Appearance row that opens the theme list.
+priv fn nav_appearance(mut s: Shell) {
+    s.panel = Panel { kind: .Settings, tab: 1, selected: 2 }
+}
+
+/// Shows the highlighted theme. Only the panel holds it, so closing the panel any way cancels.
+priv fn nav_preview(mut s: Shell) {
+    let rows = menu_rows(s)
+    let at = s.panel.selected
+    s.panel.preview = if at >= 0 && at < rows.len().to_i32() { rows[at.to_u64()].theme } else { -1 }
+}
+
+priv fn nav_theme(mut s: Shell, index: i32) -> ShellAction {
+    if index < 0 || index >= THEME_COUNT {
+        return .None
+    }
+    s.prefs.theme = index
+    if s.panel.kind == .Themes && s.panel.return_settings {
+        nav_appearance(mut s)
+        .Paint
+    } else {
+        nav_changed(mut s)
+    }
+}
+
+/// Destructive picks only ask, from wherever they were chosen; `.Confirm` does the work.
+priv fn nav_ask(mut s: Shell, confirm: i32) -> ShellAction {
+    if s.panel.kind != .Settings {
+        let opened = nav_panel(mut s, .Settings)
+        if opened != .Popup {
+            return opened
+        }
+    }
+    s.panel.tab = 0
+    s.panel.confirm = confirm
+    // 0 is Cancel, so a bare Enter destroys nothing.
+    s.panel.selected = 0
+    s.panel.offset = 0
+    nav_release_rows(mut s)
+    .Popup
+}
+
+/// Ends a confirmation on the General row that asked.
+priv fn nav_answered(mut s: Shell) {
+    s.panel.selected = s.panel.confirm + 2
+    s.panel.confirm = 0
+    nav_release_rows(mut s)
+}
+
+priv fn nav_erase_history(mut s: Shell) {
+    s.catalog.history.clear()
+    if s.catalog.page == .History {
+        s.catalog.cards.clear()
+    }
+    s.prefs.positions = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    // Otherwise the open clip would record its position again.
+    s.prefs.blocked = true
+    nav_refocus(mut s)
+}
+
+/// Restores the defaults in memory. The open video and what this run was started with stay.
+priv fn nav_reset(mut s: Shell) {
+    let system_dark = s.prefs.system_dark
+    let forced_loop = s.prefs.forced_loop
+    let storage = s.prefs.storage
+    s.prefs = Prefs { system_dark, forced_loop, storage, blocked: true }
+    s.catalog = Catalog {}
+    s.queue.clear()
+    s.looping = false
+    s.compact = false
+    s.collapsed = false
+    s.hidden = false
+    s.theater = false
+    s.corner = 3
+    s.rail_scroll = 0
+    s.return_watch = false
+    nav_top(mut s)
+}
+
+priv fn nav_confirm(mut s: Shell) -> ShellAction {
+    let confirm = s.panel.confirm
+    if s.panel.kind != .Settings || confirm < 1 || confirm > 3 {
+        return .None
+    }
+    nav_answered(mut s)
+    match confirm {
+        1 => catalog_forget(mut s.catalog),
+        2 => nav_erase_history(mut s),
+        _ => nav_reset(mut s),
+    }
+    .Paint
+}
+
+priv fn nav_apply(mut s: Shell, pick: Pick) -> ShellAction {
+    // Online sources take the picks that would otherwise read or change the offline collection.
+    if s.provider.enabled {
+        if provider_pick(mut s, pick) is .Some(handled) {
+            return handled
+        }
+    }
+    match pick {
+        .Ignore => .None,
+        .Redraw => {
+            if s.panel.kind == .Themes {
+                nav_preview(mut s)
+            }
+            .Popup
+        },
+        .Dismiss => {
+            if s.panel.kind == .Themes && s.panel.return_settings {
+                nav_appearance(mut s)
+            } else {
+                s.panel = Panel {}
+            }
+            .Popup
+        },
+        .Search => nav_panel(mut s, .Search),
+        .Palette => nav_panel(mut s, .Palette),
+        .Queue => nav_panel(mut s, .Queue),
+        .Settings => nav_panel(mut s, .Settings),
+        .Results => {
+            let term: str = s.panel.text.trim().clone()
+            if term.is_empty() {
+                return .None
+            }
+            nav_page(mut s, .Search, term, -1)
+        },
+        .Recent(index) => {
+            if index < 0 {
+                return .None
+            }
+            let .Some(term) = s.catalog.recent.get_cloned(index.to_u64()) else { return .None }
+            nav_page(mut s, .Search, term, -1)
+        },
+        .Route(page) => nav_page(mut s, page, "", -1),
+        .Channel(item) => {
+            if !nav_clip(item) {
+                return .None
+            }
+            nav_page(mut s, .Channel, "", clip_avatar(item))
+        },
+        .Play(item) => nav_play(mut s, item),
+        .Enqueue(item) => nav_enqueue(mut s, item),
+        .Take(index) => {
+            let .Some(item) = nav_queued(s, index) else { return .None }
+            nav_play(mut s, item)
+        },
+        .Remove(index) => nav_remove(mut s, index),
+        .Raise(index) => nav_raise(mut s, index),
+        .Clear => {
+            s.queue.clear()
+            nav_edited(mut s)
+        },
+        .Next => nav_next(mut s),
+        .Fold => {
+            // A hidden sidebar comes back expanded.
+            s.collapsed = !s.hidden && !s.collapsed
+            s.hidden = false
+            nav_changed(mut s)
+        },
+        .Hide => {
+            s.hidden = !s.hidden
+            nav_changed(mut s)
+        },
+        .Loop => {
+            s.looping = !s.looping
+            nav_changed(mut s)
+        },
+        .Compact => {
+            s.compact = !s.compact
+            nav_changed(mut s)
+        },
+        .Pause => nav_transport(mut s, .Pause),
+        .Mute => nav_transport(mut s, .Mute),
+        .ToggleMini => nav_toggle_mini(mut s),
+        .Stop => nav_stop(mut s),
+        .Switch => {
+            let page: Page = if s.catalog.twitch { .Home } else { .Following }
+            nav_page(mut s, page, "", -1)
+        },
+        .Save => nav_mark(mut s, .Later),
+        .Like => nav_mark(mut s, .Liked),
+        .Follow => nav_mark(mut s, .Following),
+        .Back => nav_back(mut s),
+        .Forward => nav_forward(mut s),
+        .Forget => nav_ask(mut s, 1),
+        .ThemeMenu => nav_theme_menu(mut s),
+        .ApplyTheme(index) => nav_theme(mut s, index),
+        .SetScheme(value) => {
+            if value < 0 || value > 2 {
+                return .None
+            }
+            s.prefs.scheme = value
+            nav_changed(mut s)
+        },
+        .SetAccent(value) => {
+            if !accent_options(s.prefs.theme, is_dark(s.prefs)).contains(value) {
+                return .None
+            }
+            set_accent(mut s.prefs, value)
+            nav_changed(mut s)
+        },
+        .Resume => {
+            s.prefs.resume = !s.prefs.resume
+            nav_changed(mut s)
+        },
+        .Volume(value) => {
+            s.prefs.volume = std.num.clamp(value, 0, 100)
+            nav_changed(mut s)
+        },
+        .EraseHistory => nav_ask(mut s, 2),
+        .ResetProfile => nav_ask(mut s, 3),
+        .Confirm => nav_confirm(mut s),
+        .CancelConfirm => {
+            if s.panel.kind != .Settings || s.panel.confirm == 0 {
+                return .None
+            }
+            nav_answered(mut s)
+            .Popup
+        },
+        .Account => .None,
+    }
+}
+
+/// Applies one pick and says what the runtime has to do about it.
+pub fn navigate(mut s: Shell, pick: Pick) -> ShellAction {
+    let shown = nav_shown(s)
+    let action = nav_apply(mut s, pick)
+    nav_settle(mut s, shown)
+    action
+}
+
+/// Where the open panel lists `pick`, or -1.
+priv fn nav_listed(s: Shell, pick: Pick) -> i32 {
+    let index: i32 = 0
+    let rows = menu_rows(s)
+    for row in rows {
+        if row.pick == pick {
+            return index
+        }
+        index += 1
+    }
+    -1
+}
+
+/// The pick under the popup's highlight.
+priv fn nav_highlighted(s: Shell) -> Pick {
+    let rows = menu_rows(s)
+    if rows.is_empty() {
+        return .Ignore
+    }
+    let at = std.num.clamp(s.panel.selected, 0, rows.len().to_i32() - 1)
+    rows[at.to_u64()].pick
+}
+
+/// Puts the highlight back on the same command, else at the top.
+priv fn nav_rehighlight(mut s: Shell, pick: Pick) {
+    let index = nav_listed(s, pick)
+    if index < 0 {
+        s.panel.selected = 0
+        s.panel.offset = 0
+    } else {
+        let offset = std.num.clamp(s.panel.offset + index - s.panel.selected, 0, index)
+        s.panel.offset = offset
+        s.panel.selected = index
+    }
+}
+
+priv fn nav_finish(mut s: Shell) -> ShellAction {
+    let .Some(item) = s.queue.get_cloned(0) else { return nav_halt(mut s) }
+    if s.panel.kind == .Queue {
+        // Every row moves up one, so the highlight follows its clip.
+        s.panel.selected = std.num.max(s.panel.selected - 1, 0)
+        s.panel.offset = std.num.max(s.panel.offset - 1, 0)
+    }
+    nav_advance(mut s, item)
+}
+
+/// The file ended: play the next queued clip, or stop. Call once per end of file.
+pub fn queue_end(mut s: Shell) -> ShellAction {
+    if s.scene == .Browse {
+        return .None
+    }
+    let shown = nav_shown(s)
+    let palette = s.panel.kind == .Palette
+    let highlighted: Pick = if palette { nav_highlighted(s) } else { .Ignore }
+    nav_release_rows(mut s)
+    // An online clip leaves the queue only once it is ready to play.
+    let action = if s.provider.enabled { provider_end(mut s) } else { nav_finish(mut s) }
+    if palette {
+        nav_rehighlight(mut s, highlighted)
+    }
+    nav_settle(mut s, shown)
+    action
+}
+
+/// The "Up next" order: queued clips, then the rest, never the one playing. Online, the rest is
+/// only the current page, as other slots are empty or hold pinned clips.
+pub fn queue_order(s: Shell) -> Vec<i32> {
+    let order: Vec<i32> = []
+    for item in s.queue {
+        if item != s.item && !order.contains(item) {
+            order.push(item)
+        }
+    }
+    let rest: Vec<i32> = []
+    if s.provider.enabled {
+        for item in s.catalog.cards {
+            rest.push(item)
+        }
+    } else {
+        for item in 0i32..NAV_ITEMS {
+            rest.push(item)
+        }
+    }
+    for item in rest {
+        if item != s.item && !order.contains(item) {
+            order.push(item)
+        }
+    }
+    order
+}
+
+/// `mode:page:panel:typed:queued:next:sidebar:compact:loop`. Only the length of typed text is
+/// reported, never the text.
+pub fn navigation_status(s: Shell) -> str {
+    let mode = if s.catalog.twitch { "tw" } else { "yt" }
+    let page = page_slug(s.catalog.page)
+    let panel = match s.panel.kind {
+        .Closed => "closed",
+        .Search => "search",
+        .Palette => "palette",
+        .Queue => "queue",
+        .Settings => "settings",
+        .Themes => "themes",
+    }
+    let typed = s.panel.text.len()
+    let queued = s.queue.len()
+    let first = s.queue.get_cloned(0) ?? -1
+    let sidebar: i32 = if s.hidden { 2 } else if s.collapsed { 1 } else { 0 }
+    let compact: i32 = if s.compact { 1 } else { 0 }
+    let looping: i32 = if s.looping { 1 } else { 0 }
+    "$mode:$page:$panel:$typed:$queued:$first:$sidebar:$compact:$looping"
+}
+
+test "queue holds each clip once and never the one playing" {
+    let s = Shell { scene: .Watch, item: 2 }
+    let first = navigate(mut s, .Enqueue(4))
+    let second = navigate(mut s, .Enqueue(1))
+    assert first is .Paint
+    assert second is .Paint
+    assert s.queue.len() == 2 && s.queue[0] == 4 && s.queue[1] == 1
+    let order = queue_order(s)
+    assert order.len() == 11 && order[0] == 4 && order[1] == 1 && order[2] == 0
+    assert !order.contains(2)
+
+    let playing = navigate(mut s, .Enqueue(2))
+    let below = navigate(mut s, .Enqueue(-1))
+    let beyond = navigate(mut s, .Enqueue(12))
+    assert playing is .None
+    assert below is .None
+    assert beyond is .None
+    assert s.queue.len() == 2
+
+    let again = navigate(mut s, .Enqueue(4))
+    assert again is .Paint
+    assert s.queue.len() == 1 && s.queue[0] == 1
+}
+
+test "queue edits keep the popup open and its highlight in range" {
+    let s = Shell { queue: [3, 4, 5], panel: Panel { kind: .Queue, selected: 2 } }
+    let top = navigate(mut s, .Raise(0))
+    let raised = navigate(mut s, .Raise(2))
+    assert top is .None
+    assert raised is .Paint
+    assert s.queue[0] == 3 && s.queue[1] == 5 && s.queue[2] == 4
+    assert s.panel.selected == 1
+
+    s.panel.selected = 2
+    let removed = navigate(mut s, .Remove(2))
+    let missing = navigate(mut s, .Remove(2))
+    let negative = navigate(mut s, .Take(-1))
+    assert removed is .Paint
+    assert missing is .None
+    assert negative is .None
+    assert s.queue.len() == 2 && s.queue[1] == 5
+    assert s.panel.selected == 1 && s.panel.kind == .Queue
+
+    let cleared = navigate(mut s, .Clear)
+    assert cleared is .Paint
+    assert s.queue.len() == 0 && s.panel.selected == 0 && s.panel.kind == .Queue
+}
+
+test "queue playback differs between a chosen clip and Next in the mini player" {
+    let s = Shell { scene: .Mini, item: 0, queue: [3, 5, 7] }
+    let next = navigate(mut s, .Next)
+    assert next is .Load
+    assert s.scene == .Mini && s.item == 3
+    assert s.queue.len() == 2 && s.queue[0] == 5
+
+    let chosen = navigate(mut s, .Play(7))
+    assert chosen is .Load
+    assert s.scene == .Watch && s.item == 7
+    assert s.queue.len() == 1 && s.queue[0] == 5
+    let same = navigate(mut s, .Play(7))
+    assert same is .Paint
+
+    let small = navigate(mut s, .ToggleMini)
+    let opened = navigate(mut s, .Queue)
+    let taken = navigate(mut s, .Take(0))
+    assert small is .Paint
+    assert opened is .Popup
+    assert taken is .Load
+    assert s.scene == .Watch && s.item == 5 && s.queue.len() == 0
+    assert s.panel.kind == .Closed
+
+    let empty = navigate(mut s, .Next)
+    assert empty is .None
+    assert s.item == 5
+}
+
+test "queue gives up one clip for each end of file" {
+    let s = Shell { scene: .Mini, item: 0, queue: [3, 5] }
+    let first = queue_end(mut s)
+    assert first is .Load
+    assert s.scene == .Mini && s.item == 3 && s.queue.len() == 1
+    let second = queue_end(mut s)
+    assert second is .Load
+    assert s.scene == .Mini && s.item == 5 && s.queue.len() == 0
+    let last = queue_end(mut s)
+    assert last is .Stop
+    assert s.scene == .Browse && s.item == -1
+    let idle = queue_end(mut s)
+    assert idle is .None
+
+    let watching = Shell { scene: .Watch, item: 1, queue: [2] }
+    let ended = queue_end(mut watching)
+    assert ended is .Load
+    assert watching.scene == .Watch && watching.item == 2
+}
+
+test "queue popup keeps its highlighted clip when a file ends under a held button" {
+    let s = Shell {
+        scene: .Watch,
+        item: 0,
+        queue: [3, 5, 7],
+        panel: Panel { kind: .Queue, selected: 1, press: 1, hover: 1 },
+    }
+    let l = shell_layout(s, 1280, 720, 100, false)
+    let ended = queue_end(mut s)
+    assert ended is .Load
+    assert s.item == 3 && s.panel.selected == 0 && s.panel.offset == 0
+    assert s.panel.press == -1 && s.panel.hover == -1
+
+    let released = popup_event(mut s, l, 12, 640, 200)
+    let entered = popup_event(mut s, l, 18, -1, -1)
+    let deleted = popup_event(mut s, l, 31, -1, -1)
+    assert released is .Ignore
+    assert entered == .Take(0) && deleted == .Remove(0)
+    assert s.queue[0] == 5
+}
+
+test "queue playback at end of file keeps the palette on the same command" {
+    let s = Shell { scene: .Watch, item: 0, queue: [3], panel: Panel { kind: .Palette, press: 2 } }
+    let before = nav_listed(s, .Pause)
+    s.panel.selected = before
+    let ended = queue_end(mut s)
+    assert ended is .Load
+    assert before > 0 && s.panel.selected == before - 1
+    assert s.panel.selected == nav_listed(s, .Pause) && s.panel.press == -1
+
+    // Play next goes away with the last queued clip.
+    s.queue.push(5)
+    let next = nav_listed(s, .Next)
+    s.panel.selected = next
+    s.panel.offset = 2
+    let last = queue_end(mut s)
+    assert last is .Load
+    assert s.panel.selected == 0 && s.panel.offset == 0
+}
+
+test "navigation drops stale card targets but keeps a mini player drag" {
+    let s = Shell { hover: 4, press: 64 }
+    navigate(mut s, .Route(.Space))
+    assert s.hover == -1 && s.press == -1
+    let l = shell_layout(s, 1280, 720, 100, false)
+    let queued = shell_event(mut s, l, 36, 0, 0)
+    assert queued is .Paint
+    assert s.queue == [1]
+
+    // Queueing leaves a page's cards where they are, but reorders "Up next".
+    s.hover = 5
+    navigate(mut s, .Enqueue(2))
+    assert s.hover == 5
+    let watching = Shell { scene: .Watch, item: 0, hover: 4, press: 4 }
+    navigate(mut watching, .Enqueue(7))
+    assert watching.hover == -1 && watching.press == -1
+
+    // 41 is a hold on the mini player's picture.
+    let mini = Shell { scene: .Mini, item: 0, hover: 2, press: 41, dragging: true }
+    navigate(mut mini, .Route(.History))
+    assert mini.hover == -1 && mini.press == 41 && mini.dragging
+}
+
+test "navigation goes back out of the video first and forward again" {
+    let s = Shell {}
+    let here = navigate(mut s, .Route(.Home))
+    let history = navigate(mut s, .Route(.History))
+    let played = navigate(mut s, .Play(1))
+    assert here is .None
+    assert history is .Paint
+    assert played is .Load
+
+    let out = navigate(mut s, .Back)
+    assert out is .Paint
+    assert s.scene == .Mini && s.catalog.page == .History
+    let older = navigate(mut s, .Back)
+    assert older is .Paint
+    assert s.scene == .Mini && s.catalog.page == .Home
+
+    let newer = navigate(mut s, .Forward)
+    assert newer is .Paint
+    assert s.scene == .Mini && s.catalog.page == .History
+    let restored = navigate(mut s, .Forward)
+    assert restored is .Paint
+    assert s.scene == .Watch && s.item == 1
+    let done = navigate(mut s, .Forward)
+    assert done is .None
+}
+
+test "navigation minimizes the video and starts a new page at its top" {
+    let s = Shell { scene: .Watch, item: 2, scroll: 2, focus: 7 }
+    let switched = navigate(mut s, .Switch)
+    assert switched is .Paint
+    assert s.catalog.twitch && s.catalog.page == .Following
+    assert s.scene == .Mini && s.item == 2 && s.scroll == 0
+    let back = navigate(mut s, .Switch)
+    assert back is .Paint
+    assert !s.catalog.twitch && s.catalog.page == .Home
+
+    let empty = navigate(mut s, .Route(.Shorts))
+    assert empty is .Paint
+    assert s.focus == -1
+    let full = navigate(mut s, .Back)
+    assert full is .Paint
+    assert s.focus == 0
+}
+
+test "navigation searches the typed words and repeats a recent search" {
+    let s = Shell { panel: Panel { kind: .Search, text: "  " } }
+    let blank = navigate(mut s, .Results)
+    assert blank is .None
+    assert s.panel.kind == .Search
+
+    s.panel.text = " space "
+    let found = navigate(mut s, .Results)
+    assert found is .Paint
+    assert s.catalog.page == .Search && s.catalog.term == "space"
+    assert s.panel.kind == .Closed
+
+    let home = navigate(mut s, .Route(.Home))
+    let repeated = navigate(mut s, .Recent(0))
+    let unknown = navigate(mut s, .Recent(99))
+    assert home is .Paint
+    assert repeated is .Paint
+    assert unknown is .None
+    assert s.catalog.page == .Search && s.catalog.term == "space"
+}
+
+test "popup picks take focus, give it back and leave a drag alone" {
+    let s = Shell { press: 3 }
+    let opened = navigate(mut s, .Palette)
+    assert opened is .Popup
+    assert s.panel.kind == .Palette && s.press == -1
+    let dismissed = navigate(mut s, .Dismiss)
+    assert dismissed is .Popup
+    assert s.panel.kind == .Closed
+
+    s.dragging = true
+    let dragged = navigate(mut s, .Search)
+    assert dragged is .None
+    assert s.panel.kind == .Closed
+}
+
+test "popup commands act on playback only while something plays" {
+    let idle = Shell { panel: Panel { kind: .Palette } }
+    let nothing = navigate(mut idle, .Pause)
+    assert nothing is .Popup
+    assert idle.panel.kind == .Closed
+
+    let s = Shell { scene: .Mini, item: 3, panel: Panel { kind: .Palette } }
+    let paused = navigate(mut s, .Pause)
+    let muted = navigate(mut s, .Mute)
+    assert paused is .Pause
+    assert muted is .Mute
+    assert s.panel.kind == .Closed
+    let stopped = navigate(mut s, .Stop)
+    assert stopped is .Stop
+    assert s.scene == .Browse && s.item == -1
+}
+
+test "local settings stay in the settings popup and close any other" {
+    let s = Shell { panel: Panel { kind: .Settings } }
+    let looped = navigate(mut s, .Loop)
+    let packed = navigate(mut s, .Compact)
+    let hidden = navigate(mut s, .Hide)
+    assert looped is .Paint
+    assert packed is .Paint
+    assert hidden is .Paint
+    assert s.looping && s.compact && s.hidden
+    assert s.panel.kind == .Settings
+
+    let shown = navigate(mut s, .Fold)
+    assert shown is .Paint
+    assert !s.hidden && !s.collapsed
+    let folded = navigate(mut s, .Fold)
+    assert folded is .Paint
+    assert s.collapsed
+
+    s.panel = Panel { kind: .Palette }
+    let off = navigate(mut s, .Loop)
+    assert off is .Paint
+    assert !s.looping && s.panel.kind == .Closed
+}
+
+test "local library marks toggle on the clip that is playing" {
+    let s = Shell { scene: .Watch, item: 1 }
+    let saved = s.catalog.saved.contains(1)
+    let liked = s.catalog.liked.contains(1)
+    let save = navigate(mut s, .Save)
+    let like = navigate(mut s, .Like)
+    assert save is .Paint
+    assert like is .Paint
+    assert s.catalog.saved.contains(1) != saved
+    assert s.catalog.liked.contains(1) != liked
+
+    let idle = Shell {}
+    let nothing = navigate(mut idle, .Save)
+    assert nothing is .None
+}
+
+priv fn nav_key(mut s: Shell, code: i32) -> ShellAction {
+    let l = shell_layout(s, 1280, 720, 100, false)
+    let pick = popup_event(mut s, l, code, -1, -1)
+    navigate(mut s, pick)
+}
+
+test "theme list previews without choosing, and Enter chooses" {
+    let s = Shell { panel: Panel { kind: .Palette } }
+    let opened = navigate(mut s, .ThemeMenu)
+    assert opened is .Popup
+    assert s.panel.kind == .Themes && !s.panel.return_settings
+    assert s.panel.selected == INITIAL_THEME && s.panel.preview == INITIAL_THEME
+
+    nav_key(mut s, 9)
+    assert s.panel.preview == INITIAL_THEME + 1 && s.prefs.theme == INITIAL_THEME
+    assert effective_theme(s) == INITIAL_THEME + 1
+    nav_key(mut s, 5)
+    assert s.panel.kind == .Closed && s.prefs.theme == INITIAL_THEME
+    assert effective_theme(s) == INITIAL_THEME
+
+    navigate(mut s, .ThemeMenu)
+    nav_key(mut s, 8)
+    let chosen = nav_key(mut s, 18)
+    assert chosen is .Paint
+    assert s.panel.kind == .Closed && s.prefs.theme == INITIAL_THEME - 1
+    let beyond = navigate(mut s, .ApplyTheme(THEME_COUNT))
+    assert beyond is .None
+}
+
+test "leaving a theme preview any way keeps the chosen theme" {
+    for pick in [Pick.Palette, Pick.Search, Pick.Settings, Pick.Switch, Pick.Back, Pick.ToggleMini] {
+        let s = Shell { scene: .Watch, item: 1 }
+        navigate(mut s, .ThemeMenu)
+        nav_key(mut s, 9)
+        navigate(mut s, pick)
+        assert s.panel.kind != .Themes && s.panel.preview == -1
+        assert s.prefs.theme == INITIAL_THEME && effective_theme(s) == INITIAL_THEME
+    }
+}
+
+test "theme list opened from settings returns to Appearance" {
+    let s = Shell { panel: Panel { kind: .Settings, tab: 1 } }
+    navigate(mut s, .ThemeMenu)
+    assert s.panel.return_settings
+    nav_key(mut s, 9)
+    nav_key(mut s, 5)
+    assert s.panel.kind == .Settings && s.panel.tab == 1 && s.panel.selected == 2
+    assert effective_theme(s) == INITIAL_THEME
+
+    navigate(mut s, .ThemeMenu)
+    nav_key(mut s, 9)
+    nav_key(mut s, 18)
+    assert s.panel.kind == .Settings && s.panel.tab == 1
+    assert s.prefs.theme == INITIAL_THEME + 1
+
+    let scheme = navigate(mut s, .SetScheme(1))
+    let unknown = navigate(mut s, .SetScheme(3))
+    let louder = navigate(mut s, .Volume(140))
+    let resume = navigate(mut s, .Resume)
+    assert scheme is .Paint
+    assert unknown is .None
+    assert louder is .Paint
+    assert resume is .Paint
+    assert s.prefs.scheme == 1 && s.prefs.volume == 100 && !s.prefs.resume
+    assert s.panel.kind == .Settings
+}
+
+test "clearing recent searches asks first and Cancel keeps them" {
+    let s = Shell { panel: Panel { kind: .Search } }
+    s.catalog.recent.push("sintel")
+    let unasked = navigate(mut s, .Confirm)
+    assert unasked is .None
+
+    let asked = navigate(mut s, .Forget)
+    assert asked is .Popup
+    assert s.panel.kind == .Settings && s.panel.confirm == 1 && s.panel.selected == 0
+    assert s.catalog.recent.len() == 1
+    let kept = navigate(mut s, .CancelConfirm)
+    assert kept is .Popup
+    assert s.panel.confirm == 0 && s.panel.selected == 3 && s.catalog.recent.len() == 1
+
+    navigate(mut s, .Forget)
+    let cleared = navigate(mut s, .Confirm)
+    assert cleared is .Paint
+    assert s.panel.kind == .Settings && s.panel.confirm == 0
+    assert s.catalog.recent.is_empty()
+}
+
+test "clearing history forgets progress and holds it back" {
+    let s = Shell { scene: .Watch, item: 1 }
+    catalog_visit(mut s.catalog, 1)
+    s.prefs.positions[1] = 5000
+    navigate(mut s, .EraseHistory)
+    assert s.panel.confirm == 2 && s.catalog.history.len() == 1 && s.prefs.positions[1] == 5000
+    navigate(mut s, .Confirm)
+    assert s.catalog.history.is_empty() && s.prefs.positions[1] == 0 && s.prefs.blocked
+    assert s.scene == .Watch && s.item == 1
+}
+
+test "reset restores defaults but keeps the video and the launch options" {
+    let s = Shell {
+        scene: .Watch,
+        item: 2,
+        queue: [4],
+        looping: true,
+        compact: true,
+        hidden: true,
+        theater: true,
+        prefs: Prefs { theme: 12, resume: false, volume: 30, system_dark: false, forced_loop: true, storage: 1 },
+    }
+    catalog_mark(mut s.catalog, 6, .Later)
+    navigate(mut s, .ResetProfile)
+    assert s.panel.confirm == 3 && s.queue.len() == 1
+    let reset = navigate(mut s, .Confirm)
+    assert reset is .Paint
+    assert s.queue.is_empty() && !s.looping && !s.compact && !s.hidden && !s.theater
+    assert s.catalog.saved.is_empty()
+    assert s.prefs.theme == INITIAL_THEME && s.prefs.resume && s.prefs.volume == 100 && s.prefs.blocked
+    assert !s.prefs.system_dark && s.prefs.forced_loop && s.prefs.storage == 1
+    assert s.scene == .Watch && s.item == 2
+}
+
+test "navigation status reports state without the typed text" {
+    let fresh = Shell {}
+    assert navigation_status(fresh) == "yt:home:closed:0:0:-1:0:0:0"
+    let s = Shell {
+        queue: [4],
+        hidden: true,
+        compact: true,
+        looping: true,
+        panel: Panel { kind: .Search, text: "ab" },
+    }
+    assert navigation_status(s) == "yt:home:search:2:1:4:2:1:1"
+}
+
+test "navigation lists only the queue and the page up next for online sources" {
+    let s = Shell { scene: .Watch, item: 1, queue: [5], provider: Provider { enabled: true } }
+    s.catalog.cards = [0, 1, 2]
+    assert queue_order(s) == [5, 0, 2]
+}
+
+test "navigation has no account in the offline collection" {
+    let s = Shell {}
+    let ignored = navigate(mut s, .Account)
+    assert ignored is .None
+    assert s.provider.dialog == 0 && s.panel.kind == .Closed
+}

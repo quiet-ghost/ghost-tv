@@ -1,0 +1,523 @@
+namespace player
+
+// Text editing for the search, palette and theme fields. Every offset is a byte index on a
+// grapheme cluster boundary, so no edit can split what reads as one character.
+
+/// The most bytes of UTF-8 one field or saved query holds.
+pub const EDIT_LIMIT: u64 = 1024
+
+/// A printable ASCII key arrives as this plus its byte.
+priv const EDIT_TEXT: i32 = 1000
+
+/// The two ends of a selection. They are equal when there is none.
+@derive(Copy)
+priv struct EditEnds { caret: u64, anchor: u64 }
+
+/// Whether `text` is one line that fits a field and holds no control characters.
+pub fn edit_valid(text: str) -> bool {
+    if text.len() > EDIT_LIMIT {
+        return false
+    }
+    for c in text.chars() {
+        // C0, DEL and C1, then the line and paragraph separators.
+        if c < 32 || (c >= 127 && c <= 159) || c == 8232 || c == 8233 {
+            return false
+        }
+    }
+    true
+}
+
+/// Replaces the selection with a whole commit or paste and ends any composition. Text that is unsafe
+/// or does not fit is refused outright, never shortened, and marks the panel `rejected`.
+pub fn edit_insert(mut p: Panel, text: str) -> bool {
+    if !edit_typed(p.kind) {
+        return false
+    }
+    p.preedit = ""
+    let ends = edit_ends(p)
+    let from = std.num.min(ends.caret, ends.anchor)
+    let to = std.num.max(ends.caret, ends.anchor)
+    if !edit_valid(text) || p.text.len() - (to - from) + text.len() > EDIT_LIMIT {
+        p.rejected = true
+        return false
+    }
+    p.rejected = false
+    if from == to && text.is_empty() {
+        return false
+    }
+    edit_replace(mut p, from, to, text)
+    true
+}
+
+/// The selected text, empty when nothing is selected.
+pub fn edit_selected(p: Panel) -> str {
+    let ends = edit_ends(p)
+    let selected: str = ""
+    selected.push(p.text[std.num.min(ends.caret, ends.anchor)..std.num.max(ends.caret, ends.anchor)])
+    selected
+}
+
+/// Puts the caret at a pointer hit, keeping the anchor when `extend` is set. A negative hit is a
+/// failed lookup. A composition pins the caret, since the hit would be an offset into its display.
+pub fn edit_point(mut p: Panel, hit: i32, extend: bool) -> bool {
+    if !edit_typed(p.kind) || !p.preedit.is_empty() || hit < 0 {
+        return false
+    }
+    let at = edit_floor(p.text, std.num.min(hit.to_u64(), p.text.len()))
+    let anchor = if extend { edit_ends(p).anchor } else { at }
+    edit_move(mut p, at, anchor)
+}
+
+/// Applies an editing key to the search, palette or theme field. False means nothing changed, so the
+/// key is still the caller's to handle. Copy, cut and paste only record a request in `clipboard`.
+/// The input method owns every key while it is composing.
+pub fn panel_edit(mut p: Panel, code: i32) -> bool {
+    if !edit_typed(p.kind) || !p.preedit.is_empty() {
+        return false
+    }
+    if code >= EDIT_TEXT + 32 && code <= EDIT_TEXT + 126 {
+        let byte = (code - EDIT_TEXT).to_u8()
+        let key: str = ""
+        // Always true for a typed key; states the ASCII requirement where lint can prove it.
+        if byte < 128 {
+            std.text.push_byte(mut key, byte)
+        }
+        return edit_insert(mut p, key)
+    }
+    match code {
+        23 | 31 | 54 | 55 => edit_delete(mut p, code),
+        39 | 40 | 41 => edit_request(mut p, code),
+        _ => edit_navigate(mut p, code),
+    }
+}
+
+priv fn edit_typed(kind: PanelKind) -> bool {
+    kind is .Search | .Palette | .Themes
+}
+
+/// The end of the cluster that starts at `at`.
+priv fn edit_next(text: str, at: u64) -> u64 {
+    let bytes: [u8] = text
+    std.text.next_grapheme_bytes(bytes, at)
+}
+
+/// The last boundary at or before `at`.
+priv fn edit_floor(text: str, at: u64) -> u64 {
+    let start: u64 = 0
+    while start < text.len() {
+        let next = edit_next(text, start)
+        if next > at {
+            break
+        }
+        start = next
+    }
+    start
+}
+
+/// The first boundary at or after `at`.
+priv fn edit_ceil(text: str, at: u64) -> u64 {
+    let end: u64 = 0
+    while end < at && end < text.len() {
+        end = edit_next(text, end)
+    }
+    end
+}
+
+priv fn edit_prev(text: str, at: u64) -> u64 {
+    if at == 0 { 0 } else { edit_floor(text, at - 1) }
+}
+
+/// The caret and anchor held in range and on boundaries. `all` outranks a stale pair.
+priv fn edit_ends(p: Panel) -> EditEnds {
+    let len = p.text.len()
+    let caret = std.num.min(p.caret, len)
+    let anchor = std.num.min(p.anchor, len)
+    if p.all && !(std.num.min(caret, anchor) == 0 && std.num.max(caret, anchor) == len) {
+        return EditEnds { caret: len, anchor: 0 }
+    }
+    if caret == anchor {
+        let at = edit_floor(p.text, caret)
+        return EditEnds { caret: at, anchor: at }
+    }
+    // A selection grows outwards to take in whole clusters.
+    if caret < anchor {
+        EditEnds { caret: edit_floor(p.text, caret), anchor: edit_ceil(p.text, anchor) }
+    } else {
+        EditEnds { caret: edit_ceil(p.text, caret), anchor: edit_floor(p.text, anchor) }
+    }
+}
+
+priv fn edit_move(mut p: Panel, caret: u64, anchor: u64) -> bool {
+    let len = p.text.len()
+    let all = len > 0 && std.num.min(caret, anchor) == 0 && std.num.max(caret, anchor) == len
+    if caret == p.caret && anchor == p.anchor && all == p.all {
+        return false
+    }
+    p.caret = caret
+    p.anchor = anchor
+    p.all = all
+    true
+}
+
+/// Replaces `from..to` with already validated text.
+priv fn edit_replace(mut p: Panel, from: u64, to: u64, text: str) {
+    let next: str = ""
+    next.push(p.text[0..from])
+    next.push(text)
+    next.push(p.text[to..p.text.len()])
+    // The joined text can merge into one cluster around the caret, which then has to move past it.
+    let caret = edit_ceil(next, from + text.len())
+    p.text = next
+    p.caret = caret
+    p.anchor = caret
+    p.all = false
+    // The rows follow the text, so the highlight starts over.
+    p.selected = 0
+    p.offset = 0
+    p.hover = -1
+    p.press = -1
+}
+
+/// Backspace and Delete, by cluster or by word.
+priv fn edit_delete(mut p: Panel, code: i32) -> bool {
+    let ends = edit_ends(p)
+    let from = std.num.min(ends.caret, ends.anchor)
+    let to = std.num.max(ends.caret, ends.anchor)
+    if from == to {
+        if code == 23 {
+            from = edit_prev(p.text, from)
+        } else if code == 54 {
+            from = edit_word_left(p.text, from)
+        } else if code == 31 {
+            to = edit_next(p.text, to)
+        } else {
+            to = edit_word_right(p.text, to)
+        }
+    }
+    if from == to {
+        return false
+    }
+    edit_replace(mut p, from, to, "")
+    true
+}
+
+/// Copy, cut and paste. Only a selection can be copied or cut.
+priv fn edit_request(mut p: Panel, code: i32) -> bool {
+    let ends = edit_ends(p)
+    if code != 41 && ends.caret == ends.anchor {
+        return false
+    }
+    p.clipboard = code
+    true
+}
+
+/// Arrows, Home, End and select all, with their Shift and word forms.
+priv fn edit_navigate(mut p: Panel, code: i32) -> bool {
+    let ends = edit_ends(p)
+    let selected = ends.caret != ends.anchor
+    let target: u64 = match code {
+        // A plain arrow first drops a selection at the side it points to.
+        2 => if selected { std.num.min(ends.caret, ends.anchor) } else { edit_prev(p.text, ends.caret) },
+        3 => if selected { std.num.max(ends.caret, ends.anchor) } else { edit_next(p.text, ends.caret) },
+        32 | 48 => 0,
+        33 | 34 | 49 => p.text.len(),
+        46 => edit_prev(p.text, ends.caret),
+        47 => edit_next(p.text, ends.caret),
+        50 | 52 => edit_word_left(p.text, ends.caret),
+        51 | 53 => edit_word_right(p.text, ends.caret),
+        _ => return false,
+    }
+    let anchor: u64 = match code {
+        34 => 0,
+        46 | 47 | 48 | 49 | 52 | 53 => ends.anchor,
+        _ => target,
+    }
+    edit_move(mut p, target, anchor)
+}
+
+/// The kind of the cluster at `at`: 0 space, 1 letters and digits, 2 an ideograph or hiragana, which
+/// is a word by itself for want of a dictionary, 3 punctuation and symbols.
+priv fn edit_class(text: str, at: u64) -> i32 {
+    if at >= text.len() || !text.is_char_boundary(at) {
+        return 0
+    }
+    let c = std.text.decode_char(text, at).c
+    if std.text.is_whitespace(c) {
+        0
+    } else if edit_ideograph(c) {
+        2
+    } else if std.text.is_alphanumeric(c) || c == 95 {
+        1
+    } else {
+        3
+    }
+}
+
+priv fn edit_ideograph(c: std.text.Char) -> bool {
+    let kana = c >= 0x3040 && c <= 0x309F
+    let han = (c >= 0x3400 && c <= 0x4DBF) || (c >= 0x4E00 && c <= 0x9FFF)
+    let extended = (c >= 0xF900 && c <= 0xFAFF) || (c >= 0x20000 && c <= 0x3FFFF)
+    kana || han || extended
+}
+
+/// The start of the last word that begins before `at`.
+priv fn edit_word_left(text: str, at: u64) -> u64 {
+    let start: u64 = 0
+    let before: i32 = 0
+    let here: u64 = 0
+    while here < at {
+        let class = edit_class(text, here)
+        if class != 0 && (class != before || class == 2) {
+            start = here
+        }
+        before = class
+        here = edit_next(text, here)
+    }
+    start
+}
+
+/// The end of the first word that ends after `at`.
+priv fn edit_word_right(text: str, at: u64) -> u64 {
+    let len = text.len()
+    let here = at
+    while here < len && edit_class(text, here) == 0 {
+        here = edit_next(text, here)
+    }
+    if here >= len {
+        return len
+    }
+    let class = edit_class(text, here)
+    here = edit_next(text, here)
+    while class != 2 && here < len && edit_class(text, here) == class {
+        here = edit_next(text, here)
+    }
+    here
+}
+
+/// Text from code points, which keeps joiners and combining marks visible in the tests.
+priv fn edit_scalars(points: Vec<u32>) -> str {
+    let text: str = ""
+    for c in points {
+        std.text.push_scalar(mut text, c)
+    }
+    text
+}
+
+priv fn edit_sample(text: str) -> Panel {
+    let p = Panel { kind: .Search }
+    assert edit_insert(mut p, text)
+    p
+}
+
+priv fn edit_keys(mut p: Panel, text: str) {
+    for c in text.chars() {
+        assert panel_edit(mut p, EDIT_TEXT + c.to_i32())
+    }
+}
+
+priv fn edit_reaches(mut p: Panel, code: i32, caret: u64) {
+    assert panel_edit(mut p, code)
+    assert p.caret == caret && p.anchor == caret && !p.all
+}
+
+test "panel text is edited at the caret" {
+    let p = Panel { kind: .Search }
+    edit_keys(mut p, "Ac")
+    assert panel_edit(mut p, 2)
+    edit_keys(mut p, "b ")
+    assert p.text == "Ab c" && p.caret == 3
+    assert panel_edit(mut p, 23)
+    assert p.text == "Abc" && p.caret == 2
+    assert panel_edit(mut p, 31)
+    assert p.text == "Ab"
+    assert !panel_edit(mut p, 31)
+    assert panel_edit(mut p, 32)
+    assert !panel_edit(mut p, 23)
+    assert panel_edit(mut p, 3) && p.caret == 1
+    assert panel_edit(mut p, 33) && p.caret == 2
+    assert panel_edit(mut p, 34)
+    edit_keys(mut p, "q")
+    assert p.text == "q" && p.caret == 1 && !p.all
+    assert panel_edit(mut p, 34) && panel_edit(mut p, 23)
+    assert p.text == "" && p.caret == 0
+}
+
+test "panel text is bounded and leaves other keys alone" {
+    let p = Panel { kind: .Palette }
+    for _ in 0..EDIT_LIMIT {
+        assert panel_edit(mut p, EDIT_TEXT + 97)
+    }
+    assert !panel_edit(mut p, EDIT_TEXT + 97)
+    assert p.text.len() == EDIT_LIMIT && p.rejected
+    assert !panel_edit(mut p, 5) && !panel_edit(mut p, 8) && !panel_edit(mut p, 18)
+    let queue = Panel { kind: .Queue }
+    assert !panel_edit(mut queue, EDIT_TEXT + 97)
+    assert !edit_insert(mut queue, "a") && !panel_edit(mut queue, 41)
+    assert queue.text == "" && queue.clipboard == 0
+}
+
+test "editor takes only safe single lines" {
+    assert edit_valid("") && edit_valid("héllo 漢字 שלום مرحبا")
+    // Joiners and direction marks are part of ordinary text.
+    assert edit_valid(edit_scalars([0x1F468, 0x200D, 0x1F469, 0x200F]))
+    for c in [0u32, 9, 10, 13, 27, 127, 133, 159, 0x2028, 0x2029] {
+        let text = edit_scalars([97, c, 98])
+        assert !edit_valid(text)
+        let p = edit_sample("kept")
+        assert !edit_insert(mut p, text)
+        assert p.text == "kept" && p.caret == 4 && p.rejected
+    }
+}
+
+test "editor moves and deletes whole clusters" {
+    let accent = edit_scalars([101, 0x301])
+    let flags = edit_scalars([0x1F1FA, 0x1F1F8, 0x1F1EC, 0x1F1E7])
+    let family = edit_scalars([0x1F468, 0x200D, 0x1F469, 0x200D, 0x1F467])
+    let p = edit_sample("a$accent$flags${family}中")
+    assert p.caret == 41
+    for at in [38u64, 20, 12, 4, 1, 0] {
+        edit_reaches(mut p, 2, at)
+    }
+    assert !panel_edit(mut p, 2) && !panel_edit(mut p, 23)
+    for at in [1u64, 4, 12, 20, 38, 41] {
+        edit_reaches(mut p, 3, at)
+    }
+    assert !panel_edit(mut p, 3) && !panel_edit(mut p, 31)
+    for at in [38u64, 20, 12] {
+        assert panel_edit(mut p, 23) && p.caret == at && p.text.len() == at
+    }
+    assert panel_edit(mut p, 32) && panel_edit(mut p, 3) && panel_edit(mut p, 31)
+    assert p.text == "a${edit_scalars([0x1F1FA, 0x1F1F8])}" && p.caret == 1
+}
+
+test "editor keeps the caret on a boundary when clusters merge" {
+    let joined = edit_sample(edit_scalars([0x1F468, 0x1F469]))
+    assert panel_edit(mut joined, 2) && joined.caret == 4
+    assert edit_insert(mut joined, edit_scalars([0x200D]))
+    assert joined.text.len() == 11 && joined.caret == 11 && joined.anchor == 11
+
+    let flag = edit_sample(edit_scalars([0x1F1FA, 120, 0x1F1F8]))
+    assert panel_edit(mut flag, 2) && flag.caret == 5
+    assert panel_edit(mut flag, 23)
+    assert flag.text.len() == 8 && flag.caret == 8 && flag.anchor == 8
+
+    let accent = edit_sample("e")
+    assert edit_insert(mut accent, edit_scalars([0x301]))
+    assert accent.caret == 3
+    assert panel_edit(mut accent, 23)
+    assert accent.text == ""
+}
+
+test "editor extends a selection with Shift and collapses it without" {
+    let p = edit_sample("one two, three")
+    assert panel_edit(mut p, 46)
+    assert p.caret == 13 && p.anchor == 14 && edit_selected(p) == "e"
+    assert panel_edit(mut p, 48)
+    assert p.caret == 0 && p.anchor == 14 && p.all
+    assert panel_edit(mut p, 47)
+    assert p.caret == 1 && p.anchor == 14 && !p.all
+    edit_reaches(mut p, 2, 1)
+    assert panel_edit(mut p, 49)
+    assert p.caret == 14 && p.anchor == 1
+    edit_reaches(mut p, 32, 0)
+    assert panel_edit(mut p, 34) && p.all && p.caret == 14 && p.anchor == 0
+    edit_reaches(mut p, 3, 14)
+    assert edit_selected(p) == ""
+    assert panel_edit(mut p, 48)
+    assert edit_insert(mut p, "四")
+    assert p.text == "四" && p.caret == 3 && p.anchor == 3 && !p.all
+}
+
+test "editor moves, selects and deletes by word" {
+    let p = edit_sample("one two, three")
+    for at in [9u64, 7, 4, 0] {
+        edit_reaches(mut p, 50, at)
+    }
+    assert !panel_edit(mut p, 50)
+    for at in [3u64, 7, 8, 14] {
+        edit_reaches(mut p, 51, at)
+    }
+    assert panel_edit(mut p, 52) && p.anchor == 14 && edit_selected(p) == "three"
+    assert panel_edit(mut p, 52) && edit_selected(p) == ", three"
+    assert panel_edit(mut p, 53) && edit_selected(p) == " three"
+    edit_reaches(mut p, 33, 14)
+    assert panel_edit(mut p, 54) && p.text == "one two, "
+    assert panel_edit(mut p, 32) && panel_edit(mut p, 55)
+    assert p.text == " two, " && p.caret == 0
+}
+
+test "editor finds words in CJK and right-to-left text" {
+    // Ideographs stand alone, a katakana run is one word.
+    let p = edit_sample("漢字テスト")
+    for at in [6u64, 3, 0] {
+        edit_reaches(mut p, 50, at)
+    }
+    for at in [3u64, 6, 15] {
+        edit_reaches(mut p, 51, at)
+    }
+    // Movement is by logical order, whichever way the script runs.
+    let rtl = edit_sample("שלום עולם")
+    edit_reaches(mut rtl, 50, 9)
+    edit_reaches(mut rtl, 2, 8)
+    assert panel_edit(mut rtl, 54) && rtl.text == " עולם"
+}
+
+test "editor snaps pointer hits to clusters and extends from the anchor" {
+    let p = edit_sample("a${edit_scalars([101, 0x301, 0x1F1FA, 0x1F1F8])}")
+    assert edit_point(mut p, 2, false)
+    assert p.caret == 1 && p.anchor == 1
+    assert edit_point(mut p, 99, false) && p.caret == 12
+    assert !edit_point(mut p, -1, false) && p.caret == 12
+    assert edit_point(mut p, 0, false)
+    assert edit_point(mut p, 6, true)
+    assert p.caret == 4 && p.anchor == 0 && edit_selected(p) == edit_scalars([97, 101, 0x301])
+    assert edit_point(mut p, 12, true) && p.all
+    assert edit_point(mut p, 1, false) && edit_selected(p) == "" && !p.all
+}
+
+test "editor composition leaves the committed text alone until the commit" {
+    let p = edit_sample("ab")
+    assert panel_edit(mut p, 34)
+    p.preedit = "かな"
+    for code in [1113i32, 2, 23, 31, 34, 40, 41, 50, 54] {
+        assert !panel_edit(mut p, code)
+    }
+    assert !edit_point(mut p, 0, false)
+    assert p.text == "ab" && p.all && p.clipboard == 0
+    assert edit_insert(mut p, "仮名")
+    assert p.text == "仮名" && p.preedit == "" && p.caret == 6 && p.anchor == 6
+
+    p.preedit = "か"
+    assert !edit_insert(mut p, "\n")
+    assert p.preedit == "" && p.rejected && p.text == "仮名"
+}
+
+test "editor refuses whole what would not fit" {
+    let p = edit_sample(std.text.repeat("a", EDIT_LIMIT - 2))
+    assert !edit_insert(mut p, "漢")
+    assert p.rejected && p.text.len() == EDIT_LIMIT - 2 && p.caret == EDIT_LIMIT - 2
+    assert edit_insert(mut p, "é")
+    assert !p.rejected && p.text.len() == EDIT_LIMIT
+    assert !edit_valid("${p.text}a")
+    // The selection gives its room to the replacement, and survives a refusal.
+    assert panel_edit(mut p, 34)
+    assert !edit_insert(mut p, std.text.repeat("b", EDIT_LIMIT + 1))
+    assert p.all && p.text.len() == EDIT_LIMIT
+    assert edit_insert(mut p, std.text.repeat("b", EDIT_LIMIT))
+    assert p.text == std.text.repeat("b", EDIT_LIMIT)
+}
+
+test "editor asks for the clipboard without changing the text" {
+    let p = Panel { kind: .Themes }
+    assert !panel_edit(mut p, 39) && !panel_edit(mut p, 40) && p.clipboard == 0
+    assert panel_edit(mut p, 41) && p.clipboard == 41
+    assert edit_insert(mut p, "rose")
+    assert panel_edit(mut p, 34)
+    assert panel_edit(mut p, 39) && p.clipboard == 39
+    assert panel_edit(mut p, 40) && p.clipboard == 40
+    assert p.text == "rose" && edit_selected(p) == "rose"
+    // What the player does once the clipboard has the text.
+    assert edit_insert(mut p, "")
+    assert p.text == "" && p.caret == 0 && !p.all
+    assert !edit_insert(mut p, "")
+}
