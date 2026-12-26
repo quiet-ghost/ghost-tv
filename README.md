@@ -15,11 +15,11 @@
 </p>
 
 <p align="center">
-  <a href="https://media.quietghost.dev/ghost-tv-trailer.mp4">
-    <img src="https://media.quietghost.dev/ghost-tv-trailer-poster.jpg" width="800" alt="Watch the ghost-tv trailer (1:15): the logo and tagline over the app's home grid">
+  <a href="https://media.quietghost.dev/ghost-tv-trailer-v2.mp4">
+    <img src="https://media.quietghost.dev/ghost-tv-trailer-v2-poster-logo.jpg" width="800" alt="Watch the ghost-tv trailer (1:27): the ghost-tv mascot and name over the line “YouTube and Twitch in one fast desktop app.”">
   </a>
 </p>
-<p align="center"><a href="https://media.quietghost.dev/ghost-tv-trailer.mp4">▶ Watch the trailer (1:15)</a></p>
+<p align="center"><a href="https://media.quietghost.dev/ghost-tv-trailer-v2.mp4">▶ Watch the trailer (1:27)</a></p>
 
 [![ghost-tv](docs/images/grid.webp)](https://ghost-tv.quietghost.dev)
 
@@ -62,4 +62,4 @@ Issues and pull requests are welcome. To build from source and find your way aro
 [MIT](LICENSE) © quietghost · The ghost-tv name and logo aren't covered by the licence ·
 Not affiliated with YouTube, Google or Twitch.
 
-Screenshots use openly licensed images: [credits](docs/images/CREDITS.md).
+Screenshots and the trailer use openly licensed images and footage: [credits](docs/images/CREDITS.md).
