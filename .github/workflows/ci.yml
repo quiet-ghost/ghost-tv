@@ -1,12 +1,16 @@
 # Checks every pull request to master: the Rust workspace (build, clippy -D warnings, tests),
 # the YouTube worker (typecheck, lint, tests, build) and the guardrails, and the streamer tools'
-# Bun sidecars (check, the compiled service and its smoke test), on Linux; two Windows jobs report
+# Bun sidecars (check, the compiled service and its smoke test), on Linux; four Windows jobs report
 # the port's status (DEV-828, see their comment). The worker stays on Node and npm until P8; the
 # stream sidecars are a Bun workspace of their own (sidecars/package.json).
 #
+# A dev build is published only once this whole run has succeeded, and GitHub counts a skipped job
+# as a success. So no job here has an `if`, or needs another: every check runs, and any failure
+# stops the publishing.
+#
 # Not run here: scripts/snap-diff.ts (it builds the base rev a second time and compares renders
 # on a GPU adapter; run it locally before merging a change that could move pixels). No Rust test
-# opens a player; the only things that play media are the Windows job's player smoke tests, a
+# opens a player; the only things that play media are the Windows player job's smoke tests, a
 # generated test pattern and a generated clip through a pipe, through mpv's LGPL libmpv on Mesa's
 # software GL (DEV-829).
 # No test needs a GPU: the UI tests lay out with Rune's headless Runtime, and mpv-surface's
@@ -133,18 +137,15 @@ jobs:
       - run: cargo test -p ghost-tv --no-default-features --locked
 
   # Windows port status (DEV-828, parent DEV-806). The whole workspace must build and pass clippy,
-  # and the PORTABLE crates' tests must pass. Status: docs/windows-port.md.
+  # the PORTABLE crates' tests must pass, and the player must play. Status: docs/windows-port.md.
+  # Three jobs side by side, because they share next to no compiled code: checking, testing and the
+  # player's examples each build the dependencies in their own way. Each keeps its own cache.
   windows-rust:
     name: Windows (Rust port status)
     runs-on: windows-latest
     defaults:
       run:
         shell: bash
-    env:
-      PORTABLE: >-
-        -p ghost-kernel -p ghost-ui -p ghost-images -p media-core -p media-ui -p stream-contract
-        -p ghost-module-stream-legacy -p ghost-sys -p mpv-surface -p ghost-update -p ghost-player
-        -p ghost-module-youtube -p ghost-module-twitch -p ghost-tv -p browser-signin -p twitch-core -p ghost-tv-setup
     steps:
       - uses: actions/checkout@v4
       - name: Toolchain (the channel rust-toolchain.toml pins) with clippy
@@ -160,22 +161,53 @@ jobs:
       - name: Viewer build clippy (required)
         if: ${{ !cancelled() }}
         run: cargo clippy -p ghost-tv --no-default-features --all-targets --locked -- -D warnings
+
+  windows-tests:
+    name: Windows (Rust tests)
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    env:
+      PORTABLE: >-
+        -p ghost-kernel -p ghost-ui -p ghost-images -p media-core -p media-ui -p stream-contract
+        -p ghost-module-stream-legacy -p ghost-sys -p mpv-surface -p ghost-update -p ghost-player
+        -p ghost-module-youtube -p ghost-module-twitch -p ghost-tv -p browser-signin -p twitch-core -p ghost-tv-setup
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain (the channel rust-toolchain.toml pins)
+        run: rustup toolchain install "$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)" --profile minimal
+      - uses: Swatinem/rust-cache@v2
       - name: Portable crates tests (required)
-        if: ${{ !cancelled() }}
         run: cargo test $PORTABLE --locked --no-fail-fast
       # The sessions' store against the runner's own Credential Manager: a throwaway entry, split
       # into parts, written, read back and deleted. Ignored in a plain `cargo test`, so a local run
-      # never writes to a developer's Credential Manager.
+      # never writes to a developer's Credential Manager. It names all of PORTABLE to run the test
+      # program built above: `-p ghost-tv` alone turns on fewer of the dependencies' features, which
+      # compiles most of them again. No match would pass too, so the one test must have run.
       - name: Credential Manager round trip (required)
         if: ${{ !cancelled() }}
-        run: cargo test -p ghost-tv --locked credential_manager_keeps_a_split_secret_and_deletes_every_part -- --ignored
+        run: |
+          cargo test $PORTABLE --bin ghost-tv --locked credential_manager_keeps_a_split_secret_and_deletes_every_part -- --ignored | tee "$RUNNER_TEMP/credential-manager.log"
+          grep -q '^test result: ok\. 1 passed' "$RUNNER_TEMP/credential-manager.log"
+
+  windows-player:
+    name: Windows (player)
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain (the channel rust-toolchain.toml pins)
+        run: rustup toolchain install "$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)" --profile minimal
+      - uses: Swatinem/rust-cache@v2
       # The embedded player (DEV-829). The runner has no GPU, so frames take the readback path:
       # libmpv-2.dll (mpv's own LGPL build, scripts/fetch-libmpv-windows.ts) and Mesa's software
       # GL (llvmpipe, MIT; opengl32.dll beside the executable wins over the system one) play a
       # generated test pattern headless. The GPU-only path (WGL_NV_DX_interop2 into Rune's D3D12)
       # needs a real GPU: the probe only reports what this runner has.
       - name: Player examples build (required)
-        if: ${{ !cancelled() }}
         run: cargo build -p mpv-surface --examples --features faults --locked
       - uses: actions/setup-node@v4
         if: ${{ !cancelled() }}

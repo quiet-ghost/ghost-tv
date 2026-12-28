@@ -1662,7 +1662,7 @@ path end to end against a loopback server (`crates/ghost-update/tests/loopback.r
 **In CI.** The plan, the pairing and every failure point are unit-tested on any system
 (`crates/ghost-update/src/folder/`; symbolic links stand in for junctions on Linux); the transacted
 swap, including one stopped before its commit and one blocked by a file held open, and the profile
-folder lookup are tested on `windows-latest` (`ghost-sys`, in ci.yml's Windows job). The release
+folder lookup are tested on `windows-latest` (`ghost-sys`, in ci.yml's Windows tests job). The release
 workflow's `smoke-windows` job then runs `scripts/windows/update-smoke.ts` with a standard user's
 rights (it checks that writing `HKLM\Software` and `Program Files` is refused). The `windows` job
 builds the app twice more (`scripts/windows/update-builds.ts`), at this version (A) and the next
