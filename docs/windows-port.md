@@ -5,7 +5,7 @@ port itself is DEV-806). First recorded 2026-11-30 from the CI runs on PR #8. Ea
 summary shows the current state; update this page when a port issue lands and its crate moves into
 `PORTABLE` in `.github/workflows/ci.yml`.
 
-In CI, **required** means the step fails the Windows job. **Expected to fail** steps run with
+In CI, **required** means the step fails its Windows job. **Expected to fail** steps run with
 `continue-on-error`: they show the current state without failing the job. The Windows jobs are not
 required checks in branch protection yet. They become required before the Windows installer.
 
@@ -322,7 +322,7 @@ that sign-in is asked again next launch. A sign-out whose target couldn't be del
 next launch signs in with it again, and which entry to delete; one that deleted the target but
 not every part says the person is signed out, and names the `.part-*` entries left.
 
-CI's Windows job runs an ignored test (`credential_manager_keeps_a_split_secret_and_deletes_every_part`,
+CI's Windows tests job runs an ignored test (`credential_manager_keeps_a_split_secret_and_deletes_every_part`,
 with `--ignored`) that writes a split secret under a throwaway `ghost-tv.test-<pid>-<time>` target
 in the runner's Credential Manager, reads it back, shrinks it, deletes it and checks no part is
 left; a plain `cargo test` never touches Credential Manager. Not checked on a real desktop yet: a session saved and restored across launches, and how
@@ -353,7 +353,7 @@ searched. The app will bundle a libmpv built in our CI (DEV-840). For testing,
 `node scripts/fetch-libmpv-windows.ts` fetches mpv's own LGPL build (v0.42.0, pinned by SHA-256)
 into `target/libmpv-windows/`.
 
-CI has no GPU. The Windows job plays a generated test pattern headless with that libmpv and Mesa's
+CI has no GPU. The Windows player job plays a generated test pattern headless with that libmpv and Mesa's
 software GL, so it covers loading the DLL, the WGL context, mpv's renderer and the readback path.
 It does not cover OpenGL's GPU-only path, which needs a real GPU and a Rune window.
 
