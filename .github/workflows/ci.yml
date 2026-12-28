@@ -5,7 +5,7 @@
 # stream sidecars are a Bun workspace of their own (sidecars/package.json).
 #
 # A dev build is published only once this whole run has succeeded, and GitHub counts a skipped job
-# as a success. So no job here has an `if`, or needs another: every check runs, and any failure
+# as a success. So no job here has an `if`, or needs another: every job runs, and any that fails
 # stops the publishing.
 #
 # Not run here: scripts/snap-diff.ts (it builds the base rev a second time and compares renders
@@ -138,9 +138,10 @@ jobs:
 
   # Windows port status (DEV-828, parent DEV-806). The whole workspace must build and pass clippy,
   # the PORTABLE crates' tests must pass, and the player must play. Status: docs/windows-port.md.
-  # Three jobs side by side, because they share next to no compiled code: checking, testing and the
-  # player's examples each build the dependencies in their own way. Each keeps its own cache.
-  windows-rust:
+  # Three jobs side by side, because one would build the largest dependencies (Rune, wgpu) three
+  # times over: checking shares no compiled code with a build, and the tests and the player's
+  # examples turn on different features. Each keeps its own cache.
+  windows-check:
     name: Windows (Rust port status)
     runs-on: windows-latest
     defaults:
